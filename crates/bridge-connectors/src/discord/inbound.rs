@@ -159,7 +159,13 @@ impl DiscordBridge {
         msg: DiscordMessage,
     ) -> BridgeResult<bool> {
         let external_ref = format!("discord:{}", msg.id);
+        let is_bot_or_webhook = msg.author.bot
+            || msg
+                .webhook_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
         let skip = msg.content.trim().is_empty()
+            || is_bot_or_webhook
             || self.is_sent_id(&msg.id)
             || self
                 .bot_user_id

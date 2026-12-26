@@ -73,6 +73,16 @@ impl BridgeStore for MockStore {
         self.op_register_agent(input)
     }
 
+    async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        let target = agent_id.trim();
+        Ok(self
+            .lock_data()?
+            .agents
+            .values()
+            .find(|a| a.agent_id.eq_ignore_ascii_case(target))
+            .cloned())
+    }
+
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
         Ok(self.lock_data()?.agents.values().cloned().collect())
     }

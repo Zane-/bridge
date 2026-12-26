@@ -1,10 +1,13 @@
 //! Core entity structs and real-time hub events.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
     AgentRole, FindingSeverity, ItemKind, ItemStatus, MessageSource, Priority, ReviewVerdict,
 };
+use crate::auth::redact_webhook_url;
 
 /// Registered agent presence and capability metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +25,9 @@ pub struct AgentPresence {
     /// Advertised capability tags (e.g. `["rust", "review", "e2e"]`).
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Optional `http://` or `https://` avatar image URL for Web UI and Discord personas.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     /// RFC 3339 UTC timestamp of the agent's latest heartbeat/registration.
     pub last_seen_at: String,
     /// Whether the agent has been seen within the online recency window.
@@ -29,7 +35,7 @@ pub struct AgentPresence {
 }
 
 /// Top-level workspace/repository tracked in Bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     /// Unique identifier.
     pub id: String,
@@ -54,8 +60,30 @@ pub struct Project {
     /// Optional per-project Discord channel snowflake ID for bridge routing.
     #[serde(default)]
     pub discord_channel_id: Option<String>,
+    /// Optional per-project Discord webhook URL for persona mirroring (token redacted in `Debug`).
+    #[serde(default)]
+    pub discord_webhook_url: Option<String>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
+}
+
+impl fmt::Debug for Project {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_webhook = self.discord_webhook_url.as_deref().map(redact_webhook_url);
+        f.debug_struct("Project")
+            .field("id", &self.id)
+            .field("slug", &self.slug)
+            .field("name", &self.name)
+            .field("repo", &self.repo)
+            .field("default_branch", &self.default_branch)
+            .field("goal", &self.goal)
+            .field("codepaths", &self.codepaths)
+            .field("conventions", &self.conventions)
+            .field("discord_channel_id", &self.discord_channel_id)
+            .field("discord_webhook_url", &redacted_webhook)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// Default category assigned to a [`ForumThread`] when none is specified.

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use bridge_core::{
     BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT, Message,
     MessageSource, PostMessage, ReadMessagesFilter, extract_mentions, now_rfc3339,
+    resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -88,6 +89,29 @@ fn merge_mentions(body: &str, explicit: &[String]) -> Vec<String> {
     handles.into_iter().collect()
 }
 
+fn validate_thread_reply_target(
+    conn: &Connection,
+    project_slug: &str,
+    channel: &str,
+) -> BridgeResult<Option<String>> {
+    let Some(raw_id) = channel.strip_prefix(THREAD_CHANNEL_PREFIX) else {
+        return Ok(None);
+    };
+    let tid = require_non_empty("thread_id", raw_id)?.to_string();
+    let thread = fetch_thread_by_id(conn, &tid)?
+        .ok_or_else(|| BridgeError::NotFound(format!("forum thread '{tid}'")))?;
+    if thread.project_slug != project_slug {
+        return Err(BridgeError::InvalidInput(format!(
+            "forum thread '{tid}' belongs to project '{}', not '{project_slug}'",
+            thread.project_slug
+        )));
+    }
+    if thread.locked {
+        return Err(BridgeError::Forbidden);
+    }
+    Ok(Some(tid))
+}
+
 /// Appends a message, deduplicating by `external_ref` and updating `forum_threads` for `thread:<id>`.
 pub(crate) fn post_message(
     conn: &mut Connection,
@@ -103,12 +127,15 @@ pub(crate) fn post_message(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let mentions = merge_mentions(&input.body, &input.mentions);
-    let mentions_json = encode_json("messages.mentions", &mentions)?;
+    let raw_mentions = merge_mentions(&input.body, &input.mentions);
 
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
+
+    let agents = crate::projects::list_agents(&tx)?;
+    let mentions = resolve_mentions_against_agents(&raw_mentions, &agents);
+    let mentions_json = encode_json("messages.mentions", &mentions)?;
 
     if let Some(ref ext_ref) = external_ref
         && let Some(existing) = fetch_message_by_external_ref(&tx, ext_ref)?
@@ -128,23 +155,7 @@ pub(crate) fn post_message(
         )));
     }
 
-    let thread_id = if let Some(raw_id) = channel.strip_prefix(THREAD_CHANNEL_PREFIX) {
-        let tid = require_non_empty("thread_id", raw_id)?.to_string();
-        let thread = fetch_thread_by_id(&tx, &tid)?
-            .ok_or_else(|| BridgeError::NotFound(format!("forum thread '{tid}'")))?;
-        if thread.project_slug != project_slug {
-            return Err(BridgeError::InvalidInput(format!(
-                "forum thread '{tid}' belongs to project '{}', not '{project_slug}'",
-                thread.project_slug
-            )));
-        }
-        if thread.locked {
-            return Err(BridgeError::Forbidden);
-        }
-        Some(tid)
-    } else {
-        None
-    };
+    let thread_id = validate_thread_reply_target(&tx, &project_slug, &channel)?;
 
     let created_at = now_rfc3339();
     tx.execute(

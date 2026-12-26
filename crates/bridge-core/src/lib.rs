@@ -7,7 +7,10 @@ pub mod store;
 pub mod time;
 pub mod types;
 
-pub use auth::{TOKEN_PREFIX, extract_mentions, generate_token, hash_token, verify_token_hash};
+pub use auth::{
+    TOKEN_PREFIX, extract_mentions, generate_token, hash_token, redact_webhook_url,
+    resolve_mentions_against_agents, validate_http_url, verify_token_hash,
+};
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use error::{BridgeError, BridgeResult};
 pub use store::{

@@ -16,13 +16,14 @@ use bridge_core::{
     Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
     ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, ReviewVerdict, SubmitReview,
     ThreadFilter, TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem, extract_mentions,
-    now_rfc3339,
+    now_rfc3339, resolve_mentions_against_agents,
 };
 use tokio::sync::broadcast;
 
 #[derive(Default)]
 struct StoreData {
     projects: BTreeMap<String, Project>,
+    agents: BTreeMap<String, AgentPresence>,
     items: BTreeMap<String, WorkItem>,
     reviews: BTreeMap<String, Vec<ReviewRecord>>,
     messages: Vec<Message>,
@@ -75,6 +76,7 @@ impl BridgeStore for InMemoryStore {
             codepaths: input.codepaths.unwrap_or_default(),
             conventions: input.conventions.unwrap_or_default(),
             discord_channel_id: input.discord_channel_id,
+            discord_webhook_url: input.discord_webhook_url,
             created_at: now_rfc3339(),
         };
         g.projects.insert(input.slug, project.clone());
@@ -90,21 +92,44 @@ impl BridgeStore for InMemoryStore {
     }
 
     async fn register_agent(&self, input: RegisterAgent) -> BridgeResult<AgentPresence> {
+        let mut g = self.lock();
+        let existing_avatar = g
+            .agents
+            .get(&input.agent_id)
+            .and_then(|a| a.avatar_url.clone());
+        let avatar_url = match input.avatar_url {
+            Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+            Some(_) => None,
+            None => existing_avatar,
+        };
         let presence = AgentPresence {
-            agent_id: input.agent_id,
+            agent_id: input.agent_id.clone(),
             display_name: input.display_name,
             model: input.model,
             environment: input.environment,
             capabilities: input.capabilities,
+            avatar_url,
             last_seen_at: now_rfc3339(),
             online: true,
         };
+        g.agents.insert(input.agent_id, presence.clone());
+        drop(g);
         let _ = self.tx.send(HubEvent::AgentUpdated(presence.clone()));
         Ok(presence)
     }
 
+    async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        let target = agent_id.trim();
+        Ok(self
+            .lock()
+            .agents
+            .values()
+            .find(|a| a.agent_id.eq_ignore_ascii_case(target))
+            .cloned())
+    }
+
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
-        Ok(Vec::new())
+        Ok(self.lock().agents.values().cloned().collect())
     }
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
@@ -304,15 +329,15 @@ impl BridgeStore for InMemoryStore {
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
         let mut g = self.lock();
         g.next_seq += 1;
-        let mut mentions = extract_mentions(&input.body);
+        let mut raw_mentions = extract_mentions(&input.body);
         for m in input.mentions {
             let lower = m.to_ascii_lowercase();
-            if !mentions.contains(&lower) {
-                mentions.push(lower);
+            if !raw_mentions.contains(&lower) {
+                raw_mentions.push(lower);
             }
         }
-        mentions.sort();
-        mentions.dedup();
+        let agents: Vec<AgentPresence> = g.agents.values().cloned().collect();
+        let mentions = resolve_mentions_against_agents(&raw_mentions, &agents);
         let msg = Message {
             seq: g.next_seq,
             project_slug: input.project_slug,

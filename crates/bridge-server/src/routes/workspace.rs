@@ -5,7 +5,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use bridge_core::{
     AgentPresence, BridgeError, CreateToken, CreatedToken, ItemFilter, Project, ReadMessagesFilter,
-    RegisterAgent, ThreadFilter, TokenRecord, UpsertProject,
+    RegisterAgent, ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_http_url,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,14 @@ use crate::hooks::BridgesStatusResponse;
 use crate::routes::{clean_opt, extract_caller, resolve_actor};
 use crate::snippets::{ConfigSnippetsResponse, build_config_snippets};
 use crate::state::AppState;
+
+fn redact_project(mut project: Project) -> Project {
+    project.discord_webhook_url = project
+        .discord_webhook_url
+        .as_deref()
+        .map(redact_webhook_url);
+    project
+}
 
 const BOOTSTRAP_MESSAGE_LIMIT: usize = 200;
 
@@ -41,7 +49,13 @@ pub async fn get_bootstrap(
     let _caller = extract_caller(caller_ext)?;
     let requested = clean_opt(query.project);
 
-    let projects = state.store.list_projects().await?;
+    let projects: Vec<Project> = state
+        .store
+        .list_projects()
+        .await?
+        .into_iter()
+        .map(redact_project)
+        .collect();
     let active_project_obj = requested
         .as_deref()
         .and_then(|slug| projects.iter().find(|p| p.slug == slug))
@@ -114,7 +128,13 @@ pub async fn list_projects(
     caller_ext: Option<Extension<McpCaller>>,
 ) -> ApiResult<Json<Vec<Project>>> {
     let _caller = extract_caller(caller_ext)?;
-    let projects = state.store.list_projects().await?;
+    let projects = state
+        .store
+        .list_projects()
+        .await?
+        .into_iter()
+        .map(redact_project)
+        .collect();
     Ok(Json(projects))
 }
 
@@ -126,7 +146,7 @@ pub async fn upsert_project(
 ) -> ApiResult<Json<Project>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
-    let project = state.store.upsert_project(input).await?;
+    let project = redact_project(state.store.upsert_project(input).await?);
     Ok(Json(project))
 }
 
@@ -141,6 +161,7 @@ pub async fn get_project(
         .store
         .get_project(slug.trim())
         .await?
+        .map(redact_project)
         .ok_or_else(|| ApiError::not_found(format!("project '{slug}'")))?;
     Ok(Json(project))
 }
@@ -167,6 +188,8 @@ pub struct RegisterAgentRequest {
     pub environment: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// `POST /api/agents`
@@ -179,6 +202,17 @@ pub async fn register_agent(
     require_write(&caller)?;
     let agent_id = resolve_actor(body.agent_id, &caller)?;
     let display_name = clean_opt(body.display_name).unwrap_or_else(|| agent_id.clone());
+    let avatar_url = match body.avatar_url {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(String::new())
+            } else {
+                Some(validate_http_url("avatar_url", trimmed)?)
+            }
+        }
+        None => None,
+    };
 
     let agent = state
         .store
@@ -188,6 +222,7 @@ pub async fn register_agent(
             model: body.model,
             environment: body.environment,
             capabilities: body.capabilities,
+            avatar_url,
         })
         .await?;
     Ok(Json(agent))

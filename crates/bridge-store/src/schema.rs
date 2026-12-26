@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS projects (
     codepaths_json TEXT NOT NULL DEFAULT '[]',
     conventions TEXT NOT NULL DEFAULT '',
     discord_channel_id TEXT,
+    discord_webhook_url TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS agents (
     model TEXT NOT NULL DEFAULT '',
     environment TEXT NOT NULL DEFAULT '',
     capabilities_json TEXT NOT NULL DEFAULT '[]',
+    avatar_url TEXT,
     last_seen_at TEXT NOT NULL
 );
 
@@ -169,22 +171,29 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|err| map_sqlite_err("initialize sqlite schema", &err))?;
     ensure_project_context_columns(conn)?;
+    ensure_agent_profile_columns(conn)?;
     Ok(())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> BridgeResult<BTreeSet<String>> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err(&format!("inspect {table} columns"), &err))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| map_sqlite_err(&format!("read {table} columns"), &err))?;
+
+    let mut columns = BTreeSet::new();
+    for col in rows {
+        columns.insert(col.map_err(|err| map_sqlite_err(&format!("decode {table} column"), &err))?);
+    }
+    Ok(columns)
 }
 
 /// Ensures legacy `projects` tables gain the rich project context columns idempotently.
 fn ensure_project_context_columns(conn: &Connection) -> BridgeResult<()> {
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(projects)")
-        .map_err(|err| map_sqlite_err("inspect projects columns", &err))?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|err| map_sqlite_err("read projects columns", &err))?;
-
-    let mut columns = BTreeSet::new();
-    for col in rows {
-        columns.insert(col.map_err(|err| map_sqlite_err("decode projects column", &err))?);
-    }
+    let columns = table_columns(conn, "projects")?;
 
     let migrations = [
         (
@@ -203,6 +212,10 @@ fn ensure_project_context_columns(conn: &Connection) -> BridgeResult<()> {
             "discord_channel_id",
             "ALTER TABLE projects ADD COLUMN discord_channel_id TEXT",
         ),
+        (
+            "discord_webhook_url",
+            "ALTER TABLE projects ADD COLUMN discord_webhook_url TEXT",
+        ),
     ];
 
     for (column, ddl) in migrations {
@@ -212,5 +225,15 @@ fn ensure_project_context_columns(conn: &Connection) -> BridgeResult<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Ensures legacy `agents` tables gain profile columns (`avatar_url`) idempotently.
+fn ensure_agent_profile_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "agents")?;
+    if !columns.contains("avatar_url") {
+        conn.execute("ALTER TABLE agents ADD COLUMN avatar_url TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate agents.avatar_url", &err))?;
+    }
     Ok(())
 }

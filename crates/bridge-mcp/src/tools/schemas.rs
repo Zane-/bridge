@@ -97,6 +97,10 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Capability tags advertised by the agent."
+                    },
+                    "avatar_url": {
+                        "type": "string",
+                        "description": "Optional http:// or https:// avatar image URL for Web UI and Discord webhook personas."
                     }
                 },
                 "required": [],
@@ -133,7 +137,8 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Relevant local workspace paths and/or repository URLs."
                     },
                     "conventions": { "type": "string", "description": "Concise rules, build commands, and pointers for agents." },
-                    "discord_channel_id": { "type": "string", "description": "Optional per-project Discord channel snowflake ID for bridge routing." }
+                    "discord_channel_id": { "type": "string", "description": "Optional per-project Discord channel snowflake ID for bridge routing." },
+                    "discord_webhook_url": { "type": "string", "description": "Optional per-project Discord webhook URL for agent persona mirroring (never logged in plaintext)." }
                 },
                 "required": ["slug", "name"],
                 "additionalProperties": false

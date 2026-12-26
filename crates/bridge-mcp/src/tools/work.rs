@@ -3,7 +3,7 @@
 use bridge_core::{
     BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_MESSAGE_LIMIT, ItemFilter, ItemKind,
     ItemStatus, MAX_MESSAGE_LIMIT, Priority, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    UpsertProject, is_expired, now_utc,
+    UpsertProject, is_expired, now_utc, redact_webhook_url, validate_http_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,22 @@ struct RegisterArgs {
     environment: String,
     #[serde(default)]
     capabilities: Vec<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
+}
+
+fn validate_optional_url(field: &str, raw: Option<String>) -> BridgeResult<Option<String>> {
+    match raw {
+        Some(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                Ok(Some(String::new()))
+            } else {
+                Ok(Some(validate_http_url(field, trimmed)?))
+            }
+        }
+        None => Ok(None),
+    }
 }
 
 pub(crate) async fn handle_register(
@@ -36,6 +52,7 @@ pub(crate) async fn handle_register(
         Some(name) if !name.trim().is_empty() => name.trim().to_string(),
         _ => agent_id.clone(),
     };
+    let avatar_url = validate_optional_url("avatar_url", args.avatar_url)?;
 
     let presence = state
         .store
@@ -45,6 +62,7 @@ pub(crate) async fn handle_register(
             model: args.model,
             environment: args.environment,
             capabilities: args.capabilities,
+            avatar_url,
         })
         .await?;
 
@@ -121,6 +139,8 @@ struct ProjectUpsertArgs {
     conventions: Option<String>,
     #[serde(default)]
     discord_channel_id: Option<String>,
+    #[serde(default)]
+    discord_webhook_url: Option<String>,
 }
 
 pub(crate) async fn handle_project_upsert(state: &McpState, raw: Value) -> BridgeResult<Value> {
@@ -131,8 +151,10 @@ pub(crate) async fn handle_project_upsert(state: &McpState, raw: Value) -> Bridg
         Some(branch) if !branch.trim().is_empty() => branch.trim().to_string(),
         _ => "main".to_string(),
     };
+    let discord_webhook_url =
+        validate_optional_url("discord_webhook_url", args.discord_webhook_url)?;
 
-    let project = state
+    let mut project = state
         .store
         .upsert_project(UpsertProject {
             slug,
@@ -143,8 +165,13 @@ pub(crate) async fn handle_project_upsert(state: &McpState, raw: Value) -> Bridg
             codepaths: args.codepaths,
             conventions: args.conventions,
             discord_channel_id: args.discord_channel_id,
+            discord_webhook_url,
         })
         .await?;
+    project.discord_webhook_url = project
+        .discord_webhook_url
+        .as_deref()
+        .map(redact_webhook_url);
 
     serde_json::to_value(project).map_err(|err| BridgeError::Storage(err.to_string()))
 }

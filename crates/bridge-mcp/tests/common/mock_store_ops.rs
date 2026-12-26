@@ -7,7 +7,7 @@ use bridge_core::{
     ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter,
     ReviewRecord, ReviewVerdict, SubmitReview, ThreadFilter, UpdateItem, UpdateThread,
     UpsertProject, WorkItem, extract_mentions, is_expired, now_rfc3339, now_utc,
-    rfc3339_after_secs,
+    resolve_mentions_against_agents, rfc3339_after_secs, validate_http_url,
 };
 use uuid::Uuid;
 
@@ -30,6 +30,7 @@ impl MockStore {
                 codepaths: Vec::new(),
                 conventions: String::new(),
                 discord_channel_id: None,
+                discord_webhook_url: None,
                 created_at: now,
             });
         entry.name = input.name;
@@ -48,22 +49,46 @@ impl MockStore {
             let trimmed = v.trim();
             entry.discord_channel_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
+        if let Some(v) = input.discord_webhook_url {
+            let trimmed = v.trim();
+            entry.discord_webhook_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(validate_http_url("discord_webhook_url", trimmed)?)
+            };
+        }
         Ok(entry.clone())
     }
 
     pub(super) fn op_register_agent(&self, input: RegisterAgent) -> BridgeResult<AgentPresence> {
+        let mut data = self.lock_data()?;
+        let existing_avatar = data
+            .agents
+            .get(&input.agent_id)
+            .and_then(|a| a.avatar_url.clone());
+        let avatar_url = match input.avatar_url {
+            Some(v) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(validate_http_url("avatar_url", trimmed)?)
+                }
+            }
+            None => existing_avatar,
+        };
         let presence = AgentPresence {
             agent_id: input.agent_id.clone(),
             display_name: input.display_name,
             model: input.model,
             environment: input.environment,
             capabilities: input.capabilities,
+            avatar_url,
             last_seen_at: now_rfc3339(),
             online: true,
         };
-        self.lock_data()?
-            .agents
-            .insert(input.agent_id, presence.clone());
+        data.agents.insert(input.agent_id, presence.clone());
+        drop(data);
         let _ = self.tx.send(HubEvent::AgentUpdated(presence.clone()));
         Ok(presence)
     }
@@ -413,14 +438,15 @@ impl MockStore {
             t.last_activity_at = now_rfc3339();
         }
         data.next_seq += 1;
-        let mut mentions = extract_mentions(&input.body);
+        let mut raw_mentions = extract_mentions(&input.body);
         for explicit in input.mentions {
             let norm = explicit.trim().trim_start_matches('@').to_ascii_lowercase();
-            if !norm.is_empty() && !mentions.contains(&norm) {
-                mentions.push(norm);
+            if !norm.is_empty() && !raw_mentions.contains(&norm) {
+                raw_mentions.push(norm);
             }
         }
-        mentions.sort();
+        let agents: Vec<AgentPresence> = data.agents.values().cloned().collect();
+        let mentions = resolve_mentions_against_agents(&raw_mentions, &agents);
         let msg = Message {
             seq: data.next_seq,
             project_slug: input.project_slug,

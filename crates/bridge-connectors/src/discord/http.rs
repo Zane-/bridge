@@ -55,6 +55,8 @@ pub(super) struct DiscordAuthor {
     pub(super) username: String,
     #[serde(default)]
     pub(super) global_name: Option<String>,
+    #[serde(default)]
+    pub(super) bot: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +65,8 @@ pub(super) struct DiscordMessage {
     #[serde(default)]
     pub(super) content: String,
     pub(super) author: DiscordAuthor,
+    #[serde(default)]
+    pub(super) webhook_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,7 +155,7 @@ pub(super) async fn fetch_channel_messages(
     Ok(messages)
 }
 
-fn build_auth_headers(bot_token: &str) -> BridgeResult<HeaderMap> {
+pub(super) fn build_auth_headers(bot_token: &str) -> BridgeResult<HeaderMap> {
     let mut headers = HeaderMap::new();
     let auth_string = if bot_token.starts_with("Bot ") {
         bot_token.to_string()
@@ -166,7 +170,7 @@ fn build_auth_headers(bot_token: &str) -> BridgeResult<HeaderMap> {
     Ok(headers)
 }
 
-async fn send_with_rate_limit<F, Fut>(mut make_request: F) -> BridgeResult<Response>
+pub(super) async fn send_with_rate_limit<F, Fut>(mut make_request: F) -> BridgeResult<Response>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,

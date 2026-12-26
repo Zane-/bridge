@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bridge_connectors::GitHubBridge;
-use bridge_core::{AgentRole, BridgeStore, CreateToken, UpsertProject};
+use bridge_core::{AgentRole, BridgeStore, CreateToken, UpsertProject, redact_webhook_url};
 use bridge_store::SqliteStore;
 
 use crate::cli::{
@@ -91,36 +91,33 @@ pub(super) async fn run_token(action: TokenCmd) -> Result<()> {
 
 pub(super) async fn run_project(action: ProjectCmd) -> Result<()> {
     match action {
-        ProjectCmd::Upsert {
-            slug,
-            name,
-            goal,
-            repo,
-            default_branch,
-            codepaths,
-            conventions,
-            discord_channel_id,
-            db,
-        } => {
-            let db_path = resolve_db_path(db.as_deref());
+        ProjectCmd::Upsert(args) => {
+            let args = *args;
+            let db_path = resolve_db_path(args.db.as_deref());
             let store = open_store(&db_path)?;
-            let codepaths = if codepaths.is_empty() {
+            let codepaths = if args.codepaths.is_empty() {
                 None
             } else {
-                Some(codepaths)
+                Some(args.codepaths)
             };
-            let project = store
+            let mut project = store
                 .upsert_project(UpsertProject {
-                    slug,
-                    name,
-                    repo,
-                    default_branch,
-                    goal,
+                    slug: args.slug,
+                    name: args.name,
+                    repo: args.repo,
+                    default_branch: args.default_branch,
+                    goal: args.goal,
                     codepaths,
-                    conventions,
-                    discord_channel_id,
+                    conventions: args.conventions,
+                    discord_channel_id: args.discord_channel_id,
+                    discord_webhook_url: args.discord_webhook_url,
                 })
                 .await?;
+            // Never echo webhook secret tokens to stdout/logs.
+            project.discord_webhook_url = project
+                .discord_webhook_url
+                .as_deref()
+                .map(redact_webhook_url);
             println!("{}", serde_json::to_string_pretty(&project)?);
         }
         ProjectCmd::List { db } => {

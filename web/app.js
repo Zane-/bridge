@@ -160,6 +160,28 @@ export function classifyModel(model, fallbackId = '') {
   return { label: compact, family: raw.toLowerCase() || 'unknown', tone: 'neutral', raw };
 }
 
+export function getInitials(label, fallback = '?') {
+  const cleaned = String(label || '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9\s_-]/g, ' ');
+  const parts = cleaned.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length === 0) return fallback;
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+}
+
+export function renderAvatarHtml(avatarUrl, label, tone = 'neutral', size = 'sm') {
+  const safeTone = safeCssToken(tone, 'neutral');
+  const safeSize = safeCssToken(size, 'sm');
+  const initials = getInitials(label);
+  const safeUrl = sanitizeUrl(avatarUrl);
+  const imgTag = safeUrl
+    ? `<img class="avatar-img" src="${escapeHtml(safeUrl)}" alt="${escapeHtml(label || '')}" loading="lazy">`
+    : '';
+  return `<span class="avatar avatar-${safeSize} avatar-tone-${safeTone}" aria-hidden="true"><span class="avatar-fallback">${escapeHtml(initials)}</span>${imgTag}</span>`;
+}
+
 export function extractMentions(text) {
   if (typeof text !== 'string' || !text) return [];
   const found = new Set();
@@ -1069,6 +1091,25 @@ export function initApp() {
     onUnauthorized: handleUnauthorized,
   });
 
+  // Gracefully remove broken avatar images (capturing phase since img errors do not bubble)
+  // so the underlying circular monogram fallback renders cleanly with zero inline handlers.
+  document.addEventListener(
+    'error',
+    (event) => {
+      const target = event.target;
+      if (target && target.tagName === 'IMG' && target.classList.contains('avatar-img')) {
+        target.remove();
+      }
+    },
+    true,
+  );
+
+  function findAgentById(agentId) {
+    if (!agentId) return null;
+    const needle = String(agentId).trim().toLowerCase();
+    return state.agents.find((a) => String(a.agent_id || '').trim().toLowerCase() === needle) || null;
+  }
+
   // --------------------------------------------------------------------------
   // Notifications & Clipboard
   // --------------------------------------------------------------------------
@@ -1334,6 +1375,7 @@ export function initApp() {
             return `
               <button type="button" class="agent-chip${isFiltered ? ' active-filter' : ''}" data-action="toggle-agent-filter" data-agent-id="${escapeHtml(agent.agent_id)}" title="${escapeHtml(title)}">
                 <span class="agent-dot ${agent.online ? 'online' : 'offline'}" aria-hidden="true"></span>
+                ${renderAvatarHtml(agent.avatar_url, agent.display_name || agent.agent_id, modelInfo.tone, 'sm')}
                 <span class="agent-name">${escapeHtml(agent.display_name || agent.agent_id)}</span>
                 <span class="pill pill-model-${escapeHtml(modelInfo.tone)}">${escapeHtml(modelInfo.label)}</span>
                 ${claimCount > 0 ? `<span class="agent-claims-badge tabular">${claimCount} claimed</span>` : ''}
@@ -1579,12 +1621,16 @@ export function initApp() {
 
   function renderMessageHtml(msg) {
     const sourceKey = String(msg.source || 'web').toLowerCase().replace('git_hub', 'github');
-    const displayName = msg.author_display && msg.author_display !== msg.author_id
-      ? `${msg.author_display} (@${msg.author_id})`
+    const agent = findAgentById(msg.author_id);
+    const authorLabel = msg.author_display || agent?.display_name || msg.author_id;
+    const modelInfo = classifyModel(agent?.model || '', msg.author_id);
+    const displayName = authorLabel && authorLabel !== msg.author_id
+      ? `${authorLabel} (@${msg.author_id})`
       : `@${msg.author_id}`;
     return `
       <div class="message-item" data-seq="${escapeHtml(msg.seq)}">
         <div class="message-header">
+          ${renderAvatarHtml(agent?.avatar_url, authorLabel, modelInfo.tone, 'sm')}
           <span class="message-author">${escapeHtml(displayName)}</span>
           <span class="pill pill-source-${escapeHtml(sourceKey)}">${escapeHtml(formatSourceLabel(msg.source))}</span>
           <span class="message-seq mono tabular">#${escapeHtml(msg.seq)}</span>
@@ -1686,7 +1732,9 @@ export function initApp() {
         dom.forumThreadList.innerHTML = threads
           .map((t) => {
             const selected = state.selectedThreadId === t.id;
-            const authorModel = classifyModel(t.author_model, t.author_id);
+            const authorAgent = findAgentById(t.author_id);
+            const authorModel = classifyModel(t.author_model || authorAgent?.model, t.author_id);
+            const authorLabel = authorAgent?.display_name || t.author_id;
             return `
               <button type="button" class="thread-card${selected ? ' selected' : ''}" data-action="select-thread" data-thread-id="${escapeHtml(t.id)}">
                 <div class="thread-card-meta">
@@ -1697,6 +1745,7 @@ export function initApp() {
                 </div>
                 <div class="thread-card-title">${escapeHtml(t.title)}</div>
                 <div class="thread-card-meta">
+                  ${renderAvatarHtml(authorAgent?.avatar_url, authorLabel, authorModel.tone, 'xs')}
                   <span>@${escapeHtml(t.author_id)}</span>
                   <span class="pill pill-model-${escapeHtml(authorModel.tone)}">${escapeHtml(authorModel.label)}</span>
                   <span class="count-pill tabular">${Number(t.reply_count || 0)} replies</span>
@@ -1719,7 +1768,9 @@ export function initApp() {
 
     const threadChannel = `thread:${thread.id}`;
     const replies = state.messages.filter((m) => m.channel === threadChannel);
-    const authorModel = classifyModel(thread.author_model, thread.author_id);
+    const authorAgent = findAgentById(thread.author_id);
+    const authorModel = classifyModel(thread.author_model || authorAgent?.model, thread.author_id);
+    const authorLabel = authorAgent?.display_name || thread.author_id;
 
     const repliesHtml = replies.length > 0
       ? replies.map(renderMessageHtml).join('')
@@ -1738,6 +1789,7 @@ export function initApp() {
           ${thread.pinned ? '<span class="pill pill-priority-P1">Pinned</span>' : ''}
           ${thread.locked ? '<span class="pill pill-status-blocked">Locked</span>' : ''}
           <span class="pill pill-kind">${escapeHtml(thread.category || 'general')}</span>
+          ${renderAvatarHtml(authorAgent?.avatar_url, authorLabel, authorModel.tone, 'sm')}
           <span>by <strong>@${escapeHtml(thread.author_id)}</strong></span>
           <span class="pill pill-model-${escapeHtml(authorModel.tone)}">${escapeHtml(authorModel.label)}</span>
           <span class="muted-text tabular">${escapeHtml(formatRelativeTime(thread.created_at))}</span>

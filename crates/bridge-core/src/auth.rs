@@ -6,6 +6,9 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::error::{BridgeError, BridgeResult};
+use crate::types::AgentPresence;
+
 /// Prefix shared by all Bridge bearer tokens.
 pub const TOKEN_PREFIX: &str = "brg_";
 
@@ -107,4 +110,131 @@ const fn is_disallowed_mention_prefix(byte: u8) -> bool {
 
 const fn is_handle_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+/// Validates that `raw` is a syntactically safe `http://` or `https://` URL with a non-empty host.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if `raw` does not use `http://` or `https://`,
+/// contains whitespace/control characters, or lacks a host component.
+pub fn validate_http_url(field: &str, raw: &str) -> BridgeResult<String> {
+    let trimmed = raw.trim();
+    let rest = if let Some(after) = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[after.len()..]
+    } else if let Some(after) = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[after.len()..]
+    } else {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must be an http:// or https:// URL"
+        )));
+    };
+
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must not contain whitespace or control characters"
+        )));
+    }
+
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must include a host"
+        )));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Masks secret token segments of a webhook URL so it is never logged or echoed in plaintext.
+#[must_use]
+pub fn redact_webhook_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(pos) = trimmed.find("/webhooks/") {
+        let prefix_end = pos + "/webhooks/".len();
+        let after = &trimmed[prefix_end..];
+        if let Some(slash) = after.find('/') {
+            let id_part = &after[..slash];
+            if !id_part.is_empty() {
+                return format!("{}{id_part}/[REDACTED]", &trimmed[..prefix_end]);
+            }
+        }
+    }
+    "[REDACTED]".to_string()
+}
+
+/// Resolves `@handle` mentions against registered agents' `agent_id`, full `display_name`,
+/// and first whitespace-delimited handle of `display_name`, replacing matches with the
+/// canonical lowercase `agent_id` while preserving unmatched handles (e.g. `"zane"`, `"all"`).
+#[must_use]
+pub fn resolve_mentions_against_agents(
+    raw_mentions: &[String],
+    agents: &[AgentPresence],
+) -> Vec<String> {
+    let mut resolved = BTreeSet::new();
+
+    for raw in raw_mentions {
+        let handle = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+        if handle.is_empty() {
+            continue;
+        }
+        if handle == "all" {
+            resolved.insert(handle);
+            continue;
+        }
+
+        // 1. Exact agent_id match (case-insensitive).
+        if let Some(agent) = agents
+            .iter()
+            .find(|a| a.agent_id.trim().eq_ignore_ascii_case(&handle))
+        {
+            resolved.insert(agent.agent_id.trim().to_ascii_lowercase());
+            continue;
+        }
+
+        // 2. Full display_name match (case-insensitive).
+        let full_matches: Vec<String> = agents
+            .iter()
+            .filter(|a| a.display_name.trim().eq_ignore_ascii_case(&handle))
+            .map(|a| a.agent_id.trim().to_ascii_lowercase())
+            .collect();
+        if !full_matches.is_empty() {
+            resolved.extend(full_matches);
+            continue;
+        }
+
+        // 3. First whitespace-delimited handle of display_name (case-insensitive).
+        let first_word_matches: Vec<String> = agents
+            .iter()
+            .filter(|a| {
+                a.display_name
+                    .split_whitespace()
+                    .next()
+                    .map(|tok| {
+                        tok.trim_matches(|c: char| {
+                            !c.is_ascii_alphanumeric() && c != '_' && c != '-'
+                        })
+                    })
+                    .is_some_and(|first| !first.is_empty() && first.eq_ignore_ascii_case(&handle))
+            })
+            .map(|a| a.agent_id.trim().to_ascii_lowercase())
+            .collect();
+        if !first_word_matches.is_empty() {
+            resolved.extend(first_word_matches);
+            continue;
+        }
+
+        // 4. Preserve unmatched handles intact (e.g. operator handles like "zane").
+        resolved.insert(handle);
+    }
+
+    resolved.into_iter().collect()
 }

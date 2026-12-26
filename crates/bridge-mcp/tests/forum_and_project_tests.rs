@@ -3,8 +3,11 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bridge_core::{AgentRole, thread_channel};
+use bridge_core::{
+    AgentRole, BridgeStore, CreateThread, MessageSource, PostMessage, thread_channel,
+};
 use bridge_mcp::{BridgeHooks, McpState};
 use common::{MockStore, RecordingHooks, call_tool, make_caller, spawn_mcp_server};
 use serde_json::json;
@@ -195,4 +198,166 @@ async fn forum_threads_create_reply_update_list_and_read() {
     .unwrap();
     assert!(!is_err);
     assert_eq!(read_msgs["count"], 1);
+}
+
+#[tokio::test]
+async fn register_avatar_url_validation_and_project_webhook_redaction() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("neon-mac", AgentRole::Agent)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let (is_err, bad_avatar) = call_tool(
+        &client,
+        &base,
+        "bridge_register",
+        json!({ "display_name": "Neon", "avatar_url": "javascript:alert(1)" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(bad_avatar["code"], "invalid_input");
+
+    let avatar = "https://raw.githubusercontent.com/Zane-/bridge/main/assets/avatars/neon.png";
+    let (is_err, reg) = call_tool(
+        &client,
+        &base,
+        "bridge_register",
+        json!({
+            "display_name": "Neon (Antigravity)",
+            "model": "gemini-3-pro",
+            "avatar_url": avatar
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(reg["avatar_url"], avatar);
+
+    let (is_err, who) = call_tool(&client, &base, "bridge_who", json!({}))
+        .await
+        .unwrap();
+    assert!(!is_err);
+    assert_eq!(who["agents"][0]["avatar_url"], avatar);
+
+    let (is_err, proj) = call_tool(
+        &client,
+        &base,
+        "bridge_project_upsert",
+        json!({
+            "slug": "penny",
+            "name": "Penny",
+            "discord_webhook_url": "https://discord.com/api/webhooks/12345/secret-token-xyz"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(
+        proj["discord_webhook_url"],
+        "https://discord.com/api/webhooks/12345/[REDACTED]"
+    );
+
+    let (is_err, fetched) = call_tool(
+        &client,
+        &base,
+        "bridge_project_get",
+        json!({ "slug": "penny" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(
+        fetched["project"]["discord_webhook_url"],
+        "https://discord.com/api/webhooks/12345/[REDACTED]"
+    );
+}
+
+#[tokio::test]
+async fn display_name_mentions_wake_bridge_wait_by_canonical_agent_id() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("neon-mac", AgentRole::Agent)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let (is_err, _) = call_tool(
+        &client,
+        &base,
+        "bridge_register",
+        json!({ "display_name": "Neon (Antigravity)", "model": "gemini-3-pro" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+
+    // 1. Typing @neon in a Discord/Bridge message wakes bridge_wait(mentions_only=true) for neon-mac.
+    let store_bg = Arc::clone(&store);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = store_bg
+            .post_message(PostMessage {
+                project_slug: "penny".to_string(),
+                channel: "general".to_string(),
+                author_id: "zane".to_string(),
+                author_display: Some("Zane".to_string()),
+                body: "Hey @neon please check the PR!".to_string(),
+                mentions: vec![],
+                source: MessageSource::Discord,
+                external_ref: None,
+            })
+            .await;
+    });
+
+    let t0 = Instant::now();
+    let (is_err, woke_msg) = call_tool(
+        &client,
+        &base,
+        "bridge_wait",
+        json!({ "since_seq": 0, "project_slug": "penny", "mentions_only": true, "timeout_secs": 5 }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(woke_msg["woke"], true);
+    assert_eq!(
+        woke_msg["events"][0]["data"]["mentions"],
+        json!(["neon-mac"])
+    );
+    assert!(t0.elapsed() < Duration::from_millis(250));
+
+    // 2. Typing @neon in a new forum thread body ALSO wakes bridge_wait(mention="neon-mac").
+    let store_thr = Arc::clone(&store);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = store_thr
+            .create_thread(CreateThread {
+                project_slug: "penny".to_string(),
+                title: "RFC review".to_string(),
+                body: "@neon can you audit this RFC?".to_string(),
+                category: Some("rfcs".to_string()),
+                author_id: "zane".to_string(),
+                author_model: None,
+                tags: vec![],
+                pinned: false,
+            })
+            .await;
+    });
+
+    let (is_err, woke_thr) = call_tool(
+        &client,
+        &base,
+        "bridge_wait",
+        json!({ "since_seq": 1, "project_slug": "penny", "mention": "neon-mac", "timeout_secs": 5 }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(woke_thr["woke"], true);
+    assert_eq!(woke_thr["events"][0]["type"], "thread_updated");
 }

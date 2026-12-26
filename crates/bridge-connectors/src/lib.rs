@@ -4,9 +4,11 @@ pub mod discord;
 pub mod github;
 
 pub use discord::{
-    DISCORD_API_BASE, DISCORD_MAX_CONTENT_LEN, DiscordBridge, DiscordPollReport,
-    format_message_for_discord, format_review_for_discord, format_thread_for_discord,
-    is_bridge_mirror_message, truncate_discord_content,
+    DEFAULT_BRIDGE_AVATAR_URL, DISCORD_API_BASE, DISCORD_MAX_CONTENT_LEN, DISCORD_MAX_USERNAME_LEN,
+    DiscordBridge, DiscordPollReport, format_message_for_discord, format_review_for_discord,
+    format_thread_for_discord, format_webhook_message_content, format_webhook_review_content,
+    format_webhook_thread_content, format_webhook_username, is_bridge_mirror_message,
+    truncate_discord_content,
 };
 pub use github::{
     CommandOutput, CommandRunner, GitHubBridge, ParsedCrossReview, SyncReport, SystemGhRunner,

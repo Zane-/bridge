@@ -124,6 +124,12 @@ impl BridgeStore for SqliteStore {
         Ok(agent)
     }
 
+    async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        let agent_id = agent_id.to_string();
+        self.with_conn(move |conn| projects::get_agent(conn, &agent_id))
+            .await
+    }
+
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
         self.with_conn(|conn| projects::list_agents(conn)).await
     }

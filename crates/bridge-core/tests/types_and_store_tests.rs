@@ -116,6 +116,7 @@ fn sample_agent() -> AgentPresence {
         model: "claude-opus-4-6".to_string(),
         environment: "claude-code".to_string(),
         capabilities: vec!["rust".to_string(), "review".to_string()],
+        avatar_url: Some("https://example.com/avatars/opus.png".to_string()),
         last_seen_at: "2026-12-26T04:50:44.000Z".to_string(),
         online: true,
     }
@@ -228,8 +229,14 @@ fn domain_structs_and_hub_events_round_trip_json() {
         ],
         conventions: "Rust 2024; forbid unsafe_code; run cargo clippy --all-targets.".to_string(),
         discord_channel_id: Some("1234567890".to_string()),
+        discord_webhook_url: Some(
+            "https://discord.com/api/webhooks/12345/super-secret-tok".to_string(),
+        ),
         created_at: "2026-12-26T04:50:44.000Z".to_string(),
     };
+    let project_debug = format!("{project:?}");
+    assert!(project_debug.contains("[REDACTED]"));
+    assert!(!project_debug.contains("super-secret-tok"));
     assert_eq!(
         serde_json::from_str::<Project>(&serde_json::to_string(&project).unwrap()).unwrap(),
         project

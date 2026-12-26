@@ -26,6 +26,7 @@ import {
   formatSourceLabel,
   formatStatusLabel,
   formatVerdictLabel,
+  getInitials,
   getItemReviewSummary,
   mergeMessages,
   normalizeChecksStatus,
@@ -33,6 +34,7 @@ import {
   normalizeHubEvent,
   parseCsvOrLines,
   parseLines,
+  renderAvatarHtml,
   resolveRepoUrl,
   safeCssToken,
   sanitizeUrl,
@@ -227,6 +229,29 @@ test('misc pure formatting helpers work deterministically', () => {
   assert.deepEqual(parseLines('/a/b\r\n  /c/d \n\n'), ['/a/b', '/c/d']);
   assert.equal(safeCssToken('in_review; bad!'), 'in_reviewbad');
   assert.equal(safeCssToken('!!!', 'fallback'), 'fallback');
+});
+
+test('getInitials and renderAvatarHtml render safe circular avatars with monogram fallback', () => {
+  assert.equal(getInitials('Neon (Antigravity)'), 'NA');
+  assert.equal(getInitials('claude-opus'), 'CO');
+  assert.equal(getInitials('@zane'), 'ZA');
+  assert.equal(getInitials(''), '?');
+
+  const withImg = renderAvatarHtml('https://example.com/neon.png', 'Neon', 'neon', 'sm');
+  assert.match(withImg, /class="avatar avatar-sm avatar-tone-neon"/);
+  assert.match(withImg, /<span class="avatar-fallback">NE<\/span>/);
+  assert.match(withImg, /<img class="avatar-img" src="https:\/\/example\.com\/neon\.png" alt="Neon" loading="lazy">/);
+  assert.doesNotMatch(withImg, /\sonerror=/i);
+
+  const fallbackOnly = renderAvatarHtml(null, 'Opus', 'opus', 'xs');
+  assert.match(fallbackOnly, /class="avatar avatar-xs avatar-tone-opus"/);
+  assert.doesNotMatch(fallbackOnly, /<img/);
+
+  // Dangerous schemes are blocked and fall back cleanly to monogram only.
+  const blocked = renderAvatarHtml('javascript:alert(1)', '<script>x</script>', 'neutral', 'sm');
+  assert.doesNotMatch(blocked, /<img/);
+  assert.doesNotMatch(blocked, /javascript:/i);
+  assert.doesNotMatch(blocked, /<script>/i);
 });
 
 // ============================================================================

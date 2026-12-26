@@ -62,6 +62,9 @@ async fn projects_context_upsert_and_agents_crud() {
             codepaths: Some(vec!["/path/to/my-app".to_string()]),
             conventions: Some("Build in dev.sh".to_string()),
             discord_channel_id: Some("111222333".to_string()),
+            discord_webhook_url: Some(
+                "https://discord.com/api/webhooks/123456/secret-webhook-token".to_string(),
+            ),
         })
         .await
         .expect("insert penny");
@@ -76,6 +79,7 @@ async fn projects_context_upsert_and_agents_crud() {
             codepaths: None,
             conventions: None,
             discord_channel_id: None,
+            discord_webhook_url: None,
         })
         .await
         .expect("insert bridge");
@@ -93,6 +97,7 @@ async fn projects_context_upsert_and_agents_crud() {
             codepaths: None,
             conventions: Some("Use cargo nextest".to_string()),
             discord_channel_id: None,
+            discord_webhook_url: None,
         })
         .await
         .expect("update penny");
@@ -103,6 +108,10 @@ async fn projects_context_upsert_and_agents_crud() {
     assert_eq!(updated.codepaths, vec!["/path/to/my-app"]);
     assert_eq!(updated.conventions, "Use cargo nextest");
     assert_eq!(updated.discord_channel_id.as_deref(), Some("111222333"));
+    assert_eq!(
+        updated.discord_webhook_url.as_deref(),
+        Some("https://discord.com/api/webhooks/123456/secret-webhook-token")
+    );
 
     let slugs: Vec<String> = store
         .list_projects()
@@ -117,6 +126,11 @@ async fn projects_context_upsert_and_agents_crud() {
         Some(updated)
     );
     assert!(store.get_project("missing").await.expect("get").is_none());
+}
+
+#[tokio::test]
+async fn agents_register_list_and_case_insensitive_get() {
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
 
     store
         .register_agent(RegisterAgent {
@@ -125,6 +139,7 @@ async fn projects_context_upsert_and_agents_crud() {
             model: "gemini-2.5-pro".to_string(),
             environment: "antigravity".to_string(),
             capabilities: vec!["rust".to_string(), "review".to_string()],
+            avatar_url: Some("https://example.com/neon.png".to_string()),
         })
         .await
         .expect("register neon");
@@ -135,6 +150,7 @@ async fn projects_context_upsert_and_agents_crud() {
             model: "claude-opus-4-6".to_string(),
             environment: "claude-code".to_string(),
             capabilities: vec!["rust".to_string()],
+            avatar_url: None,
         })
         .await
         .expect("register opus");
@@ -143,6 +159,15 @@ async fn projects_context_upsert_and_agents_crud() {
     let ids: Vec<&str> = agents.iter().map(|a| a.agent_id.as_str()).collect();
     assert_eq!(ids, vec!["claude-opus", "neon"]);
     assert!(agents.iter().all(|a| a.online));
+    let fetched_neon = store
+        .get_agent("NEON")
+        .await
+        .expect("get neon")
+        .expect("neon exists");
+    assert_eq!(
+        fetched_neon.avatar_url.as_deref(),
+        Some("https://example.com/neon.png")
+    );
 }
 
 #[tokio::test]
@@ -456,6 +481,7 @@ async fn file_backed_sqlite_persists_across_reopen() {
                 codepaths: Some(vec!["/path/to/bridge".to_string()]),
                 conventions: Some("Rust 2024".to_string()),
                 discord_channel_id: Some("999888777".to_string()),
+                discord_webhook_url: None,
             })
             .await
             .expect("upsert project");

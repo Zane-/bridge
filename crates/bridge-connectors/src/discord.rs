@@ -3,6 +3,7 @@
 mod format;
 mod http;
 mod inbound;
+mod webhook;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -16,11 +17,14 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tracing::warn;
 
 pub use self::format::{
-    DISCORD_MAX_CONTENT_LEN, format_message_for_discord, format_review_for_discord,
-    format_thread_for_discord, is_bridge_mirror_message, truncate_discord_content,
+    DEFAULT_BRIDGE_AVATAR_URL, DISCORD_MAX_CONTENT_LEN, DISCORD_MAX_USERNAME_LEN,
+    format_message_for_discord, format_review_for_discord, format_thread_for_discord,
+    format_webhook_message_content, format_webhook_review_content, format_webhook_thread_content,
+    format_webhook_username, is_bridge_mirror_message, truncate_discord_content,
 };
 use self::http::{SentIdTracker, post_channel_message};
 use self::inbound::InboundCursor;
+use self::webhook::{CachedChannelWebhook, WebhookPayload};
 
 /// Default Discord REST API v10 base URL.
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
@@ -43,7 +47,7 @@ pub struct DiscordPollReport {
     pub last_message_id: Option<String>,
 }
 
-/// Bidirectional Discord REST bridge supporting per-project channels and a global fallback channel.
+/// Bidirectional Discord REST bridge supporting per-project channels, webhook personas, and a global fallback channel.
 pub struct DiscordBridge {
     store: Arc<dyn BridgeStore>,
     channel_id: String,
@@ -55,6 +59,7 @@ pub struct DiscordBridge {
     bot_user_id: Option<String>,
     client: Client,
     cursors: AsyncMutex<BTreeMap<String, InboundCursor>>,
+    channel_webhooks: AsyncMutex<BTreeMap<String, CachedChannelWebhook>>,
     sent_ids: StdMutex<SentIdTracker>,
     mirrored_threads: StdMutex<HashSet<String>>,
 }
@@ -111,6 +116,7 @@ impl DiscordBridge {
             bot_user_id: None,
             client,
             cursors: AsyncMutex::new(BTreeMap::new()),
+            channel_webhooks: AsyncMutex::new(BTreeMap::new()),
             sent_ids: StdMutex::new(SentIdTracker::default()),
             mirrored_threads: StdMutex::new(HashSet::new()),
         }
@@ -175,13 +181,26 @@ impl DiscordBridge {
                     return Ok(None);
                 }
                 let Some(target) = self
-                    .resolve_outbound_channel(Some(&msg.project_slug))
+                    .resolve_outbound_target(Some(&msg.project_slug))
                     .await?
                 else {
                     return Ok(None);
                 };
+                let (username, avatar_url) = self
+                    .resolve_persona(
+                        &msg.author_id,
+                        msg.author_display.as_deref(),
+                        Some(&msg.channel),
+                    )
+                    .await;
+                let payload = WebhookPayload {
+                    content: format_webhook_message_content(msg),
+                    username,
+                    avatar_url,
+                };
+                let bot_content = format_message_for_discord(msg);
                 let id = self
-                    .send_channel_message_to(&target, &format_message_for_discord(msg))
+                    .send_outbound_with_persona(&target, &payload, &bot_content)
                     .await?;
                 Ok(Some(id))
             }
@@ -192,13 +211,22 @@ impl DiscordBridge {
                     .await?
                     .map(|item| item.project_slug);
                 let Some(target) = self
-                    .resolve_outbound_channel(project_slug.as_deref())
+                    .resolve_outbound_target(project_slug.as_deref())
                     .await?
                 else {
                     return Ok(None);
                 };
+                let (username, avatar_url) = self
+                    .resolve_persona(&rev.reviewer_id, None, Some("reviews"))
+                    .await;
+                let payload = WebhookPayload {
+                    content: format_webhook_review_content(rev),
+                    username,
+                    avatar_url,
+                };
+                let bot_content = format_review_for_discord(rev);
                 let id = self
-                    .send_channel_message_to(&target, &format_review_for_discord(rev))
+                    .send_outbound_with_persona(&target, &payload, &bot_content)
                     .await?;
                 Ok(Some(id))
             }
@@ -207,13 +235,22 @@ impl DiscordBridge {
                     return Ok(None);
                 }
                 let Some(target) = self
-                    .resolve_outbound_channel(Some(&thread.project_slug))
+                    .resolve_outbound_target(Some(&thread.project_slug))
                     .await?
                 else {
                     return Ok(None);
                 };
+                let (username, avatar_url) = self
+                    .resolve_persona(&thread.author_id, None, Some("thread:forum"))
+                    .await;
+                let payload = WebhookPayload {
+                    content: format_webhook_thread_content(thread),
+                    username,
+                    avatar_url,
+                };
+                let bot_content = format_thread_for_discord(thread);
                 let id = self
-                    .send_channel_message_to(&target, &format_thread_for_discord(thread))
+                    .send_outbound_with_persona(&target, &payload, &bot_content)
                     .await?;
                 self.record_mirrored_thread(&thread.id);
                 Ok(Some(id))
@@ -308,29 +345,7 @@ impl DiscordBridge {
         }
     }
 
-    async fn resolve_outbound_channel(
-        &self,
-        project_slug: Option<&str>,
-    ) -> BridgeResult<Option<String>> {
-        if let Some(slug) = project_slug.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(project) = self.store.get_project(slug).await?
-            && let Some(ch) = project
-                .discord_channel_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return Ok(Some(ch.to_string()));
-        }
-
-        if self.channel_id.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(self.channel_id.clone()))
-        }
-    }
-
-    fn record_sent_id(&self, id: &str) {
+    pub(super) fn record_sent_id(&self, id: &str) {
         if let Ok(mut guard) = self.sent_ids.lock() {
             guard.record(id.to_string());
         }

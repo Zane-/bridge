@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, DEFAULT_MESSAGE_LIMIT, HubEvent, MAX_MESSAGE_LIMIT,
-    MessageSource, PostMessage, ReadMessagesFilter, extract_mentions, thread_channel,
+    MessageSource, PostMessage, ReadMessagesFilter, extract_mentions,
+    resolve_mentions_against_agents, thread_channel,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -198,7 +199,9 @@ impl WaitMatcher {
                     return Ok(false);
                 }
                 if let Some(ref target) = self.mention {
-                    let mentions = extract_mentions(&thread.body);
+                    let raw_mentions = extract_mentions(&thread.body);
+                    let agents = store.list_agents().await?;
+                    let mentions = resolve_mentions_against_agents(&raw_mentions, &agents);
                     let has_match = mentions
                         .iter()
                         .any(|m| m.eq_ignore_ascii_case(target) || m.eq_ignore_ascii_case("all"));

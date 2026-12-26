@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
     AgentPresence, AgentRole, ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource,
@@ -37,7 +38,7 @@ pub fn thread_channel(thread_id: &str) -> String {
 }
 
 /// Input for [`BridgeStore::upsert_project`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertProject {
     /// URL-safe unique project slug.
     pub slug: String,
@@ -61,6 +62,26 @@ pub struct UpsertProject {
     /// Optional per-project Discord channel snowflake ID for bridge routing.
     #[serde(default)]
     pub discord_channel_id: Option<String>,
+    /// Optional per-project Discord webhook URL for persona mirroring (token redacted in `Debug`).
+    #[serde(default)]
+    pub discord_webhook_url: Option<String>,
+}
+
+impl std::fmt::Debug for UpsertProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_webhook = self.discord_webhook_url.as_deref().map(redact_webhook_url);
+        f.debug_struct("UpsertProject")
+            .field("slug", &self.slug)
+            .field("name", &self.name)
+            .field("repo", &self.repo)
+            .field("default_branch", &self.default_branch)
+            .field("goal", &self.goal)
+            .field("codepaths", &self.codepaths)
+            .field("conventions", &self.conventions)
+            .field("discord_channel_id", &self.discord_channel_id)
+            .field("discord_webhook_url", &redacted_webhook)
+            .finish()
+    }
 }
 
 /// Input for [`BridgeStore::register_agent`].
@@ -79,6 +100,9 @@ pub struct RegisterAgent {
     /// Capability tags.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Optional `http://` or `https://` avatar image URL.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// Input for [`BridgeStore::create_item`].
@@ -458,6 +482,9 @@ pub trait BridgeStore: Send + Sync {
 
     /// Registers or refreshes an agent's presence and broadcasts [`HubEvent::AgentUpdated`].
     async fn register_agent(&self, input: RegisterAgent) -> BridgeResult<AgentPresence>;
+
+    /// Fetches an agent's presence record by `agent_id` (case-insensitive), returning `Ok(None)` when absent.
+    async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>>;
 
     /// Lists all known agents with computed `online` status.
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>>;

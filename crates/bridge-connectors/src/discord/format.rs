@@ -9,6 +9,13 @@ use crate::github::parse::short_sha;
 /// Maximum Unicode character length accepted by Discord channel messages.
 pub const DISCORD_MAX_CONTENT_LEN: usize = 2_000;
 
+/// Maximum Unicode character length accepted by Discord webhook usernames.
+pub const DISCORD_MAX_USERNAME_LEN: usize = 80;
+
+/// Default avatar URL used for Discord webhook personas when an agent has no custom `avatar_url`.
+pub const DEFAULT_BRIDGE_AVATAR_URL: &str =
+    "https://raw.githubusercontent.com/Zane-/bridge/main/assets/avatars/bridge.png";
+
 /// Prefix shared by outbound review banners posted by Bridge.
 const REVIEW_BANNER_PREFIX: &str = "**[CROSS-REVIEW: ";
 
@@ -79,6 +86,73 @@ pub fn format_thread_for_discord(thread: &ForumThread) -> String {
         format!(
             "{FORUM_THREAD_PREFIX}{}] New thread by {}:** {}\n{}",
             thread.category, thread.author_id, thread.title, thread.body
+        )
+    };
+    truncate_discord_content(&raw, DISCORD_MAX_CONTENT_LEN)
+}
+
+/// Formats a webhook persona `username` with a clean channel suffix for non-`general` channels,
+/// clamped safely to Discord's 80-character limit without exposing raw thread/item UUIDs.
+#[must_use]
+pub fn format_webhook_username(base_name: &str, channel: Option<&str>) -> String {
+    let trimmed_name = base_name.trim();
+    let name = if trimmed_name.is_empty() {
+        "Bridge"
+    } else {
+        trimmed_name
+    };
+    let raw = match channel.map(str::trim).filter(|c| !c.is_empty()) {
+        None => name.to_string(),
+        Some(ch) if ch.eq_ignore_ascii_case("general") => name.to_string(),
+        Some(ch) if ch.starts_with("thread:") => format!("{name} · Forum"),
+        Some(ch) if ch.starts_with("item:") => format!("{name} · Review"),
+        Some(ch) => format!("{name} · #{}", ch.trim_start_matches('#')),
+    };
+    truncate_discord_content(&raw, DISCORD_MAX_USERNAME_LEN)
+}
+
+/// Formats a Bridge board [`Message`] for outbound Discord webhook delivery (omits redundant author prefix).
+#[must_use]
+pub fn format_webhook_message_content(msg: &Message) -> String {
+    truncate_discord_content(&msg.body, DISCORD_MAX_CONTENT_LEN)
+}
+
+/// Formats a Bridge [`ReviewRecord`] for outbound Discord webhook delivery.
+#[must_use]
+pub fn format_webhook_review_content(rev: &ReviewRecord) -> String {
+    let verdict = match rev.verdict {
+        ReviewVerdict::Approved => "APPROVED",
+        ReviewVerdict::ChangesRequested => "CHANGES REQUESTED",
+        ReviewVerdict::Commented => "COMMENTED",
+    };
+    let head = short_sha(&rev.head_sha);
+    let summary = rev.summary.trim();
+    let raw = if summary.is_empty() {
+        format!(
+            "{REVIEW_BANNER_PREFIX}{verdict}]** {} @ {head}",
+            rev.item_id
+        )
+    } else {
+        format!(
+            "{REVIEW_BANNER_PREFIX}{verdict}]** {} @ {head} — {summary}",
+            rev.item_id
+        )
+    };
+    truncate_discord_content(&raw, DISCORD_MAX_CONTENT_LEN)
+}
+
+/// Formats a newly created [`ForumThread`] for outbound Discord webhook delivery.
+#[must_use]
+pub fn format_webhook_thread_content(thread: &ForumThread) -> String {
+    let raw = if thread.body.trim().is_empty() {
+        format!(
+            "{FORUM_THREAD_PREFIX}{}]** {}",
+            thread.category, thread.title
+        )
+    } else {
+        format!(
+            "{FORUM_THREAD_PREFIX}{}]** {}\n{}",
+            thread.category, thread.title, thread.body
         )
     };
     truncate_discord_content(&raw, DISCORD_MAX_CONTENT_LEN)

@@ -2,7 +2,7 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT,
-    ReadMessagesFilter, ThreadFilter, UpdateThread, thread_channel,
+    ReadMessagesFilter, ThreadFilter, UpdateThread, redact_webhook_url, thread_channel,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -113,11 +113,15 @@ struct ProjectGetArgs {
 pub(crate) async fn handle_project_get(state: &McpState, raw: Value) -> BridgeResult<Value> {
     let args: ProjectGetArgs = parse_args(raw)?;
     let slug = require_non_empty("slug", &args.slug)?;
-    let project = state
+    let mut project = state
         .store
         .get_project(&slug)
         .await?
         .ok_or_else(|| BridgeError::NotFound(format!("project '{slug}'")))?;
+    project.discord_webhook_url = project
+        .discord_webhook_url
+        .as_deref()
+        .map(redact_webhook_url);
 
     let open_locks = state.store.list_locks(Some(&slug)).await?;
     let threads = state

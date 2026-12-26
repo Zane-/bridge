@@ -15,6 +15,7 @@ pub fn penny_project() -> UpsertProject {
         codepaths: None,
         conventions: None,
         discord_channel_id: None,
+        discord_webhook_url: None,
     }
 }
 

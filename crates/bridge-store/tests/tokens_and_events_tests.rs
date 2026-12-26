@@ -168,6 +168,7 @@ async fn subscribe_broadcasts_all_write_events_in_order() {
             model: "gemini-2.5-pro".to_string(),
             environment: "antigravity".to_string(),
             capabilities: vec![],
+            avatar_url: None,
         })
         .await
         .expect("register");

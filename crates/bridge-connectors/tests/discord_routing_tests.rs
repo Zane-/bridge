@@ -26,6 +26,7 @@ async fn seed_project(
             codepaths: None,
             conventions: None,
             discord_channel_id: channel.map(ToString::to_string),
+            discord_webhook_url: None,
         })
         .await?;
     Ok(())

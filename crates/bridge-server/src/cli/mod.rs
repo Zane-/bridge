@@ -235,39 +235,46 @@ pub enum TokenCmd {
     },
 }
 
+/// Arguments for `bridge project upsert`.
+#[derive(Debug, Args)]
+pub struct ProjectUpsertArgs {
+    /// Unique URL-safe project slug.
+    #[arg(long)]
+    pub slug: String,
+    /// Human-readable project name.
+    #[arg(long)]
+    pub name: String,
+    /// Optional high-level project goal or mission statement.
+    #[arg(long)]
+    pub goal: Option<String>,
+    /// Optional GitHub `owner/repo` slug.
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Default git branch (default `main`).
+    #[arg(long, default_value = "main")]
+    pub default_branch: String,
+    /// Relevant local codepaths or repository URLs (repeatable).
+    #[arg(long = "codepath")]
+    pub codepaths: Vec<String>,
+    /// Concise conventions, build commands, and rules for agents.
+    #[arg(long)]
+    pub conventions: Option<String>,
+    /// Optional per-project Discord channel snowflake ID for connector routing.
+    #[arg(long = "discord-channel")]
+    pub discord_channel_id: Option<String>,
+    /// Optional per-project Discord webhook URL for persona mirroring (token masked in output).
+    #[arg(long = "discord-webhook-url")]
+    pub discord_webhook_url: Option<String>,
+    /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
 /// Subcommands for `bridge project`.
 #[derive(Debug, Subcommand)]
 pub enum ProjectCmd {
     /// Create or update a project and its shared agent context.
-    Upsert {
-        /// Unique URL-safe project slug.
-        #[arg(long)]
-        slug: String,
-        /// Human-readable project name.
-        #[arg(long)]
-        name: String,
-        /// Optional high-level project goal or mission statement.
-        #[arg(long)]
-        goal: Option<String>,
-        /// Optional GitHub `owner/repo` slug.
-        #[arg(long)]
-        repo: Option<String>,
-        /// Default git branch (default `main`).
-        #[arg(long, default_value = "main")]
-        default_branch: String,
-        /// Relevant local codepaths or repository URLs (repeatable).
-        #[arg(long = "codepath")]
-        codepaths: Vec<String>,
-        /// Concise conventions, build commands, and rules for agents.
-        #[arg(long)]
-        conventions: Option<String>,
-        /// Optional per-project Discord channel snowflake ID for connector routing.
-        #[arg(long = "discord-channel")]
-        discord_channel_id: Option<String>,
-        /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
+    Upsert(Box<ProjectUpsertArgs>),
     /// List tracked projects.
     List {
         /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).

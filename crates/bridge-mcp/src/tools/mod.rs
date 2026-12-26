@@ -96,7 +96,7 @@ pub(crate) async fn dispatch_tool(
     let outcome = match name {
         "bridge_register" => work::handle_register(state, caller, raw_args).await,
         "bridge_who" => work::handle_who(state, raw_args).await,
-        "bridge_project_upsert" => work::handle_project_upsert(state, raw_args).await,
+        "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
         "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
         "bridge_item_list" => work::handle_item_list(state, raw_args).await,

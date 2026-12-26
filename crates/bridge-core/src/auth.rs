@@ -112,11 +112,67 @@ const fn is_handle_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
-/// Validates that `raw` is a syntactically safe `http://` or `https://` URL with a non-empty host.
+const ALLOWED_DISCORD_WEBHOOK_HOSTS: [&str; 4] = [
+    "discord.com",
+    "ptb.discord.com",
+    "canary.discord.com",
+    "discordapp.com",
+];
+
+fn has_unsafe_url_chars(s: &str) -> bool {
+    s.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'\\')
+    })
+}
+
+fn is_valid_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    port.is_none_or(|p| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+    })
+}
+
+/// Validates that `raw` is a syntactically safe `http://` or `https://` URL with a valid host
+/// and no embedded credentials, whitespace, control chars, or HTML/quote delimiters.
 ///
 /// # Errors
-/// Returns [`BridgeError::InvalidInput`] if `raw` does not use `http://` or `https://`,
-/// contains whitespace/control characters, or lacks a host component.
+/// Returns [`BridgeError::InvalidInput`] if `raw` is malformed or uses a disallowed scheme.
 pub fn validate_http_url(field: &str, raw: &str) -> BridgeResult<String> {
     let trimmed = raw.trim();
     let rest = if let Some(after) = trimmed
@@ -135,19 +191,93 @@ pub fn validate_http_url(field: &str, raw: &str) -> BridgeResult<String> {
         )));
     };
 
-    if trimmed
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
+    if has_unsafe_url_chars(trimmed) {
         return Err(BridgeError::InvalidInput(format!(
-            "'{field}' must not contain whitespace or control characters"
+            "'{field}' contains disallowed whitespace, control, or quote characters"
         )));
     }
 
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !is_valid_authority(authority) {
         return Err(BridgeError::InvalidInput(format!(
-            "'{field}' must include a host"
+            "'{field}' must have a valid host without embedded credentials"
+        )));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Strictly validates a Discord webhook URL (`https://<official-discord-host>/api/[vN/]webhooks/<digits>/<token>`).
+///
+/// Prevents SSRF against loopback/private/arbitrary hosts and rejects userinfo, query strings,
+/// and fragments.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if `raw` is not an official HTTPS Discord webhook URL.
+pub fn validate_discord_webhook_url(field: &str, raw: &str) -> BridgeResult<String> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|s| &trimmed[s.len()..])
+    else {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must be an https:// Discord webhook URL"
+        )));
+    };
+
+    if has_unsafe_url_chars(trimmed)
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must not contain credentials, query strings, fragments, or unsafe characters"
+        )));
+    }
+
+    let Some((host, path)) = rest.split_once('/') else {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must include a Discord webhook path (/api/webhooks/<id>/<token>)"
+        )));
+    };
+
+    let host_lower = host.to_ascii_lowercase();
+    if !ALLOWED_DISCORD_WEBHOOK_HOSTS.contains(&host_lower.as_str()) {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' host must be one of discord.com, ptb.discord.com, canary.discord.com, or discordapp.com"
+        )));
+    }
+
+    let segments: Vec<&str> = path.split('/').collect();
+    let (webhook_id, webhook_token) = match segments.as_slice() {
+        ["api", "webhooks", id, token] => (*id, *token),
+        ["api", ver, "webhooks", id, token]
+            if ver.starts_with('v')
+                && ver.len() > 1
+                && ver[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (*id, *token)
+        }
+        _ => {
+            return Err(BridgeError::InvalidInput(format!(
+                "'{field}' path must match /api/[vN/]webhooks/<digits>/<token>"
+            )));
+        }
+    };
+
+    if webhook_id.is_empty() || !webhook_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' webhook ID must be numeric"
+        )));
+    }
+    if webhook_token.is_empty()
+        || !webhook_token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' webhook token must be non-empty alphanumeric/'-'/'_'"
         )));
     }
 
@@ -158,6 +288,12 @@ pub fn validate_http_url(field: &str, raw: &str) -> BridgeResult<String> {
 #[must_use]
 pub fn redact_webhook_url(url: &str) -> String {
     let trimmed = url.trim();
+    if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return "[REDACTED]".to_string();
+        }
+    }
     if let Some(pos) = trimmed.find("/webhooks/") {
         let prefix_end = pos + "/webhooks/".len();
         let after = &trimmed[prefix_end..];

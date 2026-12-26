@@ -9,7 +9,8 @@ pub mod types;
 
 pub use auth::{
     TOKEN_PREFIX, extract_mentions, generate_token, hash_token, redact_webhook_url,
-    resolve_mentions_against_agents, validate_http_url, verify_token_hash,
+    resolve_mentions_against_agents, validate_discord_webhook_url, validate_http_url,
+    verify_token_hash,
 };
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use error::{BridgeError, BridgeResult};

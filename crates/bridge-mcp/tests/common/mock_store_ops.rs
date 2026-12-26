@@ -7,7 +7,8 @@ use bridge_core::{
     ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter,
     ReviewRecord, ReviewVerdict, SubmitReview, ThreadFilter, UpdateItem, UpdateThread,
     UpsertProject, WorkItem, extract_mentions, is_expired, now_rfc3339, now_utc,
-    resolve_mentions_against_agents, rfc3339_after_secs, validate_http_url,
+    resolve_mentions_against_agents, rfc3339_after_secs, validate_discord_webhook_url,
+    validate_http_url,
 };
 use uuid::Uuid;
 
@@ -54,7 +55,10 @@ impl MockStore {
             entry.discord_webhook_url = if trimmed.is_empty() {
                 None
             } else {
-                Some(validate_http_url("discord_webhook_url", trimmed)?)
+                Some(validate_discord_webhook_url(
+                    "discord_webhook_url",
+                    trimmed,
+                )?)
             };
         }
         Ok(entry.clone())

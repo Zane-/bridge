@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use bridge_core::{
     BridgeConfig, BridgeError, DiscordConfig, GitHubConfig, TOKEN_PREFIX, extract_mentions,
     format_timestamp, generate_token, hash_token, is_expired, now_rfc3339, parse_timestamp,
-    rfc3339_after_secs_from, verify_token_hash,
+    redact_webhook_url, rfc3339_after_secs_from, validate_discord_webhook_url, validate_http_url,
+    verify_token_hash,
 };
 
 #[test]
@@ -242,5 +243,70 @@ fn error_display_messages_are_clear() {
     assert_eq!(
         BridgeError::Connector("timeout".to_string()).to_string(),
         "connector error: timeout"
+    );
+}
+
+#[test]
+fn url_validators_enforce_discord_hosts_and_redact_credentials() {
+    for good in [
+        "https://discord.com/api/webhooks/123456789/abc_DEF-123",
+        "https://ptb.discord.com/api/v10/webhooks/999/tok_1",
+        "https://canary.discord.com/api/webhooks/1/t",
+        "https://discordapp.com/api/webhooks/42/tok-x",
+    ] {
+        assert_eq!(
+            validate_discord_webhook_url("discord_webhook_url", good).unwrap(),
+            good
+        );
+    }
+
+    for bad in [
+        "http://discord.com/api/webhooks/1/tok",
+        "http://127.0.0.1:7777/webhooks/1/tok",
+        "http://169.254.169.254/latest/meta-data",
+        "https://evil.example/api/webhooks/1/tok",
+        "https://user:pass@discord.com/api/webhooks/1/tok",
+        "https://discord.com/api/webhooks/1/tok?wait=true",
+        "https://discord.com/api/webhooks/1/tok#frag",
+        "https://discord.com/api/webhooks/notdigits/tok",
+        "https://discord.com/api/webhooks/1/bad tok",
+        "https://discord.com:8443/api/webhooks/1/tok",
+        "https://discord.com/api/vabc/webhooks/1/tok",
+    ] {
+        assert!(
+            validate_discord_webhook_url("discord_webhook_url", bad).is_err(),
+            "expected webhook url to fail: {bad}"
+        );
+    }
+
+    assert!(
+        validate_http_url(
+            "avatar_url",
+            "https://raw.githubusercontent.com/Zane-/bridge/main/assets/avatars/neon.png"
+        )
+        .is_ok()
+    );
+    assert!(validate_http_url("avatar_url", "http://127.0.0.1:8080/a.png").is_ok());
+    for bad_http in [
+        "javascript:alert(1)",
+        "data:image/png;base64,AAA",
+        "https://\"bad",
+        "https://user:pass@example.com/a.png",
+        "https://example.com/a b.png",
+        "https://",
+    ] {
+        assert!(
+            validate_http_url("avatar_url", bad_http).is_err(),
+            "expected http url to fail: {bad_http}"
+        );
+    }
+
+    assert_eq!(
+        redact_webhook_url("https://discord.com/api/webhooks/12345/secret-tok"),
+        "https://discord.com/api/webhooks/12345/[REDACTED]"
+    );
+    assert_eq!(
+        redact_webhook_url("https://user:pass@discord.com/api/webhooks/1/secret"),
+        "[REDACTED]"
     );
 }

@@ -4,8 +4,9 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use bridge_core::{
-    AgentPresence, BridgeError, CreateToken, CreatedToken, ItemFilter, Project, ReadMessagesFilter,
-    RegisterAgent, ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_http_url,
+    AgentPresence, AgentRole, BridgeError, CreateToken, CreatedToken, ItemFilter, Project,
+    ReadMessagesFilter, RegisterAgent, ThreadFilter, TokenRecord, UpsertProject,
+    redact_webhook_url, validate_discord_webhook_url, validate_http_url,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -142,10 +143,36 @@ pub async fn list_projects(
 pub async fn upsert_project(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
-    Json(input): Json<UpsertProject>,
+    Json(mut input): Json<UpsertProject>,
 ) -> ApiResult<Json<Project>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+
+    if let Some(raw_webhook) = input.discord_webhook_url.take() {
+        let trimmed = raw_webhook.trim();
+        if caller.role != AgentRole::Admin {
+            if !trimmed.is_empty() {
+                return Err(ApiError(BridgeError::Forbidden));
+            }
+            let existing_has_webhook = state
+                .store
+                .get_project(input.slug.trim())
+                .await?
+                .and_then(|p| p.discord_webhook_url)
+                .is_some();
+            if existing_has_webhook {
+                return Err(ApiError(BridgeError::Forbidden));
+            }
+        } else if trimmed.is_empty() {
+            input.discord_webhook_url = Some(String::new());
+        } else {
+            input.discord_webhook_url = Some(validate_discord_webhook_url(
+                "discord_webhook_url",
+                trimmed,
+            )?);
+        }
+    }
+
     let project = redact_project(state.store.upsert_project(input).await?);
     Ok(Json(project))
 }

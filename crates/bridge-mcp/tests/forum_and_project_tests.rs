@@ -201,51 +201,109 @@ async fn forum_threads_create_reply_update_list_and_read() {
 }
 
 #[tokio::test]
-async fn register_avatar_url_validation_and_project_webhook_redaction() {
+async fn register_validates_avatar_url_and_returns_in_who() {
     let store = Arc::new(MockStore::new());
     let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
-    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("neon-mac", AgentRole::Agent)))
+    let (agent_addr, _h1) =
+        spawn_mcp_server(state, Some(make_caller("neon-mac", AgentRole::Agent)))
+            .await
+            .unwrap();
+    let client = reqwest::Client::new();
+    let agent_base = format!("http://{agent_addr}");
+
+    for bad in [
+        "javascript:alert(1)",
+        "https://\"bad",
+        "https://u:p@ex.com/a",
+    ] {
+        let (is_err, err) = call_tool(
+            &client,
+            &agent_base,
+            "bridge_register",
+            json!({ "display_name": "Neon", "avatar_url": bad }),
+        )
         .await
         .unwrap();
-    let client = reqwest::Client::new();
-    let base = format!("http://{addr}");
-
-    let (is_err, bad_avatar) = call_tool(
-        &client,
-        &base,
-        "bridge_register",
-        json!({ "display_name": "Neon", "avatar_url": "javascript:alert(1)" }),
-    )
-    .await
-    .unwrap();
-    assert!(is_err);
-    assert_eq!(bad_avatar["code"], "invalid_input");
+        assert!(is_err, "expected {bad} to fail");
+        assert_eq!(err["code"], "invalid_input");
+    }
 
     let avatar = "https://raw.githubusercontent.com/Zane-/bridge/main/assets/avatars/neon.png";
     let (is_err, reg) = call_tool(
         &client,
-        &base,
+        &agent_base,
         "bridge_register",
-        json!({
-            "display_name": "Neon (Antigravity)",
-            "model": "gemini-3-pro",
-            "avatar_url": avatar
-        }),
+        json!({ "display_name": "Neon (Antigravity)", "model": "gemini-3-pro", "avatar_url": avatar }),
     )
     .await
     .unwrap();
     assert!(!is_err);
     assert_eq!(reg["avatar_url"], avatar);
 
-    let (is_err, who) = call_tool(&client, &base, "bridge_who", json!({}))
+    let (is_err, who) = call_tool(&client, &agent_base, "bridge_who", json!({}))
         .await
         .unwrap();
     assert!(!is_err);
     assert_eq!(who["agents"][0]["avatar_url"], avatar);
+}
 
+#[tokio::test]
+async fn project_webhook_url_enforces_admin_rbac_strict_host_and_redaction() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (agent_addr, _h1) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("neon-mac", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let (admin_addr, _h2) =
+        spawn_mcp_server(state, Some(make_caller("zane-admin", AgentRole::Admin)))
+            .await
+            .unwrap();
+    let client = reqwest::Client::new();
+    let agent_base = format!("http://{agent_addr}");
+    let admin_base = format!("http://{admin_addr}");
+
+    // 1. Non-Admin Agent is forbidden from setting discord_webhook_url.
+    let (is_err, denied) = call_tool(
+        &client,
+        &agent_base,
+        "bridge_project_upsert",
+        json!({
+            "slug": "penny",
+            "name": "Penny",
+            "discord_webhook_url": "https://discord.com/api/webhooks/12345/secret-token-xyz"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(denied["code"], "forbidden");
+
+    // 2. Admin rejects non-Discord / SSRF / credentialed webhook URLs.
+    for bad_wh in [
+        "http://127.0.0.1:7777/webhooks/1/tok",
+        "https://evil.example/api/webhooks/1/tok",
+        "https://user:pass@discord.com/api/webhooks/1/tok",
+        "http://discord.com/api/webhooks/1/tok",
+    ] {
+        let (is_err, err) = call_tool(
+            &client,
+            &admin_base,
+            "bridge_project_upsert",
+            json!({ "slug": "penny", "name": "Penny", "discord_webhook_url": bad_wh }),
+        )
+        .await
+        .unwrap();
+        assert!(is_err, "expected {bad_wh} to fail");
+        assert_eq!(err["code"], "invalid_input");
+    }
+
+    // 3. Admin succeeds with official Discord webhook URL and redacts token in all responses.
     let (is_err, proj) = call_tool(
         &client,
-        &base,
+        &admin_base,
         "bridge_project_upsert",
         json!({
             "slug": "penny",
@@ -263,7 +321,7 @@ async fn register_avatar_url_validation_and_project_webhook_redaction() {
 
     let (is_err, fetched) = call_tool(
         &client,
-        &base,
+        &agent_base,
         "bridge_project_get",
         json!({ "slug": "penny" }),
     )
@@ -272,6 +330,32 @@ async fn register_avatar_url_validation_and_project_webhook_redaction() {
     assert!(!is_err);
     assert_eq!(
         fetched["project"]["discord_webhook_url"],
+        "https://discord.com/api/webhooks/12345/[REDACTED]"
+    );
+
+    // 4. Non-Admin Agent cannot clear an existing webhook, but can update non-webhook fields.
+    let (is_err, clear_denied) = call_tool(
+        &client,
+        &agent_base,
+        "bridge_project_upsert",
+        json!({ "slug": "penny", "name": "Penny", "discord_webhook_url": "" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(clear_denied["code"], "forbidden");
+
+    let (is_err, ok_edit) = call_tool(
+        &client,
+        &agent_base,
+        "bridge_project_upsert",
+        json!({ "slug": "penny", "name": "Penny Core" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(
+        ok_edit["discord_webhook_url"],
         "https://discord.com/api/webhooks/12345/[REDACTED]"
     );
 }

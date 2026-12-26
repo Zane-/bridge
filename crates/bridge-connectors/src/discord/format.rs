@@ -91,24 +91,92 @@ pub fn format_thread_for_discord(thread: &ForumThread) -> String {
     truncate_discord_content(&raw, DISCORD_MAX_CONTENT_LEN)
 }
 
+/// Minimum Discord webhook username length.
+const DISCORD_MIN_USERNAME_LEN: usize = 2;
+
+const FORBIDDEN_USERNAME_SUBSTRINGS: [&str; 2] = ["discord", "clyde"];
+const RESERVED_EXACT_USERNAMES: [&str; 2] = ["everyone", "here"];
+
+fn strip_ascii_case_insensitive(input: &str, needle_lower: &str) -> String {
+    let mut current = input.to_string();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let Some(pos) = lower.find(needle_lower) else {
+            return current;
+        };
+        let end = pos + needle_lower.len();
+        let mut next = String::with_capacity(current.len());
+        next.push_str(&current[..pos]);
+        next.push_str(&current[end..]);
+        current = next;
+    }
+}
+
+fn sanitize_username_segment(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            cleaned.push(' ');
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+
+    while cleaned.contains("```") {
+        cleaned = cleaned.replace("```", "");
+    }
+    for forbidden in FORBIDDEN_USERNAME_SUBSTRINGS {
+        cleaned = strip_ascii_case_insensitive(&cleaned, forbidden);
+    }
+
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .trim_end_matches([' ', '#', '·'])
+        .trim_start_matches([' ', '·'])
+        .trim()
+        .to_string()
+}
+
+fn is_reserved_exact_username(candidate: &str) -> bool {
+    RESERVED_EXACT_USERNAMES
+        .iter()
+        .any(|reserved| candidate.eq_ignore_ascii_case(reserved))
+}
+
 /// Formats a webhook persona `username` with a clean channel suffix for non-`general` channels,
-/// clamped safely to Discord's 80-character limit without exposing raw thread/item UUIDs.
+/// sanitized against Discord's forbidden substrings/names/control chars and clamped safely to
+/// Discord's 2–80 character limit without exposing raw thread/item UUIDs.
 #[must_use]
 pub fn format_webhook_username(base_name: &str, channel: Option<&str>) -> String {
-    let trimmed_name = base_name.trim();
-    let name = if trimmed_name.is_empty() {
-        "Bridge"
+    let clean_base = sanitize_username_segment(base_name);
+    let name = if clean_base.is_empty() || is_reserved_exact_username(&clean_base) {
+        "Bridge".to_string()
     } else {
-        trimmed_name
+        clean_base
     };
+
     let raw = match channel.map(str::trim).filter(|c| !c.is_empty()) {
-        None => name.to_string(),
-        Some(ch) if ch.eq_ignore_ascii_case("general") => name.to_string(),
+        None => name,
+        Some(ch) if ch.eq_ignore_ascii_case("general") => name,
         Some(ch) if ch.starts_with("thread:") => format!("{name} · Forum"),
         Some(ch) if ch.starts_with("item:") => format!("{name} · Review"),
-        Some(ch) => format!("{name} · #{}", ch.trim_start_matches('#')),
+        Some(ch) => {
+            let clean_ch = sanitize_username_segment(ch.trim_start_matches('#'));
+            if clean_ch.is_empty() {
+                name
+            } else {
+                format!("{name} · #{clean_ch}")
+            }
+        }
     };
-    truncate_discord_content(&raw, DISCORD_MAX_USERNAME_LEN)
+
+    let sanitized = sanitize_username_segment(&raw);
+    let clamped = truncate_discord_content(&sanitized, DISCORD_MAX_USERNAME_LEN);
+    if clamped.chars().count() < DISCORD_MIN_USERNAME_LEN || is_reserved_exact_username(&clamped) {
+        "Bridge".to_string()
+    } else {
+        clamped
+    }
 }
 
 /// Formats a Bridge board [`Message`] for outbound Discord webhook delivery (omits redundant author prefix).

@@ -57,6 +57,7 @@ pub struct DiscordBridge {
     default_project: Option<String>,
     inbound_channel: String,
     bot_user_id: Option<String>,
+    allow_loopback_webhooks: bool,
     client: Client,
     cursors: AsyncMutex<BTreeMap<String, InboundCursor>>,
     channel_webhooks: AsyncMutex<BTreeMap<String, CachedChannelWebhook>>,
@@ -114,6 +115,7 @@ impl DiscordBridge {
             default_project: None,
             inbound_channel: DEFAULT_INBOUND_CHANNEL.to_string(),
             bot_user_id: None,
+            allow_loopback_webhooks: false,
             client,
             cursors: AsyncMutex::new(BTreeMap::new()),
             channel_webhooks: AsyncMutex::new(BTreeMap::new()),
@@ -149,6 +151,14 @@ impl DiscordBridge {
         if !id.is_empty() {
             self.bot_user_id = Some(id);
         }
+        self
+    }
+
+    /// Opt-in test/mock hook allowing explicit `discord_webhook_url` targets on loopback hosts
+    /// (`127.0.0.1`, `localhost`, `[::1]`). Never enabled in production.
+    #[must_use]
+    pub fn with_allow_loopback_webhooks(mut self, allow: bool) -> Self {
+        self.allow_loopback_webhooks = allow;
         self
     }
 

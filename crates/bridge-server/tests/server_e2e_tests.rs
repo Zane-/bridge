@@ -471,3 +471,92 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         .unwrap();
     assert_eq!(close.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn rest_discord_webhook_url_requires_admin_and_strict_discord_host() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("neon-agent", AgentRole::Agent)
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("zane-admin", AgentRole::Admin)
+        .await
+        .unwrap();
+
+    // Non-Admin Agent cannot set discord_webhook_url -> 403 Forbidden.
+    let agent_wh = json!({
+        "slug": "penny",
+        "name": "Penny",
+        "discord_webhook_url": "https://discord.com/api/webhooks/12345/secret-tok"
+    });
+    assert_eq!(
+        srv.post_status("/api/projects", Some(&agent_tok), agent_wh)
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin rejects non-Discord, loopback, and userinfo URLs -> 400 Bad Request.
+    for bad in [
+        "http://127.0.0.1:7777/webhooks/1/tok",
+        "https://evil.example/api/webhooks/1/tok",
+        "https://user:pass@discord.com/api/webhooks/1/tok",
+    ] {
+        let payload = json!({ "slug": "penny", "name": "Penny", "discord_webhook_url": bad });
+        assert_eq!(
+            srv.post_status("/api/projects", Some(&admin_tok), payload)
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Admin sets valid official Discord webhook URL -> 200 OK with redacted response.
+    let valid = json!({
+        "slug": "penny",
+        "name": "Penny",
+        "discord_webhook_url": "https://discord.com/api/webhooks/12345/secret-tok"
+    });
+    let created = srv
+        .post_expect_json("/api/projects", Some(&admin_tok), valid, StatusCode::OK)
+        .await
+        .unwrap();
+    assert_eq!(
+        created["discord_webhook_url"],
+        "https://discord.com/api/webhooks/12345/[REDACTED]"
+    );
+
+    let fetched = srv
+        .get_json("/api/projects/penny", Some(&agent_tok))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetched["discord_webhook_url"],
+        "https://discord.com/api/webhooks/12345/[REDACTED]"
+    );
+
+    // Non-Admin Agent cannot clear the existing webhook ("" -> 403), but can update name.
+    assert_eq!(
+        srv.post_status(
+            "/api/projects",
+            Some(&agent_tok),
+            json!({ "slug": "penny", "name": "Penny", "discord_webhook_url": "" })
+        )
+        .await
+        .unwrap(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.post_status(
+            "/api/projects",
+            Some(&agent_tok),
+            json!({ "slug": "penny", "name": "Penny Renamed" })
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+}

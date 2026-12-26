@@ -1,9 +1,10 @@
 //! Tool handlers for agents, projects, work items, and claim leases.
 
 use bridge_core::{
-    BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_MESSAGE_LIMIT, ItemFilter, ItemKind,
-    ItemStatus, MAX_MESSAGE_LIMIT, Priority, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    UpsertProject, is_expired, now_utc, redact_webhook_url, validate_http_url,
+    AgentRole, BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_MESSAGE_LIMIT, ItemFilter,
+    ItemKind, ItemStatus, MAX_MESSAGE_LIMIT, Priority, ReadMessagesFilter, RegisterAgent,
+    ReleaseItem, UpsertProject, is_expired, now_utc, redact_webhook_url,
+    validate_discord_webhook_url, validate_http_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -143,7 +144,11 @@ struct ProjectUpsertArgs {
     discord_webhook_url: Option<String>,
 }
 
-pub(crate) async fn handle_project_upsert(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_project_upsert(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ProjectUpsertArgs = parse_args(raw)?;
     let slug = require_non_empty("slug", &args.slug)?;
     let name = require_non_empty("name", &args.name)?;
@@ -152,7 +157,7 @@ pub(crate) async fn handle_project_upsert(state: &McpState, raw: Value) -> Bridg
         _ => "main".to_string(),
     };
     let discord_webhook_url =
-        validate_optional_url("discord_webhook_url", args.discord_webhook_url)?;
+        authorize_and_validate_webhook(state, caller, &slug, args.discord_webhook_url).await?;
 
     let mut project = state
         .store
@@ -174,6 +179,41 @@ pub(crate) async fn handle_project_upsert(state: &McpState, raw: Value) -> Bridg
         .map(redact_webhook_url);
 
     serde_json::to_value(project).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+async fn authorize_and_validate_webhook(
+    state: &McpState,
+    caller: &McpCaller,
+    slug: &str,
+    raw: Option<String>,
+) -> BridgeResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if caller.role != AgentRole::Admin {
+        if !trimmed.is_empty() {
+            return Err(BridgeError::Forbidden);
+        }
+        let existing_has_webhook = state
+            .store
+            .get_project(slug)
+            .await?
+            .and_then(|p| p.discord_webhook_url)
+            .is_some();
+        if existing_has_webhook {
+            return Err(BridgeError::Forbidden);
+        }
+        return Ok(None);
+    }
+    if trimmed.is_empty() {
+        Ok(Some(String::new()))
+    } else {
+        Ok(Some(validate_discord_webhook_url(
+            "discord_webhook_url",
+            trimmed,
+        )?))
+    }
 }
 
 #[derive(Debug, Deserialize)]

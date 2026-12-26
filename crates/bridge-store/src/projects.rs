@@ -2,7 +2,8 @@
 
 use bridge_core::{
     AgentPresence, BridgeResult, DEFAULT_AGENT_ONLINE_TTL_SECS, Project, RegisterAgent,
-    UpsertProject, format_timestamp, now_rfc3339, now_utc, parse_timestamp, validate_http_url,
+    UpsertProject, format_timestamp, now_rfc3339, now_utc, parse_timestamp,
+    validate_discord_webhook_url, validate_http_url,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -98,6 +99,24 @@ fn normalize_optional_http_url(
     }
 }
 
+fn normalize_optional_discord_webhook_url(
+    field: &str,
+    input: Option<String>,
+    existing: Option<String>,
+) -> BridgeResult<Option<String>> {
+    match input {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(validate_discord_webhook_url(field, trimmed)?))
+            }
+        }
+        None => Ok(existing),
+    }
+}
+
 fn update_existing_project(
     conn: &Connection,
     existing: Project,
@@ -112,7 +131,7 @@ fn update_existing_project(
     let conventions = input.conventions.unwrap_or(existing.conventions);
     let discord_channel_id =
         normalize_discord_channel(input.discord_channel_id, existing.discord_channel_id);
-    let discord_webhook_url = normalize_optional_http_url(
+    let discord_webhook_url = normalize_optional_discord_webhook_url(
         "discord_webhook_url",
         input.discord_webhook_url,
         existing.discord_webhook_url,
@@ -166,8 +185,11 @@ fn insert_new_project(
     let codepaths = input.codepaths.unwrap_or_default();
     let conventions = input.conventions.unwrap_or_default();
     let discord_channel_id = normalize_discord_channel(input.discord_channel_id, None);
-    let discord_webhook_url =
-        normalize_optional_http_url("discord_webhook_url", input.discord_webhook_url, None)?;
+    let discord_webhook_url = normalize_optional_discord_webhook_url(
+        "discord_webhook_url",
+        input.discord_webhook_url,
+        None,
+    )?;
     let codepaths_json = encode_json("project.codepaths", &codepaths)?;
 
     conn.execute(

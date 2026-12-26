@@ -110,7 +110,10 @@ pub(super) async fn post_channel_message(
     }
 
     let created: DiscordCreatedMessage = response.json().await.map_err(|err| {
-        BridgeError::Connector(format!("failed to parse discord POST response JSON: {err}"))
+        BridgeError::Connector(format!(
+            "failed to parse discord POST response JSON: {}",
+            err.without_url()
+        ))
     })?;
     Ok(created.id)
 }
@@ -149,7 +152,10 @@ pub(super) async fn fetch_channel_messages(
     }
 
     let mut messages: Vec<DiscordMessage> = response.json().await.map_err(|err| {
-        BridgeError::Connector(format!("failed to parse discord GET messages JSON: {err}"))
+        BridgeError::Connector(format!(
+            "failed to parse discord GET messages JSON: {}",
+            err.without_url()
+        ))
     })?;
     messages.sort_by(|a, b| compare_snowflake_ids(&a.id, &b.id));
     Ok(messages)
@@ -176,9 +182,12 @@ where
     Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
 {
     for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
-        let response = make_request()
-            .await
-            .map_err(|err| BridgeError::Connector(format!("discord HTTP request failed: {err}")))?;
+        let response = make_request().await.map_err(|err| {
+            BridgeError::Connector(format!(
+                "discord HTTP request failed: {}",
+                err.without_url()
+            ))
+        })?;
 
         if response.status() != StatusCode::TOO_MANY_REQUESTS {
             return Ok(response);

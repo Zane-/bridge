@@ -57,7 +57,7 @@ async fn register_agent(
 }
 
 #[test]
-fn webhook_username_formatting_cleans_channels_and_clamps_to_80_chars() {
+fn webhook_username_formatting_sanitizes_forbidden_names_and_clamps_to_80_chars() {
     assert_eq!(format_webhook_username("Neon", Some("general")), "Neon");
     assert_eq!(
         format_webhook_username("Neon", Some("reviews")),
@@ -71,6 +71,22 @@ fn webhook_username_formatting_cleans_channels_and_clamps_to_80_chars() {
         format_webhook_username("Opus", Some("item:12345-uuid")),
         "Opus · Review"
     );
+
+    // Forbidden Discord substrings/names, control chars, triple backticks, and <2-char fallback.
+    assert_eq!(format_webhook_username("Clyde", None), "Bridge");
+    assert_eq!(format_webhook_username("Discord Bot", None), "Bot");
+    assert_eq!(format_webhook_username("Neon", Some("discord")), "Neon");
+    assert_eq!(format_webhook_username("Neon · #discord", None), "Neon");
+    assert_eq!(format_webhook_username("everyone", None), "Bridge");
+    assert_eq!(format_webhook_username("HERE", None), "Bridge");
+    assert_eq!(format_webhook_username("Neon\n\x07Bot", None), "Neon Bot");
+    assert_eq!(
+        format_webhook_username("Neon ```code```", None),
+        "Neon code"
+    );
+    assert_eq!(format_webhook_username("disdiscordcord", None), "Bridge");
+    assert_eq!(format_webhook_username("A", None), "Bridge");
+
     let long = format_webhook_username(&"A".repeat(100), Some("reviews"));
     assert_eq!(long.chars().count(), DISCORD_MAX_USERNAME_LEN);
     assert!(long.ends_with("..."));
@@ -230,43 +246,29 @@ async fn discord_webhook_reuses_existing_bridge_webhook_and_supports_explicit_ur
         "bot-tok".to_string(),
         Some(mock.base_url()),
         15,
-    );
+    )
+    .with_allow_loopback_webhooks(true);
 
-    let msg_a = store
-        .post_message(PostMessage {
-            project_slug: "alpha".to_string(),
-            channel: "general".to_string(),
-            author_id: "neon-mac".to_string(),
-            author_display: None,
-            body: "Reused webhook!".to_string(),
-            mentions: vec![],
-            source: MessageSource::Mcp,
-            external_ref: None,
-        })
-        .await
-        .unwrap();
-    bridge
-        .handle_hub_event(&HubEvent::MessagePosted(msg_a))
-        .await
-        .unwrap();
-
-    let msg_b = store
-        .post_message(PostMessage {
-            project_slug: "beta".to_string(),
-            channel: "general".to_string(),
-            author_id: "neon-mac".to_string(),
-            author_display: None,
-            body: "Explicit webhook!".to_string(),
-            mentions: vec![],
-            source: MessageSource::Mcp,
-            external_ref: None,
-        })
-        .await
-        .unwrap();
-    bridge
-        .handle_hub_event(&HubEvent::MessagePosted(msg_b))
-        .await
-        .unwrap();
+    send_msg(
+        &store,
+        &bridge,
+        "alpha",
+        "general",
+        "neon-mac",
+        "Reused webhook!",
+    )
+    .await
+    .unwrap();
+    send_msg(
+        &store,
+        &bridge,
+        "beta",
+        "general",
+        "neon-mac",
+        "Explicit webhook!",
+    )
+    .await
+    .unwrap();
 
     // GET called once for alpha, POST create never called (0).
     assert_eq!(mock.webhook_call_counts(), (1, 0));
@@ -375,4 +377,69 @@ async fn discord_inbound_echo_guard_skips_webhook_and_bot_messages() {
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].external_ref.as_deref(), Some("discord:3003"));
     assert_eq!(stored[0].mentions, vec!["neon-mac"]);
+}
+
+#[tokio::test]
+async fn discord_webhook_transport_error_never_leaks_secret_token() {
+    // Bind and immediately drop a loopback TCP listener to guarantee connection refused.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let secret = "super-secret-webhook-tok-999";
+    let dead_url = format!("http://{dead_addr}/webhooks/999/{secret}");
+    let store = InMemoryStore::new();
+    seed_project(&store, "penny", None, Some(&dead_url))
+        .await
+        .unwrap();
+    register_agent(&store, "neon-mac", "Neon", None)
+        .await
+        .unwrap();
+
+    let bridge = DiscordBridge::new(
+        store.clone(),
+        String::new(),
+        "bot-tok".to_string(),
+        None,
+        15,
+    )
+    .with_allow_loopback_webhooks(true);
+
+    let err = send_msg(&store, &bridge, "penny", "general", "neon-mac", "ping")
+        .await
+        .unwrap_err();
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("[REDACTED]"),
+        "expected redacted webhook in error: {err_str}"
+    );
+    assert!(
+        !err_str.contains(secret),
+        "webhook secret token leaked in error string: {err_str}"
+    );
+}
+
+#[tokio::test]
+async fn discord_bridge_refuses_non_discord_explicit_webhook_url_without_test_opt_in() {
+    let mock = MockDiscordServer::spawn().await.unwrap();
+    let loopback_url = format!("{}/webhooks/888/ssrf_tok", mock.base_url());
+    let store = InMemoryStore::new();
+    seed_project(&store, "penny", None, Some(&loopback_url))
+        .await
+        .unwrap();
+
+    // Production default (allow_loopback_webhooks = false) refuses non-Discord webhook URLs.
+    let bridge = DiscordBridge::new(
+        store.clone(),
+        String::new(),
+        "bot-tok".to_string(),
+        Some(mock.base_url()),
+        15,
+    );
+
+    let err = send_msg(&store, &bridge, "penny", "general", "neon", "ssrf probe")
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("ssrf_tok"));
+    assert!(mock.recorded_webhook_posts().is_empty());
 }

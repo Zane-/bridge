@@ -1,6 +1,6 @@
 //! Discord webhook lookup, auto-provisioning, and persona execution with rate-limit retries.
 
-use bridge_core::{BridgeError, BridgeResult, redact_webhook_url};
+use bridge_core::{BridgeError, BridgeResult, redact_webhook_url, validate_discord_webhook_url};
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -74,6 +74,8 @@ fn webhook_url_from_record(api_base: &str, record: &DiscordWebhookRecord) -> Opt
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
+        && (validate_discord_webhook_url("webhook.url", url).is_ok()
+            || url.starts_with(&format!("{api_base}/webhooks/")))
     {
         return Some(url.to_string());
     }
@@ -83,10 +85,49 @@ fn webhook_url_from_record(api_base: &str, record: &DiscordWebhookRecord) -> Opt
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())?;
-    if id.is_empty() {
+    if id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         return None;
     }
     Some(format!("{api_base}/webhooks/{id}/{token}"))
+}
+
+fn is_loopback_webhook_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@') {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .map(|s| &trimmed[s.len()..])
+    else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    let host_ok = authority
+        .strip_prefix("127.0.0.1:")
+        .or_else(|| authority.strip_prefix("localhost:"))
+        .or_else(|| authority.strip_prefix("[::1]:"))
+        .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+    if !host_ok {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["webhooks", id, tok] | ["api", "webhooks", id, tok] | ["api", _, "webhooks", id, tok]
+            if !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && !tok.is_empty()
+                && tok.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    )
 }
 
 /// Looks up an existing `"Bridge"` webhook (with a token) on `channel_id`, or creates one
@@ -208,7 +249,11 @@ async fn create_channel_webhook(
             None => WebhookLookupOutcome::TransientFallback,
         },
         Err(err) => {
-            warn!(channel_id, error = %err, "failed to parse created Discord webhook JSON");
+            warn!(
+                channel_id,
+                error = %err.without_url(),
+                "failed to parse created Discord webhook JSON"
+            );
             WebhookLookupOutcome::TransientFallback
         }
     }
@@ -266,9 +311,8 @@ pub(super) async fn execute_webhook(
         return Err(WebhookExecError::Invalidated(status));
     }
     if !status.is_success() {
-        let err_body = response.text().await.unwrap_or_default();
         return Err(WebhookExecError::Failed(format!(
-            "discord webhook {} failed ({status}): {err_body}",
+            "discord webhook {} failed ({status})",
             redact_webhook_url(trimmed)
         )));
     }
@@ -385,6 +429,11 @@ impl DiscordBridge {
         }
     }
 
+    fn is_allowed_explicit_webhook_url(&self, url: &str) -> bool {
+        validate_discord_webhook_url("discord_webhook_url", url).is_ok()
+            || (self.allow_loopback_webhooks && is_loopback_webhook_url(url))
+    }
+
     pub(super) async fn send_outbound_with_persona(
         &self,
         target: &OutboundTarget,
@@ -392,6 +441,20 @@ impl DiscordBridge {
         bot_fallback_content: &str,
     ) -> BridgeResult<String> {
         if let Some(ref explicit_url) = target.explicit_webhook_url {
+            if !self.is_allowed_explicit_webhook_url(explicit_url) {
+                warn!(
+                    webhook = %redact_webhook_url(explicit_url),
+                    "refusing disallowed explicit Discord webhook URL"
+                );
+                if let Some(ref ch) = target.channel_id {
+                    return self.send_channel_message_to(ch, bot_fallback_content).await;
+                }
+                return Err(BridgeError::InvalidInput(format!(
+                    "disallowed explicit Discord webhook URL: {}",
+                    redact_webhook_url(explicit_url)
+                )));
+            }
+
             match execute_webhook(&self.client, explicit_url, payload).await {
                 Ok(id) => {
                     if !id.is_empty() {
@@ -409,7 +472,7 @@ impl DiscordBridge {
                         return self.send_channel_message_to(ch, bot_fallback_content).await;
                     }
                     return Err(BridgeError::Connector(format!(
-                        "discord webhook {} post failed",
+                        "discord webhook {} post failed: {err:?}",
                         redact_webhook_url(explicit_url)
                     )));
                 }

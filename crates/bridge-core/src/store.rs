@@ -7,11 +7,11 @@ use tokio::sync::broadcast;
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
-    ActiveWaiter, AgentPresence, AgentRole, AttachmentMeta, ClaimDispatchOutcome, DispatchControl,
-    DispatchRun, DispatchRunState, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
-    MessageSource, PermissionProfile, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord,
-    ReviewVerdict, SessionRoute, SessionState, StoredAttachment, TokenRecord, TypingIndicator,
-    WorkItem,
+    ActiveWaiter, AgentPresence, AgentRole, ApprovalRequest, ApprovalState, AttachmentMeta,
+    ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent,
+    ItemKind, ItemStatus, Message, MessageSource, PermissionProfile, Priority, Project,
+    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute, SessionState,
+    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Default item claim lease duration in seconds (30 minutes).
@@ -468,6 +468,63 @@ pub struct CompleteDispatchRun {
     /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
     #[serde(default)]
     pub expected_agent_id: Option<String>,
+}
+
+/// Input for [`BridgeStore::create_approval`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateApproval {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Target channel or thread (e.g. `"general"`, `"thread:<id>"`).
+    pub channel: String,
+    /// Optional linked message sequence number.
+    #[serde(default)]
+    pub message_seq: Option<i64>,
+    /// Agent or user raising the request.
+    pub requester_id: String,
+    /// Action identifier (e.g. `"enable_dispatcher"`, `"accept_rfc"`, `"deploy_hub"`).
+    pub action_kind: String,
+    /// Concise approval title.
+    pub title: String,
+    /// Exact target being acted upon.
+    pub target: String,
+    /// Markdown details/impact summary.
+    #[serde(default)]
+    pub details: String,
+    /// Decision choices (defaults to `["Approve", "Reject"]` when empty).
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Optional TTL in seconds until expiry.
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Input for [`BridgeStore::decide_approval`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideApproval {
+    /// Target [`ApprovalRequest`] ID.
+    pub approval_id: String,
+    /// Chosen option label (must match one of `approval.options` case-insensitively).
+    pub decision: String,
+    /// Optional operator note.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Verified admin actor ID making the decision.
+    pub decided_by: String,
+}
+
+/// Query filter for [`BridgeStore::list_approvals`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalFilter {
+    /// Restrict to a specific project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to a specific lifecycle state.
+    #[serde(default)]
+    pub state: Option<ApprovalState>,
+    /// Maximum records returned (clamped `1..=200`).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Input for [`BridgeStore::post_message`].
@@ -938,6 +995,73 @@ pub trait BridgeStore: Send + Sync {
         thread_id: &str,
         patch: UpdateThread,
     ) -> BridgeResult<ForumThread>;
+
+    /// Sets or clears a user's follow preference on a forum thread.
+    async fn set_thread_follow(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        following: bool,
+    ) -> BridgeResult<ThreadFollow> {
+        let _ = (thread_id, agent_id, following);
+        Err(crate::BridgeError::Storage(
+            "set_thread_follow is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists forum thread IDs currently followed by `agent_id` (optionally scoped to `project_slug`).
+    async fn list_followed_threads(
+        &self,
+        agent_id: &str,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<String>> {
+        let _ = (agent_id, project_slug);
+        Ok(Vec::new())
+    }
+
+    // --- First-class approvals & decisions ---
+
+    /// Creates a pending [`ApprovalRequest`] and broadcasts [`HubEvent::ApprovalUpdated`].
+    async fn create_approval(&self, input: CreateApproval) -> BridgeResult<ApprovalRequest> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_approval is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Fetches a single [`ApprovalRequest`] by ID.
+    async fn get_approval(&self, id: &str) -> BridgeResult<Option<ApprovalRequest>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Lists [`ApprovalRequest`] records matching `filter`.
+    async fn list_approvals(&self, filter: ApprovalFilter) -> BridgeResult<Vec<ApprovalRequest>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Atomically records an admin decision on a pending [`ApprovalRequest`] and broadcasts
+    /// [`HubEvent::ApprovalUpdated`].
+    async fn decide_approval(&self, input: DecideApproval) -> BridgeResult<ApprovalRequest> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "decide_approval is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Cancels a pending [`ApprovalRequest`] (permitted only for its requester or an admin).
+    async fn cancel_approval(
+        &self,
+        id: &str,
+        actor_id: &str,
+        is_admin: bool,
+    ) -> BridgeResult<ApprovalRequest> {
+        let _ = (id, actor_id, is_admin);
+        Err(crate::BridgeError::Storage(
+            "cancel_approval is not implemented for this store".to_string(),
+        ))
+    }
 
     // --- Auth tokens ---
 

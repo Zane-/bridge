@@ -125,6 +125,8 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     agents,
     caller,
     threads,
+    followedThreadIds,
+    setThreadFollow,
     messages,
     sessionRoutes,
     resetSessionRoute,
@@ -134,6 +136,8 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     showToast,
   } = useBridgeStore();
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
+  const [togglingFollow, setTogglingFollow] = useState(false);
+  const isFollowing = followedThreadIds.includes(threadId);
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
@@ -314,6 +318,18 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     },
     [agentsById, findAgent, handleQuoteReply, handleReplyToMessage, handleTogglePinReply, pinningSeq],
   );
+
+  const handleToggleFollow = useCallback(async () => {
+    if (togglingFollow) return;
+    setTogglingFollow(true);
+    try {
+      await setThreadFollow(threadId, !isFollowing);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update follow status', 'danger');
+    } finally {
+      setTogglingFollow(false);
+    }
+  }, [isFollowing, setThreadFollow, showToast, threadId, togglingFollow]);
 
   const threadRoutes = useMemo(() => {
     const scope = `thread:${threadId}`;
@@ -549,6 +565,40 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
 
           {thread ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={isFollowing ? 'Unfollow thread' : 'Follow thread'}
+                disabled={togglingFollow}
+                onPress={() => void handleToggleFollow()}
+                style={{
+                  minHeight: 36,
+                  paddingHorizontal: spacing.sm,
+                  borderRadius: radius.sm,
+                  backgroundColor: isFollowing ? colors.accentSoft : colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: isFollowing ? colors.accentBorder : colors.border,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  opacity: togglingFollow ? 0.55 : 1,
+                }}
+              >
+                <Icon
+                  name="bell"
+                  size={14}
+                  color={isFollowing ? colors.accent : colors.textSecondary}
+                  filled={isFollowing}
+                />
+                <Text
+                  style={[
+                    typography.caption,
+                    { color: isFollowing ? colors.accent : colors.textSecondary },
+                  ]}
+                >
+                  {isFollowing ? 'Following' : 'Follow'}
+                </Text>
+              </Pressable>
+
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={thread.pinned ? 'Unpin thread' : 'Pin thread'}

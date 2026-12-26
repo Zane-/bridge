@@ -549,3 +549,63 @@ impl FromStr for PermissionProfile {
         }
     }
 }
+
+/// Lifecycle state of a first-class [`super::ApprovalRequest`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalState {
+    /// Awaiting a signed-in admin decision.
+    #[default]
+    Pending,
+    /// Explicitly approved by an admin.
+    Approved,
+    /// Explicitly rejected by an admin.
+    Rejected,
+    /// Decided using a custom multi-option choice.
+    Decided,
+    /// Cancelled by the requester or an admin before decision.
+    Cancelled,
+    /// Passed its optional `expires_at` deadline without a decision.
+    Expired,
+}
+
+impl ApprovalState {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Decided => "decided",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+impl fmt::Display for ApprovalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ApprovalState {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "decided" => Ok(Self::Decided),
+            "cancelled" => Ok(Self::Cancelled),
+            "expired" => Ok(Self::Expired),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown approval state: '{other}'"
+            ))),
+        }
+    }
+}

@@ -57,6 +57,13 @@ fn error_status_and_body(err: &BridgeError) -> (StatusCode, Value) {
                 "code": "not_found",
             }),
         ),
+        BridgeError::Conflict(msg) => (
+            StatusCode::CONFLICT,
+            json!({
+                "error": msg,
+                "code": "conflict",
+            }),
+        ),
         BridgeError::AlreadyClaimed { holder, expires_at } => (
             StatusCode::CONFLICT,
             json!({

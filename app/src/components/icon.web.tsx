@@ -229,6 +229,16 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           <path d="M14 3.5v5h5M8.5 13h7M8.5 16.5h5" />
         </>
       );
+    case 'bell':
+      return (
+        <>
+          <path
+            d="M18 9a6 6 0 1 0-12 0c0 5-2 6.5-2 6.5h16S18 14 18 9Z"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+          <path d="M10.3 19a1.9 1.9 0 0 0 3.4 0" />
+        </>
+      );
   }
 }
 

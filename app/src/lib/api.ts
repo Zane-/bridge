@@ -1,6 +1,8 @@
 import { Platform } from 'react-native';
 
 import type {
+  ApprovalRequest,
+  ApprovalState,
   AttachmentMeta,
   BootstrapResponse,
   ConfigSnippetsResponse,
@@ -18,6 +20,7 @@ import type {
   SessionRoute,
   SessionState,
   ThreadDetailResponse,
+  ThreadFollow,
   TypingIndicator,
   WorkItem,
 } from '@/types/bridge';
@@ -228,6 +231,22 @@ export function createBridgeApi(config: ApiClientConfig) {
       id: string,
       patch: { title?: string; body?: string; category?: string; pinned?: boolean; locked?: boolean },
     ) => request<ForumThread>('PATCH', `/api/threads/${encodeURIComponent(id)}`, patch),
+
+    setThreadFollow: (id: string, following: boolean) =>
+      request<ThreadFollow>('POST', `/api/threads/${encodeURIComponent(id)}/follow`, { following }),
+
+    listApprovals: (params?: { project?: string; state?: ApprovalState; limit?: number }) =>
+      request<ApprovalRequest[]>('GET', `/api/approvals${buildQuery(params)}`),
+
+    decideApproval: (id: string, decision: string, note?: string) =>
+      request<{ approval: ApprovalRequest; audit_message_seq: number }>(
+        'POST',
+        `/api/approvals/${encodeURIComponent(id)}/decide`,
+        { decision, note },
+      ),
+
+    cancelApproval: (id: string) =>
+      request<ApprovalRequest>('POST', `/api/approvals/${encodeURIComponent(id)}/cancel`, {}),
 
     getItem: (id: string) =>
       request<WorkItem>('GET', `/api/items/${encodeURIComponent(id)}`),

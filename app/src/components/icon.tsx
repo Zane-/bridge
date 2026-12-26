@@ -43,6 +43,7 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   photo: '▣',
   clipboard: '📋',
   file: '▤',
+  bell: '🔔',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

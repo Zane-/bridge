@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Icon, type IconName } from '@/components/icon';
+import { NotificationBellButton } from '@/components/notification-bell';
 import { ProjectPickerModal } from '@/components/project-picker-modal';
 import { TopBar } from '@/components/top-bar';
 import { formatClockTime } from '@/lib/format';
@@ -265,36 +266,39 @@ export default function WebTabLayout() {
                 <Text style={[typography.title, { color: colors.text }]}>Bridge</Text>
               </View>
 
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  paddingHorizontal: spacing.sm,
-                  paddingVertical: 3,
-                  borderRadius: radius.full,
-                  backgroundColor: isLive ? colors.successSoft : colors.warningSoft,
-                  borderWidth: 1,
-                  borderColor: isLive ? colors.successBorder : colors.warningBorder,
-                }}
-              >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
                 <View
                   style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 3,
-                    backgroundColor: isLive ? colors.success : colors.warning,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    paddingHorizontal: spacing.sm,
+                    paddingVertical: 3,
+                    borderRadius: radius.full,
+                    backgroundColor: isLive ? colors.successSoft : colors.warningSoft,
+                    borderWidth: 1,
+                    borderColor: isLive ? colors.successBorder : colors.warningBorder,
                   }}
-                />
-                <Text
-                  style={[
-                    typography.caption,
-                    typography.tabular,
-                    { color: isLive ? colors.success : colors.warning, fontSize: 11 },
-                  ]}
                 >
-                  {freshnessText}
-                </Text>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: isLive ? colors.success : colors.warning,
+                    }}
+                  />
+                  <Text
+                    style={[
+                      typography.caption,
+                      typography.tabular,
+                      { color: isLive ? colors.success : colors.warning, fontSize: 11 },
+                    ]}
+                  >
+                    {freshnessText}
+                  </Text>
+                </View>
+                <NotificationBellButton />
               </View>
             </View>
 

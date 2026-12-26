@@ -37,6 +37,10 @@ pub enum BridgeError {
     #[error("forbidden")]
     Forbidden,
 
+    /// State transition conflicted with the current entity state (e.g. already decided or expired).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     /// Caller supplied invalid input or violated a domain invariant.
     #[error("invalid input: {0}")]
     InvalidInput(String),

@@ -10,6 +10,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 
 import { Avatar } from './avatar';
 import { Icon } from './icon';
+import { NotificationBellButton } from './notification-bell';
 import { ProjectPickerModal } from './project-picker-modal';
 
 const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
@@ -126,42 +127,45 @@ export function TopBar({ showBrand = true }: { showBrand?: boolean }) {
             </View>
           </View>
 
-          {/* Right: Hub & Settings Avatar Pill */}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Open Hub and Settings"
-            onPress={() => router.push('/hub')}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: spacing.xs,
-              minHeight: MIN_TOUCH_TARGET,
-              paddingLeft: spacing.sm,
-              paddingRight: spacing.xs,
-              borderRadius: radius.full,
-              backgroundColor: colors.surfaceRaised,
-              borderWidth: 1,
-              borderColor: colors.border,
-              opacity: pressed ? 0.75 : 1,
-            })}
-          >
-            <Text
-              style={[
-                typography.caption,
-                typography.tabular,
-                { color: colors.textSecondary, fontWeight: '600' },
-              ]}
+          {/* Right: Notification Bell + Hub & Settings Avatar Pill */}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <NotificationBellButton />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open Hub and Settings"
+              onPress={() => router.push('/hub')}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.xs,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingLeft: spacing.sm,
+                paddingRight: spacing.xs,
+                borderRadius: radius.full,
+                backgroundColor: colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: colors.border,
+                opacity: pressed ? 0.75 : 1,
+              })}
             >
-              {onlineCount}
-            </Text>
-            <Avatar
-              name={caller?.agent_id || 'Bridge'}
-              agentId={caller?.agent_id}
-              size={30}
-              online={isLive}
-              isAdmin={caller?.role === 'admin'}
-            />
-          </Pressable>
+              <Text
+                style={[
+                  typography.caption,
+                  typography.tabular,
+                  { color: colors.textSecondary, fontWeight: '600' },
+                ]}
+              >
+                {onlineCount}
+              </Text>
+              <Avatar
+                name={caller?.agent_id || 'Bridge'}
+                agentId={caller?.agent_id}
+                size={30}
+                online={isLive}
+                isAdmin={caller?.role === 'admin'}
+              />
+            </Pressable>
+          </View>
         </View>
       </View>
 

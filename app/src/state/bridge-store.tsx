@@ -23,6 +23,7 @@ import { startWebSseStream } from '@/lib/sse';
 import type {
   ActiveWaiter,
   AgentPresence,
+  ApprovalRequest,
   AttachmentMeta,
   BootstrapResponse,
   BridgesStatusResponse,
@@ -78,6 +79,8 @@ interface BridgeStoreValue {
   locks: ResourceLock[];
   messages: Message[];
   threads: ForumThread[];
+  approvals: ApprovalRequest[];
+  followedThreadIds: string[];
   dispatchControl: DispatchControl;
   sessionRoutes: SessionRoute[];
   activeWaiters: ActiveWaiter[];
@@ -123,6 +126,9 @@ interface BridgeStoreValue {
     id: string,
     patch: { pinned?: boolean; locked?: boolean },
   ) => Promise<ForumThread>;
+  setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
+  decideApproval: (id: string, decision: string, note?: string) => Promise<ApprovalRequest>;
+  cancelApproval: (id: string) => Promise<ApprovalRequest>;
   syncGitHub: () => Promise<void>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
@@ -390,6 +396,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [locks, setLocks] = useState<ResourceLock[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [threads, setThreads] = useState<ForumThread[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [followedThreadIds, setFollowedThreadIds] = useState<string[]>([]);
   const [typingIndicators, setTypingIndicators] = useState<TypingIndicator[]>([]);
   const [dispatchControl, setDispatchControl] = useState<DispatchControl>(EMPTY_DISPATCH_CONTROL);
   const [sessionRoutes, setSessionRoutes] = useState<SessionRoute[]>([]);
@@ -516,6 +524,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
 
       setThreads((prev) => reconcileByJson(prev, data.threads ?? []));
+      if (data.approvals) {
+        setApprovals((prev) => reconcileByJson(prev, data.approvals ?? []));
+      }
+      if (data.followed_thread_ids) {
+        setFollowedThreadIds((prev) => reconcileByJson(prev, data.followed_thread_ids ?? []));
+      }
       setTypingIndicators((prev) => pruneAndReconcileTyping(prev, data.typing ?? []));
       if (data.dispatch) {
         setDispatchControl((prev) => reconcileByJson(prev, data.dispatch!.control));
@@ -796,6 +810,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!route?.id) return;
           if (!activeProjectRef.current || route.project_slug === activeProjectRef.current) {
             setSessionRoutes((prev) => upsertByKey(prev, route, (x) => x.id));
+          }
+          break;
+        }
+        case 'approval_updated': {
+          const approval = event.data;
+          if (!approval?.id) return;
+          if (!activeProjectRef.current || approval.project_slug === activeProjectRef.current) {
+            setApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
           }
           break;
         }
@@ -1289,6 +1311,39 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, applyHubEvent, showToast],
   );
 
+  const setThreadFollowAction = useCallback(
+    async (threadId: string, following: boolean) => {
+      const res = await api.setThreadFollow(threadId, following);
+      setFollowedThreadIds((prev) => {
+        const without = prev.filter((id) => id !== threadId);
+        return res.following ? [threadId, ...without] : without;
+      });
+      showToast(res.following ? 'Following thread' : 'Unfollowed thread', 'info');
+      return res.following;
+    },
+    [api, showToast],
+  );
+
+  const decideApprovalAction = useCallback(
+    async (id: string, decision: string, note?: string) => {
+      const res = await api.decideApproval(id, decision, note);
+      setApprovals((prev) => upsertByKey(prev, res.approval, (x) => x.id));
+      showToast(`Decision recorded: ${res.approval.decision ?? res.approval.state}`, 'success');
+      return res.approval;
+    },
+    [api, showToast],
+  );
+
+  const cancelApprovalAction = useCallback(
+    async (id: string) => {
+      const updated = await api.cancelApproval(id);
+      setApprovals((prev) => upsertByKey(prev, updated, (x) => x.id));
+      showToast('Approval request cancelled', 'info');
+      return updated;
+    },
+    [api, showToast],
+  );
+
   const setDispatchPausedAction = useCallback(
     async (paused: boolean) => {
       const updated = await api.setDispatchPaused(paused);
@@ -1353,6 +1408,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       locks,
       messages,
       threads,
+      approvals,
+      followedThreadIds,
       dispatchControl,
       sessionRoutes,
       activeWaiters,
@@ -1385,6 +1442,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       uploadAttachment,
       createThread,
       updateThread,
+      setThreadFollow: setThreadFollowAction,
+      decideApproval: decideApprovalAction,
+      cancelApproval: cancelApprovalAction,
       syncGitHub,
       setDispatchPaused: setDispatchPausedAction,
       resetSessionRoute: resetSessionRouteAction,
@@ -1413,6 +1473,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       locks,
       messages,
       threads,
+      approvals,
+      followedThreadIds,
       dispatchControl,
       sessionRoutes,
       activeWaiters,
@@ -1444,6 +1506,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       uploadAttachment,
       createThread,
       updateThread,
+      setThreadFollowAction,
+      decideApprovalAction,
+      cancelApprovalAction,
       syncGitHub,
       setDispatchPausedAction,
       resetSessionRouteAction,

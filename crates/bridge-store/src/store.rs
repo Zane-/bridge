@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActiveWaiter, AgentPresence, AttachmentMeta, BridgeError, BridgeResult,
-    BridgeStore, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
-    CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken, DEFAULT_TYPING_TTL_SECS,
-    DEFAULT_WAITER_GRACE_SECS, DispatchControl, DispatchRouteFilter, DispatchRun, ForumThread,
-    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent,
-    MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState,
-    SetTyping, StoredAttachment, SubmitReview, ThreadFilter, TokenRecord, TypingIndicator,
+    AcquireLock, ActiveWaiter, AgentPresence, ApprovalFilter, ApprovalRequest, AttachmentMeta,
+    BridgeError, BridgeResult, BridgeStore, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
+    CompleteDispatchRun, CreateApproval, CreateAttachment, CreateItem, CreateThread, CreateToken,
+    CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval,
+    DispatchControl, DispatchRouteFilter, DispatchRun, ForumThread, HubEvent, ItemFilter,
+    MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource,
+    PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState, SetTyping,
+    StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
     UpdateItem, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
     rfc3339_after_secs_from,
 };
@@ -25,7 +26,8 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    attachments, dispatch, items, locks, messages, projects, reviews, schema, threads, tokens,
+    approvals, attachments, dispatch, items, locks, messages, projects, reviews, schema, threads,
+    tokens,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -329,6 +331,15 @@ impl BridgeStore for SqliteStore {
             .with_conn(move |conn| messages::post_message(conn, input))
             .await?;
         if outcome.is_new {
+            if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
+                let tid = tid.to_string();
+                let author = outcome.message.author_id.clone();
+                let _ = self
+                    .with_conn(move |conn| {
+                        approvals::auto_follow_thread_if_unset(conn, &tid, &author)
+                    })
+                    .await;
+            }
             self.clear_typing_for(
                 &outcome.message.project_slug,
                 &outcome.message.channel,
@@ -713,7 +724,12 @@ impl BridgeStore for SqliteStore {
 
     async fn create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {
         let thread = self
-            .with_conn(move |conn| threads::create_thread(conn, req))
+            .with_conn(move |conn| {
+                let created = threads::create_thread(conn, req)?;
+                let _ =
+                    approvals::auto_follow_thread_if_unset(conn, &created.id, &created.author_id);
+                Ok(created)
+            })
             .await?;
         self.emit(HubEvent::ThreadUpdated(thread.clone()));
         Ok(thread)
@@ -741,6 +757,71 @@ impl BridgeStore for SqliteStore {
             .await?;
         self.emit(HubEvent::ThreadUpdated(thread.clone()));
         Ok(thread)
+    }
+
+    async fn set_thread_follow(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        following: bool,
+    ) -> BridgeResult<ThreadFollow> {
+        let tid = thread_id.to_string();
+        let aid = agent_id.to_string();
+        self.with_conn(move |conn| approvals::set_thread_follow(conn, &tid, &aid, following))
+            .await
+    }
+
+    async fn list_followed_threads(
+        &self,
+        agent_id: &str,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<String>> {
+        let aid = agent_id.to_string();
+        let proj = project_slug.map(ToString::to_string);
+        self.with_conn(move |conn| approvals::list_followed_threads(conn, &aid, proj.as_deref()))
+            .await
+    }
+
+    async fn create_approval(&self, input: CreateApproval) -> BridgeResult<ApprovalRequest> {
+        let created = self
+            .with_conn(move |conn| approvals::create_approval(conn, &input))
+            .await?;
+        self.emit(HubEvent::ApprovalUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn get_approval(&self, id: &str) -> BridgeResult<Option<ApprovalRequest>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| approvals::get_approval(conn, &id))
+            .await
+    }
+
+    async fn list_approvals(&self, filter: ApprovalFilter) -> BridgeResult<Vec<ApprovalRequest>> {
+        self.with_conn(move |conn| approvals::list_approvals(conn, &filter))
+            .await
+    }
+
+    async fn decide_approval(&self, input: DecideApproval) -> BridgeResult<ApprovalRequest> {
+        let decided = self
+            .with_conn(move |conn| approvals::decide_approval(conn, &input))
+            .await?;
+        self.emit(HubEvent::ApprovalUpdated(decided.clone()));
+        Ok(decided)
+    }
+
+    async fn cancel_approval(
+        &self,
+        id: &str,
+        actor_id: &str,
+        is_admin: bool,
+    ) -> BridgeResult<ApprovalRequest> {
+        let id = id.to_string();
+        let actor = actor_id.to_string();
+        let cancelled = self
+            .with_conn(move |conn| approvals::cancel_approval(conn, &id, &actor, is_admin))
+            .await?;
+        self.emit(HubEvent::ApprovalUpdated(cancelled.clone()));
+        Ok(cancelled)
     }
 
     async fn create_token(&self, input: CreateToken) -> BridgeResult<CreatedToken> {

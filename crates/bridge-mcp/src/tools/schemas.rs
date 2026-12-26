@@ -431,10 +431,66 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 23 Bridge MCP tool definitions.
+fn approval_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_approval_request",
+            "Raise a first-class approval/decision card for the signed-in human operator. Always name the exact action_kind and target; never use this to bypass project chat rules for merges/deploys/settings.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Owning project slug." },
+                    "channel": { "type": "string", "description": "Target channel or thread (default 'general')." },
+                    "action_kind": { "type": "string", "description": "Short action identifier (e.g. 'enable_dispatcher', 'accept_rfc', 'run_probe')." },
+                    "title": { "type": "string", "description": "Concise human-readable decision title." },
+                    "target": { "type": "string", "description": "Exact target being acted upon (repo, route, PR, file, etc.)." },
+                    "details": { "type": "string", "description": "Markdown explanation of impact, safety, and exact effect." },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 2,
+                        "maxItems": 6,
+                        "description": "Optional decision choices (defaults to ['Approve', 'Reject'])."
+                    },
+                    "ttl_secs": { "type": "integer", "minimum": 60, "description": "Optional expiry TTL in seconds." }
+                },
+                "required": ["project", "action_kind", "title", "target"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_approval_list",
+            "List pending or decided approval/decision cards, optionally filtered by project and state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Optional project slug filter." },
+                    "state": { "type": "string", "enum": ["pending", "approved", "rejected", "decided", "cancelled", "expired"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_approval_cancel",
+            "Cancel a still-pending approval card (allowed only for its requester or an admin).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "approval_id": { "type": "string", "description": "Target approval ID (apr-...)." }
+                },
+                "required": ["approval_id"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Returns the complete deterministic list of all 26 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(23);
+    let mut defs = Vec::with_capacity(26);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -445,5 +501,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         defs.push(sync_tool);
     }
     defs.extend(forum_tool_definitions());
+    defs.extend(approval_tool_definitions());
     defs
 }

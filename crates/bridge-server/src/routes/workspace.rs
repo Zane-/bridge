@@ -6,9 +6,10 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use bridge_core::{
-    AgentPresence, AgentRole, BridgeError, CreateToken, CreatedToken, DispatchRouteFilter,
-    ItemFilter, Project, ReadMessagesFilter, RegisterAgent, ThreadFilter, TokenRecord,
-    UpsertProject, redact_webhook_url, validate_discord_webhook_url, validate_http_url,
+    AgentPresence, AgentRole, ApprovalFilter, BridgeError, CreateToken, CreatedToken,
+    DispatchRouteFilter, ItemFilter, Project, ReadMessagesFilter, RegisterAgent, ThreadFilter,
+    TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
+    validate_http_url,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,26 @@ pub struct ProjectQuery {
 struct AuthStatus {
     required: bool,
     dev_no_auth: bool,
+}
+
+async fn load_bootstrap_dispatch(
+    state: &AppState,
+    active_project: Option<&str>,
+) -> ApiResult<Value> {
+    let control = state.store.get_dispatch_control().await?;
+    let routes = state
+        .store
+        .list_session_routes(DispatchRouteFilter {
+            project_slug: active_project.map(ToString::to_string),
+            ..Default::default()
+        })
+        .await?;
+    let waiters = state.store.list_active_waiters(None).await?;
+    Ok(json!({
+        "control": control,
+        "routes": routes,
+        "waiters": waiters,
+    }))
 }
 
 /// `GET /api/bootstrap?project=<slug>`
@@ -109,15 +130,19 @@ pub async fn get_bootstrap(
         .store
         .list_typing(active_project.as_deref(), None)
         .await?;
-    let dispatch_control = state.store.get_dispatch_control().await?;
-    let session_routes = state
+    let dispatch = load_bootstrap_dispatch(&state, active_project.as_deref()).await?;
+    let approvals = state
         .store
-        .list_session_routes(DispatchRouteFilter {
+        .list_approvals(ApprovalFilter {
             project_slug: active_project.clone(),
-            ..Default::default()
+            state: None,
+            limit: Some(50),
         })
         .await?;
-    let active_waiters = state.store.list_active_waiters(None).await?;
+    let followed_thread_ids = state
+        .store
+        .list_followed_threads(&caller.agent_id, active_project.as_deref())
+        .await?;
     let bridges = state
         .bridges
         .snapshot_for_project(active_repo, active_discord);
@@ -137,11 +162,9 @@ pub async fn get_bootstrap(
         "messages": messages,
         "threads": threads,
         "typing": typing,
-        "dispatch": {
-            "control": dispatch_control,
-            "routes": session_routes,
-            "waiters": active_waiters,
-        },
+        "approvals": approvals,
+        "followed_thread_ids": followed_thread_ids,
+        "dispatch": dispatch,
         "latest_seq": latest_seq,
         "bridges": bridges,
         "auth": auth,

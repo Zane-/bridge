@@ -1,5 +1,6 @@
 //! Protected REST and SSE route handlers mounted under `/api/*`.
 
+mod approvals;
 mod attachments;
 mod board;
 mod dispatch;
@@ -92,6 +93,30 @@ pub fn api_router() -> Router<AppState> {
             "/api/threads/{id}",
             get(board::get_thread).patch(board::update_thread),
         )
+        .route(
+            "/api/threads/{id}/follow",
+            post(approvals::set_thread_follow),
+        )
+        .merge(approval_and_dispatch_routes())
+        // Live Server-Sent Events stream
+        .route("/api/events", get(events::stream_events))
+}
+
+fn approval_and_dispatch_routes() -> Router<AppState> {
+    Router::new()
+        // First-class approvals & decisions
+        .route(
+            "/api/approvals",
+            get(approvals::list_approvals).post(approvals::create_approval),
+        )
+        .route(
+            "/api/approvals/{id}/decide",
+            post(approvals::decide_approval),
+        )
+        .route(
+            "/api/approvals/{id}/cancel",
+            post(approvals::cancel_approval),
+        )
         // Auto-routing session dispatcher control, waiters, routes, and record-first claims
         .route("/api/dispatch/status", get(dispatch::get_dispatch_status))
         .route("/api/dispatch/pause", post(dispatch::set_dispatch_paused))
@@ -116,8 +141,6 @@ pub fn api_router() -> Router<AppState> {
             post(dispatch::complete_run),
         )
         .route("/api/dispatch/daily-count", get(dispatch::daily_count))
-        // Live Server-Sent Events stream
-        .route("/api/events", get(events::stream_events))
 }
 
 /// Extracts the authenticated [`McpCaller`] inserted by auth middleware, failing closed if absent.

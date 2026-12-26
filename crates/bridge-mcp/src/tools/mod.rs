@@ -1,5 +1,6 @@
 //! MCP tool registry, permission enforcement, and dispatch.
 
+mod approvals;
 mod forum;
 mod messaging;
 mod review_lock;
@@ -17,8 +18,8 @@ use crate::state::{McpCaller, McpState};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 
-/// All supported MCP tool names in deterministic order (23 tools).
-pub const TOOL_NAMES: [&str; 23] = [
+/// All supported MCP tool names in deterministic order (26 tools).
+pub const TOOL_NAMES: [&str; 26] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -42,6 +43,9 @@ pub const TOOL_NAMES: [&str; 23] = [
     "bridge_thread_list",
     "bridge_thread_get",
     "bridge_thread_update",
+    "bridge_approval_request",
+    "bridge_approval_list",
+    "bridge_approval_cancel",
 ];
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
@@ -63,6 +67,8 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_github_sync"
             | "bridge_thread_create"
             | "bridge_thread_update"
+            | "bridge_approval_request"
+            | "bridge_approval_cancel"
     )
 }
 
@@ -134,6 +140,13 @@ pub(crate) async fn dispatch_tool(
         "bridge_thread_list" => forum::handle_thread_list(state, raw_args).await,
         "bridge_thread_get" => forum::handle_thread_get(state, raw_args).await,
         "bridge_thread_update" => forum::handle_thread_update(state, raw_args).await,
+        "bridge_approval_request" => {
+            approvals::handle_approval_request(state, caller, raw_args).await
+        }
+        "bridge_approval_list" => approvals::handle_approval_list(state, raw_args).await,
+        "bridge_approval_cancel" => {
+            approvals::handle_approval_cancel(state, caller, raw_args).await
+        }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     };
 

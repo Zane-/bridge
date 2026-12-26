@@ -271,6 +271,42 @@ export interface SessionRoute {
   reset_at?: string | null;
 }
 
+export type ApprovalState =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'decided'
+  | 'cancelled'
+  | 'expired';
+
+export interface ApprovalRequest {
+  id: string;
+  project_slug: string;
+  channel: string;
+  message_seq?: number | null;
+  requester_id: string;
+  action_kind: string;
+  title: string;
+  target: string;
+  details: string;
+  options: string[];
+  state: ApprovalState;
+  decision?: string | null;
+  decision_note?: string | null;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  expires_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThreadFollow {
+  thread_id: string;
+  agent_id: string;
+  following: boolean;
+  updated_at: string;
+}
+
 export interface DispatchBootstrapSnapshot {
   control: DispatchControl;
   routes: SessionRoute[];
@@ -288,6 +324,8 @@ export interface BootstrapResponse {
   messages: Message[];
   threads: ForumThread[];
   typing?: TypingIndicator[];
+  approvals?: ApprovalRequest[];
+  followed_thread_ids?: string[];
   dispatch?: DispatchBootstrapSnapshot;
   latest_seq: number;
   bridges: BridgesStatusResponse;
@@ -347,6 +385,7 @@ export type HubEvent =
         expires_at?: string | null;
       };
     }
-  | { type: 'session_updated'; data: SessionRoute };
+  | { type: 'session_updated'; data: SessionRoute }
+  | { type: 'approval_updated'; data: ApprovalRequest };
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

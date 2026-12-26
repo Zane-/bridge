@@ -215,6 +215,7 @@ impl ToolCallResult {
     pub fn from_bridge_error(err: &BridgeError) -> Self {
         match err {
             BridgeError::NotFound(_) => Self::error_json("not_found", err.to_string(), None),
+            BridgeError::Conflict(_) => Self::error_json("conflict", err.to_string(), None),
             BridgeError::AlreadyClaimed { holder, expires_at } => Self::error_json(
                 "already_claimed",
                 err.to_string(),

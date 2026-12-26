@@ -308,6 +308,22 @@ impl WaitMatcher {
                 // include_item_events is false; edits/pins still respect include_item_events.
                 Ok(self.include_item_events || thread.reply_count == 0)
             }
+            HubEvent::ApprovalUpdated(approval) => {
+                if let Some(ref project) = self.project_slug
+                    && approval.project_slug != *project
+                {
+                    return Ok(false);
+                }
+                if let Some(ref channel) = self.channel
+                    && approval.channel != *channel
+                {
+                    return Ok(false);
+                }
+                if let Some(ref target) = self.mention {
+                    return Ok(approval.requester_id.eq_ignore_ascii_case(target));
+                }
+                Ok(true)
+            }
             HubEvent::MessageUpdated(_)
             | HubEvent::LockChanged { .. }
             | HubEvent::AgentUpdated(_)

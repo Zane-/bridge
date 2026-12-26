@@ -253,6 +253,41 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_runs_started_at
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_runs_agent_started
     ON dispatch_runs (agent_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_seq INTEGER,
+    requester_id TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    target TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    decision TEXT,
+    decision_note TEXT,
+    decided_by TEXT,
+    decided_at TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_project_state_created
+    ON approvals (project_slug, state, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS thread_follows (
+    thread_id TEXT NOT NULL REFERENCES forum_threads(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    following INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_follows_agent
+    ON thread_follows (agent_id, following);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

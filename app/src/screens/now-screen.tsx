@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 
+import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
@@ -89,6 +90,7 @@ export function NowScreen() {
   const router = useRouter();
   const {
     agents,
+    approvals,
     caller,
     items,
     locks,
@@ -159,17 +161,38 @@ export function NowScreen() {
     [agents],
   );
 
+  const pendingApprovals = useMemo(() => {
+    const slug = activeProject?.slug;
+    return approvals.filter(
+      (a) => a.state === 'pending' && (!slug || a.project_slug === slug),
+    );
+  }, [activeProject?.slug, approvals]);
+
+  const needsInputRoutes = useMemo(() => {
+    const slug = activeProject?.slug;
+    return sessionRoutes.filter(
+      (r) => r.state === 'needs_input' && (!slug || r.project_slug === slug),
+    );
+  }, [activeProject?.slug, sessionRoutes]);
+
+  const totalNeedsYou =
+    pendingApprovals.length + needsYouItems.length + needsInputRoutes.length;
+
   const heroTitle =
-    needsYouItems.length === 0
+    totalNeedsYou === 0
       ? 'Nothing needs you'
-      : needsYouItems.length === 1
+      : totalNeedsYou === 1
         ? '1 thing needs you'
-        : `${needsYouItems.length} things need you`;
+        : `${totalNeedsYou} things need you`;
 
   const heroSubtitle =
-    needsYouItems.length === 0
+    totalNeedsYou === 0
       ? `${onlineAgents.length} online · ${runningItems.length} in flight${activeProject ? ` in ${activeProject.name}` : ''}`
-      : 'Blocked items or changes requested need attention.';
+      : pendingApprovals.length > 0 && needsYouItems.length > 0
+        ? `${pendingApprovals.length} pending ${pendingApprovals.length === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} review/blocker ${needsYouItems.length === 1 ? 'item' : 'items'}.`
+        : pendingApprovals.length > 0
+          ? 'Pending approval cards awaiting your decision.'
+          : 'Blocked items or changes requested need attention.';
 
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
@@ -260,7 +283,7 @@ export function NowScreen() {
           borderRadius: radius.lg,
           borderCurve: 'continuous',
           borderWidth: 1,
-          borderColor: needsYouItems.length > 0 ? colors.warningBorder : colors.border,
+          borderColor: totalNeedsYou > 0 ? colors.warningBorder : colors.border,
           padding: spacing.xl,
           gap: spacing.sm,
           boxShadow: colors.shadowCard,
@@ -268,15 +291,23 @@ export function NowScreen() {
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
           <Icon
-            name={needsYouItems.length > 0 ? 'alert' : 'check-circle'}
+            name={totalNeedsYou > 0 ? 'alert' : 'check-circle'}
             size={22}
-            color={needsYouItems.length > 0 ? colors.warning : colors.success}
+            color={totalNeedsYou > 0 ? colors.warning : colors.success}
           />
           <Text style={[typography.hero, { color: colors.text, flexShrink: 1 }]}>
             {heroTitle}
           </Text>
         </View>
         <Text style={[typography.body, { color: colors.textSecondary }]}>{heroSubtitle}</Text>
+
+        {pendingApprovals.length > 0 ? (
+          <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+            {pendingApprovals.map((apr) => (
+              <ApprovalCard key={apr.id} approval={apr} />
+            ))}
+          </View>
+        ) : null}
 
         {needsYouItems.length > 0 ? (
           <View style={{ marginTop: spacing.md, gap: spacing.sm }}>

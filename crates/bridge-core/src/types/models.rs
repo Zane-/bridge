@@ -5,8 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    AgentRole, DispatchRunState, FindingSeverity, ItemKind, ItemStatus, MessageSource,
-    PermissionProfile, Priority, ReviewVerdict, SessionState,
+    AgentRole, ApprovalState, DispatchRunState, FindingSeverity, ItemKind, ItemStatus,
+    MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 use crate::auth::redact_webhook_url;
 
@@ -380,6 +380,8 @@ pub enum HubEvent {
     },
     /// A routed dispatcher session changed state (`idle`, `working`, `needs_input`, `done`, `failed`, `paused`).
     SessionUpdated(SessionRoute),
+    /// A first-class approval/decision card was created, decided, cancelled, or expired.
+    ApprovalUpdated(ApprovalRequest),
 }
 
 impl HubEvent {
@@ -396,6 +398,7 @@ impl HubEvent {
             Self::ThreadUpdated(_) => "thread_updated",
             Self::TypingUpdated { .. } => "typing_updated",
             Self::SessionUpdated(_) => "session_updated",
+            Self::ApprovalUpdated(_) => "approval_updated",
         }
     }
 
@@ -410,6 +413,7 @@ impl HubEvent {
                 Some(project_slug.as_str())
             }
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
+            Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
         }
     }
@@ -614,4 +618,65 @@ pub struct ClaimDispatchOutcome {
     /// Recorded [`DispatchRun`] when `claimed == true`.
     #[serde(default)]
     pub run: Option<DispatchRun>,
+}
+
+/// First-class operator approval / decision card naming the exact action and target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    /// Unique approval ID (`apr-<uuid>`).
+    pub id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Channel or thread where the decision belongs (e.g. `"general"`, `"thread:<id>"`).
+    pub channel: String,
+    /// Optional linked message `seq` posted into `channel`.
+    #[serde(default)]
+    pub message_seq: Option<i64>,
+    /// Agent or operator that raised the approval request.
+    pub requester_id: String,
+    /// Machine-readable action identifier (e.g. `"enable_dispatcher"`, `"accept_rfc"`, `"deploy_hub"`).
+    pub action_kind: String,
+    /// Short human-readable title.
+    pub title: String,
+    /// Exact target being acted upon (never vague).
+    pub target: String,
+    /// Markdown explanation of scope, impact, and rationale.
+    #[serde(default)]
+    pub details: String,
+    /// Ordered decision choices (defaults to `["Approve", "Reject"]`).
+    pub options: Vec<String>,
+    /// Current lifecycle state.
+    pub state: ApprovalState,
+    /// Chosen option string once decided.
+    #[serde(default)]
+    pub decision: Option<String>,
+    /// Optional operator note captured alongside the decision.
+    #[serde(default)]
+    pub decision_note: Option<String>,
+    /// Verified admin ID that made the decision.
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    /// RFC 3339 UTC timestamp when decided.
+    #[serde(default)]
+    pub decided_at: Option<String>,
+    /// Optional RFC 3339 UTC expiry timestamp.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC last update timestamp.
+    pub updated_at: String,
+}
+
+/// Per-user follow preference on a [`ForumThread`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadFollow {
+    /// Target forum thread ID.
+    pub thread_id: String,
+    /// Authenticated user or agent ID.
+    pub agent_id: String,
+    /// `true` when following replies in this thread; `false` when explicitly muted/unfollowed.
+    pub following: bool,
+    /// RFC 3339 UTC last update timestamp.
+    pub updated_at: String,
 }

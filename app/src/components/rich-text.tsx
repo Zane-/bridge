@@ -331,7 +331,7 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
           })}
         >
           <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-            {expanded ? 'Show less' : `Show more (${blocks.length > 1 ? `${blocks.length} sections` : 'full message'})`}
+            {expanded ? 'Show less' : 'Show more'}
           </Text>
         </Pressable>
       ) : null}

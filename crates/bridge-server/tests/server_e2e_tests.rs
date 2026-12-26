@@ -8,6 +8,8 @@ use bridge_core::AgentRole;
 use bridge_server::AuthConfig;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::common::TestServer;
 
@@ -99,6 +101,40 @@ async fn public_assets_and_health_are_unauthenticated_with_nosniff_headers() {
     assert_eq!(
         header_str(&unknown_api, "content-type"),
         Some("application/json")
+    );
+
+    // Non-GET unknown /api/* returns 404 JSON (not 405); non-GET SPA path returns 405.
+    let unknown_post_api = srv
+        .client
+        .post(srv.url("/api/does-not-exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_post_api.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        header_str(&unknown_post_api, "content-type"),
+        Some("application/json")
+    );
+
+    let bad_spa_method = srv.client.post(srv.url("/reviews")).send().await.unwrap();
+    assert_eq!(bad_spa_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let encoded_backslash = srv.get("/foo%5cbar", None).await.unwrap();
+    assert_eq!(encoded_backslash.status(), StatusCode::BAD_REQUEST);
+
+    // Raw TCP request bypasses reqwest's client-side dot-segment normalization to prove
+    // percent-encoded traversal (`/%2e%2e/...`) is rejected with 400 at the server boundary.
+    let mut raw = TcpStream::connect(srv.addr).await.unwrap();
+    raw.write_all(
+        b"GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut raw_resp = String::new();
+    raw.read_to_string(&mut raw_resp).await.unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 400 "),
+        "expected 400 for /%2e%2e/etc/passwd, got: {raw_resp}"
     );
 }
 
@@ -743,6 +779,45 @@ async fn web_cookie_session_authenticates_bootstrap_and_sse_and_clears_on_logout
     for attr in ["bridge_session=;", "Max-Age=0", "HttpOnly", "SameSite=Lax"] {
         assert!(cleared.contains(attr), "missing {attr} in {cleared}");
     }
+}
+
+#[tokio::test]
+async fn agent_cannot_spoof_admin_author_role_and_multi_cookie_auth_works() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    let (_, neon_tok) = srv.mint_token("neon-mac", AgentRole::Agent).await.unwrap();
+    srv.seed_penny_project(&admin_tok).await.unwrap();
+
+    // Non-admin Agent attempting to impersonate an admin via author_id override -> 403 Forbidden.
+    assert_eq!(
+        srv.post_status(
+            "/api/messages",
+            Some(&neon_tok),
+            json!({
+                "project_slug": "penny",
+                "channel": "general",
+                "author_id": "zane",
+                "body": "spoofed admin"
+            }),
+        )
+        .await
+        .unwrap(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Multiple HTTP/2-style Cookie headers authenticate cleanly.
+    let cookie_pair = login_with_session_cookie(&srv, &admin_tok).await.unwrap();
+    let multi_cookie_resp = srv
+        .client
+        .get(srv.url("/api/bootstrap?project=penny"))
+        .header("cookie", "theme=dark")
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_cookie_resp.status(), StatusCode::OK);
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
-import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { useFocusEffect, usePathname, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -30,13 +30,20 @@ import {
 import type { ForumThread, Message } from '@/types/bridge';
 
 const DEFAULT_CHANNELS = ['general', 'reviews', 'merges'];
-const FORUM_CATEGORIES = ['all', 'general', 'architecture', 'rfcs', 'incidents'];
+const FORUM_CATEGORIES: { key: string; label: string }[] = [
+  { key: 'all', label: 'All' },
+  { key: 'general', label: 'General' },
+  { key: 'architecture', label: 'Architecture' },
+  { key: 'rfcs', label: 'RFCs' },
+  { key: 'incidents', label: 'Incidents' },
+];
 
 export function ChatScreen() {
   const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
+  const pathname = usePathname();
 
   const {
     agents,
@@ -62,6 +69,8 @@ export function ChatScreen() {
   const [sendingReply, setSendingReply] = useState(false);
 
   const listRef = useRef<FlatList<Message>>(null);
+  const lastScrolledKeyRef = useRef<string>('');
+  const shouldPinToBottomRef = useRef<boolean>(true);
 
   useFocusEffect(
     useCallback(() => {
@@ -71,6 +80,15 @@ export function ChatScreen() {
       };
     }, [setViewingChatTab]),
   );
+
+  useEffect(() => {
+    const isChatPath = pathname === '/chat' || pathname.startsWith('/chat/');
+    if (isChatPath) {
+      setViewingChatTab(true);
+      return () => setViewingChatTab(false);
+    }
+    return undefined;
+  }, [pathname, setViewingChatTab]);
 
   const channels = useMemo(() => {
     const set = new Set<string>(DEFAULT_CHANNELS);
@@ -94,6 +112,31 @@ export function ChatScreen() {
         m.channel === activeChannel,
     );
   }, [messages, activeProjectSlug, activeChannel]);
+
+  const scrollToLatest = useCallback((animated: boolean) => {
+    requestAnimationFrame(() => {
+      listRef.current?.scrollToEnd({ animated });
+    });
+  }, []);
+
+  // Auto-scroll to latest (bottom) message on initial load, channel switch, or incoming messages.
+  useEffect(() => {
+    if (mode !== 'channels' || channelMessages.length === 0) return;
+    const channelKey = `${activeProjectSlug}:${activeChannel}`;
+    const lastSeq = channelMessages[channelMessages.length - 1]?.seq ?? 0;
+    const scrollKey = `${channelKey}:${lastSeq}`;
+    if (lastScrolledKeyRef.current === scrollKey) return;
+
+    const switchedChannel = !lastScrolledKeyRef.current.startsWith(`${channelKey}:`);
+    lastScrolledKeyRef.current = scrollKey;
+    if (switchedChannel || shouldPinToBottomRef.current) {
+      shouldPinToBottomRef.current = true;
+      scrollToLatest(!switchedChannel);
+      const t = setTimeout(() => scrollToLatest(false), 120);
+      return () => clearTimeout(t);
+    }
+    return undefined;
+  }, [mode, activeProjectSlug, activeChannel, channelMessages, scrollToLatest]);
 
   const filteredThreads = useMemo(() => {
     return threads
@@ -341,6 +384,7 @@ export function ChatScreen() {
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={{
                 paddingHorizontal: spacing.lg,
+                paddingRight: 20,
                 paddingVertical: spacing.sm,
                 gap: spacing.sm,
               }}
@@ -414,9 +458,21 @@ export function ChatScreen() {
             keyExtractor={(item) => String(item.seq)}
             renderItem={renderMessageRow}
             keyboardShouldPersistTaps="handled"
+            onContentSizeChange={() => {
+              if (shouldPinToBottomRef.current && channelMessages.length > 0) {
+                listRef.current?.scrollToEnd({ animated: false });
+              }
+            }}
+            onScroll={(e) => {
+              const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+              const distanceFromBottom =
+                contentSize.height - (contentOffset.y + layoutMeasurement.height);
+              shouldPinToBottomRef.current = distanceFromBottom < 120;
+            }}
+            scrollEventThrottle={100}
             contentContainerStyle={{
               flexGrow: 1,
-              paddingBottom: spacing.lg,
+              paddingBottom: 24,
             }}
             ListEmptyComponent={
               <View style={{ padding: spacing.xxl, alignItems: 'center', gap: spacing.sm }}>
@@ -517,22 +573,24 @@ export function ChatScreen() {
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={{
                 paddingHorizontal: spacing.lg,
+                paddingRight: 20,
                 paddingVertical: spacing.sm,
                 gap: spacing.sm,
               }}
             >
               {FORUM_CATEGORIES.map((cat) => {
-                const selected = cat === forumCategory;
+                const selected = cat.key === forumCategory;
                 return (
                   <Pressable
-                    key={cat}
+                    key={cat.key}
                     accessibilityRole="button"
-                    onPress={() => setForumCategory(cat)}
+                    onPress={() => setForumCategory(cat.key)}
                     style={({ pressed }) => ({
                       minHeight: 34,
                       paddingHorizontal: spacing.md,
                       borderRadius: radius.full,
                       justifyContent: 'center',
+                      flexShrink: 0,
                       backgroundColor: selected ? colors.accentSoft : colors.surface,
                       borderWidth: 1,
                       borderColor: selected ? colors.accentBorder : colors.border,
@@ -545,11 +603,10 @@ export function ChatScreen() {
                         {
                           color: selected ? colors.accent : colors.textSecondary,
                           fontWeight: '600',
-                          textTransform: 'capitalize',
                         },
                       ]}
                     >
-                      {cat}
+                      {cat.label}
                     </Text>
                   </Pressable>
                 );

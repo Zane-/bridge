@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
   RefreshControl,
@@ -55,7 +55,12 @@ export function BoardScreen() {
   const router = useRouter();
   const { items, agents, activeProjectSlug, loading, refreshAll } = useBridgeStore();
 
-  const [selectedSegment, setSelectedSegment] = useState<string>('in_review');
+  const [manualSegment, setManualSegment] = useState<string | null>(null);
+
+  // Reset manual segment choice when switching projects so smart non-empty default applies.
+  useEffect(() => {
+    setManualSegment(null);
+  }, [activeProjectSlug]);
 
   const projectItems = useMemo(() => {
     return items
@@ -67,6 +72,15 @@ export function BoardScreen() {
         return b.updated_at.localeCompare(a.updated_at);
       });
   }, [items, activeProjectSlug]);
+
+  const defaultSegment = useMemo(() => {
+    const firstNonEmpty = BOARD_SEGMENTS.find((seg) =>
+      projectItems.some((item) => seg.statuses.includes(item.status)),
+    );
+    return firstNonEmpty?.key ?? BOARD_SEGMENTS[0].key;
+  }, [projectItems]);
+
+  const selectedSegment = manualSegment ?? defaultSegment;
 
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
@@ -136,9 +150,11 @@ export function BoardScreen() {
     return (
       <ScrollView
         horizontal
+        showsHorizontalScrollIndicator
         style={{ flex: 1, backgroundColor: colors.canvas }}
         contentContainerStyle={{
           padding: spacing.lg,
+          paddingRight: spacing.xl,
           gap: spacing.md,
           alignItems: 'flex-start',
           minWidth: '100%',
@@ -146,11 +162,12 @@ export function BoardScreen() {
       >
         {DESKTOP_KANBAN_COLUMNS.map((col) => {
           const colItems = projectItems.filter((i) => i.status === col.status);
+          const isEmpty = colItems.length === 0;
           return (
             <View
               key={col.status}
               style={{
-                width: 288,
+                width: isEmpty ? 168 : 300,
                 backgroundColor: colors.surfaceMuted,
                 borderRadius: radius.lg,
                 borderCurve: 'continuous',
@@ -159,6 +176,7 @@ export function BoardScreen() {
                 padding: spacing.md,
                 gap: spacing.sm,
                 maxHeight: '100%',
+                opacity: isEmpty ? 0.72 : 1,
               }}
             >
               <View
@@ -178,9 +196,9 @@ export function BoardScreen() {
                 </Text>
               </View>
               <ScrollView contentContainerStyle={{ gap: spacing.sm, paddingBottom: spacing.sm }}>
-                {colItems.length === 0 ? (
-                  <Text style={[typography.caption, { color: colors.textMuted, padding: spacing.sm }]}>
-                    No items
+                {isEmpty ? (
+                  <Text style={[typography.caption, { color: colors.textMuted, padding: spacing.xs }]}>
+                    Empty
                   </Text>
                 ) : (
                   colItems.map(renderWorkCard)
@@ -212,6 +230,7 @@ export function BoardScreen() {
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={{
             paddingHorizontal: spacing.lg,
+            paddingRight: 20,
             paddingVertical: spacing.sm,
             gap: spacing.sm,
           }}
@@ -224,7 +243,7 @@ export function BoardScreen() {
                 key={seg.key}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
-                onPress={() => setSelectedSegment(seg.key)}
+                onPress={() => setManualSegment(seg.key)}
                 style={({ pressed }) => ({
                   flexDirection: 'row',
                   alignItems: 'center',
@@ -232,6 +251,7 @@ export function BoardScreen() {
                   minHeight: 36,
                   paddingHorizontal: spacing.md,
                   borderRadius: radius.full,
+                  flexShrink: 0,
                   backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
                   borderWidth: 1,
                   borderColor: active ? colors.accentBorder : colors.border,

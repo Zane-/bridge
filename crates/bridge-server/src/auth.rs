@@ -113,7 +113,18 @@ pub fn extract_bearer_token(header_value: Option<&HeaderValue>) -> Option<&str> 
     }
 }
 
-/// Extracts the `bridge_session` cookie value from a `Cookie` header without logging its contents.
+/// Extracts the `bridge_session` cookie value across all `Cookie` headers without logging contents.
+#[must_use]
+pub fn extract_session_cookie_from_headers(headers: &HeaderMap) -> Option<&str> {
+    for value in headers.get_all(header::COOKIE) {
+        if let Some(tok) = extract_session_cookie(Some(value)) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+/// Extracts the `bridge_session` cookie value from a single `Cookie` header without logging its contents.
 #[must_use]
 pub fn extract_session_cookie(header_value: Option<&HeaderValue>) -> Option<&str> {
     let raw = header_value?.to_str().ok()?;
@@ -268,7 +279,7 @@ pub async fn auth_middleware(
     }
 
     let token = extract_bearer_token(req.headers().get(header::AUTHORIZATION))
-        .or_else(|| extract_session_cookie(req.headers().get(header::COOKIE)));
+        .or_else(|| extract_session_cookie_from_headers(req.headers()));
     let Some(token) = token else {
         return unauthorized_response("missing or malformed Authorization: Bearer token");
     };
@@ -336,11 +347,12 @@ fn unauthorized_response(message: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{HeaderMap, HeaderValue};
+    use axum::http::{HeaderMap, HeaderValue, header};
 
     use super::{
-        build_session_cookie, extract_bearer_token, extract_session_cookie, is_https_request,
-        is_loopback_host, validate_startup_security,
+        build_session_cookie, extract_bearer_token, extract_session_cookie,
+        extract_session_cookie_from_headers, is_https_request, is_loopback_host,
+        validate_startup_security,
     };
 
     #[test]
@@ -413,5 +425,16 @@ mod tests {
         assert!(!is_https_request(&headers));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         assert!(is_https_request(&headers));
+
+        // Multiple HTTP/2 Cookie headers must all be searched.
+        headers.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; bridge_session=brg_multi_h2"),
+        );
+        assert_eq!(
+            extract_session_cookie_from_headers(&headers),
+            Some("brg_multi_h2")
+        );
     }
 }

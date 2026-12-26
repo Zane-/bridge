@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, DEFAULT_MESSAGE_LIMIT, HubEvent, MAX_MESSAGE_LIMIT,
-    MessageSource, PostMessage, ReadMessagesFilter, extract_mentions,
+    AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MESSAGE_LIMIT, HubEvent,
+    MAX_MESSAGE_LIMIT, MessageSource, PostMessage, ReadMessagesFilter, extract_mentions,
     resolve_mentions_against_agents, thread_channel,
 };
 use serde::Deserialize;
@@ -65,10 +65,10 @@ pub(crate) async fn handle_post(
     let channel = require_non_empty("channel", &args.channel)?;
     let body = require_non_empty("body", &args.body)?;
     let author_id = resolve_actor(args.author_id, caller, "author_id")?;
-
-    let author_role = author_id
-        .eq_ignore_ascii_case(&caller.agent_id)
-        .then_some(caller.role);
+    if !author_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(BridgeError::Forbidden);
+    }
+    let author_role = Some(caller.role);
 
     let message = state
         .store

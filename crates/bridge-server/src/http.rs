@@ -57,7 +57,7 @@ pub fn build_router(state: AppState) -> Router {
 
     public_routes
         .merge(protected_routes)
-        .fallback(get(assets::serve_spa))
+        .fallback(assets::serve_spa)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
 }

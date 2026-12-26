@@ -4,8 +4,9 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
-    AcquireLock, CreateThread, ForumThread, Message, MessageSource, PostMessage,
-    ReadMessagesFilter, ReleaseLock, ResourceLock, ThreadFilter, UpdateThread, thread_channel,
+    AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, Message, MessageSource,
+    PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, ThreadFilter, UpdateThread,
+    thread_channel,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -233,9 +234,10 @@ pub async fn post_message(
         return Err(ApiError::bad_request("message body must not be empty"));
     }
     let author_id = resolve_actor(body.author_id, &caller)?;
-    let author_role = author_id
-        .eq_ignore_ascii_case(&caller.agent_id)
-        .then_some(caller.role);
+    if !author_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let author_role = Some(caller.role);
     let _mirror_requested = body.mirror_to_discord.unwrap_or(false);
 
     let msg = state

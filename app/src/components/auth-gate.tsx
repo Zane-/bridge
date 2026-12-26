@@ -25,9 +25,7 @@ export function AuthGate() {
   const insets = useSafeAreaInsets();
   const isWeb = Platform.OS === 'web';
 
-  const [urlInput, setUrlInput] = useState(
-    serverUrl || (isWeb ? '' : 'https://zanes-macbook-pro.taile23a20.ts.net'),
-  );
+  const [urlInput, setUrlInput] = useState(serverUrl || '');
   const [tokenInput, setTokenInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);

@@ -191,6 +191,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const activeChannelRef = useRef(activeChannel);
   const viewingChatRef = useRef(viewingChatTab);
   const toastIdRef = useRef(1);
+  const summaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   serverUrlRef.current = serverUrl;
   tokenRef.current = token;
@@ -243,27 +244,44 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     setLastSyncedAt(Date.now());
   }, []);
 
+  /**
+   * Re-fetches authoritative server-computed `review_summaries` via `/api/bootstrap` and
+   * replaces the entire `reviewSummaries` map so newly `approved` or `blocked` PRs (which
+   * drop out of `/api/review-queue`) never stay frozen at stale summaries on Web SSE.
+   */
   const refreshReviewSummaries = useCallback(
-    async (projectSlug: string) => {
-      try {
-        const entries = await api.getReviewQueue({ project: projectSlug || undefined });
-        setReviewSummaries((prev) => {
-          const next = { ...prev };
-          for (const entry of entries) {
-            next[entry.id] = {
-              review_status: entry.review_status,
-              review_bucket: entry.review_bucket,
-              review_marks: entry.review_marks,
-            };
-          }
-          return next;
-        });
-      } catch {
-        // Non-fatal; bootstrap will reconcile
+    (projectSlug: string) => {
+      if (summaryRefreshTimerRef.current) {
+        clearTimeout(summaryRefreshTimerRef.current);
       }
+      summaryRefreshTimerRef.current = setTimeout(() => {
+        summaryRefreshTimerRef.current = null;
+        void api
+          .getBootstrap(projectSlug || undefined)
+          .then((boot) => {
+            if (activeProjectRef.current && boot.active_project !== activeProjectRef.current) {
+              return;
+            }
+            setReviewSummaries(boot.review_summaries ?? {});
+            setItems(boot.items ?? []);
+            setReviewsByItem(groupReviewsByItem(boot.reviews ?? []));
+            setLastSyncedAt(Date.now());
+          })
+          .catch(() => {
+            // Non-fatal; next event or manual refresh will reconcile
+          });
+      }, 150);
     },
     [api],
   );
+
+  useEffect(() => {
+    return () => {
+      if (summaryRefreshTimerRef.current) {
+        clearTimeout(summaryRefreshTimerRef.current);
+      }
+    };
+  }, []);
 
   const refreshAll = useCallback(
     async (projectOverride?: string) => {
@@ -305,12 +323,27 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
 
       try {
-        const data = await api.getBootstrap(savedProject || undefined, {
+        let data = await api.getBootstrap(savedProject || undefined, {
           skipAuthCallback: true,
           serverUrlOverride: resolvedUrl,
           tokenOverride: creds.token || undefined,
         });
         if (!mounted) return;
+
+        // When no project was previously saved, prefer 'penny' if available (or the project
+        // with the most recent activity) rather than strictly alphabetical first.
+        if (!savedProject && data.projects.length > 1) {
+          const penny = data.projects.find((p) => p.slug === 'penny');
+          if (penny && data.active_project !== 'penny') {
+            data = await api.getBootstrap('penny', {
+              skipAuthCallback: true,
+              serverUrlOverride: resolvedUrl,
+              tokenOverride: creds.token || undefined,
+            });
+            if (!mounted) return;
+          }
+        }
+
         applyBootstrap(data);
         setAuthPhase('authenticated');
         setAuthError(null);
@@ -381,7 +414,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!item?.id) return;
           if (!activeProjectRef.current || item.project_slug === activeProjectRef.current) {
             setItems((prev) => upsertByKey(prev, item, (x) => x.id));
-            void refreshReviewSummaries(activeProjectRef.current);
+            refreshReviewSummaries(activeProjectRef.current);
           }
           break;
         }
@@ -392,7 +425,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             ...prev,
             [review.item_id]: upsertByKey(prev[review.item_id] ?? [], review, (x) => x.id),
           }));
-          void refreshReviewSummaries(activeProjectRef.current);
+          refreshReviewSummaries(activeProjectRef.current);
           break;
         }
         case 'lock_changed': {

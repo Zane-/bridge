@@ -19,8 +19,9 @@ export const STATUS_LABELS: Record<ItemStatus, string> = {
 };
 
 export const BOARD_SEGMENTS: { key: string; label: string; statuses: ItemStatus[] }[] = [
-  { key: 'in_review', label: 'In Review', statuses: ['in_review', 'changes_requested', 'approved'] },
+  { key: 'in_review', label: 'In Review', statuses: ['in_review', 'approved'] },
   { key: 'in_progress', label: 'In Progress', statuses: ['in_progress', 'blocked'] },
+  { key: 'changes_requested', label: 'Changes', statuses: ['changes_requested'] },
   { key: 'ready', label: 'Ready', statuses: ['ready'] },
   { key: 'backlog', label: 'Backlog', statuses: ['backlog'] },
   { key: 'done', label: 'Done', statuses: ['merged', 'closed'] },
@@ -392,7 +393,8 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
   return blocks;
 }
 
-export function shouldFoldBlocks(blocks: MarkdownBlock[], rawText: string): boolean {
-  if (blocks.length > 1) return true;
-  return rawText.length > 260;
+export function shouldFoldBlocks(_blocks: MarkdownBlock[], rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (trimmed.length > 240) return true;
+  return trimmed.split('\n').length > 4;
 }

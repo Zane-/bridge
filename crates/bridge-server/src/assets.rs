@@ -1,7 +1,7 @@
 //! Public unauthenticated endpoints: health check and embedded Expo Universal Web UI assets.
 
 use axum::Json;
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use include_dir::{Dir, include_dir};
 use serde_json::{Value, json};
@@ -26,16 +26,23 @@ pub async fn index_html() -> Response {
 
 /// Fallback handler serving embedded Expo static files and client-side SPA routes.
 ///
+/// - Rejects path traversal attempts (raw or percent-encoded `.` / `..` / `\`).
+/// - Returns `404` JSON for any unknown `/api/*` or `/mcp/*` route regardless of HTTP method.
+/// - Returns `405 Method Not Allowed` for non-`GET`/`HEAD` requests to non-API paths.
 /// - Serves exact files from `app/dist/` with accurate `Content-Type` and `nosniff`.
 /// - Applies long-lived `immutable` caching to hashed `/_expo/static/*` bundles.
-/// - Never falls back to HTML for `/api/*`, `/mcp/*`, or missing static asset files.
 /// - Serves `index.html` (`200 OK`) for client-side Expo Router paths (`/chat`, `/reviews`, etc.).
-pub async fn serve_spa(uri: Uri) -> Response {
+pub async fn serve_spa(method: Method, uri: Uri) -> Response {
     let raw_path = uri.path();
     let rel_path = raw_path.trim_start_matches('/');
 
-    if rel_path.contains('\0') || rel_path.split('/').any(|seg| seg == ".." || seg == ".") {
-        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+    if has_unsafe_path_syntax(raw_path) {
+        let mut resp = (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return resp;
     }
 
     if is_reserved_api_path(rel_path) {
@@ -47,6 +54,17 @@ pub async fn serve_spa(uri: Uri) -> Response {
             })),
         )
             .into_response();
+    }
+
+    if !matches!(method, Method::GET | Method::HEAD) {
+        let mut resp = (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response();
+        let headers = resp.headers_mut();
+        headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return resp;
     }
 
     if rel_path.is_empty() {
@@ -68,6 +86,24 @@ pub async fn serve_spa(uri: Uri) -> Response {
     }
 
     serve_index()
+}
+
+fn has_unsafe_path_syntax(raw_path: &str) -> bool {
+    if raw_path.contains('\0') || raw_path.contains('\\') {
+        return true;
+    }
+    let lower = raw_path.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%5c")
+        || lower.contains("%2f")
+        || lower.contains("%00")
+    {
+        return true;
+    }
+    raw_path
+        .trim_start_matches('/')
+        .split('/')
+        .any(|seg| seg == ".." || seg == ".")
 }
 
 fn serve_index() -> Response {
@@ -168,7 +204,10 @@ fn not_found_asset_response() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type_for_path, is_reserved_api_path, looks_like_static_asset};
+    use super::{
+        content_type_for_path, has_unsafe_path_syntax, is_reserved_api_path,
+        looks_like_static_asset,
+    };
 
     #[test]
     fn content_types_and_static_asset_classification_are_accurate() {
@@ -203,5 +242,11 @@ mod tests {
         assert!(is_reserved_api_path("mcp"));
         assert!(is_reserved_api_path("mcp/extra"));
         assert!(!is_reserved_api_path("reviews"));
+
+        assert!(has_unsafe_path_syntax("/%2e%2e/etc/passwd"));
+        assert!(has_unsafe_path_syntax("/%2E%2E/secret"));
+        assert!(has_unsafe_path_syntax("/foo\\bar"));
+        assert!(has_unsafe_path_syntax("/../etc/passwd"));
+        assert!(!has_unsafe_path_syntax("/thread/thr-123"));
     }
 }

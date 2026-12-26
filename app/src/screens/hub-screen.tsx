@@ -193,7 +193,7 @@ export function HubScreen() {
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: spacing.sm }}
+              contentContainerStyle={{ gap: spacing.sm, paddingRight: 20 }}
             >
               {projects.map((p) => {
                 const active = p.slug === activeProjectSlug;
@@ -402,7 +402,7 @@ export function HubScreen() {
                 <ScrollView
                   horizontal
                   showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ gap: spacing.xs }}
+                  contentContainerStyle={{ gap: spacing.xs, paddingRight: 24 }}
                 >
                   {snippets.map((s) => {
                     const selected = s.id === activeSnippet?.id;
@@ -410,18 +410,21 @@ export function HubScreen() {
                       <Pressable
                         key={s.id}
                         accessibilityRole="tab"
+                        accessibilityState={{ selected }}
                         onPress={() => setActiveSnippetId(s.id)}
                         style={{
-                          minHeight: 34,
+                          minHeight: 36,
                           paddingHorizontal: spacing.md,
                           borderRadius: radius.full,
                           justifyContent: 'center',
+                          flexShrink: 0,
                           backgroundColor: selected ? colors.accentSoft : colors.surfaceRaised,
                           borderWidth: 1,
                           borderColor: selected ? colors.accentBorder : colors.borderSubtle,
                         }}
                       >
                         <Text
+                          numberOfLines={1}
                           style={[
                             typography.caption,
                             { color: selected ? colors.accent : colors.textSecondary, fontWeight: '600' },
@@ -435,7 +438,7 @@ export function HubScreen() {
                 </ScrollView>
 
                 {activeSnippet ? (
-                  <View style={{ gap: spacing.sm }}>
+                  <View style={{ gap: spacing.sm, minWidth: 0, maxWidth: '100%' }}>
                     <Text style={[typography.subhead, { color: colors.textSecondary }]}>
                       {activeSnippet.description}
                     </Text>
@@ -446,9 +449,14 @@ export function HubScreen() {
                         borderWidth: 1,
                         borderColor: colors.border,
                         overflow: 'hidden',
+                        maxWidth: '100%',
                       }}
                     >
-                      <ScrollView horizontal contentContainerStyle={{ padding: spacing.md }}>
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator
+                        contentContainerStyle={{ padding: spacing.md, paddingRight: spacing.xl }}
+                      >
                         <Text selectable style={[typography.mono, { color: colors.textSecondary }]}>
                           {activeSnippet.code}
                         </Text>

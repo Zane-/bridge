@@ -1,5 +1,7 @@
 //! Server-side cross-model review outcome & mark computation for exact `head_sha`.
 
+use std::collections::BTreeMap;
+
 use bridge_core::{ItemStatus, ReviewRecord, ReviewVerdict, WorkItem};
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +63,7 @@ pub struct ReviewMark {
     pub state: MarkState,
     /// Plain-English label (e.g. `"Approved"`, `"Old head"`, `"Waiting"`, `"Passing"`).
     pub label: String,
-    /// `true` when this verdict was recorded against an older `head_sha`.
+    /// `true` when this verdict was recorded against an older or unverified `head_sha`.
     pub stale: bool,
 }
 
@@ -110,6 +112,30 @@ fn classify_slot(model: Option<&str>, id: &str) -> ReviewerSlot {
     }
 }
 
+fn is_cross_model_eligible(
+    author_slot: ReviewerSlot,
+    author_id: &str,
+    review: &ReviewRecord,
+) -> bool {
+    let reviewer_slot = classify_slot(review.reviewer_model.as_deref(), &review.reviewer_id);
+    match author_slot {
+        ReviewerSlot::Neon => reviewer_slot != ReviewerSlot::Neon,
+        ReviewerSlot::Tuppence => reviewer_slot != ReviewerSlot::Tuppence,
+        ReviewerSlot::Other => !review
+            .reviewer_id
+            .trim()
+            .eq_ignore_ascii_case(author_id.trim()),
+    }
+}
+
+fn reviewer_key(review: &ReviewRecord) -> String {
+    match classify_slot(review.reviewer_model.as_deref(), &review.reviewer_id) {
+        ReviewerSlot::Neon => "slot:neon".to_string(),
+        ReviewerSlot::Tuppence => "slot:tuppence".to_string(),
+        ReviewerSlot::Other => format!("id:{}", review.reviewer_id.trim().to_ascii_lowercase()),
+    }
+}
+
 fn compute_checks_mark(checks_status: Option<&str>) -> ReviewMark {
     let normalized = checks_status
         .map(|s| s.trim().to_ascii_lowercase())
@@ -138,6 +164,11 @@ fn compute_checks_mark(checks_status: Option<&str>) -> ReviewMark {
     }
 }
 
+fn is_newer(candidate: &ReviewRecord, existing: &ReviewRecord) -> bool {
+    (candidate.created_at.as_str(), candidate.id.as_str())
+        > (existing.created_at.as_str(), existing.id.as_str())
+}
+
 fn latest_review_for_slot(reviews: &[ReviewRecord], slot: ReviewerSlot) -> Option<&ReviewRecord> {
     reviews
         .iter()
@@ -155,14 +186,16 @@ fn compute_slot_mark(
     head_sha: Option<&str>,
     latest: Option<&ReviewRecord>,
 ) -> ReviewMark {
+    // Author slot always stays "Author" — same-family self-reviews never overwrite it.
+    if author_slot == slot {
+        return ReviewMark {
+            state: MarkState::Author,
+            label: "Author".to_string(),
+            stale: false,
+        };
+    }
+
     let Some(review) = latest else {
-        if author_slot == slot {
-            return ReviewMark {
-                state: MarkState::Author,
-                label: "Author".to_string(),
-                stale: false,
-            };
-        }
         return ReviewMark {
             state: MarkState::Waiting,
             label: "Waiting".to_string(),
@@ -171,8 +204,9 @@ fn compute_slot_mark(
     };
 
     let current_sha = head_sha.map(str::trim).filter(|s| !s.is_empty());
-    let is_stale = current_sha.is_some_and(|sha| !sha.eq_ignore_ascii_case(review.head_sha.trim()));
-    if is_stale {
+    let matches_exact_head =
+        current_sha.is_some_and(|sha| sha.eq_ignore_ascii_case(review.head_sha.trim()));
+    if !matches_exact_head {
         return ReviewMark {
             state: MarkState::Stale,
             label: "Old head".to_string(),
@@ -221,25 +255,42 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
     );
     let checks_mark = compute_checks_mark(item.checks_status.as_deref());
 
-    let current_reviews: Vec<&ReviewRecord> = match head_sha {
-        Some(sha) => reviews
-            .iter()
-            .filter(|r| r.head_sha.trim().eq_ignore_ascii_case(sha))
-            .collect(),
-        None => reviews.iter().collect(),
-    };
+    // Only opposite-family / non-self reviews count toward cross-model review status.
+    let eligible_reviews: Vec<&ReviewRecord> = reviews
+        .iter()
+        .filter(|r| is_cross_model_eligible(author_slot, &item.author_id, r))
+        .collect();
 
-    let has_current_approval = current_reviews
-        .iter()
+    // When `head_sha` is missing/empty, exact-head matching is impossible: current_reviews is empty.
+    let mut latest_current_by_reviewer: BTreeMap<String, &ReviewRecord> = BTreeMap::new();
+    if let Some(sha) = head_sha {
+        for rev in &eligible_reviews {
+            if !rev.head_sha.trim().eq_ignore_ascii_case(sha) {
+                continue;
+            }
+            let key = reviewer_key(rev);
+            let replace = latest_current_by_reviewer
+                .get(&key)
+                .is_none_or(|existing| is_newer(rev, existing));
+            if replace {
+                latest_current_by_reviewer.insert(key, rev);
+            }
+        }
+    }
+
+    let has_current_approval = latest_current_by_reviewer
+        .values()
         .any(|r| r.verdict == ReviewVerdict::Approved);
-    let has_current_changes = current_reviews
-        .iter()
+    let has_current_changes = latest_current_by_reviewer
+        .values()
         .any(|r| r.verdict == ReviewVerdict::ChangesRequested);
-    let has_any_prior_review = !reviews.is_empty();
-    let has_stale_head = has_any_prior_review && current_reviews.is_empty() && head_sha.is_some();
+    let has_stale_head =
+        head_sha.is_some() && !eligible_reviews.is_empty() && latest_current_by_reviewer.is_empty();
 
     let (review_status, review_bucket) = if item.status == ItemStatus::Blocked {
         ("Needs Zane".to_string(), ReviewBucket::NeedsZane)
+    } else if head_sha.is_none() {
+        ("No head SHA".to_string(), ReviewBucket::NeedsReviewer)
     } else if has_stale_head {
         (
             "New head, review again".to_string(),
@@ -322,6 +373,7 @@ mod tests {
         reviewer_model: &str,
         sha: &str,
         verdict: ReviewVerdict,
+        created_at: &str,
     ) -> ReviewRecord {
         ReviewRecord {
             id: id.to_string(),
@@ -333,7 +385,7 @@ mod tests {
             summary: "Summary".to_string(),
             findings: vec![],
             github_comment_url: None,
-            created_at: "2026-12-25T21:10:00Z".to_string(),
+            created_at: created_at.to_string(),
         }
     }
 
@@ -363,6 +415,7 @@ mod tests {
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::Approved,
+            "2026-12-25T21:10:00Z",
         );
         let ready = compute_review_summary(&pr, std::slice::from_ref(&rev));
         assert_eq!(ready.review_status, "Ready to merge");
@@ -386,6 +439,7 @@ mod tests {
             "gemini-3-pro",
             "00000000oldhead0",
             ReviewVerdict::Approved,
+            "2026-12-25T21:10:00Z",
         );
         let summary = compute_review_summary(&pr, &[stale_rev]);
         assert_eq!(summary.review_status, "New head, review again");
@@ -393,6 +447,71 @@ mod tests {
         assert_eq!(summary.review_marks.neon.state, MarkState::Stale);
         assert_eq!(summary.review_marks.neon.label, "Old head");
         assert!(summary.review_marks.neon.stale);
+    }
+
+    #[test]
+    fn null_head_sha_never_marks_ready_to_merge_and_marks_prior_reviews_old_head() {
+        let mut pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
+        pr.head_sha = None;
+        let rev = sample_review(
+            "r1",
+            "neon-mac",
+            "gemini-3-pro",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-25T21:10:00Z",
+        );
+        let summary = compute_review_summary(&pr, &[rev]);
+        assert_ne!(summary.review_status, "Ready to merge");
+        assert_eq!(summary.review_status, "No head SHA");
+        assert_eq!(summary.review_bucket, ReviewBucket::NeedsReviewer);
+        assert_eq!(summary.review_marks.neon.state, MarkState::Stale);
+        assert_eq!(summary.review_marks.neon.label, "Old head");
+        assert!(summary.review_marks.neon.stale);
+    }
+
+    #[test]
+    fn latest_verdict_per_reviewer_on_same_sha_supersedes_earlier_verdict() {
+        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
+        let first = sample_review(
+            "r1",
+            "neon-mac",
+            "gemini-3-pro",
+            "1234567890abcdef",
+            ReviewVerdict::ChangesRequested,
+            "2026-12-25T21:05:00Z",
+        );
+        let second = sample_review(
+            "r2",
+            "neon-mac",
+            "gemini-3-pro",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-25T21:15:00Z",
+        );
+        let summary = compute_review_summary(&pr, &[first, second]);
+        assert_eq!(summary.review_status, "Ready to merge");
+        assert_eq!(summary.review_bucket, ReviewBucket::Ready);
+        assert_eq!(summary.review_marks.neon.state, MarkState::Approved);
+    }
+
+    #[test]
+    fn same_family_self_approval_never_marks_ready_or_overwrites_author() {
+        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::InReview);
+        let self_rev = sample_review(
+            "r1",
+            "claude-cloud",
+            "claude-sonnet-4-6",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-25T21:10:00Z",
+        );
+        let summary = compute_review_summary(&pr, &[self_rev]);
+        assert_eq!(summary.review_status, "Waiting for Neon");
+        assert_eq!(summary.review_bucket, ReviewBucket::NeedsReviewer);
+        assert_eq!(summary.review_marks.tuppence.state, MarkState::Author);
+        assert_eq!(summary.review_marks.tuppence.label, "Author");
+        assert_eq!(summary.review_marks.neon.state, MarkState::Waiting);
     }
 
     #[test]
@@ -404,6 +523,7 @@ mod tests {
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::ChangesRequested,
+            "2026-12-25T21:10:00Z",
         );
         let summary = compute_review_summary(&pr, &[rev]);
         assert_eq!(summary.review_status, "Changes requested");

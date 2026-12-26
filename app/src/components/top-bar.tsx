@@ -24,8 +24,6 @@ export function TopBar({ showBrand = true }: { showBrand?: boolean }) {
     connectionState,
     lastSyncedAt,
     projects,
-    hasUnseenRelease,
-    openWhatsNew,
   } = useBridgeStore();
   const insets = useSafeAreaInsets();
   const router = useRouter();
@@ -135,45 +133,8 @@ export function TopBar({ showBrand = true }: { showBrand?: boolean }) {
             </View>
           </View>
 
-          {/* Right: What's New Sparkle + Notification Bell + Hub & Settings Avatar Pill */}
+          {/* Right: Notification Bell + Hub & Settings Avatar Pill */}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Open What's New release slideshow"
-              onPress={() => openWhatsNew()}
-              style={({ pressed }) => ({
-                width: MIN_TOUCH_TARGET,
-                height: MIN_TOUCH_TARGET,
-                borderRadius: radius.full,
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: hasUnseenRelease ? colors.accentSoft : colors.surfaceRaised,
-                borderWidth: 1,
-                borderColor: hasUnseenRelease ? colors.accentBorder : colors.border,
-                opacity: pressed ? 0.75 : 1,
-              })}
-            >
-              <Icon
-                name="sparkles"
-                size={17}
-                color={hasUnseenRelease ? colors.accent : colors.textSecondary}
-              />
-              {hasUnseenRelease ? (
-                <View
-                  style={{
-                    position: 'absolute',
-                    top: 9,
-                    right: 9,
-                    width: 8,
-                    height: 8,
-                    borderRadius: 4,
-                    backgroundColor: colors.accent,
-                    borderWidth: 1.5,
-                    borderColor: colors.surface,
-                  }}
-                />
-              ) : null}
-            </Pressable>
             <NotificationBellButton />
             <Pressable
               accessibilityRole="button"

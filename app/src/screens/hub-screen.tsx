@@ -1,716 +1,522 @@
 import { useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
   Switch,
   Text,
-  type TextStyle,
+  useWindowDimensions,
   View,
-  type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
-import { classifyModel, formatRelativeTime } from '@/lib/format';
+import {
+  AgentsSettingsSection,
+  AppearanceSettingsSection,
+  ChangelogSettingsSection,
+  McpSettingsSection,
+  ProjectSettingsSection,
+  SessionSettingsSection,
+  SETTINGS_CATEGORIES,
+  SETTINGS_MODULES,
+  SettingsGroup,
+  SettingsRow,
+  type SettingsModuleId,
+} from '@/components/settings';
 import { useBridgeStore } from '@/state/bridge-store';
-import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { ConfigSnippet } from '@/types/bridge';
-
-const SNIPPET_TAB_LABELS: Record<string, string> = {
-  'claude-code': 'Claude Code',
-  antigravity: 'Antigravity',
-  codex: 'Codex',
-  tunnel: 'Tunnel',
-};
-
-function snippetTabLabel(snippet: ConfigSnippet): string {
-  return SNIPPET_TAB_LABELS[snippet.id] ?? snippet.title;
-}
-
-const WEB_CODE_SCROLL_STYLE: ViewStyle | undefined =
-  Platform.OS === 'web'
-    ? ({
-        overflowX: 'auto',
-        scrollbarWidth: 'thin',
-      } as unknown as ViewStyle)
-    : undefined;
-
-const WEB_CODE_TEXT_STYLE: TextStyle | undefined =
-  Platform.OS === 'web'
-    ? ({
-        whiteSpace: 'pre',
-      } as unknown as TextStyle)
-    : undefined;
+import {
+  DESKTOP_BREAKPOINT,
+  MIN_TOUCH_TARGET,
+  radius,
+  spacing,
+  typography,
+  useAppTheme,
+} from '@/theme';
 
 export function HubScreen() {
   const { colors, mode, toggleMode } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const isDesktop = width >= DESKTOP_BREAKPOINT;
+
   const {
-    api,
     agents,
-    projects,
+    agentTelemetry,
     activeProject,
-    activeProjectSlug,
-    bridges,
     caller,
+    connectionState,
     devNoAuth,
-    serverUrl,
-    syncingGitHub,
-    selectProject,
-    syncGitHub,
-    signOut,
-    copyText,
     latestRelease,
     hasUnseenRelease,
     openWhatsNew,
   } = useBridgeStore();
 
-  const [snippets, setSnippets] = useState<ConfigSnippet[]>([]);
-  const [activeSnippetId, setActiveSnippetId] = useState<string>('');
-  const [loadingSnippets, setLoadingSnippets] = useState(false);
+  // Mobile starts on the grouped index (null) and drills into modules; desktop defaults to Project.
+  const [selectedModule, setSelectedModule] = useState<SettingsModuleId | null>(null);
+  const desktopModule: SettingsModuleId = selectedModule ?? 'project';
+  const activeMeta = useMemo(
+    () => SETTINGS_MODULES.find((m) => m.id === (isDesktop ? desktopModule : selectedModule)) ?? null,
+    [desktopModule, isDesktop, selectedModule],
+  );
 
-  useEffect(() => {
-    let active = true;
-    setLoadingSnippets(true);
-    void api
-      .getConfigSnippets(activeProjectSlug || undefined)
-      .then((res) => {
-        if (!active) return;
-        const list = res.snippets ?? [];
-        setSnippets(list);
-        if (list.length > 0) setActiveSnippetId(list[0].id);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setLoadingSnippets(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [api, activeProjectSlug]);
+  const handleOpenTour = useCallback(
+    (version: string) => {
+      router.back();
+      setTimeout(() => openWhatsNew(version), 140);
+    },
+    [openWhatsNew, router],
+  );
 
-  const activeSnippet = snippets.find((s) => s.id === activeSnippetId) ?? snippets[0] ?? null;
+  const handleSignedOut = useCallback(() => {
+    router.back();
+  }, [router]);
 
-  const sortedAgents = agents.slice().sort((a, b) => {
-    if (a.online !== b.online) return a.online ? -1 : 1;
-    return (a.display_name || a.agent_id).localeCompare(b.display_name || b.agent_id);
-  });
+  const agentsSummary = useMemo(() => {
+    if (agentTelemetry.length > 0) {
+      const activeCount = agentTelemetry.filter(
+        (a) => a.state === 'working' || a.state === 'listening' || a.state === 'needs_input',
+      ).length;
+      const silentCount = agentTelemetry.filter((a) => a.stale).length;
+      if (silentCount > 0) return `${silentCount} silent`;
+      return `${activeCount}/${agentTelemetry.length} active`;
+    }
+    const online = agents.filter((a) => a.online).length;
+    return `${online}/${agents.length} online`;
+  }, [agentTelemetry, agents]);
+
+  const authSummary = devNoAuth
+    ? 'Dev'
+    : Platform.OS === 'web'
+      ? 'Cookie'
+      : 'SecureStore';
+
+  const renderModuleContent = (moduleId: SettingsModuleId) => {
+    switch (moduleId) {
+      case 'project':
+        return <ProjectSettingsSection />;
+      case 'agents':
+        return <AgentsSettingsSection />;
+      case 'appearance':
+        return <AppearanceSettingsSection />;
+      case 'mcp':
+        return <McpSettingsSection />;
+      case 'session':
+        return <SessionSettingsSection onSignedOut={handleSignedOut} />;
+      case 'changelog':
+        return <ChangelogSettingsSection onOpenTour={handleOpenTour} />;
+    }
+  };
+
+  // Native iOS modal pageSheet already sits below the Dynamic Island; avoid top double-padding.
+  const headerTopPadding = Platform.OS === 'ios' ? spacing.sm : insets.top;
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      {/* Modal header */}
       <View
         style={{
-          paddingTop: insets.top,
+          paddingTop: headerTopPadding,
           backgroundColor: colors.surface,
           borderBottomWidth: 1,
           borderBottomColor: colors.border,
         }}
       >
+        {Platform.OS === 'ios' ? (
+          <View
+            style={{
+              width: 38,
+              height: 4,
+              borderRadius: 2,
+              backgroundColor: colors.neutralBorder,
+              alignSelf: 'center',
+              marginBottom: 4,
+            }}
+          />
+        ) : null}
         <View
           style={{
-            minHeight: 54,
+            minHeight: 52,
             paddingHorizontal: spacing.lg,
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: spacing.sm,
           }}
         >
-          <Text style={[typography.title, { color: colors.text }]}>Hub & Settings</Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close Hub"
-            onPress={() => router.back()}
-            style={{
-              width: MIN_TOUCH_TARGET,
-              height: MIN_TOUCH_TARGET,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Icon name="close" size={22} color={colors.textSecondary} />
-          </Pressable>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 0 }}>
+            {!isDesktop && selectedModule ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Back to Settings"
+                onPress={() => setSelectedModule(null)}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 2,
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingRight: spacing.sm,
+                  opacity: pressed ? 0.7 : 1,
+                })}
+              >
+                <Icon name="chevron-left" size={18} color={colors.accent} />
+                <Text style={[typography.headline, { color: colors.accent }]}>Settings</Text>
+              </Pressable>
+            ) : (
+              <Text numberOfLines={1} style={[typography.title, { color: colors.text }]}>
+                Settings
+              </Text>
+            )}
+          </View>
+
+          {!isDesktop && activeMeta ? (
+            <Text
+              numberOfLines={1}
+              style={[
+                typography.headline,
+                { color: colors.text, flexShrink: 1, textAlign: 'center' },
+              ]}
+            >
+              {activeMeta.title}
+            </Text>
+          ) : null}
+
+          <View style={{ flex: !isDesktop && selectedModule ? 1 : 0, alignItems: 'flex-end' }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close Settings"
+              onPress={() => router.back()}
+              style={{
+                width: MIN_TOUCH_TARGET,
+                height: MIN_TOUCH_TARGET,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="close" size={22} color={colors.textSecondary} />
+            </Pressable>
+          </View>
         </View>
       </View>
 
-      <ScrollView
-        contentContainerStyle={{
-          padding: spacing.lg,
-          paddingBottom: insets.bottom + spacing.xxl,
-          gap: spacing.xl,
-          maxWidth: 760,
-          width: '100%',
-          alignSelf: 'center',
-        }}
-      >
-        {/* What's New Release Slideshow */}
-        {latestRelease ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Open What's New slideshow for v${latestRelease.version}`}
-            onPress={() => {
-              router.back();
-              setTimeout(() => openWhatsNew(latestRelease.version), 120);
-            }}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: spacing.md,
-              padding: spacing.lg,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
+      {isDesktop ? (
+        /* Desktop two-pane modular settings layout */
+        <View
+          style={{
+            flex: 1,
+            flexDirection: 'row',
+            maxWidth: 980,
+            width: '100%',
+            alignSelf: 'center',
+          }}
+        >
+          {/* Modular Category Sidebar */}
+          <ScrollView
+            style={{
+              width: 268,
+              flexGrow: 0,
+              borderRightWidth: 1,
+              borderRightColor: colors.border,
               backgroundColor: colors.surface,
-              borderWidth: 1,
-              borderColor: hasUnseenRelease ? colors.accentBorder : colors.border,
-              opacity: pressed ? 0.8 : 1,
-            })}
+            }}
+            contentContainerStyle={{
+              padding: spacing.md,
+              paddingBottom: insets.bottom + spacing.xl,
+              gap: spacing.lg,
+            }}
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
-              <View
-                style={{
-                  width: 40,
-                  height: 40,
-                  borderRadius: radius.md,
-                  backgroundColor: colors.accentSoft,
-                  borderWidth: 1,
-                  borderColor: colors.accentBorder,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Icon name="sparkles" size={18} color={colors.accent} />
-              </View>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-                  <Text style={[typography.headline, { color: colors.text }]}>
-                    {`What's New · v${latestRelease.version}`}
-                  </Text>
-                  {hasUnseenRelease ? <Badge label="NEW" tone="accent" /> : null}
-                </View>
-                <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-                  {`${latestRelease.title} · ${latestRelease.slides.length} slides`}
+            {/* Compact account badge */}
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.sm,
+                padding: spacing.sm,
+                borderRadius: radius.md,
+                backgroundColor: colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: colors.borderSubtle,
+              }}
+            >
+              <Avatar
+                name={caller?.agent_id || 'Bridge'}
+                agentId={caller?.agent_id}
+                size={36}
+                online={connectionState === 'live'}
+                isAdmin={caller?.role === 'admin'}
+              />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
+                  {caller?.agent_id || 'Bridge'}
+                </Text>
+                <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                  {`${activeProject?.name || 'Workspace'} · ${connectionState === 'live' ? 'Live' : connectionState}`}
                 </Text>
               </View>
             </View>
-            <Icon name="chevron-right" size={16} color={colors.accent} />
-          </Pressable>
-        ) : null}
 
-        {/* Online Agents Roster */}
-        <View style={{ gap: spacing.sm }}>
-          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-            {`Agents Roster (${agents.filter((a) => a.online).length}/${agents.length} online)`}
-          </Text>
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.border,
-              overflow: 'hidden',
-            }}
-          >
-            {sortedAgents.length === 0 ? (
-              <View style={{ padding: spacing.lg }}>
-                <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  No agents registered yet.
-                </Text>
-              </View>
-            ) : (
-              sortedAgents.map((agent, idx) => {
-                const modelInfo = classifyModel(agent.model, agent.agent_id);
-                return (
-                  <View
-                    key={agent.agent_id}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      paddingHorizontal: spacing.lg,
-                      paddingVertical: spacing.md,
-                      borderTopWidth: idx === 0 ? 0 : 1,
-                      borderTopColor: colors.borderSubtle,
-                      gap: spacing.md,
-                    }}
+            {SETTINGS_CATEGORIES.map((cat) => {
+              const mods = SETTINGS_MODULES.filter((m) => m.category === cat.id);
+              return (
+                <View key={cat.id} style={{ gap: 4 }}>
+                  <Text
+                    style={[
+                      typography.sectionTitle,
+                      { color: colors.textMuted, paddingHorizontal: spacing.sm, marginBottom: 2 },
+                    ]}
                   >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
-                      <Avatar
-                        name={agent.display_name || agent.agent_id}
-                        agentId={agent.agent_id}
-                        avatarUrl={agent.avatar_url}
-                        size={40}
-                        online={agent.online}
-                      />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
-                          {agent.display_name || agent.agent_id}
-                        </Text>
-                        <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                          {`${modelInfo.label}${agent.environment ? ` · ${agent.environment}` : ''} · ${formatRelativeTime(agent.last_seen_at)}`}
-                        </Text>
-                      </View>
-                    </View>
-                    <Badge
-                      label={agent.online ? 'Online' : 'Offline'}
-                      tone={agent.online ? 'success' : 'muted'}
-                    />
-                  </View>
-                );
-              })
-            )}
-          </View>
-        </View>
-
-        {/* Project Switcher & Project Context */}
-        <View style={{ gap: spacing.sm }}>
-          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-            Project Context
-          </Text>
-
-          {projects.length > 1 ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: spacing.sm, paddingRight: 20 }}
-            >
-              {projects.map((p) => {
-                const active = p.slug === activeProjectSlug;
-                return (
-                  <Pressable
-                    key={p.slug}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      if (!active) void selectProject(p.slug);
-                    }}
-                    style={{
-                      minHeight: 36,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.full,
-                      justifyContent: 'center',
-                      backgroundColor: active ? colors.accentSoft : colors.surface,
-                      borderWidth: 1,
-                      borderColor: active ? colors.accentBorder : colors.border,
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.subhead,
-                        { color: active ? colors.accent : colors.textSecondary, fontWeight: '600' },
-                      ]}
-                    >
-                      {p.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          ) : null}
-
-          {activeProject ? (
-            <View
-              style={{
-                backgroundColor: colors.surface,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                borderWidth: 1,
-                borderColor: colors.border,
-                padding: spacing.lg,
-                gap: spacing.md,
-              }}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: spacing.sm }}>
-                <View style={{ flex: 1, minWidth: 160 }}>
-                  <Text style={[typography.headline, { color: colors.text }]}>
-                    {activeProject.name}
+                    {cat.label}
                   </Text>
-                  <Text style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
-                    {activeProject.repo || activeProject.slug}
-                  </Text>
-                </View>
-
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={syncingGitHub}
-                  onPress={() => void syncGitHub()}
-                  style={({ pressed }) => ({
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    minHeight: 38,
-                    paddingHorizontal: spacing.md,
-                    borderRadius: radius.md,
-                    backgroundColor: colors.accent,
-                    opacity: syncingGitHub ? 0.55 : pressed ? 0.8 : 1,
-                  })}
-                >
-                  {syncingGitHub ? (
-                    <ActivityIndicator size="small" color={colors.onAccent} />
-                  ) : (
-                    <Icon name="refresh" size={15} color={colors.onAccent} />
-                  )}
-                  <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '600' }]}>
-                    Sync GitHub PRs
-                  </Text>
-                </Pressable>
-              </View>
-
-              {activeProject.goal ? (
-                <View style={{ gap: 4 }}>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>GOAL</Text>
-                  <Text selectable style={[typography.body, { color: colors.textSecondary }]}>
-                    {activeProject.goal}
-                  </Text>
-                </View>
-              ) : null}
-
-              {activeProject.codepaths.length > 0 ? (
-                <View style={{ gap: 6 }}>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>CODEPATHS</Text>
-                  <View style={{ gap: 6 }}>
-                    {activeProject.codepaths.map((cp) => (
+                  {mods.map((mod) => {
+                    const active = desktopModule === mod.id;
+                    const showNew = mod.id === 'changelog' && hasUnseenRelease;
+                    return (
                       <Pressable
-                        key={cp}
-                        onPress={() => void copyText(cp, 'Copied codepath')}
-                        style={{
+                        key={mod.id}
+                        accessibilityRole="tab"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setSelectedModule(mod.id)}
+                        style={({ pressed }) => ({
                           flexDirection: 'row',
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: spacing.sm,
-                          paddingHorizontal: spacing.md,
-                          paddingVertical: spacing.sm,
+                          minHeight: 40,
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 8,
                           borderRadius: radius.sm,
-                          backgroundColor: colors.codeBg,
+                          backgroundColor: active
+                            ? colors.accentSoft
+                            : pressed
+                              ? colors.surfaceRaised
+                              : 'transparent',
                           borderWidth: 1,
-                          borderColor: colors.borderSubtle,
-                        }}
+                          borderColor: active ? colors.accentBorder : 'transparent',
+                        })}
                       >
-                        <Text
-                          selectable
-                          numberOfLines={1}
-                          style={[typography.mono, { color: colors.textSecondary, flex: 1 }]}
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: spacing.sm,
+                            flex: 1,
+                            minWidth: 0,
+                          }}
                         >
-                          {cp}
-                        </Text>
-                        <Icon name="copy" size={14} color={colors.textMuted} />
-                      </Pressable>
-                    ))}
-                  </View>
-                </View>
-              ) : null}
-
-              {activeProject.conventions ? (
-                <View style={{ gap: 4 }}>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>CONVENTIONS</Text>
-                  <Text selectable style={[typography.subhead, { color: colors.textSecondary }]}>
-                    {activeProject.conventions}
-                  </Text>
-                </View>
-              ) : null}
-
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                <Badge
-                  label={
-                    bridges.github.connected
-                      ? `GitHub · ${bridges.github.repo || 'connected'}`
-                      : 'GitHub · inactive'
-                  }
-                  tone={bridges.github.connected ? 'success' : 'muted'}
-                  icon="code-branch"
-                />
-                {activeProject.discord_channel_id || bridges.discord.channel_id ? (
-                  <Badge
-                    label={`Discord · ${activeProject.discord_channel_id || bridges.discord.channel_id}`}
-                    tone={bridges.discord.connected ? 'accent' : 'neutral'}
-                    icon="hash"
-                  />
-                ) : null}
-              </View>
-            </View>
-          ) : null}
-        </View>
-
-        {/* Appearance */}
-        <View style={{ gap: spacing.sm }}>
-          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>Appearance</Text>
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.border,
-              paddingHorizontal: spacing.lg,
-              paddingVertical: spacing.md,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-            }}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
-              <Icon name={mode === 'dark' ? 'moon' : 'sun'} size={18} color={colors.accent} />
-              <View>
-                <Text style={[typography.headline, { color: colors.text }]}>Dark Mode</Text>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {mode === 'dark' ? 'Obsidian starship palette' : 'Crisp light surface'}
-                </Text>
-              </View>
-            </View>
-            <Switch value={mode === 'dark'} onValueChange={toggleMode} />
-          </View>
-        </View>
-
-        {/* Connect MCP Snippets */}
-        <View style={{ gap: spacing.sm, minWidth: 0, width: '100%' }}>
-          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>Connect MCP</Text>
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.border,
-              padding: spacing.md,
-              gap: spacing.md,
-              minWidth: 0,
-              width: '100%',
-            }}
-          >
-            {loadingSnippets ? (
-              <ActivityIndicator color={colors.accent} />
-            ) : snippets.length > 0 ? (
-              <>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  style={{ width: '100%' }}
-                  contentContainerStyle={{ gap: 6, paddingRight: spacing.xs }}
-                >
-                  {snippets.map((s) => {
-                    const selected = s.id === activeSnippet?.id;
-                    return (
-                      <Pressable
-                        key={s.id}
-                        accessibilityRole="tab"
-                        accessibilityState={{ selected }}
-                        onPress={() => setActiveSnippetId(s.id)}
-                        style={{
-                          minHeight: 34,
-                          paddingHorizontal: 10,
-                          borderRadius: radius.full,
-                          justifyContent: 'center',
-                          flexShrink: 0,
-                          backgroundColor: selected ? colors.accentSoft : colors.surfaceRaised,
-                          borderWidth: 1,
-                          borderColor: selected ? colors.accentBorder : colors.borderSubtle,
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            typography.caption,
-                            { color: selected ? colors.accent : colors.textSecondary, fontWeight: '600' },
-                          ]}
-                        >
-                          {snippetTabLabel(s)}
-                        </Text>
+                          <Icon
+                            name={mod.icon}
+                            size={16}
+                            color={active ? colors.accent : colors.textSecondary}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              typography.subhead,
+                              {
+                                color: active ? colors.accent : colors.text,
+                                fontWeight: active ? '700' : '500',
+                              },
+                            ]}
+                          >
+                            {mod.title}
+                          </Text>
+                        </View>
+                        {showNew ? (
+                          <Badge label="NEW" tone="accent" />
+                        ) : mod.id === 'changelog' && latestRelease ? (
+                          <Text
+                            style={[
+                              typography.caption,
+                              typography.tabular,
+                              { color: colors.textMuted },
+                            ]}
+                          >
+                            {`v${latestRelease.version}`}
+                          </Text>
+                        ) : null}
                       </Pressable>
                     );
                   })}
-                </ScrollView>
+                </View>
+              );
+            })}
+          </ScrollView>
 
-                {activeSnippet ? (
-                  <View style={{ gap: spacing.sm, minWidth: 0, width: '100%' }}>
-                    <Text style={[typography.subhead, { color: colors.textSecondary }]}>
-                      {activeSnippet.description}
-                    </Text>
-                    <View
-                      style={{
-                        backgroundColor: colors.codeBg,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        overflow: 'hidden',
-                        width: '100%',
-                        minWidth: 0,
-                      }}
-                    >
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: spacing.sm,
-                          paddingHorizontal: spacing.md,
-                          paddingVertical: spacing.xs,
-                          borderBottomWidth: 1,
-                          borderBottomColor: colors.borderSubtle,
-                          backgroundColor: colors.surfaceRaised,
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}
-                        >
-                          {activeSnippet.title}
-                        </Text>
-                        <Text
-                          style={[
-                            typography.mono,
-                            { color: colors.textMuted, fontSize: 11, fontWeight: '600' },
-                          ]}
-                        >
-                          {activeSnippet.language.toUpperCase()}
-                        </Text>
-                      </View>
-                      <ScrollView
-                        horizontal
-                        showsHorizontalScrollIndicator
-                        persistentScrollbar
-                        style={[{ width: '100%' }, WEB_CODE_SCROLL_STYLE]}
-                        contentContainerStyle={{
-                          padding: spacing.md,
-                          paddingRight: spacing.xl,
-                          flexGrow: 1,
-                        }}
-                      >
-                        <Text
-                          selectable
-                          style={[
-                            typography.mono,
-                            {
-                              color: colors.textSecondary,
-                              fontSize: 12.5,
-                              lineHeight: 19,
-                              flexShrink: 0,
-                            },
-                            WEB_CODE_TEXT_STYLE,
-                          ]}
-                        >
-                          {activeSnippet.code}
-                        </Text>
-                      </ScrollView>
-                    </View>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => void copyText(activeSnippet.code, 'Copied MCP snippet')}
-                      style={({ pressed }) => ({
-                        alignSelf: 'flex-start',
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 6,
-                        minHeight: 38,
-                        paddingHorizontal: spacing.md,
-                        borderRadius: radius.md,
-                        backgroundColor: colors.surfaceRaised,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        opacity: pressed ? 0.78 : 1,
-                      })}
-                    >
-                      <Icon name="copy" size={14} color={colors.accent} />
-                      <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                        Copy Snippet
-                      </Text>
-                    </Pressable>
-                  </View>
-                ) : null}
-              </>
-            ) : (
-              <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                No MCP snippets available.
-              </Text>
-            )}
-          </View>
-        </View>
-
-        {/* Connection & Session */}
-        <View style={{ gap: spacing.sm }}>
-          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-            Session & Server
-          </Text>
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.border,
-              padding: spacing.lg,
-              gap: spacing.md,
+          {/* Active Module Detail Pane */}
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={{
+              padding: spacing.xl,
+              paddingBottom: insets.bottom + spacing.xxl,
+              gap: spacing.lg,
             }}
           >
-            <View style={{ gap: 4 }}>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>HUB URL</Text>
-              <Text selectable style={[typography.mono, { color: colors.text }]}>
-                {serverUrl || 'Same-origin'}
-              </Text>
-            </View>
-
-            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: spacing.sm }}>
+            {activeMeta ? (
               <View style={{ gap: 4 }}>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>SIGNED IN AS</Text>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                  <Text style={[typography.headline, { color: colors.text }]}>
-                    {caller?.agent_id || 'Unknown'}
+                <Text style={[typography.title, { color: colors.text }]}>{activeMeta.title}</Text>
+                <Text style={[typography.subhead, { color: colors.textMuted }]}>
+                  {activeMeta.subtitle}
+                </Text>
+              </View>
+            ) : null}
+            {renderModuleContent(desktopModule)}
+          </ScrollView>
+        </View>
+      ) : selectedModule ? (
+        /* Mobile drill-in module view */
+        <ScrollView
+          contentContainerStyle={{
+            padding: spacing.lg,
+            paddingBottom: insets.bottom + spacing.xxl,
+            gap: spacing.md,
+          }}
+        >
+          {activeMeta ? (
+            <Text style={[typography.subhead, { color: colors.textMuted, paddingHorizontal: spacing.xs }]}>
+              {activeMeta.subtitle}
+            </Text>
+          ) : null}
+          {renderModuleContent(selectedModule)}
+        </ScrollView>
+      ) : (
+        /* Mobile grouped modular Settings index */
+        <ScrollView
+          contentContainerStyle={{
+            padding: spacing.lg,
+            paddingBottom: insets.bottom + spacing.xxl,
+            gap: spacing.xl,
+          }}
+        >
+          {/* Compact Identity & Workspace Header */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.md,
+              padding: spacing.lg,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.border,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
+              <Avatar
+                name={caller?.agent_id || 'Bridge'}
+                agentId={caller?.agent_id}
+                size={44}
+                online={connectionState === 'live'}
+                isAdmin={caller?.role === 'admin'}
+              />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+                  <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
+                    {caller?.agent_id || 'Bridge'}
                   </Text>
                   {caller?.role ? (
                     <Badge
                       label={caller.role}
                       tone={caller.role === 'admin' ? 'accent' : 'neutral'}
-                      icon={caller.role === 'admin' ? 'shield' : undefined}
                     />
                   ) : null}
                 </View>
+                <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                  {`${activeProject?.name || 'Workspace'} · ${connectionState === 'live' ? 'Stream Live' : connectionState}`}
+                </Text>
               </View>
-
-              <Badge
-                label={
-                  devNoAuth
-                    ? 'Dev No-Auth'
-                    : Platform.OS === 'web'
-                      ? 'HttpOnly Cookie'
-                      : 'SecureStore Token'
-                }
-                tone="success"
-                icon="lock"
-              />
             </View>
-
-            {!devNoAuth ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  router.back();
-                  void signOut();
-                }}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: spacing.sm,
-                  minHeight: MIN_TOUCH_TARGET,
-                  borderRadius: radius.md,
-                  borderCurve: 'continuous',
-                  backgroundColor: colors.dangerSoft,
-                  borderWidth: 1,
-                  borderColor: colors.dangerBorder,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Icon name="logout" size={16} color={colors.danger} />
-                <Text style={[typography.headline, { color: colors.danger }]}>Sign Out</Text>
-              </Pressable>
-            ) : null}
           </View>
-        </View>
-      </ScrollView>
+
+          {/* Workspace */}
+          <SettingsGroup title="Workspace">
+            <SettingsRow
+              isFirst
+              icon="code-branch"
+              iconTone="accent"
+              title="Project & Integrations"
+              subtitle="Switcher, GitHub PR sync, codepaths, Discord"
+              value={activeProject?.name || 'Select'}
+              showChevron
+              onPress={() => setSelectedModule('project')}
+            />
+            <SettingsRow
+              icon="hub"
+              iconTone="success"
+              title="Agents Roster"
+              subtitle="Live event-backed status, models, workload"
+              value={agentsSummary}
+              showChevron
+              onPress={() => setSelectedModule('agents')}
+            />
+          </SettingsGroup>
+
+          {/* Preferences */}
+          <SettingsGroup title="Preferences">
+            <SettingsRow
+              isFirst
+              icon={mode === 'dark' ? 'moon' : 'sun'}
+              iconTone="accent"
+              title="Dark Mode"
+              subtitle={mode === 'dark' ? 'Obsidian starship palette' : 'Crisp light surface'}
+              right={<Switch value={mode === 'dark'} onValueChange={toggleMode} />}
+            />
+          </SettingsGroup>
+
+          {/* Developer & Connection */}
+          <SettingsGroup title="Developer & Connection">
+            <SettingsRow
+              isFirst
+              icon="terminal"
+              iconTone="warning"
+              title="Connect MCP"
+              subtitle="Claude Code, Antigravity, Codex, Tunnel configs"
+              showChevron
+              onPress={() => setSelectedModule('mcp')}
+            />
+            <SettingsRow
+              icon="lock"
+              iconTone="neutral"
+              title="Session & Server"
+              subtitle="Hub endpoint, auth credentials, sign out"
+              value={authSummary}
+              showChevron
+              onPress={() => setSelectedModule('session')}
+            />
+          </SettingsGroup>
+
+          {/* Changelog (anchored cleanly at the bottom of Settings) */}
+          <SettingsGroup
+            title="Changelog"
+            footer={
+              latestRelease
+                ? `Bridge v${latestRelease.version} · Release history synced across Web & iOS`
+                : 'Release history synced across Web & iOS'
+            }
+          >
+            <SettingsRow
+              isFirst
+              icon="sparkles"
+              iconTone="accent"
+              title="Changelog & What's New"
+              subtitle={
+                latestRelease
+                  ? `${latestRelease.title} · Replay tour & release notes`
+                  : 'View version history and release tours'
+              }
+              value={latestRelease ? `v${latestRelease.version}` : undefined}
+              badge={hasUnseenRelease ? { label: 'NEW', tone: 'accent' } : undefined}
+              showChevron
+              onPress={() => setSelectedModule('changelog')}
+            />
+          </SettingsGroup>
+        </ScrollView>
+      )}
     </View>
   );
 }

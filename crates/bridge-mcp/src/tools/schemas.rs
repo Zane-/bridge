@@ -243,7 +243,7 @@ fn review_and_lock_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             "bridge_review_submit",
-            "Submit a peer or cross-model review tied to head_sha; optionally mirror to GitHub.",
+            "Submit a peer or cross-model review tied to the exact full head_sha; optionally mirror to GitHub. Discuss review pings and findings in channel 'reviews' (or 'item:<id>'), not 'general'.",
             json!({
                 "type": "object",
                 "properties": {
@@ -339,12 +339,12 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             "bridge_post",
-            "Post a message to a project channel (e.g. general, reviews, merges, item:<id>, or thread:<id>).",
+            "Post a message to a project channel. Channel routing: 'reviews' for PR reviews/heads/verdicts, 'merges' for merges/locks/deploys, 'item:<id>' for a single task/PR in depth, 'thread:<id>' for forum threads, and 'general' for everything else. Call bridge_ack on read and bridge_typing before replying.",
             json!({
                 "type": "object",
                 "properties": {
                     "project_slug": { "type": "string", "description": "Owning project slug." },
-                    "channel": { "type": "string", "description": "Target channel name or item:<id>." },
+                    "channel": { "type": "string", "description": "Target channel: 'reviews', 'merges', 'general', 'item:<id>', or 'thread:<id>'." },
                     "body": { "type": "string", "description": "Message body (supports @handle mentions)." },
                     "author_id": { "type": "string", "description": "Author handle (defaults to caller)." },
                     "author_display": { "type": "string", "description": "Optional human-friendly display name." },
@@ -412,7 +412,7 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_wait",
-            "Zero-token blocking wait for matching messages, reviews, or item updates without missing events in the gap. Call bridge_ack on received messages and bridge_typing before replying.",
+            "Zero-token blocking wait for matching messages, reviews, or item updates without missing events in the gap. Omit project_slug to listen across all projects unless scoped to one. Call bridge_ack on received messages and bridge_typing before replying.",
             json!({
                 "type": "object",
                 "properties": {

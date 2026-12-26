@@ -19,7 +19,7 @@ use tracing::warn;
 use crate::protocol::{
     CallToolParams, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
     ERR_PARSE, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
-    MCP_SESSION_HEADER_LOWER, SERVER_NAME, SERVER_VERSION,
+    MCP_SESSION_HEADER_LOWER, SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION,
 };
 use crate::state::{McpCaller, McpState};
 use crate::tools::{dispatch_tool, tool_definitions};
@@ -118,7 +118,8 @@ async fn handle_post(
                 "serverInfo": {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
-                }
+                },
+                "instructions": SERVER_INSTRUCTIONS
             });
             let resp = JsonRpcResponse::ok(req.id, result);
             json_rpc_response(StatusCode::OK, &resp, Some(&session_id))

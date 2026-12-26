@@ -42,6 +42,7 @@ async fn initialize_ping_notifications_and_session_lifecycle() {
     assert_eq!(body["result"]["capabilities"], json!({ "tools": {} }));
     assert_eq!(body["result"]["serverInfo"]["name"], "bridge");
     assert_eq!(body["result"]["serverInfo"]["version"], "0.1.0");
+    assert!(body["result"]["instructions"].as_str().is_some());
 
     let notif_resp = client
         .post(&url)
@@ -110,6 +111,46 @@ async fn initialize_ping_notifications_and_session_lifecycle() {
         .unwrap();
     assert_eq!(del_resp.status(), reqwest::StatusCode::NO_CONTENT);
     assert!(!state.has_session(&session_id));
+}
+
+#[tokio::test]
+async fn initialize_returns_built_in_mcp_instructions() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(store));
+    let (addr, _handle) = spawn_mcp_server(state, None).await.unwrap();
+    let client = reqwest::Client::new();
+
+    let body: Value = client
+        .post(format!("http://{addr}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let instructions = body["result"]["instructions"]
+        .as_str()
+        .expect("initialize must include built-in MCP instructions");
+    for required in [
+        "#reviews",
+        "#merges",
+        "#general",
+        "bridge_ack",
+        "bridge_typing",
+        "bridge_project_get",
+    ] {
+        assert!(
+            instructions.contains(required),
+            "initialize instructions missing '{required}'"
+        );
+    }
 }
 
 #[tokio::test]

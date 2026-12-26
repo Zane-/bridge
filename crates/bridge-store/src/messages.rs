@@ -1,0 +1,298 @@
+//! Ordered channel message persistence, mention extraction, deduplication, and thread reply sync.
+
+use std::collections::BTreeSet;
+
+use bridge_core::{
+    BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT, Message,
+    MessageSource, PostMessage, ReadMessagesFilter, extract_mentions, now_rfc3339,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
+
+use crate::helpers::{
+    decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64,
+};
+use crate::threads::fetch_thread_by_id;
+
+const THREAD_CHANNEL_PREFIX: &str = "thread:";
+
+const MESSAGE_COLUMNS: &str = "
+    seq, project_slug, channel, author_id, author_display, body,
+    mentions_json, source, external_ref, created_at
+";
+
+/// Result of [`post_message`], including whether a new row was inserted and any updated thread.
+pub(crate) struct PostedMessageOutcome {
+    pub(crate) message: Message,
+    pub(crate) is_new: bool,
+    pub(crate) updated_thread: Option<ForumThread>,
+}
+
+fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
+    let mentions_raw: String = row
+        .get(6)
+        .map_err(|err| map_sqlite_err("read messages.mentions_json", &err))?;
+    let source_raw: String = row
+        .get(7)
+        .map_err(|err| map_sqlite_err("read messages.source", &err))?;
+
+    Ok(Message {
+        seq: row
+            .get(0)
+            .map_err(|err| map_sqlite_err("read messages.seq", &err))?,
+        project_slug: row
+            .get(1)
+            .map_err(|err| map_sqlite_err("read messages.project_slug", &err))?,
+        channel: row
+            .get(2)
+            .map_err(|err| map_sqlite_err("read messages.channel", &err))?,
+        author_id: row
+            .get(3)
+            .map_err(|err| map_sqlite_err("read messages.author_id", &err))?,
+        author_display: row
+            .get(4)
+            .map_err(|err| map_sqlite_err("read messages.author_display", &err))?,
+        body: row
+            .get(5)
+            .map_err(|err| map_sqlite_err("read messages.body", &err))?,
+        mentions: decode_json("messages.mentions", &mentions_raw)?,
+        source: parse_stored_enum::<MessageSource>("messages.source", &source_raw)?,
+        external_ref: row
+            .get(8)
+            .map_err(|err| map_sqlite_err("read messages.external_ref", &err))?,
+        created_at: row
+            .get(9)
+            .map_err(|err| map_sqlite_err("read messages.created_at", &err))?,
+    })
+}
+
+fn fetch_message_by_external_ref(
+    conn: &Connection,
+    external_ref: &str,
+) -> BridgeResult<Option<Message>> {
+    let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE external_ref = ?1");
+    conn.query_row(&sql, params![external_ref], |row| Ok(row_to_message(row)))
+        .optional()
+        .map_err(|err| map_sqlite_err("query message by external_ref", &err))?
+        .transpose()
+}
+
+fn merge_mentions(body: &str, explicit: &[String]) -> Vec<String> {
+    let mut handles: BTreeSet<String> = extract_mentions(body).into_iter().collect();
+    for mention in explicit {
+        let normalized = mention.trim().trim_start_matches('@').to_ascii_lowercase();
+        if !normalized.is_empty() {
+            handles.insert(normalized);
+        }
+    }
+    handles.into_iter().collect()
+}
+
+/// Appends a message, deduplicating by `external_ref` and updating `forum_threads` for `thread:<id>`.
+pub(crate) fn post_message(
+    conn: &mut Connection,
+    input: PostMessage,
+) -> BridgeResult<PostedMessageOutcome> {
+    let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
+    let channel = require_non_empty("channel", &input.channel)?.to_string();
+    let author_id = require_non_empty("author_id", &input.author_id)?.to_string();
+    let external_ref = input
+        .external_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mentions = merge_mentions(&input.body, &input.mentions);
+    let mentions_json = encode_json("messages.mentions", &mentions)?;
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
+
+    if let Some(ref ext_ref) = external_ref
+        && let Some(existing) = fetch_message_by_external_ref(&tx, ext_ref)?
+    {
+        if existing.source == input.source {
+            tx.commit()
+                .map_err(|err| map_sqlite_err("commit post_message dedup tx", &err))?;
+            return Ok(PostedMessageOutcome {
+                message: existing,
+                is_new: false,
+                updated_thread: None,
+            });
+        }
+        return Err(BridgeError::InvalidInput(format!(
+            "external_ref '{ext_ref}' already exists for source '{}'",
+            existing.source
+        )));
+    }
+
+    let thread_id = if let Some(raw_id) = channel.strip_prefix(THREAD_CHANNEL_PREFIX) {
+        let tid = require_non_empty("thread_id", raw_id)?.to_string();
+        let thread = fetch_thread_by_id(&tx, &tid)?
+            .ok_or_else(|| BridgeError::NotFound(format!("forum thread '{tid}'")))?;
+        if thread.project_slug != project_slug {
+            return Err(BridgeError::InvalidInput(format!(
+                "forum thread '{tid}' belongs to project '{}', not '{project_slug}'",
+                thread.project_slug
+            )));
+        }
+        if thread.locked {
+            return Err(BridgeError::Forbidden);
+        }
+        Some(tid)
+    } else {
+        None
+    };
+
+    let created_at = now_rfc3339();
+    tx.execute(
+        "INSERT INTO messages (
+            project_slug, channel, author_id, author_display, body,
+            mentions_json, source, external_ref, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            project_slug,
+            channel,
+            author_id,
+            input.author_display,
+            input.body,
+            mentions_json,
+            input.source.as_str(),
+            external_ref,
+            created_at,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("insert message", &err))?;
+
+    let seq = tx.last_insert_rowid();
+
+    let updated_thread = if let Some(ref tid) = thread_id {
+        tx.execute(
+            "UPDATE forum_threads
+             SET reply_count = reply_count + 1, last_activity_at = ?1
+             WHERE id = ?2",
+            params![created_at, tid],
+        )
+        .map_err(|err| map_sqlite_err("update forum thread reply_count", &err))?;
+        fetch_thread_by_id(&tx, tid)?
+    } else {
+        None
+    };
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
+
+    let message = Message {
+        seq,
+        project_slug,
+        channel,
+        author_id,
+        author_display: input.author_display,
+        body: input.body,
+        mentions,
+        source: input.source,
+        external_ref,
+        created_at,
+    };
+
+    Ok(PostedMessageOutcome {
+        message,
+        is_new: true,
+        updated_thread,
+    })
+}
+
+/// Reads messages matching `filter` in strictly ascending `seq` order.
+///
+/// When `filter.since` is `Some(seq)`, returns the oldest messages strictly after `seq`.
+/// When `filter.since` is `None`, returns the most recent `limit` messages in ascending `seq` order.
+pub(crate) fn read_messages(
+    conn: &Connection,
+    filter: &ReadMessagesFilter,
+) -> BridgeResult<Vec<Message>> {
+    let limit = filter
+        .limit
+        .unwrap_or(DEFAULT_MESSAGE_LIMIT)
+        .min(MAX_MESSAGE_LIMIT);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE 1 = 1");
+    let mut values: Vec<Value> = Vec::new();
+
+    if let Some(ref project_slug) = filter.project_slug {
+        sql.push_str(" AND project_slug = ?");
+        values.push(Value::Text(project_slug.clone()));
+    }
+    if let Some(ref channel) = filter.channel {
+        sql.push_str(" AND channel = ?");
+        values.push(Value::Text(channel.clone()));
+    }
+    if let Some(since) = filter.since {
+        sql.push_str(" AND seq > ?");
+        values.push(Value::Integer(since));
+    }
+    if let Some(mention) = filter
+        .mention
+        .as_deref()
+        .map(|handle| handle.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|handle| !handle.is_empty())
+    {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM json_each(mentions_json) WHERE value = ? OR value = 'all')",
+        );
+        values.push(Value::Text(mention));
+    }
+
+    let fetch_latest = filter.since.is_none();
+    if fetch_latest {
+        sql.push_str(" ORDER BY seq DESC LIMIT ?");
+    } else {
+        sql.push_str(" ORDER BY seq ASC LIMIT ?");
+    }
+    values.push(Value::Integer(usize_to_i64("limit", limit)?));
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare read_messages", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| Ok(row_to_message(row)))
+        .map_err(|err| map_sqlite_err("query read_messages", &err))?;
+
+    let mut messages = Vec::new();
+    for row in rows {
+        let parsed = row.map_err(|err| map_sqlite_err("read message row", &err))?;
+        messages.push(parsed?);
+    }
+    if fetch_latest {
+        messages.reverse();
+    }
+    Ok(messages)
+}
+
+/// Returns the highest assigned message `seq`, or `0` if no messages exist.
+pub(crate) fn latest_seq(conn: &Connection) -> BridgeResult<i64> {
+    conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM messages", [], |row| {
+        row.get(0)
+    })
+    .map_err(|err| map_sqlite_err("query latest_seq", &err))
+}
+
+/// Returns `true` if a message with `(source, external_ref)` has already been stored.
+pub(crate) fn message_exists_by_external_ref(
+    conn: &Connection,
+    source: MessageSource,
+    external_ref: &str,
+) -> BridgeResult<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE source = ?1 AND external_ref = ?2)",
+            params![source.as_str(), external_ref.trim()],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("query message_exists_by_external_ref", &err))?;
+    Ok(exists != 0)
+}

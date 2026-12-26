@@ -179,6 +179,94 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-connectors"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bridge-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "bridge-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "jiff",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "bridge-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bridge-core",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bridge-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bridge-connectors",
+ "bridge-core",
+ "bridge-mcp",
+ "bridge-store",
+ "clap",
+ "futures-util",
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "bridge-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bridge-core",
+ "jiff",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -262,94 +350,6 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
-
-[[package]]
-name = "collab-bridges"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "collab-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "collab-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "hex",
- "jiff",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "thiserror",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "collab-mcp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "collab-core",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "collab-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "clap",
- "collab-bridges",
- "collab-core",
- "collab-mcp",
- "collab-store",
- "futures-util",
- "jiff",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "toml",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "collab-store"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "collab-core",
- "jiff",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
 
 [[package]]
 name = "colorchoice"

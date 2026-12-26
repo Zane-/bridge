@@ -1,0 +1,153 @@
+//! MCP tool registry, permission enforcement, and dispatch.
+
+mod forum;
+mod messaging;
+mod review_lock;
+mod schemas;
+mod work;
+
+use bridge_core::BridgeError;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
+use crate::state::{McpCaller, McpState};
+
+pub use schemas::tool_definitions;
+
+/// All supported MCP tool names in deterministic order (21 tools).
+pub const TOOL_NAMES: [&str; 21] = [
+    "bridge_register",
+    "bridge_who",
+    "bridge_project_upsert",
+    "bridge_project_get",
+    "bridge_item_create",
+    "bridge_item_list",
+    "bridge_item_get",
+    "bridge_claim",
+    "bridge_release",
+    "bridge_review_submit",
+    "bridge_review_queue",
+    "bridge_lock_acquire",
+    "bridge_lock_release",
+    "bridge_post",
+    "bridge_read",
+    "bridge_wait",
+    "bridge_github_sync",
+    "bridge_thread_create",
+    "bridge_thread_list",
+    "bridge_thread_get",
+    "bridge_thread_update",
+];
+
+/// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
+#[must_use]
+pub fn is_mutating_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "bridge_register"
+            | "bridge_project_upsert"
+            | "bridge_item_create"
+            | "bridge_claim"
+            | "bridge_release"
+            | "bridge_review_submit"
+            | "bridge_lock_acquire"
+            | "bridge_lock_release"
+            | "bridge_post"
+            | "bridge_github_sync"
+            | "bridge_thread_create"
+            | "bridge_thread_update"
+    )
+}
+
+/// Returns `true` if `tool_name` is a registered Bridge MCP tool.
+#[must_use]
+pub fn is_known_tool(tool_name: &str) -> bool {
+    TOOL_NAMES.contains(&tool_name)
+}
+
+/// Dispatches an MCP `tools/call` invocation to its typed handler.
+///
+/// Returns `Err((jsonrpc_code, message))` only for protocol-level errors (unknown tool name);
+/// domain, validation, and permission errors are returned as `Ok(ToolCallResult)` with
+/// `is_error == true`.
+pub(crate) async fn dispatch_tool(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    arguments: Option<Value>,
+) -> Result<ToolCallResult, (i32, String)> {
+    if !is_known_tool(name) {
+        return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'")));
+    }
+
+    if is_mutating_tool(name) && !caller.role.can_write() {
+        return Ok(ToolCallResult::error_json(
+            "forbidden",
+            format!(
+                "caller '{}' with role '{}' cannot invoke mutating tool '{name}'",
+                caller.agent_id, caller.role
+            ),
+            None,
+        ));
+    }
+
+    let raw_args = arguments.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let outcome = match name {
+        "bridge_register" => work::handle_register(state, caller, raw_args).await,
+        "bridge_who" => work::handle_who(state, raw_args).await,
+        "bridge_project_upsert" => work::handle_project_upsert(state, raw_args).await,
+        "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
+        "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
+        "bridge_item_list" => work::handle_item_list(state, raw_args).await,
+        "bridge_item_get" => work::handle_item_get(state, raw_args).await,
+        "bridge_claim" => work::handle_claim(state, caller, raw_args).await,
+        "bridge_release" => work::handle_release(state, caller, raw_args).await,
+        "bridge_review_submit" => review_lock::handle_review_submit(state, caller, raw_args).await,
+        "bridge_review_queue" => review_lock::handle_review_queue(state, raw_args).await,
+        "bridge_lock_acquire" => review_lock::handle_lock_acquire(state, caller, raw_args).await,
+        "bridge_lock_release" => review_lock::handle_lock_release(state, caller, raw_args).await,
+        "bridge_post" => messaging::handle_post(state, caller, raw_args).await,
+        "bridge_read" => messaging::handle_read(state, raw_args).await,
+        "bridge_wait" => messaging::handle_wait(state, caller, raw_args).await,
+        "bridge_github_sync" => review_lock::handle_github_sync(state, raw_args).await,
+        "bridge_thread_create" => forum::handle_thread_create(state, caller, raw_args).await,
+        "bridge_thread_list" => forum::handle_thread_list(state, raw_args).await,
+        "bridge_thread_get" => forum::handle_thread_get(state, raw_args).await,
+        "bridge_thread_update" => forum::handle_thread_update(state, raw_args).await,
+        _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
+    };
+
+    Ok(match outcome {
+        Ok(value) => ToolCallResult::ok_json(&value),
+        Err(err) => ToolCallResult::from_bridge_error(&err),
+    })
+}
+
+/// Deserializes tool arguments into `T`, mapping serde errors into [`BridgeError::InvalidInput`].
+pub(crate) fn parse_args<T: DeserializeOwned>(raw: Value) -> Result<T, BridgeError> {
+    serde_json::from_value(raw).map_err(|err| BridgeError::InvalidInput(err.to_string()))
+}
+
+/// Validates that a required string field is non-empty after trimming.
+pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<String, BridgeError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must not be empty"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves an optional caller-overridable handle, defaulting to `caller.agent_id`.
+pub(crate) fn resolve_actor(
+    explicit: Option<String>,
+    caller: &McpCaller,
+    field: &str,
+) -> Result<String, BridgeError> {
+    match explicit {
+        Some(value) => require_non_empty(field, &value),
+        None => require_non_empty(field, &caller.agent_id),
+    }
+}

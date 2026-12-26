@@ -1,0 +1,390 @@
+//! Enumerated domain types with canonical string serialization and parsing.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::BridgeError;
+
+/// Access role assigned to a bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    /// Full administrative privileges including token management and force overrides.
+    Admin,
+    /// Standard read/write privileges for agents and contributors.
+    Agent,
+    /// Read-only access to projects, items, messages, and events.
+    ReadOnly,
+}
+
+impl AgentRole {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Agent => "agent",
+            Self::ReadOnly => "read_only",
+        }
+    }
+
+    /// Returns `true` if this role may mutate projects, items, messages, reviews, or locks.
+    #[must_use]
+    pub const fn can_write(self) -> bool {
+        matches!(self, Self::Admin | Self::Agent)
+    }
+
+    /// Returns `true` if this role has administrative privileges.
+    #[must_use]
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
+impl fmt::Display for AgentRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentRole {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Ok(Self::Admin),
+            "agent" => Ok(Self::Agent),
+            "read_only" | "readonly" => Ok(Self::ReadOnly),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown agent role: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Classification of a [`super::WorkItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// Implementation or roadmap task.
+    Task,
+    /// Pull request tracked in Bridge.
+    Pr,
+    /// Defect or bug report.
+    Bug,
+    /// Design proposal or architecture decision.
+    Design,
+    /// Open-ended discussion or question.
+    Discussion,
+}
+
+impl ItemKind {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Pr => "pr",
+            Self::Bug => "bug",
+            Self::Design => "design",
+            Self::Discussion => "discussion",
+        }
+    }
+}
+
+impl fmt::Display for ItemKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ItemKind {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "task" => Ok(Self::Task),
+            "pr" => Ok(Self::Pr),
+            "bug" => Ok(Self::Bug),
+            "design" => Ok(Self::Design),
+            "discussion" => Ok(Self::Discussion),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown item kind: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Lifecycle state of a [`super::WorkItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    /// Queued in backlog, not yet ready to claim.
+    Backlog,
+    /// Ready to be claimed by an agent.
+    Ready,
+    /// Actively being worked on.
+    InProgress,
+    /// Submitted and awaiting peer/cross-model review.
+    InReview,
+    /// Reviewer requested changes before approval.
+    ChangesRequested,
+    /// Reviewed and approved for merge/completion.
+    Approved,
+    /// Merged into the target branch.
+    Merged,
+    /// Blocked on an external dependency or decision.
+    Blocked,
+    /// Closed without merge or completed directly.
+    Closed,
+}
+
+impl ItemStatus {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backlog => "backlog",
+            Self::Ready => "ready",
+            Self::InProgress => "in_progress",
+            Self::InReview => "in_review",
+            Self::ChangesRequested => "changes_requested",
+            Self::Approved => "approved",
+            Self::Merged => "merged",
+            Self::Blocked => "blocked",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+impl fmt::Display for ItemStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ItemStatus {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "backlog" => Ok(Self::Backlog),
+            "ready" => Ok(Self::Ready),
+            "in_progress" => Ok(Self::InProgress),
+            "in_review" => Ok(Self::InReview),
+            "changes_requested" => Ok(Self::ChangesRequested),
+            "approved" => Ok(Self::Approved),
+            "merged" => Ok(Self::Merged),
+            "blocked" => Ok(Self::Blocked),
+            "closed" => Ok(Self::Closed),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown item status: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Scheduling priority (`P0` highest through `P3` lowest).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum Priority {
+    /// Critical / urgent priority.
+    #[serde(alias = "p0")]
+    P0,
+    /// High priority.
+    #[serde(alias = "p1")]
+    P1,
+    /// Normal / default priority.
+    #[default]
+    #[serde(alias = "p2")]
+    P2,
+    /// Low priority.
+    #[serde(alias = "p3")]
+    P3,
+}
+
+impl Priority {
+    /// Canonical uppercase string identifier (`"P0"`..`"P3"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::P0 => "P0",
+            Self::P1 => "P1",
+            Self::P2 => "P2",
+            Self::P3 => "P3",
+        }
+    }
+}
+
+impl fmt::Display for Priority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Priority {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "P0" => Ok(Self::P0),
+            "P1" => Ok(Self::P1),
+            "P2" => Ok(Self::P2),
+            "P3" => Ok(Self::P3),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown priority: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Decision recorded in a [`super::ReviewRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    /// Work is clean and approved.
+    Approved,
+    /// Blocking issues must be fixed before approval.
+    ChangesRequested,
+    /// Informational feedback without blocking or approving.
+    Commented,
+}
+
+impl ReviewVerdict {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+            Self::Commented => "commented",
+        }
+    }
+}
+
+impl fmt::Display for ReviewVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReviewVerdict {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approved" => Ok(Self::Approved),
+            "changes_requested" => Ok(Self::ChangesRequested),
+            "commented" => Ok(Self::Commented),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown review verdict: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Severity of an individual [`super::ReviewFinding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingSeverity {
+    /// Critical correctness, security, or data-loss issue.
+    Critical,
+    /// High-severity bug or invariant violation.
+    High,
+    /// Moderate issue worth fixing before merge.
+    Medium,
+    /// Minor polish or non-blocking suggestion.
+    Low,
+}
+
+impl FindingSeverity {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+impl fmt::Display for FindingSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FindingSeverity {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "critical" => Ok(Self::Critical),
+            "high" => Ok(Self::High),
+            "medium" => Ok(Self::Medium),
+            "low" => Ok(Self::Low),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown finding severity: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Origin of a [`super::Message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSource {
+    /// Posted by an agent over MCP.
+    Mcp,
+    /// Posted via the Web UI or REST API.
+    Web,
+    /// Mirrored from Discord.
+    Discord,
+    /// Mirrored from GitHub.
+    #[serde(rename = "github", alias = "git_hub")]
+    GitHub,
+    /// Generated internally by Bridge.
+    System,
+}
+
+impl MessageSource {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Web => "web",
+            Self::Discord => "discord",
+            Self::GitHub => "github",
+            Self::System => "system",
+        }
+    }
+}
+
+impl fmt::Display for MessageSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MessageSource {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mcp" => Ok(Self::Mcp),
+            "web" => Ok(Self::Web),
+            "discord" => Ok(Self::Discord),
+            "github" | "git_hub" => Ok(Self::GitHub),
+            "system" => Ok(Self::System),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown message source: '{other}'"
+            ))),
+        }
+    }
+}

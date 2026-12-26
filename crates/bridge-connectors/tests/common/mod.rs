@@ -1,0 +1,452 @@
+//! Shared test helpers: in-memory `BridgeStore` + submodules.
+
+#![allow(dead_code)]
+
+pub mod fake_runner;
+pub mod fixtures;
+pub mod mock_discord;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+use bridge_core::{
+    AcquireLock, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem, CreateItem,
+    CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter, ItemStatus,
+    Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
+    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, ReviewVerdict, SubmitReview,
+    ThreadFilter, TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem, extract_mentions,
+    now_rfc3339,
+};
+use tokio::sync::broadcast;
+
+#[derive(Default)]
+struct StoreData {
+    projects: BTreeMap<String, Project>,
+    items: BTreeMap<String, WorkItem>,
+    reviews: BTreeMap<String, Vec<ReviewRecord>>,
+    messages: Vec<Message>,
+    threads: BTreeMap<String, ForumThread>,
+    next_id: u64,
+    next_seq: i64,
+}
+
+/// Minimal thread-safe in-memory [`BridgeStore`] for hermetic bridge tests.
+pub struct InMemoryStore {
+    data: Mutex<StoreData>,
+    tx: broadcast::Sender<HubEvent>,
+}
+
+impl InMemoryStore {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        let (tx, _rx) = broadcast::channel(256);
+        Arc::new(Self {
+            data: Mutex::new(StoreData::default()),
+            tx,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, StoreData> {
+        self.data.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn broadcast(&self, event: HubEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    pub fn all_messages(&self) -> Vec<Message> {
+        self.lock().messages.clone()
+    }
+}
+
+#[async_trait]
+impl BridgeStore for InMemoryStore {
+    async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {
+        let mut g = self.lock();
+        g.next_id += 1;
+        let project = Project {
+            id: format!("proj-{}", g.next_id),
+            slug: input.slug.clone(),
+            name: input.name,
+            repo: input.repo,
+            default_branch: input.default_branch,
+            goal: input.goal.unwrap_or_default(),
+            codepaths: input.codepaths.unwrap_or_default(),
+            conventions: input.conventions.unwrap_or_default(),
+            discord_channel_id: input.discord_channel_id,
+            created_at: now_rfc3339(),
+        };
+        g.projects.insert(input.slug, project.clone());
+        Ok(project)
+    }
+
+    async fn list_projects(&self) -> BridgeResult<Vec<Project>> {
+        Ok(self.lock().projects.values().cloned().collect())
+    }
+
+    async fn get_project(&self, slug: &str) -> BridgeResult<Option<Project>> {
+        Ok(self.lock().projects.get(slug).cloned())
+    }
+
+    async fn register_agent(&self, input: RegisterAgent) -> BridgeResult<AgentPresence> {
+        let presence = AgentPresence {
+            agent_id: input.agent_id,
+            display_name: input.display_name,
+            model: input.model,
+            environment: input.environment,
+            capabilities: input.capabilities,
+            last_seen_at: now_rfc3339(),
+            online: true,
+        };
+        let _ = self.tx.send(HubEvent::AgentUpdated(presence.clone()));
+        Ok(presence)
+    }
+
+    async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
+        let mut g = self.lock();
+        g.next_id += 1;
+        let now = now_rfc3339();
+        let item = WorkItem {
+            id: format!("item-{}", g.next_id),
+            project_slug: input.project_slug,
+            external_id: input.external_id,
+            title: input.title,
+            kind: input.kind,
+            status: input.status.unwrap_or(ItemStatus::Ready),
+            priority: input.priority,
+            description: input.description,
+            author_id: input.author_id,
+            author_model: input.author_model,
+            assignee_id: None,
+            lease_expires_at: None,
+            lease_note: None,
+            pr_number: input.pr_number,
+            pr_url: input.pr_url,
+            branch: input.branch,
+            head_sha: input.head_sha,
+            checks_status: input.checks_status,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        g.items.insert(item.id.clone(), item.clone());
+        let _ = self.tx.send(HubEvent::ItemUpdated(item.clone()));
+        Ok(item)
+    }
+
+    async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem> {
+        let mut g = self.lock();
+        let item = g
+            .items
+            .get_mut(item_id)
+            .ok_or_else(|| BridgeError::NotFound(item_id.to_string()))?;
+
+        if let Some(v) = patch.title {
+            item.title = v;
+        }
+        if let Some(v) = patch.kind {
+            item.kind = v;
+        }
+        if let Some(v) = patch.status {
+            item.status = v;
+        }
+        if let Some(v) = patch.priority {
+            item.priority = v;
+        }
+        if let Some(v) = patch.description {
+            item.description = v;
+        }
+        if let Some(v) = patch.external_id {
+            item.external_id = Some(v);
+        }
+        if let Some(v) = patch.pr_number {
+            item.pr_number = Some(v);
+        }
+        if let Some(v) = patch.pr_url {
+            item.pr_url = Some(v);
+        }
+        if let Some(v) = patch.branch {
+            item.branch = Some(v);
+        }
+        if let Some(v) = patch.head_sha {
+            item.head_sha = Some(v);
+        }
+        if let Some(v) = patch.checks_status {
+            item.checks_status = Some(v);
+        }
+        item.updated_at = now_rfc3339();
+        let cloned = item.clone();
+        let _ = self.tx.send(HubEvent::ItemUpdated(cloned.clone()));
+        Ok(cloned)
+    }
+
+    async fn get_item(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {
+        Ok(self.lock().items.get(item_id).cloned())
+    }
+
+    async fn find_item_by_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+    ) -> BridgeResult<Option<WorkItem>> {
+        Ok(self
+            .lock()
+            .items
+            .values()
+            .find(|i| i.project_slug == project_slug && i.pr_number == Some(pr_number))
+            .cloned())
+    }
+
+    async fn list_items(&self, filter: ItemFilter) -> BridgeResult<Vec<WorkItem>> {
+        let mut items: Vec<WorkItem> = self
+            .lock()
+            .items
+            .values()
+            .filter(|i| {
+                filter
+                    .project_slug
+                    .as_deref()
+                    .is_none_or(|slug| i.project_slug == slug)
+            })
+            .cloned()
+            .collect();
+        if let Some(limit) = filter.limit {
+            items.truncate(limit);
+        }
+        Ok(items)
+    }
+
+    async fn claim_item(&self, input: ClaimItem) -> BridgeResult<WorkItem> {
+        self.get_item(&input.item_id)
+            .await?
+            .ok_or(BridgeError::NotFound(input.item_id))
+    }
+
+    async fn release_item(&self, input: ReleaseItem) -> BridgeResult<WorkItem> {
+        self.get_item(&input.item_id)
+            .await?
+            .ok_or(BridgeError::NotFound(input.item_id))
+    }
+
+    async fn submit_review(&self, input: SubmitReview) -> BridgeResult<ReviewRecord> {
+        let mut g = self.lock();
+        if !g.items.contains_key(&input.item_id) {
+            return Err(BridgeError::NotFound(input.item_id));
+        }
+        g.next_id += 1;
+        let record = ReviewRecord {
+            id: format!("rev-{}", g.next_id),
+            item_id: input.item_id.clone(),
+            reviewer_id: input.reviewer_id,
+            reviewer_model: input.reviewer_model,
+            head_sha: input.head_sha,
+            verdict: input.verdict,
+            summary: input.summary,
+            findings: input.findings,
+            github_comment_url: input.github_comment_url,
+            created_at: now_rfc3339(),
+        };
+        g.reviews
+            .entry(input.item_id.clone())
+            .or_default()
+            .push(record.clone());
+
+        if let Some(item) = g.items.get_mut(&input.item_id) {
+            match input.verdict {
+                ReviewVerdict::Approved => item.status = ItemStatus::Approved,
+                ReviewVerdict::ChangesRequested => item.status = ItemStatus::ChangesRequested,
+                ReviewVerdict::Commented => {}
+            }
+            item.updated_at = now_rfc3339();
+            let _ = self.tx.send(HubEvent::ItemUpdated(item.clone()));
+        }
+        let _ = self.tx.send(HubEvent::ReviewSubmitted(record.clone()));
+        Ok(record)
+    }
+
+    async fn list_reviews(&self, item_id: &str) -> BridgeResult<Vec<ReviewRecord>> {
+        Ok(self
+            .lock()
+            .reviews
+            .get(item_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn review_queue(&self, _filter: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>> {
+        Ok(Vec::new())
+    }
+
+    async fn acquire_lock(&self, input: AcquireLock) -> BridgeResult<ResourceLock> {
+        let now = now_rfc3339();
+        Ok(ResourceLock {
+            project_slug: input.project_slug,
+            resource: input.resource,
+            holder_id: input.holder_id,
+            reason: input.reason,
+            acquired_at: now.clone(),
+            expires_at: now,
+        })
+    }
+
+    async fn release_lock(&self, _input: ReleaseLock) -> BridgeResult<bool> {
+        Ok(false)
+    }
+
+    async fn list_locks(&self, _project_slug: Option<&str>) -> BridgeResult<Vec<ResourceLock>> {
+        Ok(Vec::new())
+    }
+
+    async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
+        let mut g = self.lock();
+        g.next_seq += 1;
+        let mut mentions = extract_mentions(&input.body);
+        for m in input.mentions {
+            let lower = m.to_ascii_lowercase();
+            if !mentions.contains(&lower) {
+                mentions.push(lower);
+            }
+        }
+        mentions.sort();
+        mentions.dedup();
+        let msg = Message {
+            seq: g.next_seq,
+            project_slug: input.project_slug,
+            channel: input.channel,
+            author_id: input.author_id,
+            author_display: input.author_display,
+            body: input.body,
+            mentions,
+            source: input.source,
+            external_ref: input.external_ref,
+            created_at: now_rfc3339(),
+        };
+        g.messages.push(msg.clone());
+        let _ = self.tx.send(HubEvent::MessagePosted(msg.clone()));
+        Ok(msg)
+    }
+
+    async fn read_messages(&self, filter: ReadMessagesFilter) -> BridgeResult<Vec<Message>> {
+        let mut out: Vec<Message> = self
+            .lock()
+            .messages
+            .iter()
+            .filter(|m| {
+                filter
+                    .project_slug
+                    .as_deref()
+                    .is_none_or(|slug| m.project_slug == slug)
+                    && filter.channel.as_deref().is_none_or(|ch| m.channel == ch)
+                    && filter.since.is_none_or(|since| m.seq > since)
+            })
+            .cloned()
+            .collect();
+        if let Some(limit) = filter.limit {
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+
+    async fn latest_seq(&self) -> BridgeResult<i64> {
+        Ok(self.lock().next_seq)
+    }
+
+    async fn message_exists_by_external_ref(
+        &self,
+        source: MessageSource,
+        external_ref: &str,
+    ) -> BridgeResult<bool> {
+        Ok(self
+            .lock()
+            .messages
+            .iter()
+            .any(|m| m.source == source && m.external_ref.as_deref() == Some(external_ref)))
+    }
+
+    async fn create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {
+        let mut g = self.lock();
+        g.next_id += 1;
+        let now = now_rfc3339();
+        let thread = ForumThread {
+            id: format!("thread-{}", g.next_id),
+            project_slug: req.project_slug,
+            title: req.title,
+            category: req.category.unwrap_or_else(|| "general".to_string()),
+            body: req.body,
+            author_id: req.author_id,
+            author_model: req.author_model,
+            pinned: req.pinned,
+            locked: false,
+            tags: req.tags,
+            reply_count: 0,
+            last_activity_at: now.clone(),
+            created_at: now,
+        };
+        g.threads.insert(thread.id.clone(), thread.clone());
+        let _ = self.tx.send(HubEvent::ThreadUpdated(thread.clone()));
+        Ok(thread)
+    }
+
+    async fn get_thread(&self, thread_id: &str) -> BridgeResult<ForumThread> {
+        self.lock()
+            .threads
+            .get(thread_id)
+            .cloned()
+            .ok_or_else(|| BridgeError::NotFound(thread_id.to_string()))
+    }
+
+    async fn list_threads(&self, _filter: ThreadFilter) -> BridgeResult<Vec<ForumThread>> {
+        Ok(self.lock().threads.values().cloned().collect())
+    }
+
+    async fn update_thread(
+        &self,
+        thread_id: &str,
+        patch: UpdateThread,
+    ) -> BridgeResult<ForumThread> {
+        let mut g = self.lock();
+        let t = g
+            .threads
+            .get_mut(thread_id)
+            .ok_or_else(|| BridgeError::NotFound(thread_id.to_string()))?;
+        if let Some(v) = patch.title {
+            t.title = v;
+        }
+        if let Some(v) = patch.body {
+            t.body = v;
+        }
+        if let Some(v) = patch.pinned {
+            t.pinned = v;
+        }
+        if let Some(v) = patch.locked {
+            t.locked = v;
+        }
+        let cloned = t.clone();
+        let _ = self.tx.send(HubEvent::ThreadUpdated(cloned.clone()));
+        Ok(cloned)
+    }
+
+    async fn create_token(&self, _input: CreateToken) -> BridgeResult<CreatedToken> {
+        Err(BridgeError::Storage("unused in bridge tests".to_string()))
+    }
+
+    async fn authenticate_token(&self, _plaintext: &str) -> BridgeResult<Option<TokenRecord>> {
+        Ok(None)
+    }
+
+    async fn list_tokens(&self) -> BridgeResult<Vec<TokenRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn revoke_token(&self, token_id: &str) -> BridgeResult<TokenRecord> {
+        Err(BridgeError::NotFound(token_id.to_string()))
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
+        self.tx.subscribe()
+    }
+}

@@ -1,18 +1,18 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/collab-core",
-    "crates/collab-store",
-    "crates/collab-mcp",
-    "crates/collab-bridges",
-    "crates/collab-server",
+    "crates/bridge-core",
+    "crates/bridge-store",
+    "crates/bridge-mcp",
+    "crates/bridge-connectors",
+    "crates/bridge-server",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["Collab Contributors"]
+authors = ["Bridge Contributors"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -26,10 +26,10 @@ panic = "deny"
 
 [workspace.dependencies]
 # Internal crates
-collab-core = { path = "crates/collab-core" }
-collab-store = { path = "crates/collab-store" }
-collab-mcp = { path = "crates/collab-mcp" }
-collab-bridges = { path = "crates/collab-bridges" }
+bridge-core = { path = "crates/bridge-core" }
+bridge-store = { path = "crates/bridge-store" }
+bridge-mcp = { path = "crates/bridge-mcp" }
+bridge-connectors = { path = "crates/bridge-connectors" }
 
 # Async & HTTP
 axum = { version = "0.8", features = ["macros", "json", "ws"] }

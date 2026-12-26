@@ -1,0 +1,385 @@
+//! REST handlers for resource locks, channel messages, and forum threads.
+
+use axum::Json;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use bridge_core::{
+    AcquireLock, CreateThread, ForumThread, Message, MessageSource, PostMessage,
+    ReadMessagesFilter, ReleaseLock, ResourceLock, ThreadFilter, UpdateThread, thread_channel,
+};
+use bridge_mcp::McpCaller;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::require_write;
+use crate::error::{ApiError, ApiResult};
+use crate::routes::{clean_opt, extract_caller, resolve_actor};
+use crate::state::AppState;
+
+const THREAD_REPLIES_LIMIT: usize = 200;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListLocksQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+}
+
+/// `GET /api/locks`
+pub async fn list_locks(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<ListLocksQuery>,
+) -> ApiResult<Json<Vec<ResourceLock>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let project = clean_opt(query.project);
+    let locks = state.store.list_locks(project.as_deref()).await?;
+    Ok(Json(locks))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcquireLockRequest {
+    #[serde(alias = "project")]
+    pub project_slug: String,
+    pub resource: String,
+    #[serde(default, alias = "agent_id")]
+    pub holder_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// `POST /api/locks`
+pub async fn acquire_lock(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<AcquireLockRequest>,
+) -> ApiResult<Json<ResourceLock>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let holder_id = resolve_actor(body.holder_id, &caller)?;
+
+    let lock = state
+        .store
+        .acquire_lock(AcquireLock {
+            project_slug: body.project_slug,
+            resource: body.resource,
+            holder_id,
+            reason: body.reason,
+            ttl_secs: body.ttl_secs,
+            force: body.force,
+        })
+        .await?;
+    Ok(Json(lock))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReleaseLockQuery {
+    #[serde(default, alias = "agent_id")]
+    pub holder_id: Option<String>,
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+/// `DELETE /api/locks/{project}/{resource}`
+pub async fn release_lock(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path((project, resource)): Path<(String, String)>,
+    Query(query): Query<ReleaseLockQuery>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let holder_id = resolve_actor(query.holder_id, &caller)?;
+
+    let released = state
+        .store
+        .release_lock(ReleaseLock {
+            project_slug: project.clone(),
+            resource: resource.clone(),
+            holder_id,
+            force: query.force.unwrap_or(false),
+        })
+        .await?;
+
+    Ok(Json(json!({
+        "released": released,
+        "project_slug": project,
+        "resource": resource,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListMessagesQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default, alias = "since_seq")]
+    pub since: Option<i64>,
+    #[serde(default)]
+    pub mention: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/messages`
+pub async fn list_messages(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<ListMessagesQuery>,
+) -> ApiResult<Json<Vec<Message>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let messages = state
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: clean_opt(query.project),
+            channel: clean_opt(query.channel),
+            since: query.since,
+            mention: clean_opt(query.mention),
+            limit: query.limit,
+        })
+        .await?;
+    Ok(Json(messages))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostMessageRequest {
+    #[serde(alias = "project")]
+    pub project_slug: String,
+    pub channel: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub author_display: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    #[serde(default)]
+    pub source: Option<MessageSource>,
+    #[serde(default)]
+    pub external_ref: Option<String>,
+    /// Accepted from the Web UI composer; outbound mirroring is handled by the Discord bridge
+    /// listening on `HubEvent::MessagePosted` so messages are never duplicated.
+    #[serde(default)]
+    pub mirror_to_discord: Option<bool>,
+}
+
+/// Validates and normalizes a REST message channel name (`general`, `reviews`, `item:<id>`, `thread:<id>`).
+pub(crate) fn validate_channel(raw: &str) -> ApiResult<String> {
+    let channel = raw.trim();
+    if channel.is_empty() || channel.len() > 128 {
+        return Err(ApiError::bad_request(
+            "channel must be between 1 and 128 characters",
+        ));
+    }
+    if channel
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ApiError::bad_request(
+            "channel must not contain whitespace or control characters",
+        ));
+    }
+
+    if let Some(target_id) = channel
+        .strip_prefix("item:")
+        .or_else(|| channel.strip_prefix("thread:"))
+    {
+        if target_id.is_empty() || target_id.len() > 96 {
+            return Err(ApiError::bad_request(
+                "item:/thread: channel must include a non-empty identifier",
+            ));
+        }
+        let valid_id = target_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+        if !valid_id {
+            return Err(ApiError::bad_request(format!(
+                "invalid target identifier in channel '{channel}'"
+            )));
+        }
+        return Ok(channel.to_string());
+    }
+
+    let first_ok = channel
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric);
+    let rest_ok = channel
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !first_ok || !rest_ok || channel.len() > 64 {
+        return Err(ApiError::bad_request(format!(
+            "invalid channel '{channel}': expected lowercase slug, 'item:<id>', or 'thread:<id>'"
+        )));
+    }
+    Ok(channel.to_string())
+}
+
+/// `POST /api/messages`
+pub async fn post_message(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<PostMessageRequest>,
+) -> ApiResult<(StatusCode, Json<Message>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let channel = validate_channel(&body.channel)?;
+    if body.body.trim().is_empty() {
+        return Err(ApiError::bad_request("message body must not be empty"));
+    }
+    let author_id = resolve_actor(body.author_id, &caller)?;
+    let _mirror_requested = body.mirror_to_discord.unwrap_or(false);
+
+    let msg = state
+        .store
+        .post_message(PostMessage {
+            project_slug: body.project_slug,
+            channel,
+            author_id,
+            author_display: body.author_display,
+            body: body.body,
+            mentions: body.mentions,
+            source: body.source.unwrap_or(MessageSource::Web),
+            external_ref: body.external_ref,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(msg)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListThreadsQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/threads`
+pub async fn list_threads(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<ListThreadsQuery>,
+) -> ApiResult<Json<Vec<ForumThread>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let threads = state
+        .store
+        .list_threads(ThreadFilter {
+            project_slug: clean_opt(query.project),
+            category: clean_opt(query.category),
+            tag: clean_opt(query.tag),
+            limit: query.limit,
+        })
+        .await?;
+    Ok(Json(threads))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateThreadRequest {
+    #[serde(alias = "project")]
+    pub project_slug: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub author_model: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// `POST /api/threads`
+pub async fn create_thread(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<CreateThreadRequest>,
+) -> ApiResult<(StatusCode, Json<ForumThread>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let author_id = resolve_actor(body.author_id, &caller)?;
+
+    let thread = state
+        .store
+        .create_thread(CreateThread {
+            project_slug: body.project_slug,
+            title: body.title,
+            body: body.body,
+            category: body.category,
+            author_id,
+            author_model: body.author_model,
+            tags: body.tags,
+            pinned: body.pinned,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+/// `GET /api/threads/{id}`
+pub async fn get_thread(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let _caller = extract_caller(caller_ext)?;
+    let thread = state.store.get_thread(id.trim()).await?;
+    let replies = state
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some(thread.project_slug.clone()),
+            channel: Some(thread_channel(&thread.id)),
+            limit: Some(THREAD_REPLIES_LIMIT),
+            ..Default::default()
+        })
+        .await?;
+    Ok(Json(json!({
+        "thread": thread,
+        "replies": replies,
+    })))
+}
+
+/// `PATCH /api/threads/{id}`
+pub async fn update_thread(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(patch): Json<UpdateThread>,
+) -> ApiResult<Json<ForumThread>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let updated = state.store.update_thread(id.trim(), patch).await?;
+    Ok(Json(updated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_channel;
+
+    #[test]
+    fn channel_validation_accepts_valid_channels_and_rejects_bad_ones() {
+        assert_eq!(validate_channel("general").unwrap(), "general");
+        assert_eq!(validate_channel("reviews").unwrap(), "reviews");
+        assert_eq!(validate_channel("item:abc-123").unwrap(), "item:abc-123");
+        assert_eq!(validate_channel("thread:thr_01").unwrap(), "thread:thr_01");
+
+        assert!(validate_channel("").is_err());
+        assert!(validate_channel("   ").is_err());
+        assert!(validate_channel("item:").is_err());
+        assert!(validate_channel("thread:").is_err());
+        assert!(validate_channel("bad channel").is_err());
+        assert!(validate_channel("../etc").is_err());
+        assert!(validate_channel("UPPER").is_err());
+    }
+}

@@ -1,0 +1,338 @@
+//! Clap CLI definitions and subcommand dispatch for the `bridge` binary.
+
+mod commands;
+mod serve;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use bridge_core::config::{DEFAULT_DISCORD_BOT_TOKEN_ENV, FALLBACK_DISCORD_BOT_TOKEN_ENV};
+use clap::{Args, Parser, Subcommand};
+
+pub use self::serve::resolve_serve_config;
+
+/// Default CLI bind host (loopback only).
+pub const CLI_DEFAULT_HOST: &str = "127.0.0.1";
+/// Default CLI HTTP/MCP listen port.
+pub const CLI_DEFAULT_PORT: u16 = 7777;
+/// Default CLI hub base URL.
+pub const CLI_DEFAULT_HUB_URL: &str = "http://127.0.0.1:7777";
+/// Fallback relative SQLite database path when `HOME` is unset.
+pub const CLI_FALLBACK_DB_PATH: &str = "./bridge.db";
+/// Environment variable for the bearer token used by `mcp-stdio`.
+pub const ENV_BRIDGE_TOKEN: &str = "BRIDGE_TOKEN";
+/// Environment variable for the default project slug.
+pub const ENV_BRIDGE_PROJECT: &str = "BRIDGE_PROJECT";
+/// Environment variable for the Bridge hub base URL.
+pub const ENV_BRIDGE_HUB_URL: &str = "BRIDGE_HUB_URL";
+/// Environment variable for the SQLite database path.
+pub const ENV_BRIDGE_DB: &str = "BRIDGE_DB";
+/// Default Discord bot token environment variable name.
+pub const CLI_DEFAULT_DISCORD_TOKEN_ENV: &str = DEFAULT_DISCORD_BOT_TOKEN_ENV;
+/// Fallback Discord bot token environment variable name.
+pub const CLI_FALLBACK_DISCORD_TOKEN_ENV: &str = FALLBACK_DISCORD_BOT_TOKEN_ENV;
+
+/// Returns a trimmed non-empty environment variable value, if set.
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Returns the default user data DB path (`~/.local/share/bridge/bridge.db`, or `./bridge.db` if `HOME` is unset).
+#[must_use]
+pub fn default_data_db_path() -> PathBuf {
+    if let Some(home) = non_empty_env("HOME") {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("bridge")
+            .join("bridge.db")
+    } else {
+        PathBuf::from(CLI_FALLBACK_DB_PATH)
+    }
+}
+
+/// Resolves the SQLite DB path: explicit `--db` > `BRIDGE_DB` > `~/.local/share/bridge/bridge.db`.
+#[must_use]
+pub fn resolve_db_path(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return path.to_path_buf();
+    }
+    if let Some(env_path) = non_empty_env(ENV_BRIDGE_DB) {
+        return PathBuf::from(env_path);
+    }
+    default_data_db_path()
+}
+
+/// Resolves the hub URL: explicit flag > `BRIDGE_HUB_URL` > `http://127.0.0.1:7777`.
+#[must_use]
+pub fn resolve_hub_url(explicit: Option<&str>) -> String {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| non_empty_env(ENV_BRIDGE_HUB_URL))
+        .unwrap_or_else(|| CLI_DEFAULT_HUB_URL.to_string())
+}
+
+/// Resolves a project slug: explicit flag > `BRIDGE_PROJECT`.
+#[must_use]
+pub fn resolve_project_slug(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| non_empty_env(ENV_BRIDGE_PROJECT))
+}
+
+/// Resolves the Discord bot token from `primary_env`, falling back to `DISCORD_BOT_TOKEN`
+/// when `primary_env` is the default `BRIDGE_DISCORD_BOT_TOKEN`.
+///
+/// Returns `(env_var_name_used, token_value)`. Never logs the token value.
+#[must_use]
+pub fn resolve_discord_bot_token(primary_env: &str) -> Option<(String, String)> {
+    resolve_discord_bot_token_with(primary_env, non_empty_env)
+}
+
+pub(crate) fn resolve_discord_bot_token_with<F>(
+    primary_env: &str,
+    mut lookup: F,
+) -> Option<(String, String)>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let trimmed = primary_env.trim();
+    if !trimmed.is_empty()
+        && let Some(val) = lookup(trimmed)
+    {
+        return Some((trimmed.to_string(), val));
+    }
+    if (trimmed.is_empty() || trimmed == CLI_DEFAULT_DISCORD_TOKEN_ENV)
+        && let Some(val) = lookup(CLI_FALLBACK_DISCORD_TOKEN_ENV)
+    {
+        return Some((CLI_FALLBACK_DISCORD_TOKEN_ENV.to_string(), val));
+    }
+    None
+}
+
+/// Multi-agent collaboration hub (MCP Streamable HTTP + Web UI + REST/SSE + GitHub & Discord bridges).
+#[derive(Debug, Parser)]
+#[command(name = "bridge", version, about)]
+pub struct Cli {
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+/// Supported `bridge` CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Run the Bridge HTTP/REST/SSE/Web UI/MCP server and background bridges.
+    Serve(ServeArgs),
+    /// Run the line-delimited JSON-RPC stdio-to-HTTP MCP bridge for local clients.
+    McpStdio(McpStdioArgs),
+    /// Manage scoped bearer authentication tokens.
+    Token {
+        /// Token subcommand.
+        #[command(subcommand)]
+        action: TokenCmd,
+    },
+    /// Manage tracked projects and shared agent context.
+    Project {
+        /// Project subcommand.
+        #[command(subcommand)]
+        action: ProjectCmd,
+    },
+    /// Synchronize open GitHub pull requests into a Bridge project.
+    SyncGithub(SyncGitHubArgs),
+    /// Print copy-pasteable MCP and remote tunnel configuration snippets.
+    ConfigSnippet(ConfigSnippetArgs),
+    /// Run diagnostics against SQLite storage, tokens, projects, `gh`, and bridge env vars.
+    Doctor(DoctorArgs),
+}
+
+/// Arguments for `bridge serve`.
+#[derive(Debug, Default, Args)]
+pub struct ServeArgs {
+    /// Optional TOML configuration file path (CLI flags override file values).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Interface address to bind (default `127.0.0.1`).
+    #[arg(long)]
+    pub host: Option<String>,
+    /// TCP port to listen on (default `7777`).
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Required to bind a non-loopback address (forbidden with `--dev-no-auth`).
+    #[arg(long)]
+    pub allow_remote: bool,
+    /// Disable bearer auth on loopback ONLY (injects `zane`/`admin`; forbidden remotely).
+    #[arg(long)]
+    pub dev_no_auth: bool,
+    /// Optional Discord channel ID for bidirectional mirroring.
+    #[arg(long)]
+    pub discord_channel: Option<String>,
+    /// Environment variable holding the Discord bot token (default `BRIDGE_DISCORD_BOT_TOKEN`, fallback `DISCORD_BOT_TOKEN`).
+    #[arg(long)]
+    pub discord_token_env: Option<String>,
+    /// Optional default GitHub `owner/repo` fallback when a project has no `repo`.
+    #[arg(long)]
+    pub github_repo: Option<String>,
+    /// Optional default project slug for inbound Discord messages (env `BRIDGE_PROJECT`).
+    #[arg(long)]
+    pub default_project: Option<String>,
+}
+
+/// Arguments for `bridge mcp-stdio`.
+#[derive(Debug, Args)]
+pub struct McpStdioArgs {
+    /// Base URL of the Bridge hub (env `BRIDGE_HUB_URL`, default `http://127.0.0.1:7777`).
+    #[arg(long, alias = "url")]
+    pub hub: Option<String>,
+    /// Environment variable containing the bearer token.
+    #[arg(long, default_value = ENV_BRIDGE_TOKEN)]
+    pub token_env: String,
+}
+
+/// Subcommands for `bridge token`.
+#[derive(Debug, Subcommand)]
+pub enum TokenCmd {
+    /// Create and print a new bearer token (plaintext is shown once).
+    Create {
+        /// Agent or operator handle authenticated by this token.
+        #[arg(long, alias = "agent-id")]
+        agent: String,
+        /// Authorization role (`admin`, `agent`, or `readonly`).
+        #[arg(long)]
+        role: String,
+        /// Human-readable label for this token.
+        #[arg(long)]
+        name: Option<String>,
+        /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// List issued token metadata (never displays secrets).
+    List {
+        /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Revoke an active bearer token by its record ID.
+    Revoke {
+        /// Token record ID to revoke.
+        id: String,
+        /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+/// Subcommands for `bridge project`.
+#[derive(Debug, Subcommand)]
+pub enum ProjectCmd {
+    /// Create or update a project and its shared agent context.
+    Upsert {
+        /// Unique URL-safe project slug.
+        #[arg(long)]
+        slug: String,
+        /// Human-readable project name.
+        #[arg(long)]
+        name: String,
+        /// Optional high-level project goal or mission statement.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Optional GitHub `owner/repo` slug.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Default git branch (default `main`).
+        #[arg(long, default_value = "main")]
+        default_branch: String,
+        /// Relevant local codepaths or repository URLs (repeatable).
+        #[arg(long = "codepath")]
+        codepaths: Vec<String>,
+        /// Concise conventions, build commands, and rules for agents.
+        #[arg(long)]
+        conventions: Option<String>,
+        /// Optional per-project Discord channel snowflake ID for connector routing.
+        #[arg(long = "discord-channel")]
+        discord_channel_id: Option<String>,
+        /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// List tracked projects.
+    List {
+        /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+/// Arguments for `bridge sync-github`.
+#[derive(Debug, Args)]
+pub struct SyncGitHubArgs {
+    /// Target Bridge project slug (env `BRIDGE_PROJECT`).
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Optional GitHub `owner/repo` override (defaults to project's `repo`).
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Optional specific PR numbers to synchronize instead of all open PRs.
+    #[arg(long = "pr")]
+    pub pr_numbers: Vec<u64>,
+    /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+/// Arguments for `bridge config-snippet`.
+#[derive(Debug, Args)]
+pub struct ConfigSnippetArgs {
+    /// Bridge hub base URL (env `BRIDGE_HUB_URL`, default `http://127.0.0.1:7777`).
+    #[arg(long)]
+    pub hub_url: Option<String>,
+    /// Project slug shown in client environment examples (env `BRIDGE_PROJECT`, default `my-app`).
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Substitute an explicit token placeholder string (defaults to `<YOUR_BRIDGE_TOKEN>` when passed bare).
+    #[arg(long, num_args = 0..=1, default_missing_value = "<YOUR_BRIDGE_TOKEN>")]
+    pub token_placeholder: Option<String>,
+}
+
+/// Arguments for `bridge doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Discord bot token environment variable name to check for presence (falls back to `DISCORD_BOT_TOKEN`).
+    #[arg(long, default_value = CLI_DEFAULT_DISCORD_TOKEN_ENV)]
+    pub discord_token_env: String,
+}
+
+/// Dispatches a parsed [`Cli`] command.
+///
+/// # Errors
+/// Returns an error if configuration validation, storage, networking, or a bridge fails.
+pub async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Commands::Serve(args) => serve::run_serve(args).await,
+        Commands::McpStdio(args) => commands::run_mcp_stdio(args).await,
+        Commands::Token { action } => commands::run_token(action).await,
+        Commands::Project { action } => commands::run_project(action).await,
+        Commands::SyncGithub(args) => commands::run_sync_github(args).await,
+        Commands::ConfigSnippet(args) => {
+            commands::run_config_snippet(&args);
+            Ok(())
+        }
+        Commands::Doctor(args) => commands::run_doctor(args).await,
+    }
+}

@@ -57,6 +57,8 @@ test('index.html loads only local /assets/styles.css and /assets/app.js with zer
   assert.doesNotMatch(INDEX_HTML, /(?:src|href)\s*=\s*["'](?:https?:)?\/\//i);
   // Zero inline event handler attributes
   assert.doesNotMatch(INDEX_HTML, /\son[a-z]+\s*=/i);
+  // Branded as Bridge — Agent Command Center
+  assert.match(INDEX_HTML, /<title>Bridge — Agent Command Center<\/title>/);
 });
 
 test('all static document.getElementById targets in app.js exist in index.html', () => {
@@ -466,6 +468,30 @@ test('cross-review queue, kanban filter, active claims count, and forum sorting 
   assert.deepEqual(forClaude.map((i) => i.id), ['i2']);
   assert.equal(getItemReviewSummary(items[1], reviewsByItem).isStale, true);
 
+  // Cross-review queue includes draft/in_progress PRs ordered behind in_review PRs
+  const withDraft = [
+    ...items,
+    {
+      id: 'i4',
+      project_slug: 'penny',
+      title: 'Draft Claude PR',
+      kind: 'pr',
+      status: 'in_progress',
+      priority: 'P0',
+      author_id: 'claude-opus',
+      author_model: 'claude-opus-4-6',
+      head_sha: '4444444',
+      updated_at: '2026-12-25T20:59:00.000Z',
+    },
+  ];
+  const forGeminiWithDraft = filterReviewQueueItems(
+    withDraft,
+    reviewsByItem,
+    { mode: 'needs_review', reviewerFamily: 'gemini' },
+    'penny',
+  );
+  assert.deepEqual(forGeminiWithDraft.map((i) => i.id), ['i1', 'i4']);
+
   // Kanban search & priority ordering (P0 before P1, P2)
   const filteredAllPrs = filterKanbanItems(items, { search: '', modelFamily: 'all', kind: 'pr', agentId: '' }, 'penny');
   assert.deepEqual(filteredAllPrs.map((i) => i.id), ['i2', 'i1', 'i3']);
@@ -491,7 +517,7 @@ test('cross-review queue, kanban filter, active claims count, and forum sorting 
 
 test('createApiClient sends Authorization Bearer header, calls exact endpoints, and triggers onUnauthorized on 401', async () => {
   const calls = [];
-  let token = 'clb_secret_test_token';
+  let token = 'brg_secret_test_token';
   let unauthorizedCalls = 0;
 
   const mockFetch = async (url, init) => {
@@ -547,7 +573,7 @@ test('createApiClient sends Authorization Bearer header, calls exact endpoints, 
   await api.getConfigSnippets('penny');
 
   assert.equal(calls[0].url, '/api/bootstrap?project=penny');
-  assert.equal(calls[0].headers.Authorization, 'Bearer clb_secret_test_token');
+  assert.equal(calls[0].headers.Authorization, 'Bearer brg_secret_test_token');
   assert.equal(calls[1].url, '/api/projects');
   assert.equal(calls[1].method, 'POST');
   assert.equal(calls[3].url, '/api/items/item-1');
@@ -576,14 +602,16 @@ test('normalizeConfigSnippets supports array, keyed object, and offline fallback
   assert.equal(fallback.length, 4);
   assert.deepEqual(fallback.map((s) => s.id), ['claude-code', 'antigravity', 'codex', 'tunnel']);
   assert.match(fallback[0].code, /http:\/\/127\.0\.0\.1:7777\/mcp/);
-  assert.match(fallback[1].code, /"command": "collab"/);
+  assert.match(fallback[0].code, /Bearer \$\{BRIDGE_TOKEN\}/);
+  assert.match(fallback[1].code, /"command": "bridge"/);
   assert.match(fallback[1].code, /"mcp-stdio"/);
   assert.match(fallback[1].code, /"--hub"/);
-  assert.match(fallback[2].code, /command = "collab"/);
+  assert.match(fallback[1].code, /"BRIDGE_TOKEN"/);
+  assert.match(fallback[2].code, /command = "bridge"/);
   assert.match(fallback[2].code, /args = \["mcp-stdio", "--hub", "http:\/\/127\.0\.0\.1:7777"\]/);
-  assert.match(fallback[3].code, /collab token create --agent zane --role admin --name phone-web/);
+  assert.match(fallback[3].code, /bridge token create --agent alice --role admin --name phone-web/);
   for (const snippet of fallback) {
-    assert.doesNotMatch(snippet.code, /collab-server/);
+    assert.doesNotMatch(snippet.code, /bridge-server/);
   }
 
   const fromMap = normalizeConfigSnippets(

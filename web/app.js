@@ -1,15 +1,15 @@
-// Collab Web UI — Self-contained ES2022 Application (Zero external dependencies)
+// Bridge Web UI — Self-contained ES2022 Application (Zero external dependencies)
 
 // ============================================================================
-// 1. Constants & Domain Schema (aligned with collab-core)
+// 1. Constants & Domain Schema (aligned with bridge-core)
 // ============================================================================
 
 const STORAGE_KEYS = Object.freeze({
-  TOKEN: 'collab_token',
-  THEME: 'collab_theme',
-  PROJECT: 'collab_project',
-  OPERATOR: 'collab_operator_id',
-  CONTEXT_OPEN: 'collab_context_open',
+  TOKEN: 'bridge.token',
+  THEME: 'bridge.theme',
+  PROJECT: 'bridge.project',
+  OPERATOR: 'bridge.operator_id',
+  CONTEXT_OPEN: 'bridge.context_open',
 });
 
 const KANBAN_COLUMNS = Object.freeze([
@@ -409,7 +409,7 @@ export function normalizeHubEvent(sseFrame) {
   }
   if (!parsed || typeof parsed !== 'object') return null;
 
-  // Standard collab-core HubEvent: #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+  // Standard bridge-core HubEvent: #[serde(tag = "type", content = "data", rename_all = "snake_case")]
   if (typeof parsed.type === 'string' && 'data' in parsed) {
     return { type: parsed.type, data: parsed.data };
   }
@@ -616,17 +616,18 @@ export function filterReviewQueueItems(items, reviewsByItem, filters, activeProj
       if (item.status === 'merged' || item.status === 'closed') return false;
 
       if (mode === 'needs_review') {
+        const summary = getItemReviewSummary(item, reviewsByItem);
+        const statusEligible =
+          item.status === 'in_review' ||
+          item.status === 'changes_requested' ||
+          (item.kind === 'pr' && item.status === 'in_progress') ||
+          (item.kind === 'pr' && item.status === 'approved' && summary.isStale);
+        const localNeeds = statusEligible && !summary.approvedOnCurrentSha;
         if (Array.isArray(serverQueueIds)) {
           // Intersect when server returned an authoritative queue, while keeping live newly-entered items
-          const summary = getItemReviewSummary(item, reviewsByItem);
-          const localNeeds =
-            (item.status === 'in_review' || item.status === 'changes_requested') &&
-            !summary.approvedOnCurrentSha;
           if (!serverQueueIds.includes(item.id) && !localNeeds) return false;
-        } else {
-          const summary = getItemReviewSummary(item, reviewsByItem);
-          if (item.status !== 'in_review' && item.status !== 'changes_requested') return false;
-          if (summary.approvedOnCurrentSha) return false;
+        } else if (!localNeeds) {
+          return false;
         }
       }
 
@@ -637,6 +638,9 @@ export function filterReviewQueueItems(items, reviewsByItem, filters, activeProj
       return true;
     })
     .sort((a, b) => {
+      const aDraftRank = a.status === 'in_progress' ? 1 : 0;
+      const bDraftRank = b.status === 'in_progress' ? 1 : 0;
+      if (aDraftRank !== bDraftRank) return aDraftRank - bDraftRank;
       const pa = PRIORITY_ORDER[a.priority] ?? 9;
       const pb = PRIORITY_ORDER[b.priority] ?? 9;
       if (pa !== pb) return pa - pb;
@@ -765,9 +769,9 @@ export function applyHubEvent(state, event) {
   }
 }
 
-export function buildFallbackConfigSnippets(origin, projectSlug = 'penny') {
+export function buildFallbackConfigSnippets(origin, projectSlug = 'my-app') {
   const base = (origin || 'http://127.0.0.1:7777').replace(/\/+$/, '');
-  const slug = projectSlug || 'penny';
+  const slug = projectSlug || 'my-app';
   return [
     {
       id: 'claude-code',
@@ -777,11 +781,11 @@ export function buildFallbackConfigSnippets(origin, projectSlug = 'penny') {
       code: JSON.stringify(
         {
           mcpServers: {
-            collab: {
+            bridge: {
               type: 'http',
               url: `${base}/mcp`,
               headers: {
-                Authorization: 'Bearer ${COLLAB_TOKEN}',
+                Authorization: 'Bearer ${BRIDGE_TOKEN}',
               },
             },
           },
@@ -794,16 +798,16 @@ export function buildFallbackConfigSnippets(origin, projectSlug = 'penny') {
       id: 'antigravity',
       title: 'Antigravity (stdio bridge)',
       language: 'json',
-      description: 'Configure Antigravity MCP servers using the built-in `collab mcp-stdio` bridge.',
+      description: 'Configure Antigravity MCP servers using the built-in `bridge mcp-stdio` bridge.',
       code: JSON.stringify(
         {
           mcpServers: {
-            collab: {
-              command: 'collab',
+            bridge: {
+              command: 'bridge',
               args: ['mcp-stdio', '--hub', base],
               env: {
-                COLLAB_TOKEN: '<paste-token-here>',
-                COLLAB_PROJECT: slug,
+                BRIDGE_TOKEN: '<paste-token-here>',
+                BRIDGE_PROJECT: slug,
               },
             },
           },
@@ -817,14 +821,14 @@ export function buildFallbackConfigSnippets(origin, projectSlug = 'penny') {
       title: 'Codex CLI',
       language: 'toml',
       description: 'Add to ~/.codex/config.toml to enable cross-model review and messaging tools in Codex.',
-      code: `[mcp_servers.collab]\ncommand = "collab"\nargs = ["mcp-stdio", "--hub", "${base}"]\n\n[mcp_servers.collab.env]\nCOLLAB_TOKEN = "<paste-token-here>"\nCOLLAB_PROJECT = "${slug}"`,
+      code: `[mcp_servers.bridge]\ncommand = "bridge"\nargs = ["mcp-stdio", "--hub", "${base}"]\n\n[mcp_servers.bridge.env]\nBRIDGE_TOKEN = "<paste-token-here>"\nBRIDGE_PROJECT = "${slug}"`,
     },
     {
       id: 'tunnel',
       title: 'Remote Tunnel (Cloudflare / Tailscale)',
       language: 'bash',
-      description: 'Expose local Collab Hub securely with bearer token auth enabled (never use --dev-no-auth remotely).',
-      code: `# Option A — Tailscale Serve (private tailnet HTTPS)\ntailscale serve --bg ${base}\n\n# Option B — Cloudflare Quick Tunnel (temporary HTTPS)\ncloudflared tunnel --url ${base}\n\n# Mint an operator token first:\ncollab token create --agent zane --role admin --name phone-web`,
+      description: 'Expose local Bridge Hub securely with bearer token auth enabled (never use --dev-no-auth remotely).',
+      code: `# Option A — Tailscale Serve (private tailnet HTTPS)\ntailscale serve --bg ${base}\n\n# Option B — Cloudflare Quick Tunnel (temporary HTTPS)\ncloudflared tunnel --url ${base}\n\n# Mint an operator token first:\nbridge token create --agent alice --role admin --name phone-web`,
     },
   ];
 }
@@ -1056,7 +1060,7 @@ export function initApp() {
     setSseStatus('offline', 'Auth Required');
     renderAuthButton();
     if (state.activeModal !== 'auth') {
-      openAuthModal('Enter your bearer token to unlock this Collab hub.');
+      openAuthModal('Enter your bearer token to unlock this Bridge hub.');
     }
   }
 
@@ -2148,7 +2152,7 @@ export function initApp() {
             ${notice ? `<div class="finding-detail">${escapeHtml(notice)}</div>` : ''}
             <div class="form-field">
               <label class="form-label" for="auth-token-input">Bearer Token (stored in sessionStorage only)</label>
-              <input id="auth-token-input" name="token" type="password" class="text-input mono" value="${escapeHtml(state.token)}" placeholder="clb_..." autocomplete="off">
+              <input id="auth-token-input" name="token" type="password" class="text-input mono" value="${escapeHtml(state.token)}" placeholder="brg_..." autocomplete="off">
             </div>
             <p class="muted-text" style="margin:0">
               Sent via <code class="inline-code">Authorization: Bearer &lt;token&gt;</code> on all REST calls and the live <code class="inline-code">/api/events</code> SSE stream. Cleared automatically when this browser tab closes.

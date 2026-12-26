@@ -498,7 +498,27 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         handoff_tool_definition(),
+        attachment_upload_tool_definition(),
     ]
+}
+
+fn attachment_upload_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_attachment_upload",
+        "Upload a file, raster image, or self-contained HTML UI mockup attachment to Bridge. Returns an authenticated /api/attachments/<id> URL and ready-to-embed markdown snippet. HTML mockups (.html) render inside the app's offline sandboxed mockup viewer (no network, no cookies/origin access).",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_slug": { "type": "string", "description": "Owning project slug." },
+                "filename": { "type": "string", "description": "Filename (e.g. 'approval-card-mockup.html' or 'screenshot.png')." },
+                "content_type": { "type": "string", "description": "Optional MIME type (e.g. 'text/html', 'image/png')." },
+                "text_content": { "type": "string", "description": "UTF-8 text payload (for self-contained HTML mockups, markdown, JSON). Mutually exclusive with data_base64." },
+                "data_base64": { "type": "string", "description": "Base64-encoded binary payload (for PNG/JPEG/WebP screenshots or files). Mutually exclusive with text_content." }
+            },
+            "required": ["project_slug", "filename"],
+            "additionalProperties": false
+        }),
+    )
 }
 
 fn handoff_tool_definition() -> ToolDefinition {
@@ -613,10 +633,10 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 30 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 31 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(30);
+    let mut defs = Vec::with_capacity(31);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

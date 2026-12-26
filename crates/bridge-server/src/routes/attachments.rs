@@ -196,7 +196,17 @@ pub async fn get_attachment(
     let mut resp = Response::new(axum::body::Body::from(stored.data));
     *resp.status_mut() = StatusCode::OK;
     let headers = resp.headers_mut();
-    let content_type = HeaderValue::from_str(&stored.meta.content_type)
+    // Never serve active HTML/SVG payloads directly as executable content on the Bridge origin.
+    // The app's sandboxed mockup viewer fetches raw UTF-8 text and renders inside an originless
+    // sandboxed iframe/WKWebView with an egress-blocking CSP.
+    let served_content_type = if stored.meta.is_image {
+        stored.meta.content_type.as_str()
+    } else if stored.meta.content_type == "text/html" {
+        "text/plain; charset=utf-8"
+    } else {
+        stored.meta.content_type.as_str()
+    };
+    let content_type = HeaderValue::from_str(served_content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(
@@ -204,9 +214,19 @@ pub async fn get_attachment(
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
+    if let Ok(orig_ct) = HeaderValue::from_str(&stored.meta.content_type) {
+        headers.insert(
+            axum::http::HeaderName::from_static("x-bridge-original-content-type"),
+            orig_ct,
+        );
+    }
 
     let safe_name = stored.meta.filename.replace(['"', '\\', '\r', '\n'], "_");
     let disp = if stored.meta.is_image {

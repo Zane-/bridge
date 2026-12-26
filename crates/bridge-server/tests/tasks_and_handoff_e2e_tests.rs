@@ -275,3 +275,70 @@ async fn portable_handoff_rest_and_mcp_preserve_provenance_and_budget() -> Resul
 
     Ok(())
 }
+
+#[tokio::test]
+async fn html_mockup_attachment_upload_and_non_executable_download_headers() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+
+    let sid = server.mcp_initialize(&neon_tok).await?;
+    let uploaded = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            20,
+            "bridge_attachment_upload",
+            json!({
+                "project_slug": "bridge",
+                "filename": "card-mockup.html",
+                "text_content": "<!doctype html><html><body><h1>Mockup</h1><script>document.title='ok'</script></body></html>"
+            }),
+        )
+        .await?;
+
+    let att_url = uploaded["attachment"]["url"].as_str().unwrap().to_string();
+    assert_eq!(uploaded["attachment"]["content_type"], "text/html");
+    assert_eq!(uploaded["attachment"]["is_image"], false);
+    assert_eq!(
+        uploaded["markdown"],
+        format!("[card-mockup.html]({att_url})")
+    );
+
+    // Direct GET of an HTML attachment MUST NEVER serve executable text/html on the Bridge origin!
+    let resp = server
+        .client
+        .get(server.url(&att_url))
+        .bearer_auth(&neon_tok)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("sandbox; default-src 'none'")
+    );
+    assert!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("attachment;")
+    );
+    let raw_body = resp.text().await?;
+    assert!(raw_body.contains("<h1>Mockup</h1>"));
+
+    Ok(())
+}

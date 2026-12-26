@@ -34,6 +34,7 @@ fn normalize_content_type(raw: &str, filename: &str) -> String {
         "application/pdf" => return "application/pdf".to_string(),
         "text/plain" => return "text/plain".to_string(),
         "text/markdown" => return "text/markdown".to_string(),
+        "text/html" => return "text/html".to_string(),
         "application/json" => return "application/json".to_string(),
         "text/csv" => return "text/csv".to_string(),
         _ => {}
@@ -51,6 +52,7 @@ fn normalize_content_type(raw: &str, filename: &str) -> String {
         Some("heic" | "heif") => "image/heic".to_string(),
         Some("pdf") => "application/pdf".to_string(),
         Some("md") => "text/markdown".to_string(),
+        Some("html" | "htm") => "text/html".to_string(),
         Some("json") => "application/json".to_string(),
         Some("csv") => "text/csv".to_string(),
         Some("txt" | "log") => "text/plain".to_string(),

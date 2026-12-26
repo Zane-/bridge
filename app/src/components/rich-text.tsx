@@ -5,6 +5,10 @@ import { Modal, Platform, Pressable, ScrollView, Text, View } from 'react-native
 
 import { Icon } from '@/components/icon';
 import {
+  SandboxedHtmlAttachmentModal,
+  SandboxedHtmlPreview,
+} from '@/components/sandboxed-html-preview';
+import {
   type InlineRun,
   type MarkdownBlock,
   parseInlineRuns,
@@ -12,6 +16,11 @@ import {
   shortSha,
   shouldFoldBlocks,
 } from '@/lib/format';
+import {
+  isHtmlAttachmentLabel,
+  isHtmlPreviewFenceLang,
+  looksLikePreviewableHtml,
+} from '@/lib/sandbox-html';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 
@@ -30,10 +39,21 @@ export const RichText = React.memo(function RichText({
   const { setQuickRef, serverUrl, authToken } = useBridgeMedia();
   const [expanded, setExpanded] = useState(false);
   const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
+  const [openHtmlAttachment, setOpenHtmlAttachment] = useState<{
+    url: string;
+    label: string;
+  } | null>(null);
+  const [previewedCodeIndices, setPreviewedCodeIndices] = useState<Record<number, boolean>>({});
 
   const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
-  const hasImageBlock = useMemo(() => blocks.some((b) => b.kind === 'image'), [blocks]);
-  const foldable = foldLong && !hasImageBlock && shouldFoldBlocks(blocks, content);
+  const hasRichEmbed = useMemo(
+    () =>
+      blocks.some(
+        (b) => b.kind === 'image' || (b.kind === 'code' && isHtmlPreviewFenceLang(b.lang)),
+      ),
+    [blocks],
+  );
+  const foldable = foldLong && !hasRichEmbed && shouldFoldBlocks(blocks, content);
   const visibleBlocks = useMemo<MarkdownBlock[]>(() => {
     if (!foldable || expanded) return blocks;
     const first = blocks[0];
@@ -185,18 +205,25 @@ export const RichText = React.memo(function RichText({
             );
           case 'attachment': {
             const fullUrl = resolveMediaUrl(run.url);
+            const isHtmlMockup = isHtmlAttachmentLabel(run.label);
             return (
               <Text
                 key={key}
-                accessibilityRole="link"
-                onPress={() => void Linking.openURL(fullUrl)}
+                accessibilityRole={isHtmlMockup ? 'button' : 'link'}
+                onPress={() => {
+                  if (isHtmlMockup) {
+                    setOpenHtmlAttachment({ url: fullUrl, label: run.label });
+                  } else {
+                    void Linking.openURL(fullUrl);
+                  }
+                }}
                 style={{
                   color: colors.accent,
                   fontWeight: '600',
                   backgroundColor: colors.accentSoft,
                 }}
               >
-                {` 📎 ${run.label} `}
+                {isHtmlMockup ? ` ✦ Preview ${run.label} ` : ` 📎 ${run.label} `}
               </Text>
             );
           }
@@ -319,7 +346,27 @@ export const RichText = React.memo(function RichText({
                 ))}
               </View>
             );
-          case 'code':
+          case 'code': {
+            const alwaysPreview = isHtmlPreviewFenceLang(block.lang);
+            const canOptInPreview = !alwaysPreview && looksLikePreviewableHtml(block.lang, block.content);
+            if (alwaysPreview || previewedCodeIndices[bIdx]) {
+              return (
+                <SandboxedHtmlPreview
+                  key={key}
+                  html={block.content}
+                  title={block.lang || 'HTML Preview'}
+                  onCollapseToCode={
+                    alwaysPreview
+                      ? undefined
+                      : () =>
+                          setPreviewedCodeIndices((prev) => ({
+                            ...prev,
+                            [bIdx]: false,
+                          }))
+                  }
+                />
+              );
+            }
             return (
               <View
                 key={key}
@@ -333,18 +380,46 @@ export const RichText = React.memo(function RichText({
                   maxWidth: '100%',
                 }}
               >
-                {block.lang ? (
+                {block.lang || canOptInPreview ? (
                   <View
                     style={{
                       paddingHorizontal: spacing.md,
                       paddingVertical: spacing.xs,
                       borderBottomWidth: 1,
                       borderBottomColor: colors.borderSubtle,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
                     }}
                   >
                     <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      {block.lang}
+                      {block.lang || 'html'}
                     </Text>
+                    {canOptInPreview ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() =>
+                          setPreviewedCodeIndices((prev) => ({
+                            ...prev,
+                            [bIdx]: true,
+                          }))
+                        }
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 2,
+                          borderRadius: radius.xs,
+                          backgroundColor: colors.accentSoft,
+                        }}
+                      >
+                        <Icon name="sparkles" size={11} color={colors.accent} />
+                        <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                          Preview Sandboxed
+                        </Text>
+                      </Pressable>
+                    ) : null}
                   </View>
                 ) : null}
                 <ScrollView
@@ -361,6 +436,7 @@ export const RichText = React.memo(function RichText({
                 </ScrollView>
               </View>
             );
+          }
           case 'table':
             return (
               <View
@@ -462,6 +538,16 @@ export const RichText = React.memo(function RichText({
             {expanded ? 'Show less' : 'Show more'}
           </Text>
         </Pressable>
+      ) : null}
+
+      {/* Fullscreen Sandboxed HTML Attachment Viewer — mounted strictly on demand */}
+      {openHtmlAttachment ? (
+        <SandboxedHtmlAttachmentModal
+          url={openHtmlAttachment.url}
+          title={openHtmlAttachment.label}
+          authHeaders={mediaHeaders}
+          onClose={() => setOpenHtmlAttachment(null)}
+        />
       ) : null}
 
       {/* Fullscreen Image Lightbox — mounted strictly on demand so list cells never allocate hidden native Modals */}

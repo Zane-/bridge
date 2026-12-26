@@ -43,6 +43,10 @@ export interface ReviewMark {
   state: MarkState;
   label: string;
   stale: boolean;
+  reviewed_sha?: string | null;
+  reviewer_id?: string | null;
+  reviewed_at?: string | null;
+  findings_count?: number;
 }
 
 export interface ReviewMarks {
@@ -55,6 +59,12 @@ export interface ReviewSummary {
   review_status: string;
   review_bucket: ReviewBucket;
   review_marks: ReviewMarks;
+  head_sha?: string | null;
+  is_draft?: boolean;
+  merge_gate_passed?: boolean;
+  gate_blockers?: string[];
+  next_actor?: string | null;
+  last_reviewed_sha?: string | null;
 }
 
 export interface AgentPresence {

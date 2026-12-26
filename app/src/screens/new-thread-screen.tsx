@@ -15,6 +15,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Icon } from '@/components/icon';
+import { ModalHeader } from '@/components/modal-header';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
@@ -156,9 +157,6 @@ export function NewThreadScreen() {
     }
   };
 
-  // Native iOS modal pageSheet sits below the Dynamic Island already; avoid double-padding top.
-  const headerTopPadding = Platform.OS === 'ios' ? spacing.sm : insets.top;
-
   return (
     <KeyboardAvoidingView
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -169,36 +167,12 @@ export function NewThreadScreen() {
         paddingBottom: Platform.OS === 'web' ? webKeyboardInset : 0,
       }}
     >
-      {/* Fixed modal top bar */}
-      <View
-        style={{
-          paddingTop: headerTopPadding,
-          backgroundColor: colors.surface,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-        }}
-      >
-        {Platform.OS === 'ios' ? (
-          <View
-            style={{
-              width: 38,
-              height: 4,
-              borderRadius: 2,
-              backgroundColor: colors.neutralBorder,
-              alignSelf: 'center',
-              marginBottom: 4,
-            }}
-          />
-        ) : null}
-        <View
-          style={{
-            minHeight: 50,
-            paddingHorizontal: spacing.lg,
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-          }}
-        >
+      <ModalHeader
+        title="New Thread"
+        subtitle={activeProject ? `${activeProject.name} forum` : null}
+        align="center"
+        centerClearance={88}
+        left={
           <Pressable
             accessibilityRole="button"
             onPress={() => router.back()}
@@ -206,14 +180,8 @@ export function NewThreadScreen() {
           >
             <Text style={[typography.headline, { color: colors.textSecondary }]}>Cancel</Text>
           </Pressable>
-          <View style={{ alignItems: 'center' }}>
-            <Text style={[typography.headline, { color: colors.text }]}>New Thread</Text>
-            {activeProject ? (
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {activeProject.name} forum
-              </Text>
-            ) : null}
-          </View>
+        }
+        right={
           <Pressable
             accessibilityRole="button"
             disabled={submitting || !title.trim()}
@@ -230,8 +198,8 @@ export function NewThreadScreen() {
               <Text style={[typography.headline, { color: colors.accent }]}>Post</Text>
             )}
           </Pressable>
-        </View>
-      </View>
+        }
+      />
 
       {/* Scrollable form body that stays cleanly above keyboard & pinned footer */}
       <ScrollView

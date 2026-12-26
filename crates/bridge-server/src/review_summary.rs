@@ -65,6 +65,18 @@ pub struct ReviewMark {
     pub label: String,
     /// `true` when this verdict was recorded against an older or unverified `head_sha`.
     pub stale: bool,
+    /// Exact commit SHA this mark was recorded against, when backed by a review record.
+    #[serde(default)]
+    pub reviewed_sha: Option<String>,
+    /// Agent/user handle that produced this mark, when backed by a review record.
+    #[serde(default)]
+    pub reviewer_id: Option<String>,
+    /// RFC 3339 timestamp of the verdict, when backed by a review record.
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+    /// Number of structured findings attached to this verdict.
+    #[serde(default)]
+    pub findings_count: usize,
 }
 
 /// Fixed-order three-mark summary (`Neon`, `Tuppence`, `Checks`).
@@ -87,6 +99,24 @@ pub struct ReviewSummary {
     pub review_bucket: ReviewBucket,
     /// Fixed-order Neon / Tuppence / Checks marks.
     pub review_marks: ReviewMarks,
+    /// Exact commit SHA that this summary is bound to.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// `true` when the item is a GitHub draft PR (`kind == Pr && status == InProgress`).
+    #[serde(default)]
+    pub is_draft: bool,
+    /// `true` strictly when every merge gate passes on exact `head_sha` (approved + green checks + non-draft).
+    #[serde(default)]
+    pub merge_gate_passed: bool,
+    /// Explicit plain-English blockers keeping the merge gate closed on `head_sha`.
+    #[serde(default)]
+    pub gate_blockers: Vec<String>,
+    /// Next responsible actor (`"Neon"`, `"Tuppence"`, `"Author"`, `"Zane"`, `"CI"`, or `"Merge ready"`).
+    #[serde(default)]
+    pub next_actor: Option<String>,
+    /// Most recent eligible cross-model reviewed SHA (helps surface head-drift when `!= head_sha`).
+    #[serde(default)]
+    pub last_reviewed_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,31 +166,38 @@ fn reviewer_key(review: &ReviewRecord) -> String {
     }
 }
 
+fn empty_mark(state: MarkState, label: &str) -> ReviewMark {
+    ReviewMark {
+        state,
+        label: label.to_string(),
+        stale: false,
+        reviewed_sha: None,
+        reviewer_id: None,
+        reviewed_at: None,
+        findings_count: 0,
+    }
+}
+
+fn short_sha_prefix(sha: &str) -> &str {
+    let trimmed = sha.trim();
+    let end = trimmed
+        .char_indices()
+        .nth(8)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    &trimmed[..end]
+}
+
 fn compute_checks_mark(checks_status: Option<&str>) -> ReviewMark {
     let normalized = checks_status
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     match normalized.as_deref() {
-        Some("green" | "passing" | "pass" | "success") => ReviewMark {
-            state: MarkState::Approved,
-            label: "Passing".to_string(),
-            stale: false,
-        },
-        Some("failed" | "failing" | "failure" | "error") => ReviewMark {
-            state: MarkState::Failed,
-            label: "Failed".to_string(),
-            stale: false,
-        },
-        Some(_) => ReviewMark {
-            state: MarkState::Running,
-            label: "Running".to_string(),
-            stale: false,
-        },
-        None => ReviewMark {
-            state: MarkState::None,
-            label: "No checks".to_string(),
-            stale: false,
-        },
+        Some("green" | "passing" | "pass" | "success") => {
+            empty_mark(MarkState::Approved, "Passing")
+        }
+        Some("failed" | "failing" | "failure" | "error") => empty_mark(MarkState::Failed, "Failed"),
+        Some(_) => empty_mark(MarkState::Running, "Running"),
+        None => empty_mark(MarkState::None, "No checks"),
     }
 }
 
@@ -208,49 +245,299 @@ fn compute_slot_mark(
 ) -> ReviewMark {
     // Author slot always stays "Author" — same-family self-reviews never overwrite it.
     if author_slot == slot {
-        return ReviewMark {
-            state: MarkState::Author,
-            label: "Author".to_string(),
-            stale: false,
-        };
+        return empty_mark(MarkState::Author, "Author");
     }
 
     let Some(review) = latest else {
-        return ReviewMark {
-            state: MarkState::Waiting,
-            label: "Waiting".to_string(),
-            stale: false,
-        };
+        return empty_mark(MarkState::Waiting, "Waiting");
     };
 
     let current_sha = head_sha.map(str::trim).filter(|s| !s.is_empty());
     let matches_exact_head =
         current_sha.is_some_and(|sha| sha.eq_ignore_ascii_case(review.head_sha.trim()));
+    let reviewed_sha = Some(review.head_sha.trim().to_string()).filter(|s| !s.is_empty());
+    let reviewer_id = Some(review.reviewer_id.clone());
+    let reviewed_at = Some(review.created_at.clone());
+    let findings_count = review.findings.len();
+
     if !matches_exact_head {
         return ReviewMark {
             state: MarkState::Stale,
             label: "Old head".to_string(),
             stale: true,
+            reviewed_sha,
+            reviewer_id,
+            reviewed_at,
+            findings_count,
         };
     }
 
-    match review.verdict {
-        ReviewVerdict::Approved => ReviewMark {
-            state: MarkState::Approved,
-            label: "Approved".to_string(),
-            stale: false,
-        },
-        ReviewVerdict::ChangesRequested => ReviewMark {
-            state: MarkState::ChangesRequested,
-            label: "Changes".to_string(),
-            stale: false,
-        },
-        ReviewVerdict::Commented => ReviewMark {
-            state: MarkState::Commented,
-            label: "Commented".to_string(),
-            stale: false,
-        },
+    let (state, label) = match review.verdict {
+        ReviewVerdict::Approved => (MarkState::Approved, "Approved"),
+        ReviewVerdict::ChangesRequested => (MarkState::ChangesRequested, "Changes"),
+        ReviewVerdict::Commented => (MarkState::Commented, "Commented"),
+    };
+    ReviewMark {
+        state,
+        label: label.to_string(),
+        stale: false,
+        reviewed_sha,
+        reviewer_id,
+        reviewed_at,
+        findings_count,
     }
+}
+
+fn expected_reviewer_name(author_slot: ReviewerSlot, neon_mark: &ReviewMark) -> &'static str {
+    match author_slot {
+        ReviewerSlot::Tuppence => "Neon",
+        ReviewerSlot::Neon => "Tuppence",
+        ReviewerSlot::Other => {
+            if neon_mark.state == MarkState::Waiting {
+                "Neon"
+            } else {
+                "Tuppence"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadReviewState {
+    Approved,
+    ChangesRequested { findings_count: usize },
+    StaleHead,
+    Pending,
+}
+
+struct GateContext<'a> {
+    is_pr: bool,
+    is_draft: bool,
+    status: ItemStatus,
+    head_sha: Option<&'a str>,
+    last_reviewed_sha: Option<&'a str>,
+    head_review: HeadReviewState,
+    checks_state: MarkState,
+    expected_reviewer: &'static str,
+}
+
+fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
+    if ctx.status == ItemStatus::Merged {
+        return ("Merged".to_string(), ReviewBucket::Ready);
+    }
+    if ctx.status == ItemStatus::Closed {
+        return ("Closed".to_string(), ReviewBucket::Ready);
+    }
+    if ctx.status == ItemStatus::Blocked {
+        return ("Needs Zane".to_string(), ReviewBucket::NeedsZane);
+    }
+    if ctx.head_sha.is_none() {
+        return ("No head SHA".to_string(), ReviewBucket::NeedsReviewer);
+    }
+    match ctx.head_review {
+        HeadReviewState::StaleHead => (
+            "New head, review again".to_string(),
+            ReviewBucket::NeedsReviewer,
+        ),
+        HeadReviewState::ChangesRequested { .. } => {
+            ("Changes requested".to_string(), ReviewBucket::NeedsAuthor)
+        }
+        HeadReviewState::Pending if ctx.status == ItemStatus::ChangesRequested => {
+            ("Changes requested".to_string(), ReviewBucket::NeedsAuthor)
+        }
+        HeadReviewState::Approved => {
+            if ctx.checks_state == MarkState::Failed {
+                ("Checks failed".to_string(), ReviewBucket::NeedsAuthor)
+            } else if ctx.is_draft {
+                (
+                    "Draft · approved on head".to_string(),
+                    ReviewBucket::Running,
+                )
+            } else if ctx.checks_state == MarkState::Running {
+                ("Checks running".to_string(), ReviewBucket::Running)
+            } else if ctx.is_pr && ctx.checks_state == MarkState::None {
+                (
+                    "Approved · awaiting checks".to_string(),
+                    ReviewBucket::Running,
+                )
+            } else {
+                ("Ready to merge".to_string(), ReviewBucket::Ready)
+            }
+        }
+        HeadReviewState::Pending => {
+            if ctx.checks_state == MarkState::Failed {
+                ("Checks failed".to_string(), ReviewBucket::NeedsAuthor)
+            } else if ctx.status == ItemStatus::InProgress && ctx.checks_state == MarkState::Running
+            {
+                ("Checks running".to_string(), ReviewBucket::Running)
+            } else {
+                (
+                    format!("Waiting for {}", ctx.expected_reviewer),
+                    ReviewBucket::NeedsReviewer,
+                )
+            }
+        }
+    }
+}
+
+fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<String>) {
+    if matches!(ctx.status, ItemStatus::Merged | ItemStatus::Closed) {
+        return (false, Vec::new(), None);
+    }
+
+    let mut blockers = Vec::new();
+    if ctx.status == ItemStatus::Blocked {
+        blockers.push("Blocked — requires operator decision".to_string());
+    }
+    if ctx.is_draft {
+        blockers.push("PR is still a draft".to_string());
+    }
+    if ctx.head_sha.is_none() {
+        blockers.push("Missing commit head SHA".to_string());
+    } else {
+        match ctx.head_review {
+            HeadReviewState::StaleHead => {
+                let msg = ctx.last_reviewed_sha.map_or_else(
+                    || "Head advanced since prior review".to_string(),
+                    |old| format!("Prior review was on older head {}", short_sha_prefix(old)),
+                );
+                blockers.push(msg);
+            }
+            HeadReviewState::ChangesRequested { findings_count } => {
+                let sha_suffix = ctx
+                    .head_sha
+                    .map_or(String::new(), |s| format!(" on {}", short_sha_prefix(s)));
+                let findings_suffix = if findings_count > 0 {
+                    let noun = if findings_count == 1 {
+                        "finding"
+                    } else {
+                        "findings"
+                    };
+                    format!(" ({findings_count} {noun})")
+                } else {
+                    String::new()
+                };
+                blockers.push(format!("Changes requested{sha_suffix}{findings_suffix}"));
+            }
+            HeadReviewState::Pending if ctx.status == ItemStatus::ChangesRequested => {
+                let sha_suffix = ctx
+                    .head_sha
+                    .map_or(String::new(), |s| format!(" on {}", short_sha_prefix(s)));
+                blockers.push(format!("Changes requested{sha_suffix}"));
+            }
+            HeadReviewState::Pending => {
+                blockers.push(format!(
+                    "Awaiting cross-model approval from {}",
+                    ctx.expected_reviewer
+                ));
+            }
+            HeadReviewState::Approved => {}
+        }
+    }
+
+    match ctx.checks_state {
+        MarkState::Failed => {
+            let sha_suffix = ctx
+                .head_sha
+                .map_or(String::new(), |s| format!(" on {}", short_sha_prefix(s)));
+            blockers.push(format!("Checks failing{sha_suffix}"));
+        }
+        MarkState::Running => {
+            blockers.push("Checks still running on head".to_string());
+        }
+        MarkState::None if ctx.is_pr => {
+            blockers.push("Presubmit/checks not reported green on head".to_string());
+        }
+        _ => {}
+    }
+
+    let merge_gate_passed = blockers.is_empty();
+    let is_approved = ctx.head_review == HeadReviewState::Approved;
+    let is_changes = matches!(ctx.head_review, HeadReviewState::ChangesRequested { .. });
+    let next_actor = if merge_gate_passed {
+        Some("Merge ready".to_string())
+    } else if ctx.status == ItemStatus::Blocked {
+        Some("Zane".to_string())
+    } else if is_changes
+        || ctx.checks_state == MarkState::Failed
+        || (ctx.status == ItemStatus::ChangesRequested && !is_approved)
+        || (ctx.is_draft && is_approved)
+    {
+        Some("Author".to_string())
+    } else if is_approved
+        && (ctx.checks_state == MarkState::Running
+            || (ctx.is_pr && ctx.checks_state == MarkState::None))
+    {
+        Some("CI".to_string())
+    } else if !is_approved {
+        Some(ctx.expected_reviewer.to_string())
+    } else {
+        Some("Author".to_string())
+    };
+
+    (merge_gate_passed, blockers, next_actor)
+}
+
+fn evaluate_head_reviews(
+    eligible_reviews: &[(usize, &ReviewRecord)],
+    head_sha: Option<&str>,
+) -> (HeadReviewState, Option<String>) {
+    // When `head_sha` is missing/empty, exact-head matching is impossible.
+    let mut latest_current_by_reviewer: BTreeMap<String, (usize, &ReviewRecord)> = BTreeMap::new();
+    if let Some(sha) = head_sha {
+        for &(idx, rev) in eligible_reviews {
+            if !rev.head_sha.trim().eq_ignore_ascii_case(sha) {
+                continue;
+            }
+            let key = reviewer_key(rev);
+            let replace =
+                latest_current_by_reviewer
+                    .get(&key)
+                    .is_none_or(|&(existing_idx, existing)| {
+                        (rev.created_at.as_str(), idx)
+                            > (existing.created_at.as_str(), existing_idx)
+                    });
+            if replace {
+                latest_current_by_reviewer.insert(key, (idx, rev));
+            }
+        }
+    }
+
+    let has_current_approval = latest_current_by_reviewer
+        .values()
+        .any(|(_, r)| r.verdict == ReviewVerdict::Approved);
+    let has_current_changes = latest_current_by_reviewer
+        .values()
+        .any(|(_, r)| r.verdict == ReviewVerdict::ChangesRequested);
+    let current_findings_count: usize = latest_current_by_reviewer
+        .values()
+        .filter(|(_, r)| r.verdict == ReviewVerdict::ChangesRequested)
+        .map(|(_, r)| r.findings.len())
+        .sum();
+    let has_stale_head =
+        head_sha.is_some() && !eligible_reviews.is_empty() && latest_current_by_reviewer.is_empty();
+    let head_review = if has_stale_head {
+        HeadReviewState::StaleHead
+    } else if has_current_changes {
+        HeadReviewState::ChangesRequested {
+            findings_count: current_findings_count,
+        }
+    } else if has_current_approval {
+        HeadReviewState::Approved
+    } else {
+        HeadReviewState::Pending
+    };
+    let last_reviewed_sha = eligible_reviews
+        .iter()
+        .max_by(|(a_idx, a), (b_idx, b)| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a_idx.cmp(b_idx))
+        })
+        .map(|(_, r)| r.head_sha.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    (head_review, last_reviewed_sha)
 }
 
 /// Computes the exact-`head_sha` plain-English review outcome, sort bucket, and fixed marks.
@@ -281,78 +568,24 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
         .enumerate()
         .filter(|(_, r)| is_cross_model_eligible(author_slot, &item.author_id, r))
         .collect();
+    let (head_review, last_reviewed_sha) = evaluate_head_reviews(&eligible_reviews, head_sha);
 
-    // When `head_sha` is missing/empty, exact-head matching is impossible: current_reviews is empty.
-    let mut latest_current_by_reviewer: BTreeMap<String, (usize, &ReviewRecord)> = BTreeMap::new();
-    if let Some(sha) = head_sha {
-        for &(idx, rev) in &eligible_reviews {
-            if !rev.head_sha.trim().eq_ignore_ascii_case(sha) {
-                continue;
-            }
-            let key = reviewer_key(rev);
-            let replace =
-                latest_current_by_reviewer
-                    .get(&key)
-                    .is_none_or(|&(existing_idx, existing)| {
-                        (rev.created_at.as_str(), idx)
-                            > (existing.created_at.as_str(), existing_idx)
-                    });
-            if replace {
-                latest_current_by_reviewer.insert(key, (idx, rev));
-            }
-        }
-    }
+    let is_pr = item.kind == bridge_core::ItemKind::Pr;
+    let is_draft = is_pr && item.status == ItemStatus::InProgress;
+    let expected_reviewer = expected_reviewer_name(author_slot, &neon_mark);
 
-    let has_current_approval = latest_current_by_reviewer
-        .values()
-        .any(|(_, r)| r.verdict == ReviewVerdict::Approved);
-    let has_current_changes = latest_current_by_reviewer
-        .values()
-        .any(|(_, r)| r.verdict == ReviewVerdict::ChangesRequested);
-    let has_stale_head =
-        head_sha.is_some() && !eligible_reviews.is_empty() && latest_current_by_reviewer.is_empty();
-
-    let (review_status, review_bucket) = if item.status == ItemStatus::Merged {
-        ("Merged".to_string(), ReviewBucket::Ready)
-    } else if item.status == ItemStatus::Closed {
-        ("Closed".to_string(), ReviewBucket::Ready)
-    } else if item.status == ItemStatus::Blocked {
-        ("Needs Zane".to_string(), ReviewBucket::NeedsZane)
-    } else if head_sha.is_none() {
-        ("No head SHA".to_string(), ReviewBucket::NeedsReviewer)
-    } else if has_stale_head {
-        (
-            "New head, review again".to_string(),
-            ReviewBucket::NeedsReviewer,
-        )
-    } else if has_current_changes
-        || (item.status == ItemStatus::ChangesRequested && !has_current_approval)
-    {
-        ("Changes requested".to_string(), ReviewBucket::NeedsAuthor)
-    } else if checks_mark.state == MarkState::Failed {
-        ("Checks failed".to_string(), ReviewBucket::NeedsAuthor)
-    } else if has_current_approval {
-        if checks_mark.state == MarkState::Running {
-            ("Checks running".to_string(), ReviewBucket::Running)
-        } else {
-            ("Ready to merge".to_string(), ReviewBucket::Ready)
-        }
-    } else if item.status == ItemStatus::InProgress && checks_mark.state == MarkState::Running {
-        ("Checks running".to_string(), ReviewBucket::Running)
-    } else {
-        let waiting = match author_slot {
-            ReviewerSlot::Tuppence => "Waiting for Neon",
-            ReviewerSlot::Neon => "Waiting for Tuppence",
-            ReviewerSlot::Other => {
-                if neon_mark.state == MarkState::Waiting {
-                    "Waiting for Neon"
-                } else {
-                    "Waiting for Tuppence"
-                }
-            }
-        };
-        (waiting.to_string(), ReviewBucket::NeedsReviewer)
+    let ctx = GateContext {
+        is_pr,
+        is_draft,
+        status: item.status,
+        head_sha,
+        last_reviewed_sha: last_reviewed_sha.as_deref(),
+        head_review,
+        checks_state: checks_mark.state,
+        expected_reviewer,
     };
+    let (review_status, review_bucket) = classify_review_outcome(&ctx);
+    let (merge_gate_passed, gate_blockers, next_actor) = compute_gate_details(&ctx);
 
     ReviewSummary {
         review_status,
@@ -362,6 +595,12 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
             tuppence: tuppence_mark,
             checks: checks_mark,
         },
+        head_sha: head_sha.map(ToString::to_string),
+        is_draft,
+        merge_gate_passed,
+        gate_blockers,
+        next_actor,
+        last_reviewed_sha,
     }
 }
 
@@ -630,5 +869,75 @@ mod tests {
         let closed_summary = compute_review_summary(&closed, &[]);
         assert_eq!(closed_summary.review_status, "Closed");
         assert_eq!(closed_summary.review_bucket, ReviewBucket::Ready);
+        assert!(!closed_summary.merge_gate_passed);
+        assert_eq!(closed_summary.gate_blockers, Vec::<String>::new());
+    }
+
+    #[test]
+    fn pr_missing_checks_or_draft_never_passes_merge_gate() {
+        let mut pr = sample_pr("opus-mac", "Claude Opus 5.6", ItemStatus::Approved);
+        pr.checks_status = None;
+        let rev = sample_review(
+            "r1",
+            "neon-mac",
+            "Gemini Neon",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-26T10:00:00Z",
+        );
+
+        let missing_checks = compute_review_summary(&pr, std::slice::from_ref(&rev));
+        assert_eq!(missing_checks.review_status, "Approved · awaiting checks");
+        assert_eq!(missing_checks.review_bucket, ReviewBucket::Running);
+        assert!(!missing_checks.merge_gate_passed);
+        assert_eq!(missing_checks.next_actor.as_deref(), Some("CI"));
+        assert!(
+            missing_checks
+                .gate_blockers
+                .iter()
+                .any(|b| b.contains("Presubmit/checks"))
+        );
+
+        // Even with green checks, a draft PR stays gated until marked ready.
+        pr.checks_status = Some("passing".to_string());
+        pr.status = ItemStatus::InProgress;
+        let draft_approved = compute_review_summary(&pr, &[rev]);
+        assert!(draft_approved.is_draft);
+        assert_eq!(draft_approved.review_status, "Draft · approved on head");
+        assert_eq!(draft_approved.review_bucket, ReviewBucket::Running);
+        assert!(!draft_approved.merge_gate_passed);
+        assert_eq!(draft_approved.next_actor.as_deref(), Some("Author"));
+        assert!(
+            draft_approved
+                .gate_blockers
+                .iter()
+                .any(|b| b.contains("draft"))
+        );
+    }
+
+    #[test]
+    fn head_drift_and_findings_populate_mark_and_gate_provenance() {
+        let pr = sample_pr("opus-mac", "Claude Opus 5.6", ItemStatus::InReview);
+        let old_rev = sample_review(
+            "r1",
+            "neon-mac",
+            "Gemini Neon",
+            "9999888877776666",
+            ReviewVerdict::Approved,
+            "2026-12-26T09:00:00Z",
+        );
+        let drifted = compute_review_summary(&pr, &[old_rev]);
+        assert!(!drifted.merge_gate_passed);
+        assert_eq!(drifted.head_sha.as_deref(), Some("1234567890abcdef"));
+        assert_eq!(
+            drifted.last_reviewed_sha.as_deref(),
+            Some("9999888877776666")
+        );
+        assert_eq!(
+            drifted.review_marks.neon.reviewed_sha.as_deref(),
+            Some("9999888877776666")
+        );
+        assert_eq!(drifted.next_actor.as_deref(), Some("Neon"));
+        assert!(drifted.gate_blockers.iter().any(|b| b.contains("99998888")));
     }
 }

@@ -21,8 +21,8 @@ pub use config::{
 pub use driver::{
     AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
     ClaudeDriver, CommandSpec, DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver,
-    ParsedCliOutput, build_bridge_only_mcp_json, driver_for_agent, execute_command_spec,
-    parse_cli_json_output,
+    ParsedCliOutput, build_agy_read_only_settings_json, build_bridge_only_mcp_json,
+    driver_for_agent, execute_command_spec, parse_cli_json_output,
 };
 pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
 pub use prompt::{TurnPromptInput, build_turn_prompt};

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Text, View } from 'react-native';
 
+import { shortSha } from '@/lib/format';
 import { spacing, typography, useAppTheme } from '@/theme';
 import type { MarkState, ReviewMark, ReviewMarks } from '@/types/bridge';
 
@@ -25,6 +26,16 @@ function markIcon(state: MarkState): IconName {
     case 'none':
       return 'clock';
   }
+}
+
+function formatMarkDetail(mark: ReviewMark): string {
+  if (mark.stale && mark.reviewed_sha) {
+    return `${mark.label} (${shortSha(mark.reviewed_sha, 7)})`;
+  }
+  if (mark.state === 'changes_requested' && (mark.findings_count ?? 0) > 0) {
+    return `${mark.label} (${mark.findings_count})`;
+  }
+  return mark.label;
 }
 
 function SingleMark({ name, mark }: { name: string; mark: ReviewMark }) {
@@ -61,7 +72,7 @@ function SingleMark({ name, mark }: { name: string; mark: ReviewMark }) {
         ]}
       >
         {name}
-        <Text style={{ color, fontWeight: '500' }}>{` · ${mark.label}`}</Text>
+        <Text style={{ color, fontWeight: '500' }}>{` · ${formatMarkDetail(mark)}`}</Text>
       </Text>
     </View>
   );
@@ -69,7 +80,8 @@ function SingleMark({ name, mark }: { name: string; mark: ReviewMark }) {
 
 /**
  * Fixed-order 3-mark row: Neon -> Tuppence -> Checks.
- * Always pairs an icon + word (never color alone); verdicts on an older head render muted gray with "Old head".
+ * Always pairs an icon + word (never color alone); verdicts on an older head render muted gray
+ * with the exact prior reviewed SHA, and changes-requested marks include finding counts.
  */
 export function ReviewMarksRow({ marks }: { marks: ReviewMarks }) {
   return (

@@ -306,6 +306,47 @@ impl ClaudeDriver {
     }
 }
 
+/// Builds an ephemeral, strict read-only `agy --settings` JSON payload for `ReadReviewReply`
+/// turns. Denies all file writes, `.env` secret reads, `git log --output`, `git diff --no-index`,
+/// and web/browser tools while allowing workspace reads, Bridge MCP tools, and read-only git commands.
+#[must_use]
+pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
+    let cwd_str = cwd.to_string_lossy();
+    let env_path = cwd.join(".env");
+    let env_local_path = cwd.join(".env.local");
+    let env_prod_path = cwd.join(".env.production");
+    json!({
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "permissions": {
+            "allow": [
+                format!("read_file({cwd_str})"),
+                "mcp(bridge/*)",
+                "command(git status)",
+                "command(git show)",
+                "command(git log)",
+                "command(git diff)",
+                "command(git rev-parse)",
+                "command(git merge-base)"
+            ],
+            "deny": [
+                "write_file(*)",
+                format!("read_file({})", env_path.to_string_lossy()),
+                format!("read_file({})", env_local_path.to_string_lossy()),
+                format!("read_file({})", env_prod_path.to_string_lossy()),
+                "command(git log --output)",
+                "command(git diff --no-index)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)"
+            ]
+        }
+    })
+    .to_string()
+}
+
 #[async_trait]
 impl AgentDriver for ClaudeDriver {
     fn capabilities(&self) -> DriverCapabilities {
@@ -313,9 +354,9 @@ impl AgentDriver for ClaudeDriver {
             runtime: "claude".to_string(),
             supports_resume: true,
             supports_preassigned_session_id: true,
-            // Passes `--restricted --tools Read,Grep,Glob,Bash --permission-mode dontAsk` +
-            // explicit deny rules; remains `false` until live-verified against permissive settings.
-            enforces_read_only: false,
+            // Live-verified via `claude_restricted_blocks_writes_despite_permissive_settings`:
+            // blocks writes, `git log --output`, `git diff --no-index`, and `.env` reads/greps.
+            enforces_read_only: true,
             enforces_strict_mcp_isolation: true,
             supports_stdin_prompt: true,
             max_supported_profile: PermissionProfile::ReadReviewReply,
@@ -339,7 +380,7 @@ impl AgentDriver for ClaudeDriver {
     }
 }
 
-/// Antigravity CLI driver (`agy -p --resume --sandbox --mode plan`).
+/// Antigravity CLI driver (`agy --output-format json --sandbox --settings <ro> --print=<prompt>`).
 #[derive(Debug, Clone)]
 pub struct AgyDriver {
     binary: PathBuf,
@@ -358,21 +399,29 @@ impl AgyDriver {
     ///
     /// # Errors
     /// Returns [`DriverError::Precondition`] if an unsupported permission profile is requested.
-    pub fn build_command_spec(&self, req: &DriverTurnRequest) -> Result<CommandSpec, DriverError> {
+    pub fn build_command_spec(
+        &self,
+        req: &DriverTurnRequest,
+        settings_path: &Path,
+    ) -> Result<CommandSpec, DriverError> {
         if req.permission_profile != PermissionProfile::ReadReviewReply {
             return Err(DriverError::Precondition(format!(
                 "AgyDriver only permits read_review_reply in Phase 1, got {}",
                 req.permission_profile
             )));
         }
+        if req.prompt.trim().is_empty() {
+            return Err(DriverError::Precondition(
+                "AgyDriver requires a non-empty prompt".to_string(),
+            ));
+        }
 
         let mut args = vec![
-            "-p".to_string(),
             "--output-format".to_string(),
             "json".to_string(),
             "--sandbox".to_string(),
-            "--mode".to_string(),
-            "plan".to_string(),
+            "--settings".to_string(),
+            settings_path.to_string_lossy().to_string(),
             "--disable-slash-commands".to_string(),
             "--print-timeout".to_string(),
             format!("{}s", req.timeout_secs),
@@ -397,12 +446,14 @@ impl AgyDriver {
         }
 
         args.extend(req.extra_args.iter().cloned());
+        // Go flag parser requires `--print=<prompt>` attached so arbitrary prompts never collide with flags.
+        args.push(format!("--print={}", req.prompt));
 
         Ok(CommandSpec {
             program: self.binary.clone(),
             args,
             cwd: req.cwd.clone(),
-            stdin_prompt: req.prompt.clone(),
+            stdin_prompt: String::new(),
         })
     }
 }
@@ -414,16 +465,19 @@ impl AgentDriver for AgyDriver {
             runtime: "agy".to_string(),
             supports_resume: true,
             supports_preassigned_session_id: false,
-            // Passes `--sandbox --mode plan --disable-slash-commands`; remains `false` until live-verified.
-            enforces_read_only: false,
+            // Live-verified via `agy_sandbox_blocks_writes_and_env_leaks_and_resumes`:
+            // OS sandbox + ephemeral `--settings` denies all writes, `.env`, and outside reads.
+            enforces_read_only: true,
             enforces_strict_mcp_isolation: false,
-            supports_stdin_prompt: true,
+            supports_stdin_prompt: false,
             max_supported_profile: PermissionProfile::ReadReviewReply,
         }
     }
 
     async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
-        let spec = self.build_command_spec(&req)?;
+        let settings_json = build_agy_read_only_settings_json(&req.cwd);
+        let guard = TempFileGuard::write_restricted("bridge-agy-settings", &settings_json)?;
+        let spec = self.build_command_spec(&req, guard.path())?;
         let raw = execute_command_spec(&spec, req.timeout_secs).await?;
         let parsed = parse_cli_json_output(&raw);
         let confirmed_sid = parsed

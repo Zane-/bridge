@@ -1,5 +1,6 @@
 //! Bridge runtime status tracking and [`GitHubBridgeHooks`] adapter for `bridge-mcp` and REST.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -48,10 +49,22 @@ pub struct BridgesStatusResponse {
     pub discord: DiscordBridgeStatus,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RepoSyncSnapshot {
+    last_sync_at: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuntimeStatusState {
+    global: BridgesStatusResponse,
+    github_by_repo: BTreeMap<String, RepoSyncSnapshot>,
+}
+
 /// Thread-safe runtime state tracker for GitHub and Discord bridges.
 #[derive(Debug, Clone, Default)]
 pub struct BridgeRuntimeStatus {
-    inner: Arc<RwLock<BridgesStatusResponse>>,
+    inner: Arc<RwLock<RuntimeStatusState>>,
 }
 
 impl BridgeRuntimeStatus {
@@ -59,30 +72,51 @@ impl BridgeRuntimeStatus {
     #[must_use]
     pub fn new(github: GitHubBridgeStatus, discord: DiscordBridgeStatus) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(BridgesStatusResponse { github, discord })),
+            inner: Arc::new(RwLock::new(RuntimeStatusState {
+                global: BridgesStatusResponse { github, discord },
+                github_by_repo: BTreeMap::new(),
+            })),
         }
     }
 
     /// Returns a cloned snapshot of both bridges' current status.
     #[must_use]
     pub fn snapshot(&self) -> BridgesStatusResponse {
-        self.inner
-            .read()
-            .map_or_else(|_| BridgesStatusResponse::default(), |guard| guard.clone())
+        self.inner.read().map_or_else(
+            |_| BridgesStatusResponse::default(),
+            |guard| guard.global.clone(),
+        )
     }
 
     /// Returns a snapshot enriched with an active project's configured `repo` and
-    /// `discord_channel_id` when present.
+    /// `discord_channel_id` when present, using that exact repo's truthful `last_sync_at` and `error`.
     #[must_use]
     pub fn snapshot_for_project(
         &self,
         active_project_repo: Option<&str>,
         active_discord_channel: Option<&str>,
     ) -> BridgesStatusResponse {
-        let mut snap = self.snapshot();
+        let Ok(guard) = self.inner.read() else {
+            return BridgesStatusResponse::default();
+        };
+        let mut snap = guard.global.clone();
         if let Some(repo) = active_project_repo.map(str::trim).filter(|r| !r.is_empty()) {
             snap.github.repo = Some(repo.to_string());
             snap.github.enabled = true;
+            let key = repo.to_ascii_lowercase();
+            if let Some(repo_sync) = guard.github_by_repo.get(&key) {
+                snap.github.last_sync_at.clone_from(&repo_sync.last_sync_at);
+                snap.github.error.clone_from(&repo_sync.error);
+            } else if guard
+                .global
+                .github
+                .repo
+                .as_deref()
+                .is_none_or(|g| !g.eq_ignore_ascii_case(repo))
+            {
+                snap.github.last_sync_at = None;
+                snap.github.error = None;
+            }
         }
         if let Some(ch) = active_discord_channel
             .map(str::trim)
@@ -96,18 +130,38 @@ impl BridgeRuntimeStatus {
     /// Records a successful GitHub sync timestamp and repository.
     pub fn record_github_sync_ok(&self, repo: &str) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.github.enabled = true;
-            guard.github.connected = true;
-            guard.github.repo = Some(repo.to_string());
-            guard.github.last_sync_at = Some(now_rfc3339());
-            guard.github.error = None;
+            let now = now_rfc3339();
+            guard.global.github.enabled = true;
+            guard.global.github.connected = true;
+            guard.global.github.repo = Some(repo.to_string());
+            guard.global.github.last_sync_at = Some(now.clone());
+            guard.global.github.error = None;
+            guard.github_by_repo.insert(
+                repo.trim().to_ascii_lowercase(),
+                RepoSyncSnapshot {
+                    last_sync_at: Some(now),
+                    error: None,
+                },
+            );
         }
     }
 
-    /// Records a GitHub sync error message.
+    /// Records a GitHub sync error message scoped to `repo`.
+    pub fn record_github_sync_err_for_repo(&self, repo: &str, err: &str) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.global.github.error = Some(err.to_string());
+            let entry = guard
+                .github_by_repo
+                .entry(repo.trim().to_ascii_lowercase())
+                .or_default();
+            entry.error = Some(err.to_string());
+        }
+    }
+
+    /// Records a global GitHub sync error message.
     pub fn record_github_sync_err(&self, err: &str) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.github.error = Some(err.to_string());
+            guard.global.github.error = Some(err.to_string());
         }
     }
 }
@@ -218,7 +272,8 @@ impl BridgeHooks for GitHubBridgeHooks {
                 Ok(payload)
             }
             Err(err) => {
-                self.status.record_github_sync_err(&err.to_string());
+                self.status
+                    .record_github_sync_err_for_repo(&repo, &err.to_string());
                 Err(err)
             }
         }
@@ -265,4 +320,42 @@ pub async fn check_gh_available() -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(ToString::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_status_tracks_github_sync_independently_per_repo() {
+        let status = BridgeRuntimeStatus::new(
+            GitHubBridgeStatus {
+                enabled: true,
+                connected: true,
+                repo: None,
+                last_sync_at: None,
+                error: None,
+            },
+            DiscordBridgeStatus::default(),
+        );
+
+        status.record_github_sync_ok("Zane-/penny");
+        status.record_github_sync_err_for_repo("Zane-/bridge", "rate limited");
+
+        let penny = status.snapshot_for_project(Some("Zane-/penny"), None);
+        assert_eq!(penny.github.repo.as_deref(), Some("Zane-/penny"));
+        assert!(penny.github.last_sync_at.is_some());
+        assert_eq!(penny.github.error, None);
+
+        let bridge = status.snapshot_for_project(Some("Zane-/bridge"), None);
+        assert_eq!(bridge.github.repo.as_deref(), Some("Zane-/bridge"));
+        assert_eq!(bridge.github.last_sync_at, None);
+        assert_eq!(bridge.github.error.as_deref(), Some("rate limited"));
+
+        // An unsynced third repo must NOT inherit Zane-/penny's sync timestamp.
+        let other = status.snapshot_for_project(Some("Zane-/other"), None);
+        assert_eq!(other.github.repo.as_deref(), Some("Zane-/other"));
+        assert_eq!(other.github.last_sync_at, None);
+        assert_eq!(other.github.error, None);
+    }
 }

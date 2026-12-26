@@ -43,6 +43,7 @@
     "web": "expo start --web",
     "export:web": "expo export --platform web",
     "typecheck": "tsc --noEmit",
+    "check:ui": "python3 ../scripts/ui_review_check.py",
     "lint": "expo lint"
   },
   "private": true

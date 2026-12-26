@@ -379,7 +379,7 @@ async fn run_github_sync_once(
                 }
             }
             Err(err) => {
-                status.record_github_sync_err(&err.to_string());
+                status.record_github_sync_err_for_repo(repo, &err.to_string());
                 warn!(
                     project = %project.slug,
                     repo,

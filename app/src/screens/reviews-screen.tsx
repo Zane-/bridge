@@ -1,3 +1,4 @@
+import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import React, { useMemo, useState } from 'react';
 import {
@@ -9,12 +10,22 @@ import {
   View,
 } from 'react-native';
 
+import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon, type IconName } from '@/components/icon';
+import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
-import { BUCKET_ORDER, PRIORITY_ORDER, shortSha } from '@/lib/format';
+import {
+  BUCKET_ORDER,
+  classifyModel,
+  PRIORITY_ORDER,
+  sanitizeHttpUrl,
+  shortSha,
+} from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
-import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ReviewBucket, ReviewSummary, WorkItem } from '@/types/bridge';
+
+type BucketFilter = 'all' | ReviewBucket;
 
 function bucketColor(bucket: ReviewBucket, colors: ReturnType<typeof useAppTheme>['colors']): string {
   switch (bucket) {
@@ -27,6 +38,20 @@ function bucketColor(bucket: ReviewBucket, colors: ReturnType<typeof useAppTheme
       return colors.accent;
     case 'ready':
       return colors.success;
+  }
+}
+
+function bucketTone(bucket: ReviewBucket): BadgeTone {
+  switch (bucket) {
+    case 'needs_zane':
+    case 'needs_author':
+      return 'danger';
+    case 'needs_reviewer':
+      return 'warning';
+    case 'running':
+      return 'accent';
+    case 'ready':
+      return 'success';
   }
 }
 
@@ -46,21 +71,22 @@ function bucketIcon(bucket: ReviewBucket): IconName {
 }
 
 function fallbackSummary(item: WorkItem): ReviewSummary {
+  const isDraft = item.kind === 'pr' && item.status === 'in_progress';
   const status =
     item.status === 'blocked'
       ? 'Needs Zane'
       : item.status === 'changes_requested'
         ? 'Changes requested'
-        : item.status === 'approved'
-          ? 'Ready to merge'
+        : isDraft
+          ? 'Draft PR'
           : 'Waiting for reviewer';
   const bucket: ReviewBucket =
     item.status === 'blocked'
       ? 'needs_zane'
       : item.status === 'changes_requested'
         ? 'needs_author'
-        : item.status === 'approved'
-          ? 'ready'
+        : isDraft
+          ? 'running'
           : 'needs_reviewer';
   return {
     review_status: status,
@@ -70,7 +96,20 @@ function fallbackSummary(item: WorkItem): ReviewSummary {
       tuppence: { state: 'waiting', label: 'Waiting', stale: false },
       checks: { state: 'none', label: 'No checks', stale: false },
     },
+    head_sha: item.head_sha ?? null,
+    is_draft: isDraft,
+    merge_gate_passed: false,
+    gate_blockers: ['Waiting for server review gate summary'],
+    next_actor: null,
+    last_reviewed_sha: null,
   };
+}
+
+function isSyncStale(iso?: string | null): boolean {
+  if (!iso) return true;
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return true;
+  return Date.now() - parsed > 10 * 60 * 1000;
 }
 
 export function ReviewsScreen() {
@@ -79,7 +118,9 @@ export function ReviewsScreen() {
   const {
     items,
     reviewSummaries,
+    activeProject,
     activeProjectSlug,
+    bridges,
     loading,
     syncingGitHub,
     refreshAll,
@@ -87,14 +128,15 @@ export function ReviewsScreen() {
     copyText,
   } = useBridgeStore();
 
-  const [filter, setFilter] = useState<'open' | 'all'>('open');
+  const [scope, setScope] = useState<'prs' | 'all'>('prs');
+  const [bucketFilter, setBucketFilter] = useState<BucketFilter>('all');
 
-  const entries = useMemo(() => {
+  const scopedEntries = useMemo(() => {
     return items
       .filter((item) => {
         if (activeProjectSlug && item.project_slug !== activeProjectSlug) return false;
         if (item.status === 'merged' || item.status === 'closed') return false;
-        if (filter === 'open') {
+        if (scope === 'prs') {
           return (
             item.kind === 'pr' ||
             item.status === 'in_review' ||
@@ -118,7 +160,40 @@ export function ReviewsScreen() {
         if (pa !== pb) return pa - pb;
         return b.item.updated_at.localeCompare(a.item.updated_at);
       });
-  }, [items, reviewSummaries, activeProjectSlug, filter]);
+  }, [items, reviewSummaries, activeProjectSlug, scope]);
+
+  const bucketCounts = useMemo(() => {
+    const counts: Record<ReviewBucket, number> = {
+      needs_zane: 0,
+      needs_reviewer: 0,
+      needs_author: 0,
+      running: 0,
+      ready: 0,
+    };
+    for (const entry of scopedEntries) {
+      counts[entry.summary.review_bucket] += 1;
+    }
+    return counts;
+  }, [scopedEntries]);
+
+  const entries = useMemo(() => {
+    if (bucketFilter === 'all') return scopedEntries;
+    return scopedEntries.filter((e) => e.summary.review_bucket === bucketFilter);
+  }, [bucketFilter, scopedEntries]);
+
+  const githubSyncStale = bridges.github.enabled && isSyncStale(bridges.github.last_sync_at);
+  const repoLabel = bridges.github.repo || activeProject?.repo || null;
+
+  const filterChips: { id: BucketFilter; label: string; count: number; tone?: BadgeTone }[] = [
+    { id: 'all', label: 'All Open', count: scopedEntries.length },
+    { id: 'ready', label: 'Ready', count: bucketCounts.ready, tone: 'success' },
+    { id: 'needs_reviewer', label: 'Needs review', count: bucketCounts.needs_reviewer, tone: 'warning' },
+    { id: 'needs_author', label: 'Changes / Fail', count: bucketCounts.needs_author, tone: 'danger' },
+    { id: 'running', label: 'Draft / Checks', count: bucketCounts.running, tone: 'accent' },
+    ...(bucketCounts.needs_zane > 0
+      ? [{ id: 'needs_zane' as const, label: 'Needs Zane', count: bucketCounts.needs_zane, tone: 'danger' as const }]
+      : []),
+  ];
 
   return (
     <ScrollView
@@ -135,98 +210,215 @@ export function ReviewsScreen() {
         padding: spacing.lg,
         paddingBottom: spacing.xxl + 24,
         gap: spacing.md,
-        maxWidth: 960,
+        maxWidth: 980,
         width: '100%',
         alignSelf: 'center',
       }}
     >
-      {/* Header Controls */}
+      {/* Mission Control Header: Read-only GitHub source-of-truth & sync freshness */}
       <View
         style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: 'space-between',
+          backgroundColor: colors.surface,
+          borderRadius: radius.lg,
+          borderCurve: 'continuous',
+          borderWidth: 1,
+          borderColor: bridges.github.error
+            ? colors.dangerBorder
+            : githubSyncStale
+              ? colors.warningBorder
+              : colors.border,
+          padding: spacing.md,
           gap: spacing.sm,
         }}
       >
         <View
           style={{
             flexDirection: 'row',
-            backgroundColor: colors.canvas,
-            borderRadius: radius.md,
-            borderCurve: 'continuous',
-            padding: 3,
-            gap: 3,
-            borderWidth: 1,
-            borderColor: colors.border,
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: spacing.sm,
           }}
         >
-          {(['open', 'all'] as const).map((mode) => {
-            const active = filter === mode;
+          <View style={{ flex: 1, minWidth: 180, gap: 4 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+              <Icon name="shield" size={16} color={colors.accent} />
+              <Text style={[typography.headline, { color: colors.text }]}>
+                Mission Control
+              </Text>
+              <Badge label="Read-only · Head-bound" tone="neutral" icon="lock" />
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+              {repoLabel ? (
+                <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
+                  {repoLabel}
+                </Text>
+              ) : null}
+              {bridges.github.error ? (
+                <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                  {`· Sync error: ${bridges.github.error}`}
+                </Text>
+              ) : bridges.github.last_sync_at ? (
+                <Text
+                  style={[
+                    typography.caption,
+                    { color: githubSyncStale ? colors.warning : colors.textMuted },
+                  ]}
+                >
+                  {repoLabel ? '· Synced ' : 'Synced '}
+                  <RelativeTime iso={bridges.github.last_sync_at} />
+                </Text>
+              ) : (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  {repoLabel ? '· Not synced yet' : 'GitHub repo not configured'}
+                </Text>
+              )}
+            </View>
+          </View>
+
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <View
+              style={{
+                flexDirection: 'row',
+                backgroundColor: colors.canvas,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                padding: 3,
+                gap: 3,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              {(['prs', 'all'] as const).map((mode) => {
+                const active = scope === mode;
+                return (
+                  <Pressable
+                    key={mode}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setScope(mode)}
+                    style={{
+                      minHeight: 32,
+                      paddingHorizontal: spacing.sm,
+                      borderRadius: radius.sm,
+                      backgroundColor: active ? colors.accentSoft : 'transparent',
+                      borderWidth: 1,
+                      borderColor: active ? colors.accentBorder : 'transparent',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Text
+                      style={[
+                        typography.caption,
+                        {
+                          color: active ? colors.accent : colors.textSecondary,
+                          fontWeight: active ? '700' : '500',
+                        },
+                      ]}
+                    >
+                      {mode === 'prs' ? 'PR Gate' : 'All Active'}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Sync GitHub PRs"
+              disabled={syncingGitHub}
+              onPress={() => void syncGitHub()}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                minHeight: 38,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: colors.border,
+                opacity: syncingGitHub ? 0.55 : pressed ? 0.78 : 1,
+              })}
+            >
+              {syncingGitHub ? (
+                <ActivityIndicator size="small" color={colors.accent} />
+              ) : (
+                <Icon name="refresh" size={15} color={colors.accent} />
+              )}
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Sync
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* Bucket Filter Pills */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ gap: spacing.xs, paddingTop: 2 }}
+        >
+          {filterChips.map((chip) => {
+            const active = bucketFilter === chip.id;
             return (
               <Pressable
-                key={mode}
+                key={chip.id}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
-                onPress={() => setFilter(mode)}
-                style={{
-                  minHeight: 34,
+                onPress={() => setBucketFilter(chip.id)}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  minHeight: 32,
                   paddingHorizontal: spacing.md,
-                  borderRadius: radius.sm,
-                  borderCurve: 'continuous',
-                  backgroundColor: active ? colors.accentSoft : 'transparent',
+                  borderRadius: radius.full,
+                  backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
                   borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : 'transparent',
-                  justifyContent: 'center',
-                }}
+                  borderColor: active ? colors.accentBorder : colors.borderSubtle,
+                  opacity: pressed ? 0.8 : 1,
+                })}
               >
                 <Text
                   style={[
-                    typography.subhead,
+                    typography.caption,
                     {
                       color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '700' : '500',
+                      fontWeight: active ? '700' : '600',
                     },
                   ]}
                 >
-                  {mode === 'open' ? `PR Gate (${entries.length})` : 'All Active'}
+                  {chip.label}
+                </Text>
+                <Text
+                  style={[
+                    typography.caption,
+                    typography.tabular,
+                    {
+                      color: active
+                        ? colors.accent
+                        : chip.count > 0 && chip.tone === 'success'
+                          ? colors.success
+                          : chip.count > 0 && chip.tone === 'danger'
+                            ? colors.danger
+                            : chip.count > 0 && chip.tone === 'warning'
+                              ? colors.warning
+                              : colors.textMuted,
+                      fontWeight: '700',
+                    },
+                  ]}
+                >
+                  {chip.count}
                 </Text>
               </Pressable>
             );
           })}
-        </View>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Sync GitHub PRs"
-          disabled={syncingGitHub}
-          onPress={() => void syncGitHub()}
-          style={({ pressed }) => ({
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 6,
-            minHeight: 38,
-            paddingHorizontal: spacing.md,
-            borderRadius: radius.md,
-            borderCurve: 'continuous',
-            backgroundColor: colors.surface,
-            borderWidth: 1,
-            borderColor: colors.border,
-            opacity: syncingGitHub ? 0.55 : pressed ? 0.78 : 1,
-          })}
-        >
-          {syncingGitHub ? (
-            <ActivityIndicator size="small" color={colors.accent} />
-          ) : (
-            <Icon name="refresh" size={15} color={colors.accent} />
-          )}
-          <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-            Sync PRs
-          </Text>
-        </Pressable>
+        </ScrollView>
       </View>
 
-      {/* Review Gate List */}
+      {/* Head-Bound Review Gate List */}
       {entries.length === 0 ? (
         <View
           style={{
@@ -241,9 +433,13 @@ export function ReviewsScreen() {
           }}
         >
           <Icon name="check-circle" size={30} color={colors.success} />
-          <Text style={[typography.headline, { color: colors.text }]}>Review queue is clear</Text>
+          <Text style={[typography.headline, { color: colors.text }]}>
+            {bucketFilter === 'all' ? 'Review queue is clear' : 'No PRs in this bucket'}
+          </Text>
           <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
-            All synced pull requests are reviewed and up to date.
+            {bucketFilter === 'all'
+              ? 'All synced pull requests are reviewed and up to date.'
+              : 'Tap All Open above to view the full head-bound PR gate.'}
           </Text>
         </View>
       ) : (
@@ -259,7 +455,12 @@ export function ReviewsScreen() {
         >
           {entries.map(({ item, summary }, idx) => {
             const outcomeColor = bucketColor(summary.review_bucket, colors);
-            const sha8 = shortSha(item.head_sha, 8);
+            const sha8 = shortSha(summary.head_sha ?? item.head_sha, 8);
+            const reviewedSha8 = shortSha(summary.last_reviewed_sha, 8);
+            const hasHeadDrift = Boolean(sha8 && reviewedSha8 && sha8.toLowerCase() !== reviewedSha8.toLowerCase());
+            const prUrl = sanitizeHttpUrl(item.pr_url);
+            const authorInfo = classifyModel(item.author_model, item.author_id);
+            const blockers = summary.gate_blockers ?? [];
 
             return (
               <Pressable
@@ -275,7 +476,7 @@ export function ReviewsScreen() {
                   gap: spacing.sm,
                 })}
               >
-                {/* Line 1: #1524 + Title (max 2 lines) + Right-edge 8-char SHA tap-to-copy */}
+                {/* Line 1: #PR + Title + Draft badge + Right-edge SHA copy & GitHub link */}
                 <View
                   style={{
                     flexDirection: 'row',
@@ -284,66 +485,196 @@ export function ReviewsScreen() {
                     gap: spacing.sm,
                   }}
                 >
-                  <Text
-                    numberOfLines={2}
-                    style={[typography.headline, { color: colors.text, flex: 1 }]}
+                  <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                    <Text
+                      numberOfLines={2}
+                      style={[typography.headline, { color: colors.text }]}
+                    >
+                      {item.pr_number ? (
+                        <Text style={[typography.mono, { color: colors.accent, fontWeight: '700' }]}>
+                          {`#${item.pr_number} `}
+                        </Text>
+                      ) : item.external_id ? (
+                        <Text style={[typography.mono, { color: colors.accent, fontWeight: '700' }]}>
+                          {`${item.external_id} `}
+                        </Text>
+                      ) : null}
+                      {item.title}
+                    </Text>
+                  </View>
+
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
+                    {sha8 ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Copy head SHA ${sha8}`}
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          void copyText(item.head_sha!, `Copied ${sha8}`);
+                        }}
+                        style={({ pressed: shaPressed }) => ({
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          minHeight: 30,
+                          paddingHorizontal: spacing.sm,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          opacity: shaPressed ? 0.7 : 1,
+                        })}
+                      >
+                        <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
+                          {sha8}
+                        </Text>
+                        <Icon name="copy" size={11} color={colors.textMuted} />
+                      </Pressable>
+                    ) : null}
+                    {prUrl ? (
+                      <Pressable
+                        accessibilityRole="link"
+                        accessibilityLabel={`Open PR #${item.pr_number} on GitHub`}
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          void Linking.openURL(prUrl);
+                        }}
+                        style={({ pressed: linkPressed }) => ({
+                          width: 30,
+                          height: 30,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          opacity: linkPressed ? 0.7 : 1,
+                        })}
+                      >
+                        <Icon name="external-link" size={13} color={colors.textSecondary} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+
+                {/* Line 2: Exact head outcome + Next actor + Head-drift badge */}
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
+                    <Icon name={bucketIcon(summary.review_bucket)} size={15} color={outcomeColor} />
+                    <Text
+                      style={[
+                        typography.subhead,
+                        { color: outcomeColor, fontWeight: '600', flexShrink: 1 },
+                      ]}
+                    >
+                      {summary.review_status}
+                    </Text>
+                  </View>
+
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {hasHeadDrift ? (
+                      <Badge
+                        label={`Reviewed ${reviewedSha8} → ${sha8}`}
+                        tone="warning"
+                        icon="alert"
+                        mono
+                      />
+                    ) : null}
+                    {summary.next_actor ? (
+                      <Badge
+                        label={
+                          summary.merge_gate_passed
+                            ? 'Gate passed'
+                            : `Next: ${summary.next_actor}`
+                        }
+                        tone={bucketTone(summary.review_bucket)}
+                      />
+                    ) : null}
+                  </View>
+                </View>
+
+                {/* Line 3: Fixed-order Neon · Tuppence · Checks marks */}
+                <ReviewMarksRow marks={summary.review_marks} />
+
+                {/* Line 4: Exact merge-gate status / blockers bound to head_sha */}
+                {summary.merge_gate_passed && sha8 ? (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      paddingHorizontal: spacing.sm,
+                      paddingVertical: 5,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.successSoft,
+                      borderWidth: 1,
+                      borderColor: colors.successBorder,
+                      alignSelf: 'flex-start',
+                    }}
                   >
-                    {item.pr_number ? (
-                      <Text style={[typography.mono, { color: colors.accent, fontWeight: '700' }]}>
-                        {`#${item.pr_number} `}
-                      </Text>
-                    ) : item.external_id ? (
-                      <Text style={[typography.mono, { color: colors.accent, fontWeight: '700' }]}>
-                        {`${item.external_id} `}
+                    <Icon name="check-circle" size={13} color={colors.success} />
+                    <Text style={[typography.caption, { color: colors.success, fontWeight: '600' }]}>
+                      {`Merge gate green on ${sha8} (cross-model approved + checks passing)`}
+                    </Text>
+                  </View>
+                ) : blockers.length > 0 ? (
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    {blockers.map((reason) => (
+                      <View
+                        key={reason}
+                        style={{
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 4,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor: colors.borderSubtle,
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                          {reason}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+
+                {/* Line 5: Compact branch + author + freshness footer */}
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexShrink: 1 }}>
+                    {item.branch ? (
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.mono, { color: colors.textMuted, fontSize: 11.5, maxWidth: 260 }]}
+                      >
+                        {item.branch}
                       </Text>
                     ) : null}
-                    {item.title}
-                  </Text>
-
-                  {sha8 ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Copy SHA ${sha8}`}
-                      onPress={(e) => {
-                        e.stopPropagation();
-                        void copyText(item.head_sha!, `Copied ${sha8}`);
-                      }}
-                      style={({ pressed: shaPressed }) => ({
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 4,
-                        minHeight: 30,
-                        paddingHorizontal: spacing.sm,
-                        borderRadius: radius.sm,
-                        backgroundColor: colors.surfaceRaised,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        opacity: shaPressed ? 0.7 : 1,
-                      })}
-                    >
-                      <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
-                        {sha8}
-                      </Text>
-                      <Icon name="copy" size={11} color={colors.textMuted} />
-                    </Pressable>
-                  ) : null}
-                </View>
-
-                {/* Line 2: Server-computed plain-English outcome for exact head_sha */}
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Icon name={bucketIcon(summary.review_bucket)} size={15} color={outcomeColor} />
-                  <Text
-                    style={[
-                      typography.subhead,
-                      { color: outcomeColor, fontWeight: '600', flex: 1 },
-                    ]}
-                  >
-                    {summary.review_status}
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      {authorInfo.label}
+                    </Text>
+                  </View>
+                  <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                    <RelativeTime iso={item.updated_at} />
                   </Text>
                 </View>
-
-                {/* Line 3: Fixed-order Neon · Tuppence · Checks marks (icon + word, muted old head) */}
-                <ReviewMarksRow marks={summary.review_marks} />
               </Pressable>
             );
           })}

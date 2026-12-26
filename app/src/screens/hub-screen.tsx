@@ -14,6 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
+import { ModalHeader } from '@/components/modal-header';
 import {
   AgentsSettingsSection,
   AppearanceSettingsSection,
@@ -112,96 +113,48 @@ export function HubScreen() {
     }
   };
 
-  // Native iOS modal pageSheet already sits below the Dynamic Island; avoid top double-padding.
-  const headerTopPadding = Platform.OS === 'ios' ? spacing.sm : insets.top;
-
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
-      {/* Modal header */}
-      <View
-        style={{
-          paddingTop: headerTopPadding,
-          backgroundColor: colors.surface,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-        }}
-      >
-        {Platform.OS === 'ios' ? (
-          <View
-            style={{
-              width: 38,
-              height: 4,
-              borderRadius: 2,
-              backgroundColor: colors.neutralBorder,
-              alignSelf: 'center',
-              marginBottom: 4,
-            }}
-          />
-        ) : null}
-        <View
-          style={{
-            minHeight: 52,
-            paddingHorizontal: spacing.lg,
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: spacing.sm,
-          }}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 0 }}>
-            {!isDesktop && selectedModule ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Back to Settings"
-                onPress={() => setSelectedModule(null)}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 2,
-                  minHeight: MIN_TOUCH_TARGET,
-                  paddingRight: spacing.sm,
-                  opacity: pressed ? 0.7 : 1,
-                })}
-              >
-                <Icon name="chevron-left" size={18} color={colors.accent} />
-                <Text style={[typography.headline, { color: colors.accent }]}>Settings</Text>
-              </Pressable>
-            ) : (
-              <Text numberOfLines={1} style={[typography.title, { color: colors.text }]}>
-                Settings
-              </Text>
-            )}
-          </View>
-
-          {!isDesktop && activeMeta ? (
-            <Text
-              numberOfLines={1}
-              style={[
-                typography.headline,
-                { color: colors.text, flexShrink: 1, textAlign: 'center' },
-              ]}
-            >
-              {activeMeta.title}
-            </Text>
-          ) : null}
-
-          <View style={{ flex: !isDesktop && selectedModule ? 1 : 0, alignItems: 'flex-end' }}>
+      <ModalHeader
+        title={!isDesktop && activeMeta ? activeMeta.title : 'Settings'}
+        align={!isDesktop && activeMeta ? 'center' : 'left'}
+        centerClearance={116}
+        left={
+          !isDesktop && selectedModule ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Close Settings"
-              onPress={() => router.back()}
-              style={{
-                width: MIN_TOUCH_TARGET,
-                height: MIN_TOUCH_TARGET,
+              accessibilityLabel="Back to Settings"
+              onPress={() => setSelectedModule(null)}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
                 alignItems: 'center',
-                justifyContent: 'center',
-              }}
+                gap: 2,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingRight: spacing.sm,
+                opacity: pressed ? 0.7 : 1,
+              })}
             >
-              <Icon name="close" size={22} color={colors.textSecondary} />
+              <Icon name="chevron-left" size={18} color={colors.accent} />
+              <Text style={[typography.headline, { color: colors.accent }]}>Settings</Text>
             </Pressable>
-          </View>
-        </View>
-      </View>
+          ) : undefined
+        }
+        right={
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close Settings"
+            onPress={() => router.back()}
+            style={{
+              width: MIN_TOUCH_TARGET,
+              height: MIN_TOUCH_TARGET,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="close" size={22} color={colors.textSecondary} />
+          </Pressable>
+        }
+      />
 
       {isDesktop ? (
         /* Desktop two-pane modular settings layout */

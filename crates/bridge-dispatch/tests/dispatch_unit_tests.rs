@@ -359,8 +359,8 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
     let ccaps = claude.capabilities();
     assert!(ccaps.supports_preassigned_session_id);
     assert!(ccaps.enforces_strict_mcp_isolation);
-    // Honest until proven live against permissive settings.
-    assert!(!ccaps.enforces_read_only);
+    // Live-verified against permissive settings.local.json.
+    assert!(ccaps.enforces_read_only);
     assert!(ccaps.supports_stdin_prompt);
 
     // Default allowed tools use explicit minimal Bridge MCP tools (never wildcard `mcp__bridge__*`).
@@ -448,23 +448,61 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         .expect("build claude resume spec");
     assert!(rspec.args.contains(&"--resume".to_string()));
     assert!(!rspec.args.contains(&"--session-id".to_string()));
+}
 
-    // AgyDriver declares honest capabilities and enforces sandbox + plan mode.
+#[test]
+fn agy_driver_enforces_sandbox_and_read_only_settings() {
+    let req = DriverTurnRequest {
+        agent_id: "neon-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "thread:abc".to_string(),
+        reply_channel: "thread:abc".to_string(),
+        cwd: PathBuf::from("/Users/zane/Projects/bridge"),
+        permission_profile: PermissionProfile::ReadReviewReply,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "brg_secret_test".to_string(),
+        session_id: "uuid-1234".to_string(),
+        resume_existing: false,
+        prompt: "SECRET_PROMPT_BODY $(rm -rf /)".to_string(),
+        timeout_secs: 600,
+        model: None,
+        allowed_tools: vec![],
+        extra_args: vec![],
+    };
+    let mut resume_req = req.clone();
+    resume_req.resume_existing = true;
+
+    // AgyDriver declares honest capabilities and enforces OS sandbox + ephemeral read-only settings.
     let agy = AgyDriver::new(None);
     let acaps = agy.capabilities();
     assert!(!acaps.supports_preassigned_session_id);
     assert!(!acaps.enforces_strict_mcp_isolation);
-    assert!(!acaps.enforces_read_only);
-    let aspec = agy.build_command_spec(&req).expect("build agy cold spec");
+    assert!(acaps.enforces_read_only);
+    assert!(!acaps.supports_stdin_prompt);
+    let aspec = agy
+        .build_command_spec(&req, Path::new("/tmp/agy-settings.json"))
+        .expect("build agy cold spec");
     assert!(aspec.args.contains(&"--sandbox".to_string()));
-    assert!(aspec.args.contains(&"--mode".to_string()));
-    assert!(aspec.args.contains(&"plan".to_string()));
+    assert!(aspec.args.contains(&"--settings".to_string()));
+    assert!(aspec.args.contains(&"/tmp/agy-settings.json".to_string()));
     assert!(aspec.args.contains(&"--disable-slash-commands".to_string()));
     assert!(!aspec.args.contains(&"--resume".to_string()));
-    assert!(aspec.args.iter().all(|a| !a.contains("SECRET_PROMPT_BODY")));
+    assert!(aspec.args.contains(&format!("--print={}", req.prompt)));
+
+    let agy_settings: serde_json::Value = serde_json::from_str(
+        &bridge_dispatch::build_agy_read_only_settings_json(&req.cwd),
+    )
+    .expect("valid agy settings json");
+    assert_eq!(agy_settings["toolPermission"], "request-review");
+    assert_eq!(agy_settings["allowNonWorkspaceAccess"], false);
+    assert_eq!(agy_settings["enableTerminalSandbox"], true);
+    let deny = agy_settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.iter().any(|v| v == "write_file(*)"));
+    assert!(deny.iter().any(|v| v == "command(git log --output)"));
+    assert!(deny.iter().any(|v| v == "command(git diff --no-index)"));
 
     let aresume = agy
-        .build_command_spec(&resume_req)
+        .build_command_spec(&resume_req, Path::new("/tmp/agy-settings.json"))
         .expect("build agy resume spec");
     assert!(aresume.args.contains(&"--resume".to_string()));
 }

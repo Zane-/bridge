@@ -320,12 +320,24 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
       {/* Modal Header */}
       <View
         style={{
-          paddingTop: insets.top,
+          paddingTop: Platform.OS === 'ios' ? spacing.sm : insets.top,
           backgroundColor: colors.surface,
           borderBottomWidth: 1,
           borderBottomColor: colors.border,
         }}
       >
+        {Platform.OS === 'ios' ? (
+          <View
+            style={{
+              width: 38,
+              height: 4,
+              borderRadius: 2,
+              backgroundColor: colors.neutralBorder,
+              alignSelf: 'center',
+              marginBottom: 4,
+            }}
+          />
+        ) : null}
         <View
           style={{
             minHeight: 54,
@@ -983,7 +995,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
               ) : null}
             </View>
 
-            {/* Server-computed Review Outcome Card */}
+            {/* Server-computed Head-Bound Merge Gate Card */}
             {summary ? (
               <View
                 style={{
@@ -991,15 +1003,69 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   borderRadius: radius.md,
                   borderCurve: 'continuous',
                   borderWidth: 1,
-                  borderColor: colors.border,
+                  borderColor: summary.merge_gate_passed
+                    ? colors.successBorder
+                    : summary.review_bucket === 'needs_author' ||
+                        summary.review_bucket === 'needs_zane'
+                      ? colors.dangerBorder
+                      : colors.border,
                   padding: spacing.md,
                   gap: spacing.sm,
                 }}
               >
-                <Text style={[typography.headline, { color: colors.accent }]}>
-                  {summary.review_status}
-                </Text>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <Text
+                    style={[
+                      typography.headline,
+                      {
+                        color: summary.merge_gate_passed
+                          ? colors.success
+                          : colors.accent,
+                      },
+                    ]}
+                  >
+                    {summary.review_status}
+                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
+                    {summary.next_actor ? (
+                      <Badge
+                        label={summary.merge_gate_passed ? 'Gate passed' : `Next: ${summary.next_actor}`}
+                        tone={summary.merge_gate_passed ? 'success' : 'warning'}
+                      />
+                    ) : null}
+                  </View>
+                </View>
+
                 <ReviewMarksRow marks={summary.review_marks} />
+
+                {(summary.gate_blockers ?? []).length > 0 ? (
+                  <View style={{ gap: 4, paddingTop: 2 }}>
+                    <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                      MERGE GATE BLOCKERS
+                    </Text>
+                    {(summary.gate_blockers ?? []).map((reason) => (
+                      <View key={reason} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Icon name="alert" size={12} color={colors.warning} />
+                        <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                          {reason}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : summary.merge_gate_passed && item.head_sha ? (
+                  <Text style={[typography.caption, { color: colors.success, fontWeight: '600' }]}>
+                    {`All merge gates passing on exact head ${shortSha(item.head_sha, 8)}`}
+                  </Text>
+                ) : null}
               </View>
             ) : null}
 

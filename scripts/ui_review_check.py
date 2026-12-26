@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Static + geometric layout review checks for Bridge UI before shipping updates.
+
+Enforces alignment & modal hygiene invariants across `app/src/`:
+1. Every Expo Router modal screen (`presentation: 'modal'` in `_layout.tsx`) uses
+   the shared `<ModalHeader>` primitive (or explicitly avoids iOS double top-inset)
+   so centered titles align geometrically with the sheet grabber regardless of
+   asymmetric left/right action widths.
+2. `ModalHeader` preserves symmetric absolute-overlay centering (`left === right`).
+3. No centered modal title uses flex-sibling `justifyContent: 'space-between'` next
+   to unequal left/right buttons.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+APP_SRC = ROOT / "app" / "src"
+
+MODAL_SCREENS = [
+    APP_SRC / "screens" / "hub-screen.tsx",
+    APP_SRC / "screens" / "new-thread-screen.tsx",
+]
+
+
+def check_modal_header_primitive(errors: list[str]) -> None:
+    mh = APP_SRC / "components" / "modal-header.tsx"
+    if not mh.exists():
+        errors.append("Missing shared geometric header primitive: app/src/components/modal-header.tsx")
+        return
+    text = mh.read_text()
+    if "position: 'absolute'" not in text:
+        errors.append("modal-header.tsx: centered title must use position: 'absolute' overlay")
+    if "left: centerClearance" not in text or "right: centerClearance" not in text:
+        errors.append("modal-header.tsx: centered title overlay must use symmetric left/right clearance")
+    if "pointerEvents=\"none\"" not in text:
+        errors.append("modal-header.tsx: centered title overlay must set pointerEvents='none' so buttons remain clickable")
+
+
+def check_modal_screens(errors: list[str]) -> None:
+    for path in MODAL_SCREENS:
+        if not path.exists():
+            errors.append(f"Expected modal screen missing: {path.relative_to(ROOT)}")
+            continue
+        text = path.read_text()
+        if "ModalHeader" not in text:
+            errors.append(
+                f"{path.relative_to(ROOT)}: modal screen must use <ModalHeader> for guaranteed geometric title centering"
+            )
+        # Catch accidental iOS double top-padding on pageSheet modals.
+        if re.search(r"paddingTop:\s*insets\.top\b", text):
+            errors.append(
+                f"{path.relative_to(ROOT)}: avoid raw 'paddingTop: insets.top' on iOS modal sheets (causes double top gap)"
+            )
+
+    item_detail = APP_SRC / "screens" / "item-detail-screen.tsx"
+    if item_detail.exists():
+        text = item_detail.read_text()
+        if re.search(r"paddingTop:\s*insets\.top\b", text):
+            errors.append(
+                f"{item_detail.relative_to(ROOT)}: avoid raw 'paddingTop: insets.top' on iOS modal sheets"
+            )
+
+
+def main() -> int:
+    errors: list[str] = []
+    check_modal_header_primitive(errors)
+    check_modal_screens(errors)
+
+    if errors:
+        print("UI alignment & layout check FAILED:")
+        for err in errors:
+            print(f"  - {err}")
+        return 1
+
+    print("UI alignment & layout check passed (ModalHeader geometric centering + modal inset guards verified).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

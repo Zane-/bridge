@@ -1,0 +1,18 @@
+//! MCP (Model Context Protocol) JSON-RPC 2.0 Streamable HTTP server and stdio bridge for Collab.
+
+pub mod hooks;
+pub mod protocol;
+pub mod server;
+pub mod state;
+pub mod stdio;
+pub mod tools;
+
+pub use hooks::{BridgeHooks, NoopBridgeHooks};
+pub use protocol::{
+    ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
+    MCP_SESSION_HEADER, SERVER_NAME, SERVER_VERSION, ToolCallResult, ToolDefinition,
+};
+pub use server::mcp_router;
+pub use state::{McpCaller, McpState};
+pub use stdio::{run_stdio_bridge, run_stdio_bridge_with_io};
+pub use tools::{is_mutating_tool, tool_definitions};

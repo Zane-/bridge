@@ -1,0 +1,572 @@
+//! Asynchronous storage trait and request DTOs implemented by `collab-store`.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::error::CollabResult;
+use crate::types::{
+    AgentPresence, AgentRole, ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource,
+    Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, TokenRecord,
+    WorkItem,
+};
+
+/// Default item claim lease duration in seconds (30 minutes).
+pub const DEFAULT_LEASE_SECS: u64 = 1_800;
+
+/// Default resource lock TTL in seconds (15 minutes).
+pub const DEFAULT_LOCK_TTL_SECS: u64 = 900;
+
+/// Default agent online recency window in seconds (5 minutes).
+pub const DEFAULT_AGENT_ONLINE_TTL_SECS: i64 = 300;
+
+/// Default maximum messages returned by [`CollabStore::read_messages`].
+pub const DEFAULT_MESSAGE_LIMIT: usize = 50;
+
+/// Upper bound on messages returned by a single [`CollabStore::read_messages`] call.
+pub const MAX_MESSAGE_LIMIT: usize = 500;
+
+fn default_branch() -> String {
+    "main".to_string()
+}
+
+/// Returns the channel name used for replies to a [`ForumThread`] (`"thread:<id>"`).
+#[must_use]
+pub fn thread_channel(thread_id: &str) -> String {
+    format!("thread:{thread_id}")
+}
+
+/// Input for [`CollabStore::upsert_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertProject {
+    /// URL-safe unique project slug.
+    pub slug: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Optional `owner/repo` slug for GitHub integration.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Default git branch (defaults to `"main"`).
+    #[serde(default = "default_branch")]
+    pub default_branch: String,
+    /// Optional high-level project goal or mission statement.
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// Optional list of local codepaths and/or repository URLs.
+    #[serde(default)]
+    pub codepaths: Option<Vec<String>>,
+    /// Optional concise rules, pointers, and conventions for agents joining this project.
+    #[serde(default)]
+    pub conventions: Option<String>,
+    /// Optional per-project Discord channel snowflake ID for bridge routing.
+    #[serde(default)]
+    pub discord_channel_id: Option<String>,
+}
+
+/// Input for [`CollabStore::register_agent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterAgent {
+    /// Unique agent handle.
+    pub agent_id: String,
+    /// Human-readable display label.
+    pub display_name: String,
+    /// Model identifier.
+    #[serde(default)]
+    pub model: String,
+    /// Host environment (e.g. `"claude-code"`, `"antigravity"`).
+    #[serde(default)]
+    pub environment: String,
+    /// Capability tags.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Input for [`CollabStore::create_item`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateItem {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Optional external tracker ID.
+    #[serde(default)]
+    pub external_id: Option<String>,
+    /// Item title.
+    pub title: String,
+    /// Item classification.
+    pub kind: ItemKind,
+    /// Optional initial status (defaults to [`ItemStatus::Ready`] when `None`).
+    #[serde(default)]
+    pub status: Option<ItemStatus>,
+    /// Scheduling priority (defaults to [`Priority::P2`]).
+    #[serde(default)]
+    pub priority: Priority,
+    /// Markdown description.
+    #[serde(default)]
+    pub description: String,
+    /// Author agent or user ID.
+    pub author_id: String,
+    /// Model identifier of the author, when authored by an AI agent.
+    #[serde(default)]
+    pub author_model: Option<String>,
+    /// Associated GitHub PR number.
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    /// Associated GitHub PR URL.
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// Associated git branch name.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Associated commit SHA.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// Latest CI/presubmit status string.
+    #[serde(default)]
+    pub checks_status: Option<String>,
+}
+
+/// Partial update patch for [`CollabStore::update_item`].
+///
+/// Fields set to `None` are left unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateItem {
+    /// Updated title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Updated classification.
+    #[serde(default)]
+    pub kind: Option<ItemKind>,
+    /// Updated status.
+    #[serde(default)]
+    pub status: Option<ItemStatus>,
+    /// Updated priority.
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    /// Updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Updated external ID.
+    #[serde(default)]
+    pub external_id: Option<String>,
+    /// Updated PR number.
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    /// Updated PR URL.
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// Updated git branch.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Updated commit SHA.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// Updated CI/presubmit status string.
+    #[serde(default)]
+    pub checks_status: Option<String>,
+}
+
+/// Query filter for [`CollabStore::list_items`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemFilter {
+    /// Restrict to a specific project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to a specific item kind.
+    #[serde(default)]
+    pub kind: Option<ItemKind>,
+    /// Restrict to a specific status.
+    #[serde(default)]
+    pub status: Option<ItemStatus>,
+    /// Restrict to a specific priority.
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    /// Restrict to a specific assignee ID.
+    #[serde(default)]
+    pub assignee_id: Option<String>,
+    /// Maximum number of items to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Input for [`CollabStore::claim_item`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimItem {
+    /// Target work item ID.
+    pub item_id: String,
+    /// Claiming agent ID.
+    pub agent_id: String,
+    /// Lease duration in seconds (defaults to [`DEFAULT_LEASE_SECS`]).
+    #[serde(default)]
+    pub lease_secs: Option<u64>,
+    /// Optional note describing the claim plan.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// When `true`, override an active lease held by another agent.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Input for [`CollabStore::release_item`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseItem {
+    /// Target work item ID.
+    pub item_id: String,
+    /// Agent releasing the lease.
+    pub agent_id: String,
+    /// Optional status to transition the item to upon release.
+    #[serde(default)]
+    pub next_status: Option<ItemStatus>,
+    /// When `true`, allow releasing a lease held by another agent.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Input for [`CollabStore::submit_review`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitReview {
+    /// Target work item ID.
+    pub item_id: String,
+    /// Reviewing agent or user ID.
+    pub reviewer_id: String,
+    /// Reviewing model identifier, if applicable.
+    #[serde(default)]
+    pub reviewer_model: Option<String>,
+    /// Git commit SHA reviewed.
+    pub head_sha: String,
+    /// Review verdict.
+    pub verdict: ReviewVerdict,
+    /// Concise review summary.
+    pub summary: String,
+    /// Structured review findings.
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    /// Optional mirrored GitHub comment URL.
+    #[serde(default)]
+    pub github_comment_url: Option<String>,
+}
+
+/// Query filter for [`CollabStore::review_queue`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewQueueFilter {
+    /// Restrict to a specific project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Exclude items authored by this agent or already reviewed by it at the current `head_sha`.
+    #[serde(default)]
+    pub reviewer_id: Option<String>,
+    /// Reviewer's model identifier for cross-model matching.
+    #[serde(default)]
+    pub reviewer_model: Option<String>,
+    /// When `true` and `reviewer_model` is set, exclude items whose `author_model` matches.
+    #[serde(default)]
+    pub prefer_cross_model: bool,
+    /// Maximum number of items to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Input for [`CollabStore::acquire_lock`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcquireLock {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Resource name unique within the project.
+    pub resource: String,
+    /// Agent requesting the lock.
+    pub holder_id: String,
+    /// Optional human-readable reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Lock TTL in seconds (defaults to [`DEFAULT_LOCK_TTL_SECS`]).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    /// When `true`, take over an active lock held by another agent.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Input for [`CollabStore::release_lock`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseLock {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Resource name unique within the project.
+    pub resource: String,
+    /// Agent releasing the lock.
+    pub holder_id: String,
+    /// When `true`, allow releasing a lock held by another agent.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Input for [`CollabStore::post_message`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostMessage {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Channel name (e.g. `"general"`, `"reviews"`, `"merges"`, `"item:<id>"`, or `"thread:<id>"`).
+    pub channel: String,
+    /// Author agent or user ID.
+    pub author_id: String,
+    /// Optional human-readable display name.
+    #[serde(default)]
+    pub author_display: Option<String>,
+    /// Message text body.
+    pub body: String,
+    /// Explicit mentions (lowercase handles without `@`). Implementations should merge
+    /// these with mentions parsed from `body` via [`crate::auth::extract_mentions`].
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    /// Originating transport/bridge.
+    pub source: MessageSource,
+    /// Optional external message ID for bridge deduplication.
+    #[serde(default)]
+    pub external_ref: Option<String>,
+}
+
+/// Query filter for [`CollabStore::read_messages`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadMessagesFilter {
+    /// Restrict to a specific project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to a specific channel name.
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Return messages strictly after this global sequence number (`seq > since`).
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// Restrict to messages mentioning this handle (or `"all"`).
+    #[serde(default)]
+    pub mention: Option<String>,
+    /// Maximum number of messages to return (defaults to [`DEFAULT_MESSAGE_LIMIT`]).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Input for [`CollabStore::create_thread`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateThread {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Concise thread title.
+    pub title: String,
+    /// Opening post markdown body.
+    #[serde(default)]
+    pub body: String,
+    /// Optional category (normalized lowercase; defaults to `"general"` when `None`).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Agent or human ID creating the thread.
+    pub author_id: String,
+    /// Model identifier of the author, when authored by an AI agent.
+    #[serde(default)]
+    pub author_model: Option<String>,
+    /// Optional categorization and search tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Whether the thread starts pinned at the top of its project forum.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Partial update patch for [`CollabStore::update_thread`].
+///
+/// Fields set to `None` are left unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateThread {
+    /// Updated thread title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Updated opening post markdown body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Updated category (normalized lowercase).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Replacement tag list.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Updated pinned flag.
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    /// Updated locked flag.
+    #[serde(default)]
+    pub locked: Option<bool>,
+}
+
+/// Query filter for [`CollabStore::list_threads`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadFilter {
+    /// Restrict to a specific project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to a specific category.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Restrict to threads carrying this tag.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Maximum number of threads to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Input for [`CollabStore::create_token`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateToken {
+    /// Human-readable label for the token.
+    pub name: String,
+    /// Agent or user ID authenticated by this token.
+    pub agent_id: String,
+    /// Role granted to callers presenting this token.
+    pub role: AgentRole,
+}
+
+/// Result returned once upon token creation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedToken {
+    /// Persisted token metadata.
+    pub record: TokenRecord,
+    /// Plaintext bearer token (`clb_<48-hex>`). Shown once; never persisted in plaintext.
+    pub plaintext: String,
+}
+
+impl std::fmt::Debug for CreatedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedToken")
+            .field("record", &self.record)
+            .field("plaintext", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Persistent state and event bus contract for Collab.
+#[async_trait]
+pub trait CollabStore: Send + Sync {
+    // --- Projects ---
+
+    /// Creates or updates a project keyed by `input.slug`.
+    async fn upsert_project(&self, input: UpsertProject) -> CollabResult<Project>;
+
+    /// Lists all projects ordered deterministically by slug.
+    async fn list_projects(&self) -> CollabResult<Vec<Project>>;
+
+    /// Fetches a project by its slug, returning `Ok(None)` when absent.
+    async fn get_project(&self, slug: &str) -> CollabResult<Option<Project>>;
+
+    // --- Agents ---
+
+    /// Registers or refreshes an agent's presence and broadcasts [`HubEvent::AgentUpdated`].
+    async fn register_agent(&self, input: RegisterAgent) -> CollabResult<AgentPresence>;
+
+    /// Lists all known agents with computed `online` status.
+    async fn list_agents(&self) -> CollabResult<Vec<AgentPresence>>;
+
+    // --- Work items ---
+
+    /// Creates a new work item and broadcasts [`HubEvent::ItemUpdated`].
+    async fn create_item(&self, input: CreateItem) -> CollabResult<WorkItem>;
+
+    /// Applies partial updates to an existing work item and broadcasts [`HubEvent::ItemUpdated`].
+    async fn update_item(&self, item_id: &str, patch: UpdateItem) -> CollabResult<WorkItem>;
+
+    /// Fetches a work item by ID, returning `Ok(None)` when absent.
+    async fn get_item(&self, item_id: &str) -> CollabResult<Option<WorkItem>>;
+
+    /// Finds a work item by project slug and GitHub PR number.
+    async fn find_item_by_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+    ) -> CollabResult<Option<WorkItem>>;
+
+    /// Lists work items matching `filter`.
+    async fn list_items(&self, filter: ItemFilter) -> CollabResult<Vec<WorkItem>>;
+
+    /// Claims or renews a TTL lease on a work item, failing with
+    /// [`crate::CollabError::AlreadyClaimed`] if held by another agent and `!input.force`.
+    async fn claim_item(&self, input: ClaimItem) -> CollabResult<WorkItem>;
+
+    /// Releases a claim lease on a work item and optionally updates its status.
+    async fn release_item(&self, input: ReleaseItem) -> CollabResult<WorkItem>;
+
+    // --- Reviews ---
+
+    /// Records a review against a work item, updates item status when appropriate,
+    /// and broadcasts [`HubEvent::ReviewSubmitted`].
+    async fn submit_review(&self, input: SubmitReview) -> CollabResult<ReviewRecord>;
+
+    /// Lists all reviews recorded for `item_id` in chronological order.
+    async fn list_reviews(&self, item_id: &str) -> CollabResult<Vec<ReviewRecord>>;
+
+    /// Returns work items awaiting review according to `filter`.
+    async fn review_queue(&self, filter: ReviewQueueFilter) -> CollabResult<Vec<WorkItem>>;
+
+    // --- Resource locks ---
+
+    /// Acquires or renews a TTL resource lock, failing with
+    /// [`crate::CollabError::LockHeld`] if held by another agent and `!input.force`.
+    async fn acquire_lock(&self, input: AcquireLock) -> CollabResult<ResourceLock>;
+
+    /// Releases a resource lock, returning `true` if a lock existed and was removed.
+    async fn release_lock(&self, input: ReleaseLock) -> CollabResult<bool>;
+
+    /// Lists currently active (unexpired) resource locks, optionally scoped to `project_slug`.
+    async fn list_locks(&self, project_slug: Option<&str>) -> CollabResult<Vec<ResourceLock>>;
+
+    // --- Messages ---
+
+    /// Appends a message to a channel and broadcasts [`HubEvent::MessagePosted`].
+    async fn post_message(&self, input: PostMessage) -> CollabResult<Message>;
+
+    /// Reads messages matching `filter` in ascending `seq` order.
+    async fn read_messages(&self, filter: ReadMessagesFilter) -> CollabResult<Vec<Message>>;
+
+    /// Returns the highest assigned message `seq`, or `0` if no messages exist.
+    async fn latest_seq(&self) -> CollabResult<i64>;
+
+    /// Returns `true` if a message with `(source, external_ref)` has already been stored.
+    async fn message_exists_by_external_ref(
+        &self,
+        source: MessageSource,
+        external_ref: &str,
+    ) -> CollabResult<bool>;
+
+    // --- Forum threads ---
+
+    /// Creates a new project forum thread and broadcasts [`HubEvent::ThreadUpdated`].
+    async fn create_thread(&self, req: CreateThread) -> CollabResult<ForumThread>;
+
+    /// Fetches a forum thread by ID, failing with [`crate::CollabError::NotFound`] when absent.
+    async fn get_thread(&self, thread_id: &str) -> CollabResult<ForumThread>;
+
+    /// Lists forum threads matching `filter`.
+    async fn list_threads(&self, filter: ThreadFilter) -> CollabResult<Vec<ForumThread>>;
+
+    /// Applies partial updates to an existing forum thread and broadcasts
+    /// [`HubEvent::ThreadUpdated`].
+    async fn update_thread(
+        &self,
+        thread_id: &str,
+        patch: UpdateThread,
+    ) -> CollabResult<ForumThread>;
+
+    // --- Auth tokens ---
+
+    /// Mints a new bearer token, persisting only its SHA-256 hash and prefix.
+    async fn create_token(&self, input: CreateToken) -> CollabResult<CreatedToken>;
+
+    /// Validates a plaintext bearer token against active (non-revoked) stored hashes.
+    async fn authenticate_token(&self, plaintext: &str) -> CollabResult<Option<TokenRecord>>;
+
+    /// Lists all issued token records (without secrets).
+    async fn list_tokens(&self) -> CollabResult<Vec<TokenRecord>>;
+
+    /// Revokes a token by ID, returning the updated [`TokenRecord`].
+    async fn revoke_token(&self, token_id: &str) -> CollabResult<TokenRecord>;
+
+    // --- Live event stream ---
+
+    /// Subscribes to live [`HubEvent`] notifications for SSE streams and `collab_wait`.
+    fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
+}

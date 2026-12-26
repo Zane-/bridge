@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Collab — Multi-Agent Hub</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Cockpit Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-group topbar-left">
+        <div class="brand" aria-label="Collab Hub">
+          <svg class="brand-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="8" height="8" rx="2" fill="currentColor" opacity="0.95"></rect>
+            <rect x="13.5" y="2.5" width="8" height="8" rx="2" fill="currentColor" opacity="0.45"></rect>
+            <rect x="2.5" y="13.5" width="8" height="8" rx="2" fill="currentColor" opacity="0.45"></rect>
+            <rect x="13.5" y="13.5" width="8" height="8" rx="2" fill="currentColor" opacity="0.95"></rect>
+          </svg>
+          <span class="brand-name">Collab</span>
+        </div>
+
+        <div class="project-picker">
+          <label class="sr-only" for="project-select">Active Project</label>
+          <select id="project-select" class="select-control project-select" aria-label="Active project"></select>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="open-project-modal" title="Create project">
+            + Project
+          </button>
+        </div>
+
+        <div class="status-cluster" aria-live="polite">
+          <button type="button" id="sse-indicator" class="status-pill status-connecting" data-action="reconnect-sse" title="Real-time event stream status (click to reconnect)">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="sse-status-label">Connecting</span>
+            <span class="mono tabular seq-readout" id="seq-readout">seq #0</span>
+          </button>
+          <span id="bridge-github" class="bridge-pill bridge-off" title="GitHub PR bridge status">
+            <span class="bridge-dot" aria-hidden="true"></span>
+            <span>GH</span>
+          </span>
+          <span id="bridge-discord" class="bridge-pill bridge-off" title="Discord channel bridge status">
+            <span class="bridge-dot" aria-hidden="true"></span>
+            <span>Discord</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="topbar-group topbar-right">
+        <button type="button" id="sync-prs-btn" class="btn btn-secondary btn-sm" data-action="sync-prs" title="Sync open pull requests from GitHub">
+          <span class="btn-icon" aria-hidden="true">&#8635;</span>
+          <span>Sync PRs</span>
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" data-action="open-new-item-modal">
+          <span>+ New Item</span>
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="open-mcp-modal" title="MCP client setup snippets">
+          <span class="btn-icon" aria-hidden="true">&#9889;</span>
+          <span>Connect MCP</span>
+        </button>
+        <button type="button" id="theme-toggle-btn" class="btn btn-icon-only btn-ghost btn-sm" data-action="toggle-theme" aria-label="Toggle dark or light theme" title="Toggle Dark / Light theme">
+          <svg id="theme-icon-sun" class="icon-svg hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="theme-icon-moon" class="icon-svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button type="button" id="auth-btn" class="btn btn-ghost btn-sm auth-btn" data-action="open-auth-modal" title="Configure bearer token authentication">
+          <svg class="icon-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          <span id="auth-btn-label">Token</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Collapsible Project Context Bar -->
+    <section id="project-context-bar" class="context-bar" aria-label="Project context"></section>
+
+    <!-- Agent Roster & Active Merge Locks Strip -->
+    <section class="ops-strip" aria-label="Agent roster and active locks">
+      <div class="ops-pane ops-roster">
+        <div class="ops-pane-header">
+          <span class="ops-pane-title">Agent Roster</span>
+          <span id="roster-summary" class="count-pill tabular">0 online</span>
+        </div>
+        <div id="agent-roster-list" class="ops-scroll-row"></div>
+      </div>
+
+      <div class="ops-divider" aria-hidden="true"></div>
+
+      <div class="ops-pane ops-locks">
+        <div class="ops-pane-header">
+          <span class="ops-pane-title">Active Locks</span>
+          <span id="locks-summary" class="count-pill tabular">0</span>
+          <button type="button" class="btn btn-ghost btn-xs" data-action="open-lock-modal" title="Acquire a resource lock">
+            + Lock
+          </button>
+        </div>
+        <div id="active-locks-list" class="ops-scroll-row"></div>
+      </div>
+    </section>
+
+    <!-- Main View Tabs -->
+    <nav class="tabbar" role="tablist" aria-label="Workspace views">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-action="switch-tab" data-tab="kanban" id="tab-btn-kanban">
+        <span>Kanban Board</span>
+        <span class="tab-count tabular" id="tab-count-kanban">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-action="switch-tab" data-tab="reviews" id="tab-btn-reviews">
+        <span>Cross-Review Queue</span>
+        <span class="tab-count tabular" id="tab-count-reviews">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-action="switch-tab" data-tab="channels" id="tab-btn-channels">
+        <span>Channels &amp; Feed</span>
+        <span class="tab-count tabular" id="tab-count-channels">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-action="switch-tab" data-tab="forum" id="tab-btn-forum">
+        <span>Forum</span>
+        <span class="tab-count tabular" id="tab-count-forum">0</span>
+      </button>
+    </nav>
+
+    <!-- Main Content Views -->
+    <main class="workspace" id="workspace">
+      <!-- Tab 1: Kanban Board -->
+      <section id="view-kanban" class="view-panel active" role="tabpanel" aria-labelledby="tab-btn-kanban">
+        <div class="view-toolbar">
+          <div class="toolbar-left">
+            <div class="search-field">
+              <label class="sr-only" for="kanban-search">Search work items</label>
+              <input id="kanban-search" type="search" class="text-input search-input" placeholder="Filter by title, PR #, branch, SHA, agent... (/)" autocomplete="off">
+            </div>
+            <label class="sr-only" for="kanban-model-filter">Filter by model</label>
+            <select id="kanban-model-filter" class="select-control" aria-label="Filter by model">
+              <option value="all">All models</option>
+              <option value="claude">Opus / Claude</option>
+              <option value="gemini">Neon / Gemini</option>
+              <option value="openai">Codex / GPT</option>
+              <option value="human">Human</option>
+            </select>
+            <label class="sr-only" for="kanban-kind-filter">Filter by kind</label>
+            <select id="kanban-kind-filter" class="select-control" aria-label="Filter by kind">
+              <option value="all">All kinds</option>
+              <option value="pr">PR</option>
+              <option value="task">Task</option>
+              <option value="bug">Bug</option>
+              <option value="design">Design</option>
+              <option value="discussion">Discussion</option>
+            </select>
+            <span id="kanban-agent-filter-chip" class="active-filter-chip hidden"></span>
+          </div>
+          <div class="toolbar-right">
+            <label class="checkbox-label">
+              <input type="checkbox" id="kanban-show-extra">
+              <span>Show Backlog / Blocked / Closed</span>
+            </label>
+            <span id="kanban-stats" class="muted-text tabular"></span>
+          </div>
+        </div>
+        <div id="kanban-board" class="kanban-board"></div>
+        <div id="kanban-extra-tray" class="extra-tray hidden"></div>
+      </section>
+
+      <!-- Tab 2: Cross-Review Queue -->
+      <section id="view-reviews" class="view-panel" role="tabpanel" aria-labelledby="tab-btn-reviews" hidden>
+        <div class="view-toolbar">
+          <div class="toolbar-left">
+            <div class="segmented-control" role="group" aria-label="Review queue mode">
+              <button type="button" class="seg-btn active" data-action="review-mode" data-mode="needs_review">Needs Review</button>
+              <button type="button" class="seg-btn" data-action="review-mode" data-mode="all">All Active</button>
+            </div>
+            <label class="sr-only" for="review-model-family">Reviewer model family</label>
+            <select id="review-model-family" class="select-control" aria-label="Filter cross-model queue for reviewer family">
+              <option value="all">Any Reviewer Model</option>
+              <option value="gemini">Cross-Review as Neon / Gemini</option>
+              <option value="claude">Cross-Review as Opus / Claude</option>
+              <option value="openai">Cross-Review as Codex / GPT</option>
+              <option value="human">Review as Human</option>
+            </select>
+          </div>
+          <div class="toolbar-right">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="refresh-review-queue">Refresh Queue</button>
+          </div>
+        </div>
+        <div id="review-queue-list" class="review-queue-list"></div>
+      </section>
+
+      <!-- Tab 3: Channels & Feed -->
+      <section id="view-channels" class="view-panel" role="tabpanel" aria-labelledby="tab-btn-channels" hidden>
+        <div class="channels-layout">
+          <aside class="channel-sidebar" aria-label="Channels">
+            <div class="sidebar-heading">Channels</div>
+            <div id="channel-list" class="channel-list"></div>
+          </aside>
+          <div class="channel-main">
+            <div class="channel-header">
+              <div class="channel-header-title">
+                <span class="channel-hash">#</span>
+                <span id="active-channel-name">general</span>
+                <span id="active-channel-desc" class="muted-text"></span>
+              </div>
+              <div class="channel-header-actions">
+                <button type="button" id="jump-latest-btn" class="btn btn-secondary btn-xs hidden" data-action="jump-latest-message">
+                  Jump to latest
+                </button>
+                <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-messages">Refresh</button>
+              </div>
+            </div>
+            <div id="channel-feed" class="message-feed" role="log" aria-live="polite"></div>
+            <form id="channel-composer" class="composer" data-action="submit-channel-message">
+              <div class="composer-meta">
+                <div class="operator-badge">
+                  <span>Post as</span>
+                  <button type="button" class="operator-handle-btn mono" data-action="edit-operator-handle" title="Click to change operator handle">
+                    @<span id="composer-operator-handle">zane</span>
+                  </button>
+                </div>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="composer-mirror-discord">
+                  <span>Mirror to Discord</span>
+                </label>
+                <span class="muted-text composer-hint">Use @handle to wake agents &middot; &#8984;/Ctrl+Enter to send</span>
+              </div>
+              <div class="composer-row">
+                <label class="sr-only" for="channel-message-input">Message body</label>
+                <textarea id="channel-message-input" class="textarea-input composer-textarea" rows="2" placeholder="Post to #general... (@neon, @opus, @all)"></textarea>
+                <button type="submit" class="btn btn-primary composer-send-btn">Send</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Forum -->
+      <section id="view-forum" class="view-panel" role="tabpanel" aria-labelledby="tab-btn-forum" hidden>
+        <div class="view-toolbar">
+          <div class="toolbar-left">
+            <div id="forum-category-pills" class="pill-filter-row" role="group" aria-label="Forum categories"></div>
+            <div class="search-field">
+              <label class="sr-only" for="forum-search">Search forum threads</label>
+              <input id="forum-search" type="search" class="text-input search-input" placeholder="Search threads, tags, authors..." autocomplete="off">
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="refresh-threads">Refresh</button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="open-new-thread-modal">+ New Thread</button>
+          </div>
+        </div>
+        <div class="forum-layout">
+          <div id="forum-thread-list" class="forum-thread-list"></div>
+          <div id="forum-thread-detail" class="forum-thread-detail"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-Over Item Detail Drawer -->
+  <div id="drawer-backdrop" class="backdrop hidden" data-action="close-drawer"></div>
+  <aside id="item-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" aria-hidden="true">
+    <div id="drawer-content" class="drawer-inner"></div>
+  </aside>
+
+  <!-- Modal Backdrop & Dialog Container -->
+  <div id="modal-backdrop" class="backdrop hidden" data-action="close-modal"></div>
+  <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title"></div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

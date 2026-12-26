@@ -1,0 +1,220 @@
+//! JSON-RPC 2.0 and MCP (`2025-03-26`) wire types and error codes.
+
+use collab_core::CollabError;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// JSON-RPC version string required on all MCP messages.
+pub const JSONRPC_VERSION: &str = "2.0";
+
+/// MCP Streamable HTTP protocol version advertised on `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Canonical HTTP header carrying the MCP session identifier.
+pub const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
+
+/// Lowercase header name constant for Axum / `http::HeaderName::from_static`.
+pub(crate) const MCP_SESSION_HEADER_LOWER: &str = "mcp-session-id";
+
+/// Server name reported in `initialize` responses.
+pub const SERVER_NAME: &str = "collab";
+
+/// Server version reported in `initialize` responses.
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// JSON-RPC 2.0 parse error code.
+pub const ERR_PARSE: i32 = -32700;
+/// JSON-RPC 2.0 invalid request code.
+pub const ERR_INVALID_REQUEST: i32 = -32600;
+/// JSON-RPC 2.0 method not found code.
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
+/// JSON-RPC 2.0 invalid parameters code.
+pub const ERR_INVALID_PARAMS: i32 = -32602;
+/// JSON-RPC 2.0 internal error code.
+pub const ERR_INTERNAL: i32 = -32603;
+/// Server-defined error code for upstream/transport failures in stdio bridge.
+pub const ERR_TRANSPORT: i32 = -32000;
+/// Server-defined error code for authentication/authorization failures in stdio bridge.
+pub const ERR_AUTH: i32 = -32001;
+
+/// Incoming JSON-RPC 2.0 request or notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    /// Protocol version string (must be `"2.0"`).
+    pub jsonrpc: String,
+    /// Optional request identifier (`None` for notifications).
+    #[serde(default)]
+    pub id: Option<Value>,
+    /// RPC method name.
+    pub method: String,
+    /// Optional structured parameters.
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+/// Outgoing JSON-RPC 2.0 response envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    /// Protocol version string (`"2.0"`).
+    pub jsonrpc: String,
+    /// Echoed request identifier (`Value::Null` when request parsing failed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<Value>,
+    /// Successful result payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    /// Error object when the call failed at the JSON-RPC protocol level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+impl JsonRpcResponse {
+    /// Builds a successful JSON-RPC 2.0 response.
+    #[must_use]
+    pub fn ok(id: Option<Value>, result: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Builds an error JSON-RPC 2.0 response.
+    #[must_use]
+    pub fn err(id: Option<Value>, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: Some(id.unwrap_or(Value::Null)),
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
+}
+
+/// JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    /// Numeric error code.
+    pub code: i32,
+    /// Human-readable error message.
+    pub message: String,
+    /// Optional additional structured error context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// MCP tool metadata returned by `tools/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Unique MCP tool name.
+    pub name: String,
+    /// Crisp description explaining purpose and side effects.
+    pub description: String,
+    /// Strict JSON Schema describing accepted arguments.
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+/// Parameters for `tools/call`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CallToolParams {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Option<Value>,
+}
+
+/// Single content item inside an MCP [`ToolCallResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentBlock {
+    /// Content discriminator (always `"text"` for structured JSON tool output).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// UTF-8 text payload.
+    pub text: String,
+}
+
+/// MCP `tools/call` result envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallResult {
+    /// Ordered content blocks returned to the MCP client.
+    pub content: Vec<ContentBlock>,
+    /// Indicates whether the tool call resulted in a domain or permission error.
+    #[serde(rename = "isError")]
+    pub is_error: bool,
+}
+
+impl ToolCallResult {
+    /// Builds a successful JSON-encoded tool result.
+    #[must_use]
+    pub fn ok_json(value: &Value) -> Self {
+        let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+        Self {
+            content: vec![ContentBlock {
+                kind: "text".to_string(),
+                text,
+            }],
+            is_error: false,
+        }
+    }
+
+    /// Builds an error tool result carrying structured error JSON and `isError: true`.
+    #[must_use]
+    pub fn error_json(code: &str, message: impl Into<String>, details: Option<Value>) -> Self {
+        let msg = message.into();
+        let mut payload = json!({
+            "code": code,
+            "error": msg,
+        });
+        if let Some(extra) = details
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("details".to_string(), extra);
+        }
+        let text = serde_json::to_string(&payload).unwrap_or(msg);
+        Self {
+            content: vec![ContentBlock {
+                kind: "text".to_string(),
+                text,
+            }],
+            is_error: true,
+        }
+    }
+
+    /// Converts a [`CollabError`] into a structured MCP tool error result.
+    #[must_use]
+    pub fn from_collab_error(err: &CollabError) -> Self {
+        match err {
+            CollabError::NotFound(_) => Self::error_json("not_found", err.to_string(), None),
+            CollabError::AlreadyClaimed { holder, expires_at } => Self::error_json(
+                "already_claimed",
+                err.to_string(),
+                Some(json!({ "holder": holder, "expires_at": expires_at })),
+            ),
+            CollabError::LockHeld {
+                holder,
+                expires_at,
+                reason,
+            } => Self::error_json(
+                "lock_held",
+                err.to_string(),
+                Some(json!({
+                    "holder": holder,
+                    "expires_at": expires_at,
+                    "reason": reason,
+                })),
+            ),
+            CollabError::Unauthorized => Self::error_json("unauthorized", err.to_string(), None),
+            CollabError::Forbidden => Self::error_json("forbidden", err.to_string(), None),
+            CollabError::InvalidInput(_) => {
+                Self::error_json("invalid_input", err.to_string(), None)
+            }
+            CollabError::Storage(_) => Self::error_json("storage_error", err.to_string(), None),
+            CollabError::Bridge(_) => Self::error_json("bridge_error", err.to_string(), None),
+        }
+    }
+}

@@ -1,0 +1,54 @@
+//! Error types for Collab.
+
+use thiserror::Error;
+
+/// Unified error type across Collab core, storage, MCP, bridges, and server layers.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CollabError {
+    /// Requested entity was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Work item is already claimed by another agent with an active lease.
+    #[error("item already claimed by {holder} until {expires_at}")]
+    AlreadyClaimed {
+        /// Agent ID currently holding the item lease.
+        holder: String,
+        /// RFC 3339 UTC timestamp when the current lease expires.
+        expires_at: String,
+    },
+
+    /// Exclusive resource lock is currently held by another agent.
+    #[error("resource lock held by {holder} until {expires_at}")]
+    LockHeld {
+        /// Agent ID currently holding the lock.
+        holder: String,
+        /// RFC 3339 UTC timestamp when the lock expires.
+        expires_at: String,
+        /// Optional human-readable reason for holding the lock.
+        reason: Option<String>,
+    },
+
+    /// Request lacked valid authentication credentials.
+    #[error("unauthorized")]
+    Unauthorized,
+
+    /// Authenticated principal lacks permission for this action.
+    #[error("forbidden")]
+    Forbidden,
+
+    /// Caller supplied invalid input or violated a domain invariant.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    /// Underlying persistence failure.
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    /// External bridge communication failure.
+    #[error("bridge error: {0}")]
+    Bridge(String),
+}
+
+/// Convenience result alias using [`CollabError`].
+pub type CollabResult<T> = Result<T, CollabError>;

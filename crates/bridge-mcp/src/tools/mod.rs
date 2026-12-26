@@ -18,8 +18,8 @@ use crate::state::{McpCaller, McpState};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 
-/// All supported MCP tool names in deterministic order (26 tools).
-pub const TOOL_NAMES: [&str; 26] = [
+/// All supported MCP tool names in deterministic order (28 tools).
+pub const TOOL_NAMES: [&str; 28] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -44,7 +44,9 @@ pub const TOOL_NAMES: [&str; 26] = [
     "bridge_thread_get",
     "bridge_thread_update",
     "bridge_approval_request",
+    "bridge_approval_get",
     "bridge_approval_list",
+    "bridge_approval_consume",
     "bridge_approval_cancel",
 ];
 
@@ -68,6 +70,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_thread_create"
             | "bridge_thread_update"
             | "bridge_approval_request"
+            | "bridge_approval_consume"
             | "bridge_approval_cancel"
     )
 }
@@ -143,7 +146,11 @@ pub(crate) async fn dispatch_tool(
         "bridge_approval_request" => {
             approvals::handle_approval_request(state, caller, raw_args).await
         }
+        "bridge_approval_get" => approvals::handle_approval_get(state, raw_args).await,
         "bridge_approval_list" => approvals::handle_approval_list(state, raw_args).await,
+        "bridge_approval_consume" => {
+            approvals::handle_approval_consume(state, caller, raw_args).await
+        }
         "bridge_approval_cancel" => {
             approvals::handle_approval_cancel(state, caller, raw_args).await
         }

@@ -109,9 +109,14 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
             "/api/approvals",
             get(approvals::list_approvals).post(approvals::create_approval),
         )
+        .route("/api/approvals/{id}", get(approvals::get_approval))
         .route(
             "/api/approvals/{id}/decide",
             post(approvals::decide_approval),
+        )
+        .route(
+            "/api/approvals/{id}/consume",
+            post(approvals::consume_approval),
         )
         .route(
             "/api/approvals/{id}/cancel",

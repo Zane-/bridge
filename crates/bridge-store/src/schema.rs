@@ -265,11 +265,15 @@ CREATE TABLE IF NOT EXISTS approvals (
     target TEXT NOT NULL,
     details TEXT NOT NULL DEFAULT '',
     options_json TEXT NOT NULL,
+    option_specs_json TEXT NOT NULL DEFAULT '[]',
     state TEXT NOT NULL DEFAULT 'pending',
     decision TEXT,
+    decision_approved INTEGER,
     decision_note TEXT,
     decided_by TEXT,
     decided_at TEXT,
+    used_at TEXT,
+    used_by TEXT,
     expires_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -299,6 +303,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_project_context_columns(conn)?;
     ensure_agent_profile_columns(conn)?;
     ensure_message_role_columns(conn)?;
+    ensure_approval_columns(conn)?;
     Ok(())
 }
 
@@ -378,6 +383,30 @@ fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate messages.pinned", &err))?;
+    }
+    Ok(())
+}
+
+/// Ensures existing `approvals` tables gain structured option semantics and one-time consume columns.
+fn ensure_approval_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "approvals")?;
+    let migrations = [
+        (
+            "option_specs_json",
+            "ALTER TABLE approvals ADD COLUMN option_specs_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "decision_approved",
+            "ALTER TABLE approvals ADD COLUMN decision_approved INTEGER",
+        ),
+        ("used_at", "ALTER TABLE approvals ADD COLUMN used_at TEXT"),
+        ("used_by", "ALTER TABLE approvals ADD COLUMN used_by TEXT"),
+    ];
+    for (column, ddl) in migrations {
+        if !columns.contains(column) {
+            conn.execute(ddl, [])
+                .map_err(|err| map_sqlite_err(&format!("migrate approvals.{column}"), &err))?;
+        }
     }
     Ok(())
 }

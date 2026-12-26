@@ -17,22 +17,23 @@ pub use error::{BridgeError, BridgeResult};
 pub use store::{
     AcquireLock, ApprovalFilter, BridgeStore, ClaimDispatch, ClaimItem, CompleteDispatchRun,
     CreateApproval, CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken,
-    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
-    DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT, DEFAULT_TYPING_TTL_SECS,
-    DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchRouteFilter, ItemFilter,
-    MAX_ATTACHMENT_BYTES, MAX_MESSAGE_LIMIT, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS,
-    PostMessage, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter,
-    SetTyping, SubmitReview, ThreadFilter, UpdateItem, UpdateThread, UpsertProject, thread_channel,
+    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_LEASE_SECS,
+    DEFAULT_LOCK_TTL_SECS, DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT,
+    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchRouteFilter,
+    ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_LIMIT,
+    MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage,
+    ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter, SetTyping,
+    SubmitReview, ThreadFilter, UpdateItem, UpdateThread, UpsertProject, thread_channel,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from,
 };
 pub use types::{
-    ActiveWaiter, AgentPresence, AgentRole, ApprovalRequest, ApprovalState, AttachmentMeta,
-    ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DispatchRunState,
-    DriverCapabilities, FindingSeverity, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
-    MessageRead, MessageReadEvent, MessageSource, PermissionProfile, Priority, Project,
-    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute, SessionState,
-    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ActiveWaiter, AgentPresence, AgentRole, ApprovalOption, ApprovalOptionInput, ApprovalRequest,
+    ApprovalState, AttachmentMeta, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DispatchControl,
+    DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HubEvent,
+    ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource, PermissionProfile,
+    Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
+    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

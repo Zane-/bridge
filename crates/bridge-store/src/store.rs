@@ -783,9 +783,17 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_approval(&self, input: CreateApproval) -> BridgeResult<ApprovalRequest> {
-        let created = self
+        let (created, posted) = self
             .with_conn(move |conn| approvals::create_approval(conn, &input))
             .await?;
+        if let Some(outcome) = posted
+            && outcome.is_new
+        {
+            self.emit(HubEvent::MessagePosted(outcome.message));
+            if let Some(updated_thread) = outcome.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
         self.emit(HubEvent::ApprovalUpdated(created.clone()));
         Ok(created)
     }
@@ -801,12 +809,31 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
-    async fn decide_approval(&self, input: DecideApproval) -> BridgeResult<ApprovalRequest> {
-        let decided = self
+    async fn decide_approval(
+        &self,
+        input: DecideApproval,
+    ) -> BridgeResult<(ApprovalRequest, Message)> {
+        let (decided, audit) = self
             .with_conn(move |conn| approvals::decide_approval(conn, &input))
             .await?;
         self.emit(HubEvent::ApprovalUpdated(decided.clone()));
-        Ok(decided)
+        if audit.is_new {
+            self.emit(HubEvent::MessagePosted(audit.message.clone()));
+            if let Some(updated_thread) = audit.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
+        Ok((decided, audit.message))
+    }
+
+    async fn consume_approval(&self, id: &str, actor_id: &str) -> BridgeResult<ApprovalRequest> {
+        let id = id.to_string();
+        let actor = actor_id.to_string();
+        let consumed = self
+            .with_conn(move |conn| approvals::consume_approval(conn, &id, &actor))
+            .await?;
+        self.emit(HubEvent::ApprovalUpdated(consumed.clone()));
+        Ok(consumed)
     }
 
     async fn cancel_approval(

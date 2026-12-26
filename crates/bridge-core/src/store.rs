@@ -7,11 +7,11 @@ use tokio::sync::broadcast;
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
-    ActiveWaiter, AgentPresence, AgentRole, ApprovalRequest, ApprovalState, AttachmentMeta,
-    ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent,
-    ItemKind, ItemStatus, Message, MessageSource, PermissionProfile, Priority, Project,
-    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute, SessionState,
-    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ActiveWaiter, AgentPresence, AgentRole, ApprovalOptionInput, ApprovalRequest, ApprovalState,
+    AttachmentMeta, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
+    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, PermissionProfile,
+    Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
+    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Default item claim lease duration in seconds (30 minutes).
@@ -46,6 +46,15 @@ pub const MAX_MESSAGE_LIMIT: usize = 500;
 
 /// Maximum raw byte size of a single uploaded attachment (8 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default expiry TTL for new approval cards (24 hours).
+pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 86_400;
+
+/// Minimum allowed expiry TTL for approval cards (60 seconds).
+pub const MIN_APPROVAL_TTL_SECS: u64 = 60;
+
+/// Maximum allowed expiry TTL for approval cards (30 days).
+pub const MAX_APPROVAL_TTL_SECS: u64 = 30 * 86_400;
 
 /// Input payload for storing a new uploaded attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +479,14 @@ pub struct CompleteDispatchRun {
     pub expected_agent_id: Option<String>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_approval_source() -> MessageSource {
+    MessageSource::Web
+}
+
 /// Input for [`BridgeStore::create_approval`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateApproval {
@@ -477,11 +494,11 @@ pub struct CreateApproval {
     pub project_slug: String,
     /// Target channel or thread (e.g. `"general"`, `"thread:<id>"`).
     pub channel: String,
-    /// Optional linked message sequence number.
-    #[serde(default)]
-    pub message_seq: Option<i64>,
     /// Agent or user raising the request.
     pub requester_id: String,
+    /// Verified authorization role of the requester.
+    #[serde(default)]
+    pub requester_role: Option<AgentRole>,
     /// Action identifier (e.g. `"enable_dispatcher"`, `"accept_rfc"`, `"deploy_hub"`).
     pub action_kind: String,
     /// Concise approval title.
@@ -491,12 +508,19 @@ pub struct CreateApproval {
     /// Markdown details/impact summary.
     #[serde(default)]
     pub details: String,
-    /// Decision choices (defaults to `["Approve", "Reject"]` when empty).
+    /// Decision choices (defaults to `Approve` / `Reject` when empty; custom options must
+    /// supply explicit `{ label, approves }`).
     #[serde(default)]
-    pub options: Vec<String>,
-    /// Optional TTL in seconds until expiry.
+    pub options: Vec<ApprovalOptionInput>,
+    /// Optional TTL in seconds until expiry (defaults to [`DEFAULT_APPROVAL_TTL_SECS`] = 24h).
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    /// When `true` (default), atomically posts a linked `[Approval Requested]` message in `channel`.
+    #[serde(default = "default_true")]
+    pub post_message: bool,
+    /// Originating transport for the linked request message.
+    #[serde(default = "default_approval_source")]
+    pub source: MessageSource,
 }
 
 /// Input for [`BridgeStore::decide_approval`].
@@ -511,6 +535,12 @@ pub struct DecideApproval {
     pub note: Option<String>,
     /// Verified admin actor ID making the decision.
     pub decided_by: String,
+    /// Verified authorization role of the deciding admin.
+    #[serde(default)]
+    pub decided_by_role: Option<AgentRole>,
+    /// Originating transport for the immutable audit message.
+    #[serde(default = "default_approval_source")]
+    pub source: MessageSource,
 }
 
 /// Query filter for [`BridgeStore::list_approvals`].
@@ -1041,12 +1071,25 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Atomically records an admin decision on a pending [`ApprovalRequest`] and broadcasts
-    /// [`HubEvent::ApprovalUpdated`].
-    async fn decide_approval(&self, input: DecideApproval) -> BridgeResult<ApprovalRequest> {
+    /// Atomically records an admin decision on a pending [`ApprovalRequest`] and appends its
+    /// immutable audit message in the same database transaction, broadcasting both
+    /// [`HubEvent::ApprovalUpdated`] and [`HubEvent::MessagePosted`].
+    async fn decide_approval(
+        &self,
+        input: DecideApproval,
+    ) -> BridgeResult<(ApprovalRequest, Message)> {
         let _ = input;
         Err(crate::BridgeError::Storage(
             "decide_approval is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Atomically marks an approved, unexpired [`ApprovalRequest`] as consumed (one-time use)
+    /// so an old approval cannot be replayed twice.
+    async fn consume_approval(&self, id: &str, actor_id: &str) -> BridgeResult<ApprovalRequest> {
+        let _ = (id, actor_id);
+        Err(crate::BridgeError::Storage(
+            "consume_approval is not implemented for this store".to_string(),
         ))
     }
 

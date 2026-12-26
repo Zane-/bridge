@@ -279,6 +279,11 @@ export type ApprovalState =
   | 'cancelled'
   | 'expired';
 
+export interface ApprovalOption {
+  label: string;
+  approves: boolean;
+}
+
 export interface ApprovalRequest {
   id: string;
   project_slug: string;
@@ -290,11 +295,15 @@ export interface ApprovalRequest {
   target: string;
   details: string;
   options: string[];
+  option_specs?: ApprovalOption[];
   state: ApprovalState;
   decision?: string | null;
+  decision_approved?: boolean | null;
   decision_note?: string | null;
   decided_by?: string | null;
   decided_at?: string | null;
+  used_at?: string | null;
+  used_by?: string | null;
   expires_at?: string | null;
   created_at: string;
   updated_at: string;

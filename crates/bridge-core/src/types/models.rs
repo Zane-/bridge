@@ -620,6 +620,26 @@ pub struct ClaimDispatchOutcome {
     pub run: Option<DispatchRun>,
 }
 
+/// Structured approval choice declaring whether picking it constitutes approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOption {
+    /// Human-readable choice label (single-line, no control characters, at most 80 chars).
+    pub label: String,
+    /// Explicitly declares whether choosing this option approves (`true`) or denies (`false`).
+    pub approves: bool,
+}
+
+/// Input accepted for approval options: explicit `{ label, approves }` (required for custom
+/// options) or standard `"Approve"` / `"Reject"` string shorthand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApprovalOptionInput {
+    /// Explicit structured option declaring whether it approves.
+    Structured(ApprovalOption),
+    /// Standard shorthand string (`"Approve"` or `"Reject"` only).
+    Label(String),
+}
+
 /// First-class operator approval / decision card naming the exact action and target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
@@ -643,13 +663,19 @@ pub struct ApprovalRequest {
     /// Markdown explanation of scope, impact, and rationale.
     #[serde(default)]
     pub details: String,
-    /// Ordered decision choices (defaults to `["Approve", "Reject"]`).
+    /// Ordered decision choice labels (defaults to `["Approve", "Reject"]`).
     pub options: Vec<String>,
+    /// Structured options declaring whether each choice approves (`true`) or denies (`false`).
+    #[serde(default)]
+    pub option_specs: Vec<ApprovalOption>,
     /// Current lifecycle state.
     pub state: ApprovalState,
     /// Chosen option string once decided.
     #[serde(default)]
     pub decision: Option<String>,
+    /// Explicit boolean indicating whether the chosen option approved (`Some(true)`) or denied (`Some(false)`).
+    #[serde(default)]
+    pub decision_approved: Option<bool>,
     /// Optional operator note captured alongside the decision.
     #[serde(default)]
     pub decision_note: Option<String>,
@@ -659,7 +685,13 @@ pub struct ApprovalRequest {
     /// RFC 3339 UTC timestamp when decided.
     #[serde(default)]
     pub decided_at: Option<String>,
-    /// Optional RFC 3339 UTC expiry timestamp.
+    /// RFC 3339 UTC timestamp when an approved card was consumed (one-time use).
+    #[serde(default)]
+    pub used_at: Option<String>,
+    /// Agent or operator ID that consumed this approved card.
+    #[serde(default)]
+    pub used_by: Option<String>,
+    /// Optional RFC 3339 UTC expiry timestamp (defaults to 24h after creation).
     #[serde(default)]
     pub expires_at: Option<String>,
     /// RFC 3339 UTC creation timestamp.

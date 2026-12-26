@@ -1,13 +1,14 @@
 //! MCP tool handlers for first-class approval/decision requests.
 //!
-//! Agents may request, list, and cancel their own pending approvals; deciding requires a
-//! signed-in human `Admin` session via REST (`POST /api/approvals/{id}/decide`).
+//! Agents may request, inspect by ID, list, consume (one-time after approval), and cancel their
+//! own pending approvals; deciding requires a signed-in human `Admin` session via REST
+//! (`POST /api/approvals/{id}/decide`).
 
 use std::str::FromStr;
 
 use bridge_core::{
-    AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateApproval, MessageSource,
-    PostMessage,
+    AgentRole, ApprovalFilter, ApprovalOptionInput, ApprovalState, BridgeError, CreateApproval,
+    MessageSource,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ struct ApprovalRequestArgs {
     #[serde(default)]
     details: String,
     #[serde(default)]
-    options: Vec<String>,
+    options: Vec<ApprovalOptionInput>,
     #[serde(default)]
     ttl_secs: Option<u64>,
 }
@@ -48,54 +49,47 @@ pub(super) async fn handle_approval_request(
     let title = require_non_empty("title", &args.title)?;
     let target = require_non_empty("target", &args.target)?;
 
-    // Post a concise, traceable message in the target channel first so the card links to a seq.
-    let opts_preview = if args.options.is_empty() {
-        "Approve / Reject".to_string()
-    } else {
-        args.options.join(" / ")
-    };
-    let mut summary_body = format!(
-        "[Approval Requested] **{title}**\nAction: `{action_kind}` · Target: `{target}` · Choices: {opts_preview}"
-    );
-    if !args.details.trim().is_empty() {
-        summary_body.push_str("\n\n");
-        summary_body.push_str(args.details.trim());
-    }
-    let linked_msg = state
-        .store
-        .post_message(PostMessage {
-            project_slug: project_slug.clone(),
-            channel: channel.clone(),
-            author_id: caller.agent_id.clone(),
-            author_display: None,
-            author_role: Some(caller.role),
-            body: summary_body,
-            mentions: Vec::new(),
-            source: MessageSource::Mcp,
-            external_ref: None,
-        })
-        .await?;
-
     let created = state
         .store
         .create_approval(CreateApproval {
             project_slug,
             channel,
-            message_seq: Some(linked_msg.seq),
             requester_id: caller.agent_id.clone(),
+            requester_role: Some(caller.role),
             action_kind,
             title,
             target,
             details: args.details,
             options: args.options,
             ttl_secs: args.ttl_secs,
+            post_message: true,
+            source: MessageSource::Mcp,
         })
         .await?;
 
     Ok(json!({
         "approval": created,
-        "message_seq": linked_msg.seq,
+        "message_seq": created.message_seq,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalIdArgs {
+    approval_id: String,
+}
+
+pub(super) async fn handle_approval_get(
+    state: &McpState,
+    raw_args: Value,
+) -> Result<Value, BridgeError> {
+    let args: ApprovalIdArgs = parse_args(raw_args)?;
+    let id = require_non_empty("approval_id", &args.approval_id)?;
+    let approval = state
+        .store
+        .get_approval(&id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("approval '{id}'")))?;
+    Ok(json!({ "approval": approval }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -131,9 +125,15 @@ pub(super) async fn handle_approval_list(
     Ok(json!({ "approvals": approvals }))
 }
 
-#[derive(Debug, Deserialize)]
-struct ApprovalCancelArgs {
-    approval_id: String,
+pub(super) async fn handle_approval_consume(
+    state: &McpState,
+    caller: &McpCaller,
+    raw_args: Value,
+) -> Result<Value, BridgeError> {
+    let args: ApprovalIdArgs = parse_args(raw_args)?;
+    let id = require_non_empty("approval_id", &args.approval_id)?;
+    let consumed = state.store.consume_approval(&id, &caller.agent_id).await?;
+    Ok(json!({ "approval": consumed }))
 }
 
 pub(super) async fn handle_approval_cancel(
@@ -141,7 +141,7 @@ pub(super) async fn handle_approval_cancel(
     caller: &McpCaller,
     raw_args: Value,
 ) -> Result<Value, BridgeError> {
-    let args: ApprovalCancelArgs = parse_args(raw_args)?;
+    let args: ApprovalIdArgs = parse_args(raw_args)?;
     let id = require_non_empty("approval_id", &args.approval_id)?;
     let cancelled = state
         .store

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
@@ -7,36 +7,51 @@ import { Icon } from '@/components/icon';
 import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { ApprovalRequest, ApprovalState } from '@/types/bridge';
+import type { ApprovalOption, ApprovalRequest } from '@/types/bridge';
 
-function approvalTone(state: ApprovalState): BadgeTone {
-  switch (state) {
-    case 'approved':
-    case 'decided':
-      return 'success';
-    case 'rejected':
-      return 'danger';
-    case 'pending':
-      return 'warning';
-    default:
-      return 'neutral';
+const COLLAPSE_CHAR_THRESHOLD = 240;
+const COLLAPSE_LINE_THRESHOLD = 5;
+
+function resolveOptionSpecs(approval: ApprovalRequest): ApprovalOption[] {
+  if (approval.option_specs && approval.option_specs.length > 0) {
+    return approval.option_specs;
   }
+  return approval.options.map((label) => ({
+    label,
+    approves: label.toLowerCase() === 'approve',
+  }));
 }
 
-function approvalLabel(state: ApprovalState): string {
-  switch (state) {
+function approvalBadgeInfo(approval: ApprovalRequest): {
+  label: string;
+  tone: BadgeTone;
+  icon?: 'alert' | 'check';
+} {
+  switch (approval.state) {
     case 'pending':
-      return 'Needs decision';
+      return { label: 'Needs decision', tone: 'warning', icon: 'alert' };
     case 'approved':
-      return 'Approved';
+      return {
+        label: approval.decision || 'Approved',
+        tone: 'success',
+        icon: 'check',
+      };
     case 'rejected':
-      return 'Rejected';
+      return {
+        label: approval.decision || 'Rejected',
+        tone: 'danger',
+      };
     case 'decided':
-      return 'Decided';
+      // Legacy neutral decided cards never show green/check so a non-approving choice cannot
+      // be mistaken for an approval.
+      return {
+        label: approval.decision || 'Decided',
+        tone: 'neutral',
+      };
     case 'cancelled':
-      return 'Cancelled';
+      return { label: 'Cancelled', tone: 'neutral' };
     case 'expired':
-      return 'Expired';
+      return { label: 'Expired', tone: 'neutral' };
   }
 }
 
@@ -53,6 +68,7 @@ export function ApprovalCard({
   const { agents, caller, decideApproval, cancelApproval, showToast } = useBridgeStore();
   const [note, setNote] = useState('');
   const [busyOption, setBusyOption] = useState<string | null>(null);
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
 
   const requester = agents.find(
     (a) => a.agent_id.toLowerCase() === approval.requester_id.toLowerCase(),
@@ -65,8 +81,18 @@ export function ApprovalCard({
       (caller?.agent_id &&
         caller.agent_id.toLowerCase() === approval.requester_id.toLowerCase()));
 
+  const optionSpecs = useMemo(() => resolveOptionSpecs(approval), [approval]);
+  const badge = useMemo(() => approvalBadgeInfo(approval), [approval]);
+
+  const detailsTrimmed = approval.details.trim();
+  const detailsNeedExpansion =
+    detailsTrimmed.length > COLLAPSE_CHAR_THRESHOLD ||
+    detailsTrimmed.split('\n').length > COLLAPSE_LINE_THRESHOLD;
+  const detailsCurrentlyCut = detailsNeedExpansion && !detailsExpanded;
+  const decisionLockedByCutDetails = isPending && detailsCurrentlyCut;
+
   const handleDecide = async (option: string) => {
-    if (busyOption) return;
+    if (busyOption || decisionLockedByCutDetails) return;
     setBusyOption(option);
     try {
       await decideApproval(approval.id, option, note.trim() || undefined);
@@ -102,7 +128,7 @@ export function ApprovalCard({
         gap: spacing.sm,
       }}
     >
-      {/* Header: Title + Status Badge */}
+      {/* Header: Full Title + Full Action + Full Target (NEVER truncated) + Honest Status Badge */}
       <View
         style={{
           flexDirection: 'row',
@@ -111,39 +137,68 @@ export function ApprovalCard({
           gap: spacing.sm,
         }}
       >
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text numberOfLines={2} style={[typography.headline, { color: colors.text }]}>
-            {approval.title}
-          </Text>
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+          <Text style={[typography.headline, { color: colors.text }]}>{approval.title}</Text>
+          <View style={{ gap: 2 }}>
             <Text style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
-              {approval.action_kind}
+              {`Action: ${approval.action_kind}`}
             </Text>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
-            <Text numberOfLines={1} style={[typography.mono, { color: colors.textSecondary, fontSize: 12, flexShrink: 1 }]}>
-              {approval.target}
+            <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
+              {`Target: ${approval.target}`}
             </Text>
           </View>
         </View>
-        <Badge
-          label={approvalLabel(approval.state)}
-          tone={approvalTone(approval.state)}
-          icon={isPending ? 'alert' : approval.state === 'approved' || approval.state === 'decided' ? 'check' : undefined}
-        />
+        <View style={{ alignItems: 'flex-end', gap: 4 }}>
+          <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
+          {approval.used_at ? <Badge label="Used" tone="neutral" /> : null}
+        </View>
       </View>
 
-      {/* Details */}
-      {approval.details ? (
-        <Text
-          numberOfLines={compact ? 3 : 6}
-          style={[typography.subhead, { color: colors.textSecondary }]}
-        >
-          {approval.details}
-        </Text>
+      {/* Details — expandable whenever long; deciding is gated until full details are expanded */}
+      {detailsTrimmed ? (
+        <View style={{ gap: 6 }}>
+          <Text
+            numberOfLines={detailsCurrentlyCut ? 4 : undefined}
+            style={[typography.subhead, { color: colors.textSecondary }]}
+          >
+            {detailsTrimmed}
+          </Text>
+          {detailsNeedExpansion ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setDetailsExpanded((prev) => !prev)}
+              style={{
+                alignSelf: 'flex-start',
+                paddingHorizontal: spacing.sm,
+                paddingVertical: 4,
+                borderRadius: radius.sm,
+                backgroundColor: colors.accentSoft,
+                borderWidth: 1,
+                borderColor: colors.accentBorder,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                {detailsExpanded
+                  ? 'Collapse details'
+                  : isPending
+                    ? 'Show full details (required before deciding)'
+                    : 'Show full details'}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
 
-      {/* Requester metadata */}
-      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
+      {/* Requester, ID & Expiry metadata */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+          flexWrap: 'wrap',
+        }}
+      >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
           <Avatar
             name={requester?.display_name || approval.requester_id}
@@ -151,8 +206,8 @@ export function ApprovalCard({
             avatarUrl={requester?.avatar_url}
             size={20}
           />
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-            {`${requester?.display_name || approval.requester_id} · ${formatRelativeTime(approval.created_at)}`}
+          <Text style={[typography.caption, { color: colors.textMuted, flexShrink: 1 }]}>
+            {`${requester?.display_name || approval.requester_id} · ${formatRelativeTime(approval.created_at)} · ${approval.id.slice(0, 12)}`}
           </Text>
         </View>
         {onNavigate ? (
@@ -164,9 +219,25 @@ export function ApprovalCard({
         ) : null}
       </View>
 
-      {/* Pending decision controls — strictly requires signed-in Admin */}
+      {/* Pending decision controls — strictly requires signed-in Admin and un-truncated details */}
       {isPending && isAdmin ? (
         <View style={{ gap: spacing.sm, marginTop: 2 }}>
+          {decisionLockedByCutDetails ? (
+            <View
+              style={{
+                paddingHorizontal: spacing.sm,
+                paddingVertical: 6,
+                borderRadius: radius.sm,
+                backgroundColor: colors.warningSoft,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.warning, fontWeight: '600' }]}>
+                Expand full details above to review everything before deciding.
+              </Text>
+            </View>
+          ) : null}
           <TextInput
             value={note}
             onChangeText={setNote}
@@ -185,17 +256,15 @@ export function ApprovalCard({
             }}
           />
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-            {approval.options.map((opt) => {
-              const lower = opt.toLowerCase();
-              const isApprove = lower === 'approve';
-              const isReject = lower === 'reject';
-              const isBusy = busyOption === opt;
+            {optionSpecs.map((spec) => {
+              const isBusy = busyOption === spec.label;
+              const disabled = busyOption !== null || decisionLockedByCutDetails;
               return (
                 <Pressable
-                  key={opt}
+                  key={spec.label}
                   accessibilityRole="button"
-                  disabled={busyOption !== null}
-                  onPress={() => void handleDecide(opt)}
+                  disabled={disabled}
+                  onPress={() => void handleDecide(spec.label)}
                   style={({ pressed }) => ({
                     flexDirection: 'row',
                     alignItems: 'center',
@@ -203,40 +272,28 @@ export function ApprovalCard({
                     paddingHorizontal: spacing.md,
                     paddingVertical: 8,
                     borderRadius: radius.sm,
-                    backgroundColor: isApprove
-                      ? colors.accent
-                      : isReject
-                        ? colors.dangerSoft
-                        : colors.surface,
+                    backgroundColor: spec.approves ? colors.accent : colors.dangerSoft,
                     borderWidth: 1,
-                    borderColor: isApprove
-                      ? colors.accent
-                      : isReject
-                        ? colors.dangerBorder
-                        : colors.border,
-                    opacity: busyOption !== null ? 0.55 : pressed ? 0.8 : 1,
+                    borderColor: spec.approves ? colors.accent : colors.dangerBorder,
+                    opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
                   })}
                 >
                   {isBusy ? (
                     <ActivityIndicator
                       size="small"
-                      color={isApprove ? colors.onAccent : colors.text}
+                      color={spec.approves ? colors.onAccent : colors.danger}
                     />
                   ) : null}
                   <Text
                     style={[
                       typography.caption,
                       {
-                        color: isApprove
-                          ? colors.onAccent
-                          : isReject
-                            ? colors.danger
-                            : colors.text,
+                        color: spec.approves ? colors.onAccent : colors.danger,
                         fontWeight: '700',
                       },
                     ]}
                   >
-                    {opt}
+                    {spec.label}
                   </Text>
                 </Pressable>
               );
@@ -244,7 +301,14 @@ export function ApprovalCard({
           </View>
         </View>
       ) : isPending ? (
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: spacing.sm,
+          }}
+        >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
             <Icon name="lock" size={12} color={colors.textMuted} />
             <Text style={[typography.caption, { color: colors.textMuted }]}>
@@ -272,9 +336,14 @@ export function ApprovalCard({
         <View style={{ gap: 2 }}>
           <Text style={[typography.caption, { color: colors.textSecondary }]}>
             {approval.decision
-              ? `Decision: ${approval.decision}${approval.decided_by ? ` by ${approval.decided_by}` : ''}`
-              : approvalLabel(approval.state)}
+              ? `Decision: ${approval.decision} (${approval.decision_approved ? 'approves' : 'does not approve'})${approval.decided_by ? ` by ${approval.decided_by}` : ''}`
+              : badge.label}
           </Text>
+          {approval.used_at ? (
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {`Consumed${approval.used_by ? ` by ${approval.used_by}` : ''} · ${formatRelativeTime(approval.used_at)}`}
+            </Text>
+          ) : null}
           {approval.decision_note ? (
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               {`Note: ${approval.decision_note}`}

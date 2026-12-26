@@ -30,6 +30,7 @@ const MESSAGE_COLUMNS: &str = "
 ";
 
 /// Result of [`post_message`], including whether a new row was inserted and any updated thread.
+#[derive(Debug)]
 pub(crate) struct PostedMessageOutcome {
     pub(crate) message: Message,
     pub(crate) is_new: bool,
@@ -205,9 +206,10 @@ fn validate_thread_reply_target(
     Ok(Some(tid))
 }
 
-/// Appends a message, deduplicating by `external_ref` and updating `forum_threads` for `thread:<id>`.
-pub(crate) fn post_message(
-    conn: &mut Connection,
+/// Inserts a message inside an already-open write transaction, deduplicating by `external_ref`
+/// and updating `forum_threads` when targeting `thread:<id>`.
+pub(crate) fn insert_message_in_tx(
+    tx: &Connection,
     input: PostMessage,
 ) -> BridgeResult<PostedMessageOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
@@ -222,20 +224,14 @@ pub(crate) fn post_message(
 
     let raw_mentions = merge_mentions(&input.body, &input.mentions);
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
-
-    let agents = crate::projects::list_agents(&tx)?;
+    let agents = crate::projects::list_agents(tx)?;
     let mentions = resolve_mentions_against_agents(&raw_mentions, &agents);
     let mentions_json = encode_json("messages.mentions", &mentions)?;
 
     if let Some(ref ext_ref) = external_ref
-        && let Some(existing) = fetch_message_by_external_ref(&tx, ext_ref)?
+        && let Some(existing) = fetch_message_by_external_ref(tx, ext_ref)?
     {
         if existing.source == input.source {
-            tx.commit()
-                .map_err(|err| map_sqlite_err("commit post_message dedup tx", &err))?;
             return Ok(PostedMessageOutcome {
                 message: existing,
                 is_new: false,
@@ -248,10 +244,10 @@ pub(crate) fn post_message(
         )));
     }
 
-    let thread_id = validate_thread_reply_target(&tx, &project_slug, &channel)?;
+    let thread_id = validate_thread_reply_target(tx, &project_slug, &channel)?;
     let author_role = match input.author_role {
         Some(role) => Some(role),
-        None => lookup_verified_token_role(&tx, &author_id)?,
+        None => lookup_verified_token_role(tx, &author_id)?,
     };
 
     let created_at = now_rfc3339();
@@ -285,13 +281,10 @@ pub(crate) fn post_message(
             params![created_at, tid],
         )
         .map_err(|err| map_sqlite_err("update forum thread reply_count", &err))?;
-        fetch_thread_by_id(&tx, tid)?
+        fetch_thread_by_id(tx, tid)?
     } else {
         None
     };
-
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
 
     let message = Message {
         seq,
@@ -314,6 +307,20 @@ pub(crate) fn post_message(
         is_new: true,
         updated_thread,
     })
+}
+
+/// Appends a message, deduplicating by `external_ref` and updating `forum_threads` for `thread:<id>`.
+pub(crate) fn post_message(
+    conn: &mut Connection,
+    input: PostMessage,
+) -> BridgeResult<PostedMessageOutcome> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
+    let outcome = insert_message_in_tx(&tx, input)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
+    Ok(outcome)
 }
 
 /// Updates the `pinned` flag for an existing message `seq` and returns the updated record.

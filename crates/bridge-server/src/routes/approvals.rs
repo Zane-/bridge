@@ -5,8 +5,8 @@ use std::str::FromStr;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
-    AgentRole, ApprovalFilter, ApprovalRequest, ApprovalState, BridgeError, CreateApproval,
-    DecideApproval, MessageSource, PostMessage, ThreadFollow,
+    AgentRole, ApprovalFilter, ApprovalOptionInput, ApprovalRequest, ApprovalState, BridgeError,
+    CreateApproval, DecideApproval, MessageSource, ThreadFollow,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -48,6 +48,21 @@ pub async fn list_approvals(
     Ok(Json(approvals))
 }
 
+/// `GET /api/approvals/{id}` — canonical lookup by approval ID.
+pub async fn get_approval(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ApprovalRequest>> {
+    let _caller = extract_caller(caller_ext)?;
+    let approval = state
+        .store
+        .get_approval(id.trim())
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("approval '{}'", id.trim())))?;
+    Ok(Json(approval))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateApprovalBody {
     #[serde(alias = "project")]
@@ -60,7 +75,7 @@ pub struct CreateApprovalBody {
     #[serde(default)]
     pub details: String,
     #[serde(default)]
-    pub options: Vec<String>,
+    pub options: Vec<ApprovalOptionInput>,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     #[serde(default = "default_true")]
@@ -83,63 +98,22 @@ pub async fn create_approval(
 ) -> ApiResult<Json<ApprovalRequest>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
-    let project_slug = body.project_slug.trim().to_string();
-    let channel = body.channel.trim().to_string();
-    if project_slug.is_empty() || channel.is_empty() {
-        return Err(BridgeError::InvalidInput(
-            "project_slug and channel must not be empty".to_string(),
-        )
-        .into());
-    }
-
-    let message_seq = if body.post_message {
-        let opts_preview = if body.options.is_empty() {
-            "Approve / Reject".to_string()
-        } else {
-            body.options.join(" / ")
-        };
-        let mut msg_body = format!(
-            "[Approval Requested] **{}**\nAction: `{}` · Target: `{}` · Choices: {opts_preview}",
-            body.title.trim(),
-            body.action_kind.trim(),
-            body.target.trim()
-        );
-        if !body.details.trim().is_empty() {
-            msg_body.push_str("\n\n");
-            msg_body.push_str(body.details.trim());
-        }
-        let posted = state
-            .store
-            .post_message(PostMessage {
-                project_slug: project_slug.clone(),
-                channel: channel.clone(),
-                author_id: caller.agent_id.clone(),
-                author_display: None,
-                author_role: Some(caller.role),
-                body: msg_body,
-                mentions: Vec::new(),
-                source: MessageSource::Web,
-                external_ref: None,
-            })
-            .await?;
-        Some(posted.seq)
-    } else {
-        None
-    };
 
     let created = state
         .store
         .create_approval(CreateApproval {
-            project_slug,
-            channel,
-            message_seq,
+            project_slug: body.project_slug,
+            channel: body.channel,
             requester_id: caller.agent_id,
+            requester_role: Some(caller.role),
             action_kind: body.action_kind,
             title: body.title,
             target: body.target,
             details: body.details,
             options: body.options,
             ttl_secs: body.ttl_secs,
+            post_message: body.post_message,
+            source: MessageSource::Web,
         })
         .await?;
     Ok(Json(created))
@@ -154,8 +128,8 @@ pub struct DecideApprovalBody {
 
 /// `POST /api/approvals/{id}/decide` (signed-in `Admin` ONLY)
 ///
-/// Atomically records the operator decision and appends an immutable audit message into the
-/// approval's `(project_slug, channel)` mentioning the requester so waiting agents wake immediately.
+/// Atomically records the operator decision AND appends the immutable audit message inside the
+/// same database transaction.
 pub async fn decide_approval(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
@@ -165,45 +139,15 @@ pub async fn decide_approval(
     let caller = extract_caller(caller_ext)?;
     require_admin(&caller)?;
 
-    let decided = state
+    let (decided, audit_msg) = state
         .store
         .decide_approval(DecideApproval {
             approval_id: id.trim().to_string(),
             decision: body.decision,
             note: body.note,
-            decided_by: caller.agent_id.clone(),
-        })
-        .await?;
-
-    let mut audit_body = format!(
-        "@{} [Approval Decided] **{}** — **{}**\nAction: `{}` · Target: `{}` · Decided by `{}`",
-        decided.requester_id,
-        decided.title,
-        decided
-            .decision
-            .as_deref()
-            .unwrap_or(decided.state.as_str()),
-        decided.action_kind,
-        decided.target,
-        caller.agent_id,
-    );
-    if let Some(ref note) = decided.decision_note {
-        audit_body.push_str("\nNote: ");
-        audit_body.push_str(note);
-    }
-
-    let audit_msg = state
-        .store
-        .post_message(PostMessage {
-            project_slug: decided.project_slug.clone(),
-            channel: decided.channel.clone(),
-            author_id: caller.agent_id.clone(),
-            author_display: None,
-            author_role: Some(caller.role),
-            body: audit_body,
-            mentions: vec![decided.requester_id.clone()],
+            decided_by: caller.agent_id,
+            decided_by_role: Some(caller.role),
             source: MessageSource::Web,
-            external_ref: None,
         })
         .await?;
 
@@ -211,6 +155,21 @@ pub async fn decide_approval(
         "approval": decided,
         "audit_message_seq": audit_msg.seq,
     })))
+}
+
+/// `POST /api/approvals/{id}/consume` — atomically marks an approved card as used (one-time).
+pub async fn consume_approval(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ApprovalRequest>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let consumed = state
+        .store
+        .consume_approval(id.trim(), &caller.agent_id)
+        .await?;
+    Ok(Json(consumed))
 }
 
 /// `POST /api/approvals/{id}/cancel` (requester or admin)

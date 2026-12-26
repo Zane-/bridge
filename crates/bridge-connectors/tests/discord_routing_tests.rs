@@ -45,6 +45,7 @@ async fn post_project_msg(
             channel: channel.to_string(),
             author_id: author.to_string(),
             author_display: None,
+            author_role: None,
             body: body.to_string(),
             mentions: vec![],
             source: MessageSource::Mcp,

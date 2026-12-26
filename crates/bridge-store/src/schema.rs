@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS messages (
     channel TEXT NOT NULL,
     author_id TEXT NOT NULL,
     author_display TEXT,
+    author_role TEXT,
     body TEXT NOT NULL,
     mentions_json TEXT NOT NULL DEFAULT '[]',
     source TEXT NOT NULL,
@@ -172,6 +173,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
         .map_err(|err| map_sqlite_err("initialize sqlite schema", &err))?;
     ensure_project_context_columns(conn)?;
     ensure_agent_profile_columns(conn)?;
+    ensure_message_role_columns(conn)?;
     Ok(())
 }
 
@@ -234,6 +236,16 @@ fn ensure_agent_profile_columns(conn: &Connection) -> BridgeResult<()> {
     if !columns.contains("avatar_url") {
         conn.execute("ALTER TABLE agents ADD COLUMN avatar_url TEXT", [])
             .map_err(|err| map_sqlite_err("migrate agents.avatar_url", &err))?;
+    }
+    Ok(())
+}
+
+/// Ensures legacy `messages` tables gain verified `author_role` column idempotently.
+fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "messages")?;
+    if !columns.contains("author_role") {
+        conn.execute("ALTER TABLE messages ADD COLUMN author_role TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate messages.author_role", &err))?;
     }
     Ok(())
 }

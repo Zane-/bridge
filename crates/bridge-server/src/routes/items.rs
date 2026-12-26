@@ -11,11 +11,12 @@ use bridge_core::{
     WorkItem,
 };
 use bridge_mcp::McpCaller;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
+use crate::review_summary::{ReviewSummary, compute_review_summary};
 use crate::routes::{clean_opt, extract_caller, resolve_actor};
 use crate::state::AppState;
 
@@ -342,12 +343,23 @@ pub struct ReviewQueueQuery {
     pub limit: Option<usize>,
 }
 
+/// Work item enriched with server-computed exact-`head_sha` review outcome and marks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewQueueEntry {
+    /// Underlying work item fields serialized at the top level.
+    #[serde(flatten)]
+    pub item: WorkItem,
+    /// Server-computed `review_status`, `review_bucket`, and `review_marks`.
+    #[serde(flatten)]
+    pub summary: ReviewSummary,
+}
+
 /// `GET /api/review-queue`
 pub async fn get_review_queue(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ReviewQueueQuery>,
-) -> ApiResult<Json<Vec<WorkItem>>> {
+) -> ApiResult<Json<Vec<ReviewQueueEntry>>> {
     let _caller = extract_caller(caller_ext)?;
     let reviewer_model = clean_opt(query.reviewer_model);
     let prefer_cross_model = query
@@ -364,5 +376,22 @@ pub async fn get_review_queue(
             limit: query.limit,
         })
         .await?;
-    Ok(Json(items))
+
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let reviews = state.store.list_reviews(&item.id).await?;
+        let summary = compute_review_summary(&item, &reviews);
+        entries.push(ReviewQueueEntry { item, summary });
+    }
+
+    entries.sort_by(|a, b| {
+        a.summary
+            .review_bucket
+            .cmp(&b.summary.review_bucket)
+            .then_with(|| a.item.priority.cmp(&b.item.priority))
+            .then_with(|| b.item.updated_at.cmp(&a.item.updated_at))
+            .then_with(|| a.item.id.cmp(&b.item.id))
+    });
+
+    Ok(Json(entries))
 }

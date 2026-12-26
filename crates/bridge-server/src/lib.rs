@@ -8,6 +8,7 @@ pub mod cli;
 pub mod error;
 pub mod hooks;
 pub mod http;
+pub mod review_summary;
 pub mod routes;
 pub mod snippets;
 pub mod state;

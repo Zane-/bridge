@@ -1,5 +1,7 @@
 //! REST handlers for bootstrap, projects, agents, bridges, config snippets, GitHub sync, and tokens.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -15,6 +17,7 @@ use serde_json::{Value, json};
 use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
+use crate::review_summary::{ReviewSummary, compute_review_summary};
 use crate::routes::{clean_opt, extract_caller, resolve_actor};
 use crate::snippets::{ConfigSnippetsResponse, build_config_snippets};
 use crate::state::AppState;
@@ -47,7 +50,7 @@ pub async fn get_bootstrap(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ProjectQuery>,
 ) -> ApiResult<Json<Value>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let requested = clean_opt(query.project);
 
     let projects: Vec<Project> = state
@@ -78,8 +81,10 @@ pub async fn get_bootstrap(
         .await?;
 
     let mut reviews = Vec::new();
+    let mut review_summaries: BTreeMap<String, ReviewSummary> = BTreeMap::new();
     for item in &items {
         let item_reviews = state.store.list_reviews(&item.id).await?;
+        review_summaries.insert(item.id.clone(), compute_review_summary(item, &item_reviews));
         reviews.extend(item_reviews);
     }
 
@@ -114,12 +119,17 @@ pub async fn get_bootstrap(
         "agents": agents,
         "items": items,
         "reviews": reviews,
+        "review_summaries": review_summaries,
         "locks": locks,
         "messages": messages,
         "threads": threads,
         "latest_seq": latest_seq,
         "bridges": bridges,
         "auth": auth,
+        "caller": {
+            "agent_id": caller.agent_id,
+            "role": caller.role,
+        },
     })))
 }
 

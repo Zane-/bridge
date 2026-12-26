@@ -1,13 +1,15 @@
-//! Public unauthenticated endpoints: health check and embedded Web UI assets.
+//! Public unauthenticated endpoints: health check and embedded Expo Universal Web UI assets.
 
 use axum::Json;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use include_dir::{Dir, include_dir};
 use serde_json::{Value, json};
 
-const INDEX_HTML: &str = include_str!("../../../web/index.html");
-const STYLES_CSS: &str = include_str!("../../../web/styles.css");
-const APP_JS: &str = include_str!("../../../web/app.js");
+static APP_DIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../app/dist");
+
+const CACHE_NO_CACHE: &str = "no-cache";
+const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// `GET /health` — unauthenticated liveness probe.
 pub async fn health() -> Json<Value> {
@@ -17,22 +19,130 @@ pub async fn health() -> Json<Value> {
     }))
 }
 
-/// `GET /` — serves the embedded single-page Bridge Web UI HTML.
+/// `GET /` — serves the embedded Expo Universal Web UI `index.html`.
 pub async fn index_html() -> Response {
-    asset_response(INDEX_HTML, "text/html; charset=utf-8")
+    serve_index()
 }
 
-/// `GET /assets/styles.css` — serves the embedded Web UI stylesheet.
-pub async fn styles_css() -> Response {
-    asset_response(STYLES_CSS, "text/css; charset=utf-8")
+/// Fallback handler serving embedded Expo static files and client-side SPA routes.
+///
+/// - Serves exact files from `app/dist/` with accurate `Content-Type` and `nosniff`.
+/// - Applies long-lived `immutable` caching to hashed `/_expo/static/*` bundles.
+/// - Never falls back to HTML for `/api/*`, `/mcp/*`, or missing static asset files.
+/// - Serves `index.html` (`200 OK`) for client-side Expo Router paths (`/chat`, `/reviews`, etc.).
+pub async fn serve_spa(uri: Uri) -> Response {
+    let raw_path = uri.path();
+    let rel_path = raw_path.trim_start_matches('/');
+
+    if rel_path.contains('\0') || rel_path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+    }
+
+    if is_reserved_api_path(rel_path) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "route not found",
+                "code": "not_found",
+            })),
+        )
+            .into_response();
+    }
+
+    if rel_path.is_empty() {
+        return serve_index();
+    }
+
+    if let Some(file) = APP_DIST.get_file(rel_path) {
+        let content_type = content_type_for_path(rel_path);
+        let cache_control = if rel_path.starts_with("_expo/static/") {
+            CACHE_IMMUTABLE
+        } else {
+            CACHE_NO_CACHE
+        };
+        return bytes_response(file.contents(), content_type, cache_control);
+    }
+
+    if looks_like_static_asset(rel_path) {
+        return not_found_asset_response();
+    }
+
+    serve_index()
 }
 
-/// `GET /assets/app.js` — serves the embedded ES2022 Web UI module.
-pub async fn app_js() -> Response {
-    asset_response(APP_JS, "application/javascript; charset=utf-8")
+fn serve_index() -> Response {
+    APP_DIST.get_file("index.html").map_or_else(
+        || {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Embedded web app index.html is missing",
+            )
+                .into_response()
+        },
+        |file| bytes_response(file.contents(), "text/html; charset=utf-8", CACHE_NO_CACHE),
+    )
 }
 
-fn asset_response(body: &'static str, content_type: &'static str) -> Response {
+fn is_reserved_api_path(rel_path: &str) -> bool {
+    rel_path == "api"
+        || rel_path.starts_with("api/")
+        || rel_path == "mcp"
+        || rel_path.starts_with("mcp/")
+}
+
+fn looks_like_static_asset(rel_path: &str) -> bool {
+    if rel_path.starts_with("_expo/") || rel_path.starts_with("assets/") {
+        return true;
+    }
+    let last_segment = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    matches!(
+        last_segment.rsplit_once('.').map(|(_, ext)| ext),
+        Some(
+            "js" | "mjs"
+                | "css"
+                | "map"
+                | "json"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "svg"
+                | "ico"
+                | "ttf"
+                | "woff"
+                | "woff2"
+                | "wasm"
+        )
+    )
+}
+
+fn content_type_for_path(rel_path: &str) -> &'static str {
+    if rel_path == "manifest.json" || rel_path.ends_with("/manifest.json") {
+        return "application/manifest+json; charset=utf-8";
+    }
+    match rel_path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("ttf") => "font/ttf",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn bytes_response(
+    body: &'static [u8],
+    content_type: &'static str,
+    cache_control: &'static str,
+) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
     let headers = resp.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -40,6 +150,58 @@ fn asset_response(body: &'static str, content_type: &'static str) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
     resp
+}
+
+fn not_found_asset_response() -> Response {
+    let mut resp = (StatusCode::NOT_FOUND, "Not Found").into_response();
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{content_type_for_path, is_reserved_api_path, looks_like_static_asset};
+
+    #[test]
+    fn content_types_and_static_asset_classification_are_accurate() {
+        assert_eq!(
+            content_type_for_path("index.html"),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path("manifest.json"),
+            "application/manifest+json; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path("_expo/static/js/web/entry-abc.js"),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path("_expo/static/css/main.css"),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(content_type_for_path("apple-touch-icon.png"), "image/png");
+        assert_eq!(content_type_for_path("font.woff2"), "font/woff2");
+
+        assert!(looks_like_static_asset("_expo/static/js/missing.js"));
+        assert!(looks_like_static_asset("assets/foo.png"));
+        assert!(looks_like_static_asset("missing.css"));
+        assert!(!looks_like_static_asset("reviews"));
+        assert!(!looks_like_static_asset("thread/thr-123"));
+        assert!(!looks_like_static_asset("item/abc-def"));
+
+        assert!(is_reserved_api_path("api"));
+        assert!(is_reserved_api_path("api/unknown"));
+        assert!(is_reserved_api_path("mcp"));
+        assert!(is_reserved_api_path("mcp/extra"));
+        assert!(!is_reserved_api_path("reviews"));
+    }
 }

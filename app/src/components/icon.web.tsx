@@ -1,0 +1,207 @@
+import React from 'react';
+
+import type { IconName, IconProps } from './icon.ios';
+
+export type { IconName, IconProps };
+
+function renderPaths(name: IconName, filled: boolean): React.ReactNode {
+  switch (name) {
+    case 'now':
+      return (
+        <path
+          d="M13 2L4.5 13.5H11L10 22L19.5 10.5H13L13 2Z"
+          fill={filled ? 'currentColor' : 'none'}
+        />
+      );
+    case 'chat':
+      return (
+        <>
+          <path
+            d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7A2.5 2.5 0 0 1 17.5 16H10l-4.5 3.5V16H6.5A2.5 2.5 0 0 1 4 13.5v-7Z"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+        </>
+      );
+    case 'reviews':
+      return (
+        <>
+          <path
+            d="M12 3l7 3v5.5c0 4.5-3 8-7 9.5-4-1.5-7-5-7-9.5V6l7-3Z"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+          <path
+            d="M9 12.2l2 2 4.2-4.2"
+            stroke={filled ? '#0b0f19' : 'currentColor'}
+            fill="none"
+          />
+        </>
+      );
+    case 'board':
+      return (
+        <>
+          <rect x="3.5" y="4" width="4.5" height="16" rx="1.2" fill={filled ? 'currentColor' : 'none'} />
+          <rect x="9.75" y="4" width="4.5" height="11" rx="1.2" fill={filled ? 'currentColor' : 'none'} />
+          <rect x="16" y="4" width="4.5" height="14" rx="1.2" fill={filled ? 'currentColor' : 'none'} />
+        </>
+      );
+    case 'hub':
+      return (
+        <>
+          <circle cx="9.5" cy="9" r="3" />
+          <path d="M4 19a5.5 5.5 0 0 1 11 0" />
+          <circle cx="16.5" cy="10.5" r="2.2" />
+          <path d="M16 14.5c2 0 3.8 1.2 4.5 3.5" />
+        </>
+      );
+    case 'check':
+      return <path d="M5 12.5l4.5 4.5L19 7.5" />;
+    case 'check-circle':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M8.5 12.2l2.3 2.3 4.8-4.8" />
+        </>
+      );
+    case 'x-circle':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M9 9l6 6M15 9l-6 6" />
+        </>
+      );
+    case 'clock':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7.5V12l3 2" />
+        </>
+      );
+    case 'alert':
+      return (
+        <>
+          <path d="M12 3.5L21 19.5H3L12 3.5Z" />
+          <path d="M12 9.5v4.5M12 16.8v.2" />
+        </>
+      );
+    case 'sparkles':
+      return (
+        <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" />
+      );
+    case 'code-branch':
+      return (
+        <>
+          <circle cx="7" cy="6" r="2.2" />
+          <circle cx="7" cy="18" r="2.2" />
+          <circle cx="17" cy="8" r="2.2" />
+          <path d="M7 8.2v7.6M17 10.2c0 3.5-2.5 5-10 5.3" />
+        </>
+      );
+    case 'copy':
+      return (
+        <>
+          <rect x="9" y="9" width="11" height="11" rx="2" />
+          <path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1" />
+        </>
+      );
+    case 'external-link':
+      return (
+        <>
+          <path d="M14 4h6v6M10 14L20 4" />
+          <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
+        </>
+      );
+    case 'send':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9.5" fill="currentColor" stroke="none" />
+          <path d="M12 16V8M8.5 11.5L12 8l3.5 3.5" stroke="#0b0f19" strokeWidth="2.1" />
+        </>
+      );
+    case 'plus':
+      return <path d="M12 5v14M5 12h14" />;
+    case 'pin':
+      return <path d="M9 4h6l-1 5 3 3v1.5H7V12l3-3-1-5ZM12 13.5V20" />;
+    case 'lock':
+      return (
+        <>
+          <rect x="5" y="10.5" width="14" height="9.5" rx="2" />
+          <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
+        </>
+      );
+    case 'refresh':
+      return (
+        <>
+          <path d="M20 12a8 8 0 1 1-2.34-5.66" />
+          <path d="M20 4v4.5h-4.5" />
+        </>
+      );
+    case 'sun':
+      return (
+        <>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 3v2M12 19v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M3 12h2M19 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+        </>
+      );
+    case 'moon':
+      return <path d="M19.5 14.2A7.5 7.5 0 0 1 9.8 4.5a7.5 7.5 0 1 0 9.7 9.7Z" />;
+    case 'chevron-right':
+      return <path d="M9.5 6l6 6-6 6" />;
+    case 'chevron-down':
+      return <path d="M6 9.5l6 6 6-6" />;
+    case 'chevron-left':
+      return <path d="M14.5 6l-6 6 6 6" />;
+    case 'close':
+      return <path d="M6 6l12 12M18 6L6 18" />;
+    case 'shield':
+      return (
+        <>
+          <path d="M12 3l7 3v5.5c0 4.5-3 8-7 9.5-4-1.5-7-5-7-9.5V6l7-3Z" />
+          <path d="M9 12l2 2 4-4" />
+        </>
+      );
+    case 'terminal':
+      return (
+        <>
+          <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+          <path d="M7.5 10l3 2.5-3 2.5M12.5 15h4" />
+        </>
+      );
+    case 'hash':
+      return <path d="M9.5 4.5L7.5 19.5M16.5 4.5L14.5 19.5M4.5 9.5h15M3.5 14.5h15" />;
+    case 'message':
+      return <path d="M4.5 6.5A2 2 0 0 1 6.5 4.5h11a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H10l-4 3v-3h-.5a1 1 0 0 1-1-1v-9Z" />;
+    case 'user':
+      return (
+        <>
+          <circle cx="12" cy="8.5" r="3.5" />
+          <path d="M5.5 19.5a6.5 6.5 0 0 1 13 0" />
+        </>
+      );
+    case 'logout':
+      return (
+        <>
+          <path d="M10 4.5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h4" />
+          <path d="M14.5 8l4 4-4 4M18.5 12H9" />
+        </>
+      );
+  }
+}
+
+export function Icon({ name, size = 18, color, filled = false }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke={color}
+      strokeWidth={1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      style={{ display: 'block', flexShrink: 0, color }}
+      aria-hidden="true"
+    >
+      {renderPaths(name, filled)}
+    </svg>
+  );
+}

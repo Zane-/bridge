@@ -19,6 +19,7 @@ fn msg_input(
         channel: channel.to_string(),
         author_id: author.to_string(),
         author_display: None,
+        author_role: None,
         body: body.to_string(),
         mentions: vec![],
         source,

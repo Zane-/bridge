@@ -1,0 +1,233 @@
+import { Platform } from 'react-native';
+
+import type {
+  BootstrapResponse,
+  ConfigSnippetsResponse,
+  ForumThread,
+  ItemStatus,
+  Message,
+  ReviewFinding,
+  ReviewQueueEntry,
+  ReviewRecord,
+  ReviewVerdict,
+  SessionResponse,
+  ThreadDetailResponse,
+  WorkItem,
+} from '@/types/bridge';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(status: number, message: string, body: unknown = null) {
+    super(message || `HTTP ${status}`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export interface ApiClientConfig {
+  getServerUrl: () => string;
+  getToken: () => string;
+  onUnauthorized?: () => void;
+}
+
+function buildQuery(params?: Record<string, string | number | boolean | undefined | null>): string {
+  if (!params) return '';
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      search.set(k, String(v));
+    }
+  }
+  const str = search.toString();
+  return str ? `?${str}` : '';
+}
+
+export function createBridgeApi(config: ApiClientConfig) {
+  async function request<T>(
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: unknown,
+    opts?: { skipAuthCallback?: boolean; serverUrlOverride?: string; tokenOverride?: string },
+  ): Promise<T> {
+    const base = (opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
+    const url = `${base}${path}`;
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+
+    const isWeb = Platform.OS === 'web';
+    const token = (opts?.tokenOverride ?? config.getToken()).trim();
+    if (!isWeb && token) {
+      headers.Authorization = `Bearer ${token}`;
+    } else if (isWeb && opts?.tokenOverride) {
+      headers.Authorization = `Bearer ${opts.tokenOverride.trim()}`;
+    }
+
+    const init: RequestInit = {
+      method,
+      headers,
+      ...(isWeb ? { credentials: 'include' as const } : {}),
+    };
+
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+
+    const res = await fetch(url, init);
+    if (res.status === 401) {
+      if (!opts?.skipAuthCallback && config.onUnauthorized) {
+        config.onUnauthorized();
+      }
+      throw new ApiError(401, 'Authentication required');
+    }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    let parsed: unknown = null;
+    if (res.status !== 204) {
+      if (contentType.includes('application/json')) {
+        parsed = await res.json().catch(() => null);
+      } else {
+        const text = await res.text().catch(() => '');
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          parsed = text;
+        }
+      }
+    }
+
+    if (!res.ok) {
+      let msg = `Request failed (${res.status})`;
+      if (parsed && typeof parsed === 'object') {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.error === 'string' && rec.error.trim()) {
+          msg = rec.error;
+        } else if (typeof rec.message === 'string' && rec.message.trim()) {
+          msg = rec.message;
+        }
+      } else if (typeof parsed === 'string' && parsed.trim()) {
+        msg = parsed;
+      }
+      throw new ApiError(res.status, msg, parsed);
+    }
+
+    return parsed as T;
+  }
+
+  return {
+    health: (serverUrlOverride?: string) =>
+      request<{ status: string; version: string }>('GET', '/health', undefined, {
+        skipAuthCallback: true,
+        serverUrlOverride,
+      }),
+
+    createSession: (token: string, serverUrlOverride?: string) =>
+      request<SessionResponse>(
+        'POST',
+        '/api/auth/session',
+        { token },
+        { skipAuthCallback: true, serverUrlOverride },
+      ),
+
+    clearSession: () =>
+      request<SessionResponse>('DELETE', '/api/auth/session', undefined, {
+        skipAuthCallback: true,
+      }),
+
+    getBootstrap: (
+      project?: string,
+      opts?: { skipAuthCallback?: boolean; serverUrlOverride?: string; tokenOverride?: string },
+    ) =>
+      request<BootstrapResponse>(
+        'GET',
+        `/api/bootstrap${buildQuery({ project })}`,
+        undefined,
+        opts,
+      ),
+
+    getReviewQueue: (params?: { project?: string }) =>
+      request<ReviewQueueEntry[]>('GET', `/api/review-queue${buildQuery(params)}`),
+
+    listMessages: (params?: {
+      project?: string;
+      channel?: string;
+      since_seq?: number;
+      limit?: number;
+    }) => request<Message[]>('GET', `/api/messages${buildQuery(params)}`),
+
+    postMessage: (payload: {
+      project_slug: string;
+      channel: string;
+      body: string;
+      author_id?: string;
+      author_display?: string;
+      mentions?: string[];
+      mirror_to_discord?: boolean;
+    }) => request<Message>('POST', '/api/messages', payload),
+
+    listThreads: (params?: { project?: string; category?: string }) =>
+      request<ForumThread[]>('GET', `/api/threads${buildQuery(params)}`),
+
+    getThread: (id: string) =>
+      request<ThreadDetailResponse>('GET', `/api/threads/${encodeURIComponent(id)}`),
+
+    createThread: (payload: {
+      project_slug: string;
+      title: string;
+      body: string;
+      category?: string;
+      tags?: string[];
+      pinned?: boolean;
+    }) => request<ForumThread>('POST', '/api/threads', payload),
+
+    updateThread: (
+      id: string,
+      patch: { title?: string; body?: string; category?: string; pinned?: boolean; locked?: boolean },
+    ) => request<ForumThread>('PATCH', `/api/threads/${encodeURIComponent(id)}`, patch),
+
+    getItem: (id: string) =>
+      request<WorkItem>('GET', `/api/items/${encodeURIComponent(id)}`),
+
+    updateItem: (id: string, patch: { status?: ItemStatus; checks_status?: string }) =>
+      request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
+
+    claimItem: (id: string, payload?: { lease_secs?: number; note?: string; force?: boolean }) =>
+      request<WorkItem>('POST', `/api/items/${encodeURIComponent(id)}/claim`, payload ?? {}),
+
+    releaseItem: (id: string, payload?: { next_status?: ItemStatus; force?: boolean }) =>
+      request<WorkItem>('POST', `/api/items/${encodeURIComponent(id)}/release`, payload ?? {}),
+
+    listReviews: (itemId: string) =>
+      request<ReviewRecord[]>('GET', `/api/items/${encodeURIComponent(itemId)}/reviews`),
+
+    submitReview: (
+      itemId: string,
+      payload: {
+        head_sha: string;
+        verdict: ReviewVerdict;
+        summary: string;
+        findings?: ReviewFinding[];
+        post_to_github?: boolean;
+      },
+    ) =>
+      request<{ review: ReviewRecord; item: WorkItem | null }>(
+        'POST',
+        `/api/items/${encodeURIComponent(itemId)}/reviews`,
+        payload,
+      ),
+
+    syncGitHub: (projectSlug?: string) =>
+      request<Record<string, unknown>>('POST', '/api/github/sync', {
+        project_slug: projectSlug,
+      }),
+
+    getConfigSnippets: (project?: string) =>
+      request<ConfigSnippetsResponse>('GET', `/api/config-snippets${buildQuery({ project })}`),
+  };
+}
+
+export type BridgeApiClient = ReturnType<typeof createBridgeApi>;

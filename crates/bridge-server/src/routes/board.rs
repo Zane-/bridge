@@ -233,6 +233,9 @@ pub async fn post_message(
         return Err(ApiError::bad_request("message body must not be empty"));
     }
     let author_id = resolve_actor(body.author_id, &caller)?;
+    let author_role = author_id
+        .eq_ignore_ascii_case(&caller.agent_id)
+        .then_some(caller.role);
     let _mirror_requested = body.mirror_to_discord.unwrap_or(false);
 
     let msg = state
@@ -242,6 +245,7 @@ pub async fn post_message(
             channel,
             author_id,
             author_display: body.author_display,
+            author_role,
             body: body.body,
             mentions: body.mentions,
             source: body.source.unwrap_or(MessageSource::Web),

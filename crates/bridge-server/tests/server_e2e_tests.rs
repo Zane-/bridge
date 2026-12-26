@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 
 use crate::common::TestServer;
 
+fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
 #[tokio::test]
 async fn public_assets_and_health_are_unauthenticated_with_nosniff_headers() {
     let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
@@ -21,31 +25,81 @@ async fn public_assets_and_health_are_unauthenticated_with_nosniff_headers() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["version"], "0.1.0");
 
-    for (path, expected_ct, snippet) in [
-        ("/", "text/html; charset=utf-8", "<!DOCTYPE html>"),
-        ("/assets/styles.css", "text/css; charset=utf-8", "--"),
-        (
-            "/assets/app.js",
-            "application/javascript; charset=utf-8",
-            "initApp",
-        ),
-    ] {
-        let resp = srv.get(path, None).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+    // Root index.html serves embedded Expo SPA with PWA metadata and nosniff.
+    let index_resp = srv.get("/", None).await.unwrap();
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&index_resp, "content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        header_str(&index_resp, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(header_str(&index_resp, "cache-control"), Some("no-cache"));
+    let html = index_resp.text().await.unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("/manifest.json"));
+    assert!(html.contains("/apple-touch-icon.png"));
+    assert!(html.contains("/_expo/static/"));
+
+    // Extract a real hashed JS bundle path from index.html and verify immutable caching.
+    let js_start = html.find("/_expo/static/js/").expect("expo static js link");
+    let js_tail = &html[js_start..];
+    let js_end = js_tail.find('"').expect("closing quote");
+    let js_bundle = srv.get(&js_tail[..js_end], None).await.unwrap();
+    assert_eq!(js_bundle.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&js_bundle, "content-type"),
+        Some("application/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        header_str(&js_bundle, "cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(
+        header_str(&js_bundle, "x-content-type-options"),
+        Some("nosniff")
+    );
+
+    // PWA manifest and Apple Touch Icon
+    let manifest_resp = srv.get("/manifest.json", None).await.unwrap();
+    assert_eq!(manifest_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&manifest_resp, "content-type"),
+        Some("application/manifest+json; charset=utf-8")
+    );
+    assert!(manifest_resp.text().await.unwrap().contains("\"Bridge\""));
+
+    let icon_resp = srv.get("/apple-touch-icon.png", None).await.unwrap();
+    assert_eq!(icon_resp.status(), StatusCode::OK);
+    assert_eq!(header_str(&icon_resp, "content-type"), Some("image/png"));
+    assert!(icon_resp.bytes().await.unwrap().starts_with(b"\x89PNG"));
+
+    // Client-side SPA routes fall back to index.html (200 OK).
+    for spa_route in ["/chat", "/reviews", "/board", "/thread/thr-1", "/hub"] {
+        let resp = srv.get(spa_route, None).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "spa_route={spa_route}");
         assert_eq!(
-            resp.headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok()),
-            Some(expected_ct)
+            header_str(&resp, "content-type"),
+            Some("text/html; charset=utf-8")
         );
-        assert_eq!(
-            resp.headers()
-                .get("x-content-type-options")
-                .and_then(|v| v.to_str().ok()),
-            Some("nosniff")
-        );
-        assert!(resp.text().await.unwrap().contains(snippet));
+        assert!(resp.text().await.unwrap().contains("<!DOCTYPE html>"));
     }
+
+    // Missing static assets and unknown /api/* routes never return HTML.
+    let missing_js = srv
+        .get("/_expo/static/js/web/does-not-exist.js", None)
+        .await
+        .unwrap();
+    assert_eq!(missing_js.status(), StatusCode::NOT_FOUND);
+
+    let unknown_api = srv.get("/api/does-not-exist", None).await.unwrap();
+    assert_eq!(unknown_api.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        header_str(&unknown_api, "content-type"),
+        Some("application/json")
+    );
 }
 
 #[tokio::test]
@@ -559,4 +613,225 @@ async fn rest_discord_webhook_url_requires_admin_and_strict_discord_host() {
         .unwrap(),
         StatusCode::OK
     );
+}
+
+async fn login_with_session_cookie(srv: &TestServer, token: &str) -> anyhow::Result<String> {
+    let login = srv
+        .client
+        .post(srv.url("/api/auth/session"))
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": token }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let set_cookie = header_str(&login, "set-cookie")
+        .ok_or_else(|| anyhow::anyhow!("missing Set-Cookie"))?
+        .to_string();
+    for attr in [
+        "bridge_session=",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Path=/",
+        "Secure",
+    ] {
+        assert!(set_cookie.contains(attr), "missing {attr} in {set_cookie}");
+    }
+    let login_json: Value = login.json().await?;
+    assert_eq!(login_json["authenticated"], true);
+    assert_eq!(login_json["agent_id"], "zane");
+    assert_eq!(login_json["role"], "admin");
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty cookie"))?;
+    Ok(cookie_pair.to_string())
+}
+
+#[tokio::test]
+async fn web_cookie_session_authenticates_bootstrap_and_sse_and_clears_on_logout() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    let (_, neon_tok) = srv.mint_token("neon-mac", AgentRole::Agent).await.unwrap();
+    srv.seed_penny_project(&admin_tok).await.unwrap();
+
+    // Invalid token is rejected with 401.
+    let bad = srv
+        .client
+        .post(srv.url("/api/auth/session"))
+        .json(&json!({ "token": "brg_invalid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    let cookie_pair = login_with_session_cookie(&srv, &admin_tok).await.unwrap();
+
+    let boot: Value = srv
+        .client
+        .get(srv.url("/api/bootstrap?project=penny"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot["caller"]["agent_id"], "zane");
+    assert_eq!(boot["caller"]["role"], "admin");
+    assert!(boot["review_summaries"].is_object());
+
+    // Open SSE stream using ONLY the HttpOnly session cookie (no Bearer header).
+    let mut sse_resp = srv
+        .client
+        .get(srv.url("/api/events?project=penny&since=0"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    let admin_msg: Value = srv
+        .client
+        .post(srv.url("/api/messages"))
+        .header("cookie", &cookie_pair)
+        .json(&json!({ "project_slug": "penny", "channel": "general", "body": "cookie sse test" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_msg["author_role"], "admin");
+
+    let spoof_attempt = json!({
+        "project_slug": "penny",
+        "channel": "general",
+        "author_display": "Zane Admin Spoof",
+        "body": "agent message"
+    });
+    let agent_msg = srv
+        .post_expect_json(
+            "/api/messages",
+            Some(&neon_tok),
+            spoof_attempt,
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_msg["author_role"], "agent");
+
+    let sse_text = TestServer::read_sse_until(
+        &mut sse_resp,
+        &["cookie sse test", "\"author_role\":\"admin\""],
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert!(sse_text.contains("event: message_posted"));
+
+    // DELETE /api/auth/session clears cookie cleanly with Max-Age=0 + HttpOnly + SameSite=Lax.
+    let logout = srv
+        .client
+        .delete(srv.url("/api/auth/session"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::OK);
+    let cleared = header_str(&logout, "set-cookie").expect("clearing Set-Cookie");
+    for attr in ["bridge_session=;", "Max-Age=0", "HttpOnly", "SameSite=Lax"] {
+        assert!(cleared.contains(attr), "missing {attr} in {cleared}");
+    }
+}
+
+#[tokio::test]
+async fn review_queue_returns_server_computed_summaries_and_stale_old_head_marks() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await.unwrap();
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await.unwrap();
+    srv.seed_penny_project(&opus).await.unwrap();
+
+    let pr = srv
+        .post_expect_json(
+            "/api/items",
+            Some(&opus),
+            json!({
+                "project_slug": "penny",
+                "title": "Harden execution fill guard",
+                "kind": "pr",
+                "status": "in_review",
+                "priority": "P1",
+                "author_model": "claude-opus-4-6",
+                "pr_number": 1524,
+                "head_sha": "11111111aaaaaaaa",
+                "checks_status": "passing"
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let pr_id = pr["id"].as_str().unwrap();
+
+    // Before review: server says "Waiting for Neon".
+    let queue1 = srv
+        .get_json("/api/review-queue?project=penny", Some(&neon))
+        .await
+        .unwrap();
+    let entry1 = queue1.as_array().unwrap().first().unwrap();
+    assert_eq!(entry1["review_status"], "Waiting for Neon");
+    assert_eq!(entry1["review_bucket"], "needs_reviewer");
+    assert_eq!(entry1["review_marks"]["neon"]["label"], "Waiting");
+    assert_eq!(entry1["review_marks"]["tuppence"]["label"], "Author");
+    assert_eq!(entry1["review_marks"]["checks"]["label"], "Passing");
+
+    // Neon approves exact SHA -> bootstrap review_summaries says "Ready to merge".
+    let _ = srv
+        .post_expect_json(
+            &format!("/api/items/{pr_id}/reviews"),
+            Some(&neon),
+            json!({
+                "reviewer_model": "gemini-3-pro",
+                "head_sha": "11111111aaaaaaaa",
+                "verdict": "approved",
+                "summary": "Clean"
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let boot = srv
+        .get_json("/api/bootstrap?project=penny", Some(&opus))
+        .await
+        .unwrap();
+    assert_eq!(
+        boot["review_summaries"][pr_id]["review_status"],
+        "Ready to merge"
+    );
+    assert_eq!(
+        boot["review_summaries"][pr_id]["review_marks"]["neon"]["label"],
+        "Approved"
+    );
+
+    // Advance head_sha -> Neon's previous approval turns stale ("Old head") and status asks for re-review.
+    assert_eq!(
+        srv.patch_status(
+            &format!("/api/items/{pr_id}"),
+            Some(&opus),
+            json!({ "head_sha": "22222222bbbbbbbb", "status": "in_review" })
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    let queue2 = srv
+        .get_json("/api/review-queue?project=penny", Some(&neon))
+        .await
+        .unwrap();
+    let entry2 = queue2.as_array().unwrap().first().unwrap();
+    assert_eq!(entry2["review_status"], "New head, review again");
+    assert_eq!(entry2["review_marks"]["neon"]["label"], "Old head");
+    assert_eq!(entry2["review_marks"]["neon"]["stale"], true);
 }

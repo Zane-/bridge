@@ -457,6 +457,7 @@ impl MockStore {
             channel: input.channel,
             author_id: input.author_id,
             author_display: input.author_display,
+            author_role: input.author_role,
             body: input.body,
             mentions,
             source: input.source,

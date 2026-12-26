@@ -334,6 +334,9 @@ pub struct PostMessage {
     /// Optional human-readable display name.
     #[serde(default)]
     pub author_display: Option<String>,
+    /// Server-verified authorization role of the author, when authenticated via token/session.
+    #[serde(default)]
+    pub author_role: Option<AgentRole>,
     /// Message text body.
     pub body: String,
     /// Explicit mentions (lowercase handles without `@`). Implementations should merge

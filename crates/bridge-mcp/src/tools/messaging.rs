@@ -66,6 +66,10 @@ pub(crate) async fn handle_post(
     let body = require_non_empty("body", &args.body)?;
     let author_id = resolve_actor(args.author_id, caller, "author_id")?;
 
+    let author_role = author_id
+        .eq_ignore_ascii_case(&caller.agent_id)
+        .then_some(caller.role);
+
     let message = state
         .store
         .post_message(PostMessage {
@@ -73,6 +77,7 @@ pub(crate) async fn handle_post(
             channel,
             author_id,
             author_display: args.author_display,
+            author_role,
             body,
             mentions: args.mentions,
             source: MessageSource::Mcp,

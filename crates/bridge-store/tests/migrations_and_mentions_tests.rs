@@ -180,6 +180,7 @@ async fn post_message_resolves_display_name_mentions_to_canonical_agent_ids() {
             channel: "general".to_string(),
             author_id: "zane".to_string(),
             author_display: Some("Zane".to_string()),
+            author_role: None,
             body: "Hey @neon and @OPUS, cc @zane and @all!".to_string(),
             mentions: vec![],
             source: MessageSource::Discord,

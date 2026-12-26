@@ -2,11 +2,12 @@
 
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bridge_core::{AgentRole, BridgeError, BridgeResult};
 use bridge_mcp::McpCaller;
+use serde::Deserialize;
 use serde_json::json;
 use tracing::error;
 
@@ -15,6 +16,11 @@ use crate::state::AppState;
 
 /// Default operator handle injected when `--dev-no-auth` is enabled on loopback.
 pub const DEV_NO_AUTH_AGENT_ID: &str = "zane";
+
+/// Name of the `HttpOnly` session cookie used by Web clients.
+pub const SESSION_COOKIE_NAME: &str = "bridge_session";
+
+const SESSION_COOKIE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Authentication runtime configuration attached to [`AppState`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,9 +113,149 @@ pub fn extract_bearer_token(header_value: Option<&HeaderValue>) -> Option<&str> 
     }
 }
 
-/// Axum middleware enforcing bearer authentication across `/api/*` and `/mcp`.
+/// Extracts the `bridge_session` cookie value from a `Cookie` header without logging its contents.
+#[must_use]
+pub fn extract_session_cookie(header_value: Option<&HeaderValue>) -> Option<&str> {
+    let raw = header_value?.to_str().ok()?;
+    for pair in raw.split(';') {
+        let Some((name, val)) = pair.split_once('=') else {
+            continue;
+        };
+        if name.trim() == SESSION_COOKIE_NAME {
+            let cleaned = val.trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when proxy headers indicate the client connected over HTTPS.
+#[must_use]
+pub fn is_https_request(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        && proto
+            .split(',')
+            .next()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    if let Some(forwarded) = headers.get(header::FORWARDED).and_then(|v| v.to_str().ok())
+        && forwarded.to_ascii_lowercase().contains("proto=https")
+    {
+        return true;
+    }
+    false
+}
+
+/// Formats the `Set-Cookie` header value for the Bridge `HttpOnly` web session.
+#[must_use]
+pub fn build_session_cookie(token: &str, max_age_secs: u64, secure: bool) -> String {
+    let mut cookie = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+/// Request payload for `POST /api/auth/session`.
+#[derive(Deserialize)]
+pub struct CreateSessionRequest {
+    /// Bearer token (`brg_...`) to verify and store in the `HttpOnly` session cookie.
+    #[serde(default)]
+    pub token: String,
+}
+
+impl std::fmt::Debug for CreateSessionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateSessionRequest")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// `POST /api/auth/session` — validates a bearer token and sets an `HttpOnly` session cookie.
+pub async fn create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateSessionRequest>,
+) -> Response {
+    let secure = is_https_request(&headers);
+    if state.auth.dev_no_auth {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "authenticated": true,
+                "agent_id": DEV_NO_AUTH_AGENT_ID,
+                "role": AgentRole::Admin,
+                "dev_no_auth": true,
+            })),
+        )
+            .into_response();
+    }
+
+    let token = body.token.trim();
+    if token.is_empty()
+        || token
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b';')
+    {
+        return unauthorized_response("missing or malformed bearer token");
+    }
+
+    match state.store.authenticate_token(token).await {
+        Ok(Some(record)) => {
+            let cookie_str = build_session_cookie(token, SESSION_COOKIE_MAX_AGE_SECS, secure);
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "authenticated": true,
+                    "agent_id": record.agent_id,
+                    "role": record.role,
+                    "dev_no_auth": false,
+                })),
+            )
+                .into_response();
+            if let Ok(header_val) = HeaderValue::from_str(&cookie_str) {
+                resp.headers_mut().insert(header::SET_COOKIE, header_val);
+            }
+            resp
+        }
+        Ok(None) => unauthorized_response("invalid or revoked bearer token"),
+        Err(err) => {
+            error!(error = %err, "session authentication failed due to storage error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "authentication backend error",
+                    "code": "storage_error",
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `DELETE /api/auth/session` — clears the `bridge_session` `HttpOnly` cookie.
+pub async fn clear_session(headers: HeaderMap) -> Response {
+    let secure = is_https_request(&headers);
+    let cookie_str = build_session_cookie("", 0, secure);
+    let mut resp = (StatusCode::OK, Json(json!({ "authenticated": false }))).into_response();
+    if let Ok(header_val) = HeaderValue::from_str(&cookie_str) {
+        resp.headers_mut().insert(header::SET_COOKIE, header_val);
+    }
+    resp
+}
+
+/// Axum middleware enforcing bearer or `HttpOnly` session-cookie authentication across `/api/*` and `/mcp`.
 ///
-/// Never logs raw bearer tokens. On success attaches [`McpCaller`] as a request extension.
+/// Never logs raw bearer tokens or cookie values. On success attaches [`McpCaller`] as a request extension.
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut req: Request,
@@ -121,7 +267,9 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
-    let Some(token) = extract_bearer_token(req.headers().get(header::AUTHORIZATION)) else {
+    let token = extract_bearer_token(req.headers().get(header::AUTHORIZATION))
+        .or_else(|| extract_session_cookie(req.headers().get(header::COOKIE)));
+    let Some(token) = token else {
         return unauthorized_response("missing or malformed Authorization: Bearer token");
     };
 
@@ -188,9 +336,12 @@ fn unauthorized_response(message: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderValue;
+    use axum::http::{HeaderMap, HeaderValue};
 
-    use super::{extract_bearer_token, is_loopback_host, validate_startup_security};
+    use super::{
+        build_session_cookie, extract_bearer_token, extract_session_cookie, is_https_request,
+        is_loopback_host, validate_startup_security,
+    };
 
     #[test]
     fn loopback_host_detection_covers_ipv4_ipv6_and_localhost() {
@@ -235,5 +386,32 @@ mod tests {
 
         let wrong_scheme = HeaderValue::from_static("Basic dXNlcjpwYXNz");
         assert_eq!(extract_bearer_token(Some(&wrong_scheme)), None);
+    }
+
+    #[test]
+    fn session_cookie_extraction_and_formatting_enforce_security_flags() {
+        let header = HeaderValue::from_static("theme=dark; bridge_session=brg_tok123; other=1");
+        assert_eq!(extract_session_cookie(Some(&header)), Some("brg_tok123"));
+
+        let missing = HeaderValue::from_static("theme=dark; foo=bar");
+        assert_eq!(extract_session_cookie(Some(&missing)), None);
+
+        let empty = HeaderValue::from_static("bridge_session=   ");
+        assert_eq!(extract_session_cookie(Some(&empty)), None);
+
+        let plain_cookie = build_session_cookie("brg_tok123", 3600, false);
+        assert!(plain_cookie.contains("bridge_session=brg_tok123"));
+        assert!(plain_cookie.contains("HttpOnly"));
+        assert!(plain_cookie.contains("SameSite=Lax"));
+        assert!(plain_cookie.contains("Path=/"));
+        assert!(!plain_cookie.contains("Secure"));
+
+        let tls_cookie = build_session_cookie("brg_tok123", 3600, true);
+        assert!(tls_cookie.contains("; Secure"));
+
+        let mut headers = HeaderMap::new();
+        assert!(!is_https_request(&headers));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(is_https_request(&headers));
     }
 }

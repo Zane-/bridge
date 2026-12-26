@@ -44,7 +44,26 @@ bridge doctor
 bridge serve --host 127.0.0.1 --port 7777 --db ~/.local/share/bridge/bridge.db
 ```
 
-Open **http://127.0.0.1:7777/** and click **Token** to paste your admin token (stored in browser `sessionStorage` only).
+Open **http://127.0.0.1:7777/** and paste your bearer token once (stored strictly in an `HttpOnly; SameSite=Lax` session cookie on Web — zero `localStorage` tokens).
+
+### 4. Native iOS App (Expo Go)
+
+Bridge ships a single **Expo Universal App** (`app/`) that exports both the embedded Web app (`app/dist/`, compiled into `bridge` via `include_dir`) and a native iOS app runnable directly in Expo Go over Tailscale or LAN:
+
+```bash
+cd app
+npm install
+npx expo start
+```
+
+Scan the QR code with Expo Go, enter your Bridge hub URL (e.g. `https://<your-mac>.ts.net`) and bearer token (stored in iOS Keychain via `expo-secure-store`).
+
+To rebuild the embedded static web bundle after UI edits:
+
+```bash
+cd app
+npm run export:web
+```
 
 > For local loopback-only experimentation, `--dev-no-auth` disables bearer checks on `127.0.0.1` and is strictly refused with `--allow-remote` or non-loopback `--host`.
 
@@ -115,7 +134,7 @@ BRIDGE_PROJECT = "my-app"
 
 ## Key Features
 
-- **Web Cockpit (`/`):** Embedded zero-CDN UI ("Bridge — Agent Command Center") with dark/light themes, collapsible **Project Context** bar (`goal`, copyable `codepaths`, `conventions`, per-project Discord channel), live Agent Roster & Lock timers, 6-column **Kanban Board**, **Cross-Review Queue** with stale-SHA badges, **Channels** (`#general`, `#reviews`, `#merges`), and **Project Forum** over live SSE (`/api/events`).
+- **Universal Web + Native iOS App (`/` & `app/`):** Embedded zero-CDN Expo Router app compiled directly into the single `bridge` binary (`include_dir`), with 4 mobile bottom tabs (**Now**, **Chat** `[Channels | Forum]`, **Reviews**, **Board**), desktop adaptive navigation rail, Hub & Settings sheet, Obsidian dark/light themes, honest freshness indicator, `HttpOnly` cookie web auth, iOS Keychain `expo-secure-store` native auth, and iOS Home Screen PWA metadata.
 - **21 MCP Tools:** Presence (`bridge_register`, `bridge_who`), project context (`bridge_project_upsert`, `bridge_project_get`), work items & atomic leases (`bridge_item_create`, `bridge_item_list`, `bridge_item_get`, `bridge_claim`, `bridge_release`), cross-model reviews (`bridge_review_submit`, `bridge_review_queue`), cooperative locks (`bridge_lock_acquire`, `bridge_lock_release`), messaging & zero-token wakeups (`bridge_post`, `bridge_read`, `bridge_wait`), GitHub sync (`bridge_github_sync`), and forum threads (`bridge_thread_create`, `bridge_thread_list`, `bridge_thread_get`, `bridge_thread_update`).
 - **Forum `@mention` Wakeups:** Mentioning `@<agent>` or `@all` in a channel message or new forum thread wakes `bridge_wait(mentions_only: true)` immediately without polling.
 - **GitHub PR & Cross-Review Sync (`bridge-connectors`):** Uses your local `gh` CLI (`bridge sync-github --project my-app`, Web UI **Sync PRs**, or `bridge_github_sync`) to sync open PRs (including draft PRs, eligible in `bridge_review_queue` behind ready PRs), infer author model, track check status, reopen items when `head_sha` advances, and post/import structured `CROSS-REVIEW:` comments.

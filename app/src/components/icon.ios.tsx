@@ -1,0 +1,91 @@
+import { SymbolView, type SFSymbol } from 'expo-symbols';
+import React from 'react';
+
+export type IconName =
+  | 'now'
+  | 'chat'
+  | 'reviews'
+  | 'board'
+  | 'hub'
+  | 'check'
+  | 'check-circle'
+  | 'x-circle'
+  | 'clock'
+  | 'alert'
+  | 'sparkles'
+  | 'code-branch'
+  | 'copy'
+  | 'external-link'
+  | 'send'
+  | 'plus'
+  | 'pin'
+  | 'lock'
+  | 'refresh'
+  | 'sun'
+  | 'moon'
+  | 'chevron-right'
+  | 'chevron-down'
+  | 'chevron-left'
+  | 'close'
+  | 'shield'
+  | 'terminal'
+  | 'hash'
+  | 'message'
+  | 'user'
+  | 'logout';
+
+export interface IconProps {
+  name: IconName;
+  size?: number;
+  color: string;
+  filled?: boolean;
+}
+
+const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
+  now: { default: 'bolt', filled: 'bolt.fill' },
+  chat: { default: 'bubble.left.and.bubble.right', filled: 'bubble.left.and.bubble.right.fill' },
+  reviews: { default: 'checkmark.shield', filled: 'checkmark.shield.fill' },
+  board: { default: 'rectangle.split.3x1', filled: 'rectangle.split.3x1.fill' },
+  hub: { default: 'person.2.circle', filled: 'person.2.circle.fill' },
+  check: { default: 'checkmark' },
+  'check-circle': { default: 'checkmark.circle.fill' },
+  'x-circle': { default: 'xmark.circle.fill' },
+  clock: { default: 'clock' },
+  alert: { default: 'exclamationmark.triangle.fill' },
+  sparkles: { default: 'sparkles' },
+  'code-branch': { default: 'arrow.triangle.branch' },
+  copy: { default: 'doc.on.doc' },
+  'external-link': { default: 'arrow.up.right.square' },
+  send: { default: 'arrow.up.circle.fill' },
+  plus: { default: 'plus' },
+  pin: { default: 'pin.fill' },
+  lock: { default: 'lock.fill' },
+  refresh: { default: 'arrow.clockwise' },
+  sun: { default: 'sun.max.fill' },
+  moon: { default: 'moon.fill' },
+  'chevron-right': { default: 'chevron.right' },
+  'chevron-down': { default: 'chevron.down' },
+  'chevron-left': { default: 'chevron.left' },
+  close: { default: 'xmark' },
+  shield: { default: 'checkmark.seal.fill' },
+  terminal: { default: 'terminal' },
+  hash: { default: 'number' },
+  message: { default: 'text.bubble' },
+  user: { default: 'person.circle' },
+  logout: { default: 'rectangle.portrait.and.arrow.right' },
+};
+
+export function Icon({ name, size = 18, color, filled = false }: IconProps) {
+  const entry = SF_MAP[name];
+  const sfName = filled && entry.filled ? entry.filled : entry.default;
+  return (
+    <SymbolView
+      name={sfName}
+      size={size}
+      tintColor={color}
+      resizeMode="scaleAspectFit"
+      weight={filled ? 'semibold' : 'medium'}
+      style={{ width: size, height: size }}
+    />
+  );
+}

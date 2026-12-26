@@ -235,6 +235,7 @@ async fn subscribe_broadcasts_all_write_events_in_order() {
             channel: "general".to_string(),
             author_id: "neon".to_string(),
             author_display: None,
+            author_role: None,
             body: "Done!".to_string(),
             mentions: vec![],
             source: MessageSource::Mcp,

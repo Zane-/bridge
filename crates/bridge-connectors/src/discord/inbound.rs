@@ -203,6 +203,7 @@ impl DiscordBridge {
                 channel: self.inbound_channel.clone(),
                 author_id,
                 author_display,
+                author_role: None,
                 body: msg.content,
                 mentions,
                 source: MessageSource::Discord,

@@ -62,6 +62,7 @@ pub fn post_msg(
         channel: "general".to_string(),
         author_id: author_id.to_string(),
         author_display: None,
+        author_role: None,
         body: body.to_string(),
         mentions: Vec::new(),
         source,

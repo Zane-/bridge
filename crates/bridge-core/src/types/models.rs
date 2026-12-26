@@ -267,6 +267,9 @@ pub struct Message {
     /// Optional human-friendly display name.
     #[serde(default)]
     pub author_display: Option<String>,
+    /// Server-verified authorization role of the author (`admin`, `agent`, `read_only`), if known.
+    #[serde(default)]
+    pub author_role: Option<AgentRole>,
     /// Message text body.
     pub body: String,
     /// Deduplicated, sorted, lowercase mentioned handles (without leading `@`).

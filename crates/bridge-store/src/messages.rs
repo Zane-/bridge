@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT, Message,
-    MessageSource, PostMessage, ReadMessagesFilter, extract_mentions, now_rfc3339,
+    AgentRole, BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT,
+    Message, MessageSource, PostMessage, ReadMessagesFilter, extract_mentions, now_rfc3339,
     resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
@@ -18,8 +18,15 @@ use crate::threads::fetch_thread_by_id;
 const THREAD_CHANNEL_PREFIX: &str = "thread:";
 
 const MESSAGE_COLUMNS: &str = "
-    seq, project_slug, channel, author_id, author_display, body,
-    mentions_json, source, external_ref, created_at
+    seq, project_slug, channel, author_id, author_display,
+    COALESCE(
+        author_role,
+        (SELECT role FROM api_tokens
+         WHERE revoked_at IS NULL AND LOWER(agent_id) = LOWER(messages.author_id)
+         ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'agent' THEN 1 ELSE 2 END ASC
+         LIMIT 1)
+    ) AS resolved_author_role,
+    body, mentions_json, source, external_ref, created_at
 ";
 
 /// Result of [`post_message`], including whether a new row was inserted and any updated thread.
@@ -30,11 +37,18 @@ pub(crate) struct PostedMessageOutcome {
 }
 
 fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
+    let author_role_raw: Option<String> = row
+        .get(5)
+        .map_err(|err| map_sqlite_err("read messages.author_role", &err))?;
+    let author_role = author_role_raw
+        .as_deref()
+        .map(|raw| parse_stored_enum::<AgentRole>("messages.author_role", raw))
+        .transpose()?;
     let mentions_raw: String = row
-        .get(6)
+        .get(7)
         .map_err(|err| map_sqlite_err("read messages.mentions_json", &err))?;
     let source_raw: String = row
-        .get(7)
+        .get(8)
         .map_err(|err| map_sqlite_err("read messages.source", &err))?;
 
     Ok(Message {
@@ -53,18 +67,39 @@ fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
         author_display: row
             .get(4)
             .map_err(|err| map_sqlite_err("read messages.author_display", &err))?,
+        author_role,
         body: row
-            .get(5)
+            .get(6)
             .map_err(|err| map_sqlite_err("read messages.body", &err))?,
         mentions: decode_json("messages.mentions", &mentions_raw)?,
         source: parse_stored_enum::<MessageSource>("messages.source", &source_raw)?,
         external_ref: row
-            .get(8)
+            .get(9)
             .map_err(|err| map_sqlite_err("read messages.external_ref", &err))?,
         created_at: row
-            .get(9)
+            .get(10)
             .map_err(|err| map_sqlite_err("read messages.created_at", &err))?,
     })
+}
+
+fn lookup_verified_token_role(
+    conn: &Connection,
+    author_id: &str,
+) -> BridgeResult<Option<AgentRole>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT role FROM api_tokens
+             WHERE revoked_at IS NULL AND LOWER(agent_id) = LOWER(?1)
+             ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'agent' THEN 1 ELSE 2 END ASC
+             LIMIT 1",
+            params![author_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("lookup verified author_role", &err))?;
+    raw.as_deref()
+        .map(|s| parse_stored_enum::<AgentRole>("api_tokens.role", s))
+        .transpose()
 }
 
 fn fetch_message_by_external_ref(
@@ -156,18 +191,23 @@ pub(crate) fn post_message(
     }
 
     let thread_id = validate_thread_reply_target(&tx, &project_slug, &channel)?;
+    let author_role = match input.author_role {
+        Some(role) => Some(role),
+        None => lookup_verified_token_role(&tx, &author_id)?,
+    };
 
     let created_at = now_rfc3339();
     tx.execute(
         "INSERT INTO messages (
-            project_slug, channel, author_id, author_display, body,
+            project_slug, channel, author_id, author_display, author_role, body,
             mentions_json, source, external_ref, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             project_slug,
             channel,
             author_id,
             input.author_display,
+            author_role.map(AgentRole::as_str),
             input.body,
             mentions_json,
             input.source.as_str(),
@@ -201,6 +241,7 @@ pub(crate) fn post_message(
         channel,
         author_id,
         author_display: input.author_display,
+        author_role,
         body: input.body,
         mentions,
         source: input.source,

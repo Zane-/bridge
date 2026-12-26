@@ -1,0 +1,309 @@
+import { useRouter } from 'expo-router';
+import React, { useMemo, useState } from 'react';
+import {
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+
+import { Avatar } from '@/components/avatar';
+import { Badge, type BadgeTone } from '@/components/badge';
+import { Icon } from '@/components/icon';
+import {
+  BOARD_SEGMENTS,
+  DESKTOP_KANBAN_COLUMNS,
+  formatDurationRemaining,
+  formatRelativeTime,
+  formatStatusLabel,
+  PRIORITY_ORDER,
+} from '@/lib/format';
+import { useBridgeStore } from '@/state/bridge-store';
+import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
+import type { WorkItem } from '@/types/bridge';
+
+function statusBadgeTone(status: WorkItem['status']): BadgeTone {
+  switch (status) {
+    case 'approved':
+    case 'merged':
+      return 'success';
+    case 'changes_requested':
+    case 'blocked':
+      return 'danger';
+    case 'in_review':
+    case 'in_progress':
+      return 'warning';
+    case 'ready':
+      return 'accent';
+    default:
+      return 'neutral';
+  }
+}
+
+function priorityTone(p: WorkItem['priority']): BadgeTone {
+  if (p === 'P0') return 'danger';
+  if (p === 'P1') return 'warning';
+  return 'muted';
+}
+
+export function BoardScreen() {
+  const { colors } = useAppTheme();
+  const { width } = useWindowDimensions();
+  const isDesktop = width >= DESKTOP_BREAKPOINT;
+  const router = useRouter();
+  const { items, agents, activeProjectSlug, loading, refreshAll } = useBridgeStore();
+
+  const [selectedSegment, setSelectedSegment] = useState<string>('in_review');
+
+  const projectItems = useMemo(() => {
+    return items
+      .filter((i) => !activeProjectSlug || i.project_slug === activeProjectSlug)
+      .sort((a, b) => {
+        const pa = PRIORITY_ORDER[a.priority] ?? 9;
+        const pb = PRIORITY_ORDER[b.priority] ?? 9;
+        if (pa !== pb) return pa - pb;
+        return b.updated_at.localeCompare(a.updated_at);
+      });
+  }, [items, activeProjectSlug]);
+
+  const findAgent = (id?: string | null) =>
+    id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
+
+  const renderWorkCard = (item: WorkItem) => {
+    const ownerId = item.assignee_id || item.author_id;
+    const owner = findAgent(ownerId);
+    const lease = item.assignee_id ? formatDurationRemaining(item.lease_expires_at) : '';
+
+    return (
+      <Pressable
+        key={item.id}
+        accessibilityRole="button"
+        onPress={() => router.push(`/item/${encodeURIComponent(item.id)}`)}
+        style={({ pressed }) => ({
+          backgroundColor: colors.surface,
+          borderRadius: radius.md,
+          borderCurve: 'continuous',
+          borderWidth: 1,
+          borderColor: colors.border,
+          padding: spacing.md,
+          gap: spacing.sm,
+          opacity: pressed ? 0.78 : 1,
+        })}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.xs }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+            <Badge label={item.priority} tone={priorityTone(item.priority)} mono />
+            {item.pr_number ? (
+              <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />
+            ) : item.external_id ? (
+              <Badge label={item.external_id} tone="neutral" mono />
+            ) : (
+              <Badge label={item.kind} tone="muted" />
+            )}
+          </View>
+          <Badge label={formatStatusLabel(item.status)} tone={statusBadgeTone(item.status)} />
+        </View>
+
+        <Text numberOfLines={2} style={[typography.headline, { color: colors.text }]}>
+          {item.title}
+        </Text>
+
+        {/* Who is working on this? */}
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 0 }}>
+            <Avatar
+              name={owner?.display_name || ownerId}
+              agentId={ownerId}
+              avatarUrl={owner?.avatar_url}
+              size={22}
+              online={owner?.online}
+            />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+              {item.assignee_id ? owner?.display_name || item.assignee_id : `Unclaimed · ${owner?.display_name || item.author_id}`}
+            </Text>
+          </View>
+          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+            {lease ? `lease ${lease}` : formatRelativeTime(item.updated_at)}
+          </Text>
+        </View>
+      </Pressable>
+    );
+  };
+
+  if (isDesktop) {
+    return (
+      <ScrollView
+        horizontal
+        style={{ flex: 1, backgroundColor: colors.canvas }}
+        contentContainerStyle={{
+          padding: spacing.lg,
+          gap: spacing.md,
+          alignItems: 'flex-start',
+          minWidth: '100%',
+        }}
+      >
+        {DESKTOP_KANBAN_COLUMNS.map((col) => {
+          const colItems = projectItems.filter((i) => i.status === col.status);
+          return (
+            <View
+              key={col.status}
+              style={{
+                width: 288,
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: radius.lg,
+                borderCurve: 'continuous',
+                borderWidth: 1,
+                borderColor: colors.borderSubtle,
+                padding: spacing.md,
+                gap: spacing.sm,
+                maxHeight: '100%',
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  paddingHorizontal: spacing.xs,
+                  paddingBottom: spacing.xs,
+                }}
+              >
+                <Text style={[typography.sectionTitle, { color: colors.textSecondary }]}>
+                  {col.label}
+                </Text>
+                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                  {colItems.length}
+                </Text>
+              </View>
+              <ScrollView contentContainerStyle={{ gap: spacing.sm, paddingBottom: spacing.sm }}>
+                {colItems.length === 0 ? (
+                  <Text style={[typography.caption, { color: colors.textMuted, padding: spacing.sm }]}>
+                    No items
+                  </Text>
+                ) : (
+                  colItems.map(renderWorkCard)
+                )}
+              </ScrollView>
+            </View>
+          );
+        })}
+      </ScrollView>
+    );
+  }
+
+  // Mobile: Segmented status bar + clean full-width cards (ZERO horizontal Kanban scroll)
+  const activeDef =
+    BOARD_SEGMENTS.find((s) => s.key === selectedSegment) ?? BOARD_SEGMENTS[0];
+  const segmentItems = projectItems.filter((i) => activeDef.statuses.includes(i.status));
+
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      <View
+        style={{
+          backgroundColor: colors.surface,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+        }}
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{
+            paddingHorizontal: spacing.lg,
+            paddingVertical: spacing.sm,
+            gap: spacing.sm,
+          }}
+        >
+          {BOARD_SEGMENTS.map((seg) => {
+            const count = projectItems.filter((i) => seg.statuses.includes(i.status)).length;
+            const active = seg.key === activeDef.key;
+            return (
+              <Pressable
+                key={seg.key}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setSelectedSegment(seg.key)}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  minHeight: 36,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.full,
+                  backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: active ? colors.accentBorder : colors.border,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Text
+                  style={[
+                    typography.subhead,
+                    {
+                      color: active ? colors.accent : colors.textSecondary,
+                      fontWeight: active ? '600' : '500',
+                    },
+                  ]}
+                >
+                  {seg.label}
+                </Text>
+                <Text
+                  style={[
+                    typography.caption,
+                    typography.tabular,
+                    { color: active ? colors.accent : colors.textMuted, fontWeight: '600' },
+                  ]}
+                >
+                  {count}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
+
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        refreshControl={
+          <RefreshControl
+            refreshing={loading}
+            onRefresh={() => void refreshAll()}
+            tintColor={colors.accent}
+          />
+        }
+        contentContainerStyle={{
+          padding: spacing.lg,
+          paddingBottom: spacing.xxl + 24,
+          gap: spacing.sm,
+        }}
+      >
+        {segmentItems.length === 0 ? (
+          <View
+            style={{
+              backgroundColor: colors.surface,
+              borderRadius: radius.lg,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: spacing.xxl,
+              alignItems: 'center',
+              gap: spacing.sm,
+            }}
+          >
+            <Icon name="board" size={28} color={colors.textMuted} />
+            <Text style={[typography.headline, { color: colors.text }]}>
+              {`Nothing in ${activeDef.label}`}
+            </Text>
+            <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
+              Switch status segments above to inspect other work.
+            </Text>
+          </View>
+        ) : (
+          segmentItems.map(renderWorkCard)
+        )}
+      </ScrollView>
+    </View>
+  );
+}

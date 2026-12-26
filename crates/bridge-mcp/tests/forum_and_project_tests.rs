@@ -390,6 +390,7 @@ async fn display_name_mentions_wake_bridge_wait_by_canonical_agent_id() {
                 channel: "general".to_string(),
                 author_id: "zane".to_string(),
                 author_display: Some("Zane".to_string()),
+                author_role: Some(AgentRole::Admin),
                 body: "Hey @neon please check the PR!".to_string(),
                 mentions: vec![],
                 source: MessageSource::Discord,

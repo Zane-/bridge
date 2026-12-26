@@ -3,12 +3,12 @@
 use axum::Router;
 use axum::http::{HeaderName, Method, header};
 use axum::middleware;
-use axum::routing::get;
+use axum::routing::{get, post};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::assets;
-use crate::auth::auth_middleware;
+use crate::auth::{auth_middleware, clear_session, create_session};
 use crate::routes::api_router;
 use crate::state::AppState;
 
@@ -16,18 +16,20 @@ use crate::state::AppState;
 ///
 /// Public unauthenticated routes are strictly limited to:
 /// - `GET /health`
-/// - `GET /`
-/// - `GET /assets/styles.css`
-/// - `GET /assets/app.js`
+/// - `POST /api/auth/session` and `DELETE /api/auth/session` (web `HttpOnly` session login/logout)
+/// - Embedded UI static assets and SPA fallback
 ///
-/// Every `/api/*` endpoint and `/mcp` (`POST`, `GET`, `DELETE`) is wrapped by
+/// Every other `/api/*` endpoint and `/mcp` (`POST`, `GET`, `DELETE`) is wrapped by
 /// [`auth_middleware`].
 pub fn build_router(state: AppState) -> Router {
     let public_routes = Router::new()
         .route("/health", get(assets::health))
+        .route(
+            "/api/auth/session",
+            post(create_session).delete(clear_session),
+        )
         .route("/", get(assets::index_html))
-        .route("/assets/styles.css", get(assets::styles_css))
-        .route("/assets/app.js", get(assets::app_js));
+        .with_state(state.clone());
 
     let mcp_routes = bridge_mcp::mcp_router(state.mcp_state());
     let rest_routes = api_router().with_state(state.clone());
@@ -55,6 +57,7 @@ pub fn build_router(state: AppState) -> Router {
 
     public_routes
         .merge(protected_routes)
+        .fallback(get(assets::serve_spa))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
 }

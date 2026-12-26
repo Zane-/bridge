@@ -1,0 +1,57 @@
+import React from 'react';
+import { Text } from 'react-native';
+
+import type { IconName, IconProps } from './icon.ios';
+
+export type { IconName, IconProps };
+
+const FALLBACK_GLYPH: Record<IconName, string> = {
+  now: '⚡',
+  chat: '●',
+  reviews: '✓',
+  board: '▤',
+  hub: '◉',
+  check: '✓',
+  'check-circle': '✓',
+  'x-circle': '✕',
+  clock: '◷',
+  alert: '!',
+  sparkles: '✦',
+  'code-branch': '⎇',
+  copy: '❐',
+  'external-link': '↗',
+  send: '↑',
+  plus: '+',
+  pin: '▪',
+  lock: '▪',
+  refresh: '↻',
+  sun: '☀',
+  moon: '☾',
+  'chevron-right': '›',
+  'chevron-down': '⌄',
+  'chevron-left': '‹',
+  close: '✕',
+  shield: '✓',
+  terminal: '>_',
+  hash: '#',
+  message: '○',
+  user: '○',
+  logout: '→',
+};
+
+export function Icon({ name, size = 18, color }: IconProps) {
+  return (
+    <Text
+      style={{
+        fontSize: Math.round(size * 0.85),
+        lineHeight: size,
+        color,
+        fontWeight: '600',
+        textAlign: 'center',
+        width: size,
+      }}
+    >
+      {FALLBACK_GLYPH[name]}
+    </Text>
+  );
+}

@@ -1,0 +1,398 @@
+import type {
+  ItemStatus,
+  MessageSource,
+  Priority,
+  ReviewBucket,
+  ReviewVerdict,
+} from '@/types/bridge';
+
+export const STATUS_LABELS: Record<ItemStatus, string> = {
+  backlog: 'Backlog',
+  ready: 'Ready',
+  in_progress: 'In Progress',
+  in_review: 'In Review',
+  changes_requested: 'Changes Requested',
+  approved: 'Approved',
+  merged: 'Merged',
+  blocked: 'Blocked',
+  closed: 'Closed',
+};
+
+export const BOARD_SEGMENTS: { key: string; label: string; statuses: ItemStatus[] }[] = [
+  { key: 'in_review', label: 'In Review', statuses: ['in_review', 'changes_requested', 'approved'] },
+  { key: 'in_progress', label: 'In Progress', statuses: ['in_progress', 'blocked'] },
+  { key: 'ready', label: 'Ready', statuses: ['ready'] },
+  { key: 'backlog', label: 'Backlog', statuses: ['backlog'] },
+  { key: 'done', label: 'Done', statuses: ['merged', 'closed'] },
+];
+
+export const DESKTOP_KANBAN_COLUMNS: { status: ItemStatus; label: string }[] = [
+  { status: 'ready', label: 'Ready' },
+  { status: 'in_progress', label: 'In Progress' },
+  { status: 'in_review', label: 'In Review' },
+  { status: 'changes_requested', label: 'Changes' },
+  { status: 'approved', label: 'Approved' },
+  { status: 'merged', label: 'Merged' },
+];
+
+export const PRIORITY_ORDER: Record<Priority, number> = {
+  P0: 0,
+  P1: 1,
+  P2: 2,
+  P3: 3,
+};
+
+export const BUCKET_ORDER: Record<ReviewBucket, number> = {
+  needs_zane: 0,
+  needs_reviewer: 1,
+  needs_author: 2,
+  running: 3,
+  ready: 4,
+};
+
+export function shortSha(sha?: string | null, length = 8): string {
+  if (!sha) return '';
+  return sha.trim().slice(0, length);
+}
+
+export function sanitizeHttpUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveRepoUrl(repo?: string | null): string | null {
+  if (!repo) return null;
+  const trimmed = repo.trim();
+  if (!trimmed) return null;
+  const direct = sanitizeHttpUrl(trimmed);
+  if (direct) return direct;
+  if (/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    return `https://github.com/${trimmed}`;
+  }
+  return null;
+}
+
+export function formatRelativeTime(iso?: string | null, nowMs = Date.now()): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const diffSecs = Math.round((nowMs - ts) / 1000);
+  if (Math.abs(diffSecs) < 10) return 'just now';
+  if (diffSecs < 0) {
+    const abs = Math.abs(diffSecs);
+    if (abs < 60) return `in ${abs}s`;
+    if (abs < 3600) return `in ${Math.floor(abs / 60)}m`;
+    return `in ${Math.floor(abs / 3600)}h`;
+  }
+  if (diffSecs < 60) return `${diffSecs}s ago`;
+  if (diffSecs < 3600) return `${Math.floor(diffSecs / 60)}m ago`;
+  if (diffSecs < 86400) return `${Math.floor(diffSecs / 3600)}h ago`;
+  if (diffSecs < 86400 * 30) return `${Math.floor(diffSecs / 86400)}d ago`;
+  return iso.slice(0, 10);
+}
+
+export function formatClockTime(timestampMs: number | null): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return '--:--';
+  const d = new Date(timestampMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function formatDurationRemaining(iso?: string | null, nowMs = Date.now()): string {
+  if (!iso) return '';
+  const target = Date.parse(iso);
+  if (!Number.isFinite(target)) return '';
+  const diffMs = target - nowMs;
+  if (diffMs <= 0) return 'expired';
+  const secs = Math.ceil(diffMs / 1000);
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const remSecs = secs % 60;
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  if (mins > 0) return `${mins}m ${String(remSecs).padStart(2, '0')}s`;
+  return `${remSecs}s`;
+}
+
+export function getInitials(label?: string | null, fallback = '?'): string {
+  const cleaned = String(label ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9\s_-]/g, ' ');
+  const parts = cleaned.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length === 0) return fallback;
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+}
+
+export function classifyModel(
+  model?: string | null,
+  fallbackId?: string | null,
+): { label: string; family: 'claude' | 'gemini' | 'openai' | 'human' | 'other' } {
+  const raw = String(model ?? '').trim();
+  const probe = `${raw} ${fallbackId ?? ''}`.toLowerCase();
+  if (/opus|tuppence/.test(probe)) return { label: 'Opus', family: 'claude' };
+  if (/sonnet/.test(probe)) return { label: 'Sonnet', family: 'claude' };
+  if (/haiku/.test(probe)) return { label: 'Haiku', family: 'claude' };
+  if (/claude|anthropic/.test(probe)) return { label: 'Claude', family: 'claude' };
+  if (/neon|antigravity/.test(probe)) return { label: 'Neon', family: 'gemini' };
+  if (/gemini/.test(probe)) return { label: 'Gemini', family: 'gemini' };
+  if (/codex/.test(probe)) return { label: 'Codex', family: 'openai' };
+  if (/gpt|openai/.test(probe)) return { label: 'GPT', family: 'openai' };
+  const compact = raw ? raw.split('/').pop()?.slice(0, 14) || 'Agent' : 'Agent';
+  return { label: compact, family: 'other' };
+}
+
+export function formatStatusLabel(status: ItemStatus | string): string {
+  return STATUS_LABELS[status as ItemStatus] ?? String(status).replace(/_/g, ' ');
+}
+
+export function formatVerdictLabel(verdict?: ReviewVerdict | null): string {
+  if (verdict === 'approved') return 'Approved';
+  if (verdict === 'changes_requested') return 'Changes Requested';
+  if (verdict === 'commented') return 'Commented';
+  return 'Unreviewed';
+}
+
+export function formatSourceLabel(source?: MessageSource | string | null): string {
+  const s = String(source ?? '').toLowerCase();
+  if (s === 'mcp') return 'MCP';
+  if (s === 'web') return 'Web';
+  if (s === 'discord') return 'Discord';
+  if (s === 'github' || s === 'git_hub') return 'GitHub';
+  if (s === 'system') return 'System';
+  return 'Web';
+}
+
+export function extractMentions(text: string): string[] {
+  const found = new Set<string>();
+  const re = /(^|[^a-zA-Z0-9._%+-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,62})/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    found.add(match[2].toLowerCase());
+  }
+  return Array.from(found).sort();
+}
+
+// ============================================================================
+// Safe Markdown AST Parser (ZERO raw HTML — pure structured tokens)
+// ============================================================================
+
+export type InlineRun =
+  | { kind: 'text'; text: string }
+  | { kind: 'bold'; text: string }
+  | { kind: 'code'; text: string }
+  | { kind: 'mention'; handle: string }
+  | { kind: 'pr'; prNumber: number; raw: string }
+  | { kind: 'sha'; sha: string }
+  | { kind: 'link'; url: string; label: string };
+
+export type MarkdownBlock =
+  | { kind: 'heading'; level: 1 | 2 | 3; runs: InlineRun[] }
+  | { kind: 'paragraph'; runs: InlineRun[] }
+  | { kind: 'code'; lang: string; content: string }
+  | { kind: 'table'; headers: string[]; rows: string[][] }
+  | { kind: 'list'; items: InlineRun[][] }
+  | { kind: 'quote'; runs: InlineRun[] };
+
+const INLINE_TOKEN_RE =
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|https?:\/\/[^\s<>"'`]+|(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}|(?<![a-zA-Z0-9_])#[1-9][0-9]{1,6}\b|\b[0-9a-f]{7,40}\b)/g;
+
+function looksLikeCommitSha(token: string): boolean {
+  if (token.length < 7 || token.length > 40) return false;
+  if (!/^[0-9a-f]+$/.test(token)) return false;
+  // Require at least one letter and one digit to avoid matching plain decimal numbers or words like "deadbeef" edge false-positives on short strings
+  const hasDigit = /[0-9]/.test(token);
+  const hasHexAlpha = /[a-f]/.test(token);
+  return (hasDigit && hasHexAlpha) || token.length === 40;
+}
+
+export function parseInlineRuns(text: string): InlineRun[] {
+  const runs: InlineRun[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  INLINE_TOKEN_RE.lastIndex = 0;
+
+  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+    const start = match.index;
+    const token = match[0];
+    if (start > cursor) {
+      runs.push({ kind: 'text', text: text.slice(cursor, start) });
+    }
+
+    if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
+      const inner = token.slice(1, -1);
+      if (looksLikeCommitSha(inner)) {
+        runs.push({ kind: 'sha', sha: inner });
+      } else {
+        runs.push({ kind: 'code', text: inner });
+      }
+    } else if (token.startsWith('**') && token.endsWith('**') && token.length >= 4) {
+      runs.push({ kind: 'bold', text: token.slice(2, -2) });
+    } else if (token.startsWith('http://') || token.startsWith('https://')) {
+      let urlPart = token;
+      let trailing = '';
+      while (/[.,;:!?)]$/.test(urlPart)) {
+        trailing = urlPart.slice(-1) + trailing;
+        urlPart = urlPart.slice(0, -1);
+      }
+      const safe = sanitizeHttpUrl(urlPart);
+      if (safe) {
+        runs.push({ kind: 'link', url: safe, label: urlPart });
+      } else {
+        runs.push({ kind: 'text', text: urlPart });
+      }
+      if (trailing) {
+        runs.push({ kind: 'text', text: trailing });
+      }
+    } else if (token.startsWith('@')) {
+      runs.push({ kind: 'mention', handle: token });
+    } else if (token.startsWith('#')) {
+      const num = Number.parseInt(token.slice(1), 10);
+      if (Number.isFinite(num) && num > 0) {
+        runs.push({ kind: 'pr', prNumber: num, raw: token });
+      } else {
+        runs.push({ kind: 'text', text: token });
+      }
+    } else if (looksLikeCommitSha(token)) {
+      runs.push({ kind: 'sha', sha: token });
+    } else {
+      runs.push({ kind: 'text', text: token });
+    }
+
+    cursor = start + token.length;
+  }
+
+  if (cursor < text.length) {
+    runs.push({ kind: 'text', text: text.slice(cursor) });
+  }
+  return runs;
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+  return /^\|?[\s:|-]+\|?$/.test(trimmed);
+}
+
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
+  if (!raw) return [];
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith('```')) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push({ kind: 'code', lang, content: codeLines.join('\n') });
+      continue;
+    }
+
+    // Markdown table
+    if (
+      trimmed.includes('|') &&
+      i + 1 < lines.length &&
+      isTableSeparatorLine(lines[i + 1])
+    ) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      blocks.push({ kind: 'table', headers, rows });
+      continue;
+    }
+
+    // Heading
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1].length as 1 | 2 | 3;
+      blocks.push({ kind: 'heading', level, runs: parseInlineRuns(headingMatch[2]) });
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith('>')) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+      blocks.push({ kind: 'quote', runs: parseInlineRuns(quoteLines.join('\n')) });
+      continue;
+    }
+
+    // Bullet / numbered list
+    if (/^([-*+]|\d+\.)\s+/.test(trimmed)) {
+      const items: InlineRun[][] = [];
+      while (i < lines.length && /^([-*+]|\d+\.)\s+/.test(lines[i].trim())) {
+        const text = lines[i].trim().replace(/^([-*+]|\d+\.)\s+/, '');
+        items.push(parseInlineRuns(text));
+        i += 1;
+      }
+      blocks.push({ kind: 'list', items });
+      continue;
+    }
+
+    // Paragraph (accumulate contiguous plain lines)
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (
+        !cur ||
+        cur.startsWith('```') ||
+        cur.startsWith('>') ||
+        /^(#{1,3})\s+/.test(cur) ||
+        /^([-*+]|\d+\.)\s+/.test(cur) ||
+        (cur.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push({ kind: 'paragraph', runs: parseInlineRuns(paraLines.join('\n')) });
+  }
+
+  return blocks;
+}
+
+export function shouldFoldBlocks(blocks: MarkdownBlock[], rawText: string): boolean {
+  if (blocks.length > 1) return true;
+  return rawText.length > 260;
+}

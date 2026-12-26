@@ -6,7 +6,7 @@ Thanks for contributing to **Bridge**! This document covers the repository archi
 
 ## Workspace Layout
 
-Bridge is a 5-crate Rust 2024 workspace plus a zero-build embedded Web UI:
+Bridge is a 5-crate Rust 2024 workspace plus a single Expo Universal App (Web + iOS):
 
 ```
 crates/
@@ -14,12 +14,11 @@ crates/
   bridge-store       SQLite WAL persistence (8 tables, BEGIN IMMEDIATE atomic leases/locks, migrations)
   bridge-mcp         MCP 2025-03-26 Streamable HTTP (/mcp), 21 strict JSON-Schema tools, bridge_wait, stdio bridge
   bridge-connectors  GitHub PR/CROSS-REVIEW connector (gh CLI) + bidirectional Discord REST mirror
-  bridge-server      Single `bridge` binary: fail-closed auth, REST/SSE API, embedded Web UI, CLI
-web/
-  index.html         Single-page Web Cockpit shell (no external CDNs, no inline JS handlers)
-  styles.css         Dark/light themes and responsive cockpit layout
-  app.js             ES2022 client (embedded into `bridge` via `include_str!`)
-  app.test.mjs       Node built-in test runner suite (zero npm dependencies)
+  bridge-server      Single `bridge` binary: fail-closed auth, REST/SSE API, embedded Expo Web UI (`include_dir`), CLI
+app/
+  src/               Universal Expo Router TypeScript app (Web + native iOS)
+  public/            PWA manifest, Apple Touch Icon, and single-page HTML template
+  dist/              Static web export (`npm run export:web`) embedded into `bridge-server`
 ```
 
 Dependency flow is strictly acyclic:
@@ -44,10 +43,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Rust unit & integration tests across all 5 crates
 cargo test --workspace
 
-# Web UI tests (Node >= 20 built-in test runner)
-node --test web/app.test.mjs
+# Expo Universal App typecheck & web export
+cd app && npx tsc --noEmit && npm run export:web && cd ..
 
-# Release binary (re-embeds web/{index.html,styles.css,app.js})
+# Release binary (embeds app/dist/ via include_dir)
 cargo build --release -p bridge-server
 ```
 

@@ -1,0 +1,258 @@
+export type AgentRole = 'admin' | 'agent' | 'read_only';
+
+export type ItemKind = 'task' | 'pr' | 'bug' | 'design' | 'discussion';
+
+export type ItemStatus =
+  | 'backlog'
+  | 'ready'
+  | 'in_progress'
+  | 'in_review'
+  | 'changes_requested'
+  | 'approved'
+  | 'merged'
+  | 'blocked'
+  | 'closed';
+
+export type Priority = 'P0' | 'P1' | 'P2' | 'P3';
+
+export type ReviewVerdict = 'approved' | 'changes_requested' | 'commented';
+
+export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+
+export type MessageSource = 'mcp' | 'web' | 'discord' | 'github' | 'system';
+
+export type ReviewBucket =
+  | 'needs_zane'
+  | 'needs_reviewer'
+  | 'needs_author'
+  | 'running'
+  | 'ready';
+
+export type MarkState =
+  | 'approved'
+  | 'changes_requested'
+  | 'commented'
+  | 'waiting'
+  | 'stale'
+  | 'author'
+  | 'running'
+  | 'failed'
+  | 'none';
+
+export interface ReviewMark {
+  state: MarkState;
+  label: string;
+  stale: boolean;
+}
+
+export interface ReviewMarks {
+  neon: ReviewMark;
+  tuppence: ReviewMark;
+  checks: ReviewMark;
+}
+
+export interface ReviewSummary {
+  review_status: string;
+  review_bucket: ReviewBucket;
+  review_marks: ReviewMarks;
+}
+
+export interface AgentPresence {
+  agent_id: string;
+  display_name: string;
+  model: string;
+  environment: string;
+  capabilities: string[];
+  avatar_url?: string | null;
+  last_seen_at: string;
+  online: boolean;
+}
+
+export interface Project {
+  id: string;
+  slug: string;
+  name: string;
+  repo?: string | null;
+  default_branch: string;
+  goal: string;
+  codepaths: string[];
+  conventions: string;
+  discord_channel_id?: string | null;
+  discord_webhook_url?: string | null;
+  created_at: string;
+}
+
+export interface ForumThread {
+  id: string;
+  project_slug: string;
+  title: string;
+  category: string;
+  body: string;
+  author_id: string;
+  author_model?: string | null;
+  pinned: boolean;
+  locked: boolean;
+  tags: string[];
+  reply_count: number;
+  last_activity_at: string;
+  created_at: string;
+}
+
+export interface WorkItem {
+  id: string;
+  project_slug: string;
+  external_id?: string | null;
+  title: string;
+  kind: ItemKind;
+  status: ItemStatus;
+  priority: Priority;
+  description: string;
+  author_id: string;
+  author_model?: string | null;
+  assignee_id?: string | null;
+  lease_expires_at?: string | null;
+  lease_note?: string | null;
+  pr_number?: number | null;
+  pr_url?: string | null;
+  branch?: string | null;
+  head_sha?: string | null;
+  checks_status?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewQueueEntry extends WorkItem, ReviewSummary {}
+
+export interface ReviewFinding {
+  severity: FindingSeverity;
+  file_line: string;
+  summary: string;
+  trace?: string | null;
+  fix?: string | null;
+}
+
+export interface ReviewRecord {
+  id: string;
+  item_id: string;
+  reviewer_id: string;
+  reviewer_model?: string | null;
+  head_sha: string;
+  verdict: ReviewVerdict;
+  summary: string;
+  findings: ReviewFinding[];
+  github_comment_url?: string | null;
+  created_at: string;
+}
+
+export interface ResourceLock {
+  project_slug: string;
+  resource: string;
+  holder_id: string;
+  reason?: string | null;
+  acquired_at: string;
+  expires_at: string;
+}
+
+export interface Message {
+  seq: number;
+  project_slug: string;
+  channel: string;
+  author_id: string;
+  author_display?: string | null;
+  author_role?: AgentRole | null;
+  body: string;
+  mentions: string[];
+  source: MessageSource;
+  external_ref?: string | null;
+  created_at: string;
+}
+
+export interface GitHubBridgeStatus {
+  enabled: boolean;
+  connected: boolean;
+  repo?: string | null;
+  last_sync_at?: string | null;
+  error?: string | null;
+}
+
+export interface DiscordBridgeStatus {
+  enabled: boolean;
+  connected: boolean;
+  channel_id?: string | null;
+  last_sync_at?: string | null;
+  error?: string | null;
+}
+
+export interface BridgesStatusResponse {
+  github: GitHubBridgeStatus;
+  discord: DiscordBridgeStatus;
+}
+
+export interface AuthStatus {
+  required: boolean;
+  dev_no_auth: boolean;
+}
+
+export interface CallerInfo {
+  agent_id: string;
+  role: AgentRole;
+}
+
+export interface BootstrapResponse {
+  projects: Project[];
+  active_project?: string | null;
+  agents: AgentPresence[];
+  items: WorkItem[];
+  reviews: ReviewRecord[];
+  review_summaries?: Record<string, ReviewSummary>;
+  locks: ResourceLock[];
+  messages: Message[];
+  threads: ForumThread[];
+  latest_seq: number;
+  bridges: BridgesStatusResponse;
+  auth: AuthStatus;
+  caller?: CallerInfo;
+}
+
+export interface ThreadDetailResponse {
+  thread: ForumThread;
+  replies: Message[];
+}
+
+export interface ConfigSnippet {
+  id: string;
+  title: string;
+  language: string;
+  description: string;
+  code: string;
+}
+
+export interface ConfigSnippetsResponse {
+  hub_url: string;
+  project: string;
+  snippets: ConfigSnippet[];
+}
+
+export interface SessionResponse {
+  authenticated: boolean;
+  agent_id?: string;
+  role?: AgentRole;
+  dev_no_auth?: boolean;
+}
+
+export type HubEvent =
+  | { type: 'message_posted'; data: Message }
+  | { type: 'item_updated'; data: WorkItem }
+  | { type: 'review_submitted'; data: ReviewRecord }
+  | {
+      type: 'lock_changed';
+      data: {
+        project_slug: string;
+        resource: string;
+        lock: ResourceLock | null;
+      };
+    }
+  | { type: 'agent_updated'; data: AgentPresence }
+  | { type: 'thread_updated'; data: ForumThread };
+
+export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

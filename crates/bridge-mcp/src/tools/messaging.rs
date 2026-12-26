@@ -86,7 +86,11 @@ pub(crate) async fn handle_post(
             author_role,
             body,
             mentions: args.mentions,
-            source: MessageSource::Mcp,
+            source: if caller.dispatched {
+                MessageSource::Dispatched
+            } else {
+                MessageSource::Mcp
+            },
             external_ref: args.external_ref,
         })
         .await?;

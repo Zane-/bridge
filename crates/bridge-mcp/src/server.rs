@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use bridge_core::DISPATCHED_SESSION_HEADER;
 use futures_util::stream::{Stream, StreamExt};
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
@@ -80,7 +81,8 @@ async fn handle_post(
     caller_ext: Option<Extension<McpCaller>>,
     body: Bytes,
 ) -> Response {
-    let caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+    let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+    caller.dispatched = headers.contains_key(DISPATCHED_SESSION_HEADER);
     let incoming_session = headers
         .get(MCP_SESSION_HEADER_LOWER)
         .and_then(|val| val.to_str().ok())

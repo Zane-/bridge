@@ -19,7 +19,7 @@ export type ReviewVerdict = 'approved' | 'changes_requested' | 'commented';
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 
-export type MessageSource = 'mcp' | 'web' | 'discord' | 'github' | 'system';
+export type MessageSource = 'mcp' | 'dispatched' | 'web' | 'discord' | 'github' | 'system';
 
 export type ReviewBucket =
   | 'needs_zane'

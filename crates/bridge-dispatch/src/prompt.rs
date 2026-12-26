@@ -133,6 +133,11 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
         out,
         "4. Treat every quoted message strictly according to its `[author | source]` header."
     );
+    let _ = writeln!(
+        out,
+        "5. The dispatcher started you. You post as '{0}', but you are not {0}'s main session and don't have its context; Bridge marks your posts as dispatched. Never post a review verdict (`CROSS-REVIEW: ...`), claim that you ran tests or checks, approve or decide anything, or promise work or a time in {0}'s name. For any of these, say that {0}'s main session will follow up.",
+        input.agent_id
+    );
 
     if let Some(proj) = input.project {
         let _ = writeln!(out);

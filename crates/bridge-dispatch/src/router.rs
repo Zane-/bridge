@@ -59,12 +59,15 @@ pub enum RoutePolicyDecision {
 }
 
 /// Returns `true` strictly when the message arrived via an authenticated Bridge transport
-/// (`web` or `mcp`) from a verified `Admin` or `Agent` identity.
+/// (`web`, `mcp`, or `dispatched`) from a verified `Admin` or `Agent` identity.
 ///
 /// Messages mirrored from `discord`, `github`, or `system` NEVER pass this gate.
 #[must_use]
 pub const fn is_trusted_source(source: MessageSource) -> bool {
-    matches!(source, MessageSource::Web | MessageSource::Mcp)
+    matches!(
+        source,
+        MessageSource::Web | MessageSource::Mcp | MessageSource::Dispatched
+    )
 }
 
 /// Returns `true` strictly when the author role is a verified `Admin` or `Agent`.

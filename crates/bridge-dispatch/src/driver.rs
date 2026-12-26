@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bridge_core::{DriverCapabilities, PermissionProfile};
+use bridge_core::{DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,8 +41,12 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "Read(**/.env.*)",
     "Read(*.token)",
     "Read(**/*.token)",
+    "Read(*.local.toml)",
+    "Read(**/*.local.toml)",
     "Grep(.env)",
     "Grep(.env.*)",
+    "Grep(*.local.toml)",
+    "Grep(**/*.local.toml)",
 ];
 
 /// Maximum stdout/stderr bytes retained per turn in memory (2 MiB).
@@ -201,6 +205,7 @@ pub fn build_bridge_only_mcp_json(hub_url: &str, bearer_token: &str) -> String {
                 "url": format!("{base}/mcp"),
                 "headers": {
                     "Authorization": format!("Bearer {}", bearer_token.trim()),
+                    DISPATCHED_SESSION_HEADER: "1",
                 }
             }
         }

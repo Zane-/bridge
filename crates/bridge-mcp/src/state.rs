@@ -20,6 +20,8 @@ pub struct McpCaller {
     pub agent_id: String,
     /// Authorization role controlling read vs. write tool access.
     pub role: AgentRole,
+    /// `true` when the request comes from a session that the dispatcher started.
+    pub dispatched: bool,
 }
 
 impl McpCaller {
@@ -29,6 +31,7 @@ impl McpCaller {
         Self {
             agent_id: agent_id.into(),
             role,
+            dispatched: false,
         }
     }
 }
@@ -38,6 +41,7 @@ impl Default for McpCaller {
         Self {
             agent_id: "anonymous".to_string(),
             role: AgentRole::Agent,
+            dispatched: false,
         }
     }
 }

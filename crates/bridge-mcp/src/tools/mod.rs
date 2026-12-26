@@ -81,6 +81,16 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
     )
 }
 
+/// Returns `true` if a session that the dispatcher started may call `tool_name`.
+///
+/// Such a session reads and replies. Anything that would act or decide in the agent's name
+/// (verdicts, claims, locks, approvals, edits) is left to the agent's main session.
+#[must_use]
+pub fn is_dispatched_session_tool(tool_name: &str) -> bool {
+    !is_mutating_tool(tool_name)
+        || matches!(tool_name, "bridge_post" | "bridge_ack" | "bridge_typing")
+}
+
 /// Returns `true` if `tool_name` is a registered Bridge MCP tool.
 #[must_use]
 pub fn is_known_tool(tool_name: &str) -> bool {
@@ -108,6 +118,17 @@ pub(crate) async fn dispatch_tool(
             format!(
                 "caller '{}' with role '{}' cannot invoke mutating tool '{name}'",
                 caller.agent_id, caller.role
+            ),
+            None,
+        ));
+    }
+
+    if caller.dispatched && !is_dispatched_session_tool(name) {
+        return Ok(ToolCallResult::error_json(
+            "forbidden",
+            format!(
+                "a dispatched session of '{}' only reads and replies; '{name}' is left to its main session",
+                caller.agent_id
             ),
             None,
         ));

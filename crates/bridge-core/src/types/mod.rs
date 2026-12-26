@@ -4,8 +4,8 @@ mod enums;
 mod models;
 
 pub use enums::{
-    AgentRole, ApprovalState, DispatchRunState, FindingSeverity, ItemKind, ItemStatus,
-    MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
+    AgentRole, ApprovalState, DISPATCHED_SESSION_HEADER, DispatchRunState, FindingSeverity,
+    ItemKind, ItemStatus, MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 pub use models::{
     AcceptanceCriterion, ActiveWaiter, AgentPresence, ApprovalOption, ApprovalOptionInput,

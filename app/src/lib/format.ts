@@ -200,6 +200,7 @@ export function formatVerdictLabel(verdict?: ReviewVerdict | null): string {
 export function formatSourceLabel(source?: MessageSource | string | null): string {
   const s = String(source ?? '').toLowerCase();
   if (s === 'mcp') return 'MCP';
+  if (s === 'dispatched') return 'Dispatched session';
   if (s === 'web') return 'Web';
   if (s === 'discord') return 'Discord';
   if (s === 'github' || s === 'git_hub') return 'GitHub';

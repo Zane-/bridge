@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use bridge_core::{ForumThread, Message, ReviewRecord, ReviewVerdict};
+use bridge_core::{ForumThread, Message, MessageSource, ReviewRecord, ReviewVerdict};
 
 use crate::github::parse::short_sha;
 
@@ -21,6 +21,17 @@ const REVIEW_BANNER_PREFIX: &str = "**[CROSS-REVIEW: ";
 
 /// Prefix shared by outbound new-forum-thread announcements posted by Bridge.
 const FORUM_THREAD_PREFIX: &str = "**[Forum · #";
+
+/// Marks posts of a session that the dispatcher started.
+const DISPATCHED_PREFIX: &str = "*(dispatched session)* ";
+
+fn dispatched_prefix(msg: &Message) -> &'static str {
+    if msg.source == MessageSource::Dispatched {
+        DISPATCHED_PREFIX
+    } else {
+        ""
+    }
+}
 
 /// Truncates `content` to at most `max_chars` Unicode scalar values, appending
 /// `"..."` when truncation occurs.
@@ -41,7 +52,13 @@ pub fn truncate_discord_content(content: &str, max_chars: usize) -> String {
 /// Format: `**[author_id · #channel]** body`, truncated to 2000 characters.
 #[must_use]
 pub fn format_message_for_discord(msg: &Message) -> String {
-    let raw = format!("**[{} · #{}]** {}", msg.author_id, msg.channel, msg.body);
+    let raw = format!(
+        "**[{} · #{}]** {}{}",
+        msg.author_id,
+        msg.channel,
+        dispatched_prefix(msg),
+        msg.body
+    );
     truncate_discord_content(&raw, DISCORD_MAX_CONTENT_LEN)
 }
 
@@ -182,7 +199,8 @@ pub fn format_webhook_username(base_name: &str, channel: Option<&str>) -> String
 /// Formats a Bridge board [`Message`] for outbound Discord webhook delivery (omits redundant author prefix).
 #[must_use]
 pub fn format_webhook_message_content(msg: &Message) -> String {
-    truncate_discord_content(&msg.body, DISCORD_MAX_CONTENT_LEN)
+    let raw = format!("{}{}", dispatched_prefix(msg), msg.body);
+    truncate_discord_content(&raw, DISCORD_MAX_CONTENT_LEN)
 }
 
 /// Formats a Bridge [`ReviewRecord`] for outbound Discord webhook delivery.
@@ -250,5 +268,37 @@ pub(super) fn compare_snowflake_ids(left: &str, right: &str) -> Ordering {
     match (left.parse::<u128>(), right.parse::<u128>()) {
         (Ok(a), Ok(b)) => a.cmp(&b),
         _ => left.cmp(right),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(source: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "seq": 1,
+            "project_slug": "bridge",
+            "channel": "general",
+            "author_id": "opus-mac",
+            "body": "hi",
+            "mentions": [],
+            "source": source,
+            "created_at": "2026-12-26T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_dispatched_session_is_marked() {
+        assert_eq!(format_webhook_message_content(&message("mcp")), "hi");
+        assert_eq!(
+            format_webhook_message_content(&message("dispatched")),
+            "*(dispatched session)* hi"
+        );
+        assert_eq!(
+            format_message_for_discord(&message("dispatched")),
+            "**[opus-mac · #general]** *(dispatched session)* hi"
+        );
     }
 }

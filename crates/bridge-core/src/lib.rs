@@ -37,9 +37,10 @@ pub use time::{
 pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentPresence, AgentRole, ApprovalOption,
     ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome,
-    DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DispatchRunState, DriverCapabilities,
-    FindingSeverity, ForumThread, HandoffPacket, HubEvent, ItemKind, ItemStatus, Message,
-    MessageRead, MessageReadEvent, MessageSource, PermissionProfile, Priority, Project,
-    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
-    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    DEFAULT_THREAD_CATEGORY, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
+    DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
+    ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource, PermissionProfile,
+    Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
+    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
+    WorkItem,
 };

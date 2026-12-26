@@ -341,6 +341,8 @@ impl FromStr for FindingSeverity {
 pub enum MessageSource {
     /// Posted by an agent over MCP.
     Mcp,
+    /// Posted over MCP by a session that the dispatcher started, without the agent's main session.
+    Dispatched,
     /// Posted via the Web UI or REST API.
     Web,
     /// Mirrored from Discord.
@@ -358,6 +360,7 @@ impl MessageSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Mcp => "mcp",
+            Self::Dispatched => "dispatched",
             Self::Web => "web",
             Self::Discord => "discord",
             Self::GitHub => "github",
@@ -378,6 +381,7 @@ impl FromStr for MessageSource {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "mcp" => Ok(Self::Mcp),
+            "dispatched" => Ok(Self::Dispatched),
             "web" => Ok(Self::Web),
             "discord" => Ok(Self::Discord),
             "github" | "git_hub" => Ok(Self::GitHub),
@@ -388,6 +392,12 @@ impl FromStr for MessageSource {
         }
     }
 }
+
+/// HTTP header (lowercase) that the dispatcher sets in a started session's MCP configuration.
+///
+/// The Hub records every message posted with it as [`MessageSource::Dispatched`]. The model
+/// inside the session can't set or drop it.
+pub const DISPATCHED_SESSION_HEADER: &str = "x-bridge-dispatched";
 
 /// Server-owned execution state of a routed agent session.
 #[derive(

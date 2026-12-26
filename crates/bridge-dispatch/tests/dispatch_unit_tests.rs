@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use bridge_core::{
-    ActiveWaiter, AgentRole, Message, MessageSource, PermissionProfile, Project, SessionRoute,
-    SessionState,
+    ActiveWaiter, AgentRole, DISPATCHED_SESSION_HEADER, Message, MessageSource, PermissionProfile,
+    Project, SessionRoute, SessionState,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
@@ -425,6 +425,8 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
     assert!(disallowed.contains("Bash(git show *--output*)"));
     assert!(disallowed.contains("Read(.env)"));
     assert!(disallowed.contains("Read(**/.env.*)"));
+    assert!(disallowed.contains("Read(**/*.local.toml)"));
+    assert!(disallowed.contains("Grep(**/*.local.toml)"));
     assert!(disallowed.contains("Read(*.token)"));
     // Prompt MUST NEVER appear in argv.
     assert!(spec.args.iter().all(|a| !a.contains("SECRET_PROMPT_BODY")));
@@ -439,6 +441,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
     let servers = mcp_val["mcpServers"].as_object().expect("mcpServers map");
     assert_eq!(servers.len(), 1);
     assert_eq!(servers["bridge"]["url"], "http://127.0.0.1:7777/mcp");
+    assert_eq!(servers["bridge"]["headers"][DISPATCHED_SESSION_HEADER], "1");
 
     // Resume mode swaps --session-id for --resume.
     let mut resume_req = req.clone();
@@ -723,4 +726,6 @@ fn json_output_parser_and_prompt_provenance_headers() {
     assert!(prompt.contains("[seq=#10 | author=zane (admin) | source=web"));
     assert!(prompt.contains("[NEW MESSAGES REQUIRING RESPONSE]"));
     assert!(prompt.contains("[seq=#11 | author=neon-mac (agent) | source=mcp"));
+    assert!(prompt.contains("you are not opus-mac's main session"));
+    assert!(prompt.contains("Never post a review verdict"));
 }

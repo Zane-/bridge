@@ -4,9 +4,10 @@ mod common;
 
 use std::sync::Arc;
 
-use bridge_core::{AgentRole, BridgeStore};
+use bridge_core::{AgentRole, BridgeStore, DISPATCHED_SESSION_HEADER};
 use bridge_mcp::McpState;
 use common::{MockStore, call_tool, make_caller, spawn_mcp_server};
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::json;
 
 #[tokio::test]
@@ -117,4 +118,62 @@ async fn dev_no_auth_defaults_caller_to_anonymous_agent() {
     .unwrap();
     assert!(!is_err);
     assert_eq!(claimed["assignee_id"], "anonymous");
+}
+
+#[tokio::test]
+async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("opus-mac", AgentRole::Agent)))
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+    let main_session = reqwest::Client::new();
+    let mut headers = HeaderMap::new();
+    headers.insert(DISPATCHED_SESSION_HEADER, HeaderValue::from_static("1"));
+    let dispatched = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+
+    let project = json!({ "slug": "x", "name": "X" });
+    let (is_err, _) = call_tool(
+        &main_session,
+        &base,
+        "bridge_project_upsert",
+        project.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+
+    let post = json!({ "project_slug": "x", "channel": "general", "body": "hi" });
+    for (client, source) in [(&main_session, "mcp"), (&dispatched, "dispatched")] {
+        let (is_err, message) = call_tool(client, &base, "bridge_post", post.clone())
+            .await
+            .unwrap();
+        assert!(!is_err);
+        assert_eq!(message["source"], source);
+    }
+
+    for (tool, args) in [
+        ("bridge_project_upsert", project),
+        ("bridge_claim", json!({ "item_id": "item-1" })),
+        (
+            "bridge_review_submit",
+            json!({ "item_id": "item-1", "head_sha": "abc", "verdict": "approved", "summary": "ok" }),
+        ),
+        (
+            "bridge_approval_request",
+            json!({ "project_slug": "x", "channel": "general", "title": "T", "target": "t", "action_kind": "merge" }),
+        ),
+        ("bridge_approval_consume", json!({ "approval_id": "a" })),
+    ] {
+        let (is_err, body) = call_tool(&dispatched, &base, tool, args).await.unwrap();
+        assert!(is_err, "{tool}");
+        assert!(
+            body.to_string().contains("only reads and replies"),
+            "{tool}: {body}"
+        );
+    }
 }

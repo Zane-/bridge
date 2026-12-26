@@ -102,6 +102,11 @@ async fn discord_per_project_channels_route_outbound_events() {
             branch: None,
             head_sha: Some("abcdef1234567".to_string()),
             checks_status: None,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            from_github_sync: false,
         })
         .await
         .unwrap();

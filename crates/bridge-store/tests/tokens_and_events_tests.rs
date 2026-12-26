@@ -157,6 +157,7 @@ async fn authenticate_token_accepts_legacy_prefix_hashes_for_zero_downtime_migra
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn subscribe_broadcasts_all_write_events_in_order() {
     let store = SqliteStore::open_in_memory().expect("open store");
     let mut rx = store.subscribe();
@@ -189,6 +190,11 @@ async fn subscribe_broadcasts_all_write_events_in_order() {
             branch: None,
             head_sha: Some("abc".to_string()),
             checks_status: None,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            from_github_sync: false,
         })
         .await
         .expect("create item");
@@ -284,6 +290,11 @@ async fn multi_connection_wal_claim_race_allows_exactly_one_winner() {
             branch: None,
             head_sha: None,
             checks_status: None,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            from_github_sync: false,
         })
         .await
         .expect("create item");

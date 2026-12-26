@@ -18,13 +18,14 @@ use crate::state::{McpCaller, McpState};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 
-/// All supported MCP tool names in deterministic order (28 tools).
-pub const TOOL_NAMES: [&str; 28] = [
+/// All supported MCP tool names in deterministic order (30 tools).
+pub const TOOL_NAMES: [&str; 30] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
     "bridge_project_get",
     "bridge_item_create",
+    "bridge_item_update",
     "bridge_item_list",
     "bridge_item_get",
     "bridge_claim",
@@ -38,6 +39,7 @@ pub const TOOL_NAMES: [&str; 28] = [
     "bridge_ack",
     "bridge_typing",
     "bridge_wait",
+    "bridge_handoff",
     "bridge_github_sync",
     "bridge_thread_create",
     "bridge_thread_list",
@@ -58,6 +60,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
         "bridge_register"
             | "bridge_project_upsert"
             | "bridge_item_create"
+            | "bridge_item_update"
             | "bridge_claim"
             | "bridge_release"
             | "bridge_review_submit"
@@ -125,6 +128,7 @@ pub(crate) async fn dispatch_tool(
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
         "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
+        "bridge_item_update" => work::handle_item_update(state, raw_args).await,
         "bridge_item_list" => work::handle_item_list(state, raw_args).await,
         "bridge_item_get" => work::handle_item_get(state, raw_args).await,
         "bridge_claim" => work::handle_claim(state, caller, raw_args).await,
@@ -138,6 +142,7 @@ pub(crate) async fn dispatch_tool(
         "bridge_ack" => messaging::handle_ack(state, caller, raw_args).await,
         "bridge_typing" => messaging::handle_typing(state, caller, raw_args).await,
         "bridge_wait" => messaging::handle_wait(state, caller, raw_args).await,
+        "bridge_handoff" => work::handle_handoff(state, raw_args).await,
         "bridge_github_sync" => review_lock::handle_github_sync(state, raw_args).await,
         "bridge_thread_create" => forum::handle_thread_create(state, caller, raw_args).await,
         "bridge_thread_list" => forum::handle_thread_list(state, raw_args).await,

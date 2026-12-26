@@ -8,9 +8,9 @@ pub use enums::{
     MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 pub use models::{
-    ActiveWaiter, AgentPresence, ApprovalOption, ApprovalOptionInput, ApprovalRequest,
-    AttachmentMeta, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun,
-    DriverCapabilities, ForumThread, HubEvent, Message, MessageRead, MessageReadEvent, Project,
-    ResourceLock, ReviewFinding, ReviewRecord, SessionRoute, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    AcceptanceCriterion, ActiveWaiter, AgentPresence, ApprovalOption, ApprovalOptionInput,
+    ApprovalRequest, AttachmentMeta, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
+    DispatchControl, DispatchRun, DriverCapabilities, ForumThread, HandoffPacket, HubEvent,
+    Message, MessageRead, MessageReadEvent, Project, ResourceLock, ReviewFinding, ReviewRecord,
+    SessionRoute, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

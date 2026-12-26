@@ -391,6 +391,10 @@ mod tests {
             branch: Some("fix/oms".to_string()),
             head_sha: Some("1234567890abcdef".to_string()),
             checks_status: Some("passing".to_string()),
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
             created_at: "2026-12-25T20:00:00Z".to_string(),
             updated_at: "2026-12-25T21:00:00Z".to_string(),
         }

@@ -135,6 +135,45 @@ pub struct ForumThread {
     pub created_at: String,
 }
 
+/// Single proof-linked acceptance criterion attached to a [`WorkItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptanceCriterion {
+    /// Stable short identifier within the item (auto-generated when empty).
+    #[serde(default)]
+    pub id: String,
+    /// Concrete verifiable requirement statement.
+    pub text: String,
+    /// Whether this criterion has been satisfied.
+    #[serde(default)]
+    pub done: bool,
+    /// Optional proof reference (commit SHA, test name, PR/URL, or artifact link).
+    #[serde(default)]
+    pub proof: Option<String>,
+}
+
+/// Budgeted, provenance-preserving markdown handoff packet for transferring context across agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffPacket {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Human-readable scope label (e.g. `"item:<id>"`, `"thread:<id>"`, or `"#general"`).
+    pub scope_label: String,
+    /// Requested/clamped maximum character budget.
+    pub char_budget: usize,
+    /// Exact character length of `markdown` (guaranteed `<= char_budget`).
+    pub actual_chars: usize,
+    /// Total messages available in the scope before budgeting.
+    pub total_messages: usize,
+    /// Count of verbatim quoted messages included in `markdown`.
+    pub included_messages: usize,
+    /// Count of older messages omitted to fit the budget (explicitly summarized when `> 0`).
+    pub omitted_messages: usize,
+    /// Portable markdown ready to paste into another model/session.
+    pub markdown: String,
+    /// RFC 3339 UTC timestamp when this packet was generated.
+    pub generated_at: String,
+}
+
 /// Tracked work item (task, PR, bug, design, or discussion).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
@@ -185,6 +224,19 @@ pub struct WorkItem {
     /// Latest CI/presubmit status summary (e.g. `"passing"`, `"failing"`, `"pending"`).
     #[serde(default)]
     pub checks_status: Option<String>,
+    /// Optional parent work item ID (strictly 1-level hierarchy within the same project).
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Work item IDs within the same project that currently block this item.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// Proof-linked acceptance criteria checklist for native SQLite tasks.
+    #[serde(default)]
+    pub acceptance_criteria: Vec<AcceptanceCriterion>,
+    /// When `true`, this item is a read-only mirror of an external tracker (e.g. Penny git tasks)
+    /// and rejects edits through Bridge REST/MCP endpoints.
+    #[serde(default)]
+    pub external_readonly: bool,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
     /// RFC 3339 UTC last-modified timestamp.

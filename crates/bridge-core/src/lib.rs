@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod handoff;
 pub mod store;
 pub mod time;
 pub mod types;
@@ -14,6 +15,10 @@ pub use auth::{
 };
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use error::{BridgeError, BridgeResult};
+pub use handoff::{
+    DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
+    build_handoff_packet,
+};
 pub use store::{
     AcquireLock, ApprovalFilter, BridgeStore, ClaimDispatch, ClaimItem, CompleteDispatchRun,
     CreateApproval, CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken,
@@ -30,10 +35,11 @@ pub use time::{
     rfc3339_after_secs_from,
 };
 pub use types::{
-    ActiveWaiter, AgentPresence, AgentRole, ApprovalOption, ApprovalOptionInput, ApprovalRequest,
-    ApprovalState, AttachmentMeta, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DispatchControl,
-    DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HubEvent,
-    ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource, PermissionProfile,
-    Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
-    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    AcceptanceCriterion, ActiveWaiter, AgentPresence, AgentRole, ApprovalOption,
+    ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome,
+    DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DispatchRunState, DriverCapabilities,
+    FindingSeverity, ForumThread, HandoffPacket, HubEvent, ItemKind, ItemStatus, Message,
+    MessageRead, MessageReadEvent, MessageSource, PermissionProfile, Priority, Project,
+    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute, SessionState,
+    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

@@ -658,6 +658,9 @@ pub(crate) fn consume_approval(
 
     let existing = fetch_approval_by_id(&tx, &id)?
         .ok_or_else(|| BridgeError::NotFound(format!("approval '{id}'")))?;
+    if !existing.requester_id.eq_ignore_ascii_case(&actor) {
+        return Err(BridgeError::Forbidden);
+    }
     if existing.state != ApprovalState::Approved || existing.decision_approved != Some(true) {
         return Err(BridgeError::Conflict(format!(
             "approval '{id}' is not approved (state: {})",

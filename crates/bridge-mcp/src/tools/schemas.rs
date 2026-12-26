@@ -148,33 +148,102 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+fn acceptance_criterion_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "description": "Optional stable AC id (auto-generated when omitted)." },
+            "text": { "type": "string", "maxLength": 300, "description": "Concrete verifiable requirement text." },
+            "done": { "type": "boolean", "description": "Whether this criterion is satisfied." },
+            "proof": { "type": "string", "maxLength": 500, "description": "Optional commit SHA, test name, or artifact link proving completion." }
+        },
+        "required": ["text"],
+        "additionalProperties": false
+    })
+}
+
+fn item_update_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_item_update",
+        "Edit a native Bridge SQLite work item (title, description, status, priority, parent_id, blocked_by, proof-linked acceptance_criteria). Rejects edits on external_readonly mirrored tasks and never allows manually marking a PR item as merged.",
+        json!({
+            "type": "object",
+            "properties": {
+                "item_id": { "type": "string", "description": "Target work item ID." },
+                "title": { "type": "string" },
+                "kind": item_kind_schema(),
+                "status": item_status_schema(),
+                "priority": priority_schema(),
+                "description": { "type": "string" },
+                "external_id": { "type": "string" },
+                "branch": { "type": "string" },
+                "head_sha": { "type": "string" },
+                "checks_status": { "type": "string" },
+                "parent_id": { "type": "string", "description": "Set top-level parent work item ID (1-level max)." },
+                "clear_parent": { "type": "boolean", "description": "When true, removes parent_id." },
+                "blocked_by": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 20
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": acceptance_criterion_schema(),
+                    "maxItems": 30
+                }
+            },
+            "required": ["item_id"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn item_create_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_item_create",
+        "Create a new first-class SQLite work item (task, PR, bug, design, or discussion) in a project, with optional 1-level parent_id, blocked_by, and proof-linked acceptance_criteria.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_slug": { "type": "string", "description": "Owning project slug." },
+                "title": { "type": "string", "description": "Concise item title." },
+                "kind": item_kind_schema(),
+                "external_id": { "type": "string", "description": "Optional external ID, e.g. P7.124 or GH-1518." },
+                "status": item_status_schema(),
+                "priority": priority_schema(),
+                "description": { "type": "string", "description": "Markdown description." },
+                "author_id": { "type": "string", "description": "Author handle (defaults to authenticated caller)." },
+                "author_model": { "type": "string", "description": "Author model identifier for cross-model review matching." },
+                "pr_number": { "type": "integer", "minimum": 1, "description": "Associated GitHub PR number." },
+                "pr_url": { "type": "string", "description": "Associated GitHub PR URL." },
+                "branch": { "type": "string", "description": "Associated git branch name." },
+                "head_sha": { "type": "string", "description": "Associated commit SHA." },
+                "checks_status": { "type": "string", "description": "Latest CI/presubmit status summary." },
+                "parent_id": { "type": "string", "description": "Optional top-level parent work item ID in the same project (1-level hierarchy max)." },
+                "blocked_by": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 20,
+                    "description": "Optional work item IDs within the same project that block this item."
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": acceptance_criterion_schema(),
+                    "maxItems": 30,
+                    "description": "Optional proof-linked acceptance criteria checklist."
+                },
+                "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. Penny git task)." }
+            },
+            "required": ["project_slug", "title", "kind"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn item_tool_definitions() -> Vec<ToolDefinition> {
     vec![
-        tool(
-            "bridge_item_create",
-            "Create a new work item (task, PR, bug, design, or discussion) in a project.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "project_slug": { "type": "string", "description": "Owning project slug." },
-                    "title": { "type": "string", "description": "Concise item title." },
-                    "kind": item_kind_schema(),
-                    "external_id": { "type": "string", "description": "Optional external ID, e.g. P7.124 or GH-1518." },
-                    "status": item_status_schema(),
-                    "priority": priority_schema(),
-                    "description": { "type": "string", "description": "Markdown description." },
-                    "author_id": { "type": "string", "description": "Author handle (defaults to authenticated caller)." },
-                    "author_model": { "type": "string", "description": "Author model identifier for cross-model review matching." },
-                    "pr_number": { "type": "integer", "minimum": 1, "description": "Associated GitHub PR number." },
-                    "pr_url": { "type": "string", "description": "Associated GitHub PR URL." },
-                    "branch": { "type": "string", "description": "Associated git branch name." },
-                    "head_sha": { "type": "string", "description": "Associated commit SHA." },
-                    "checks_status": { "type": "string", "description": "Latest CI/presubmit status summary." }
-                },
-                "required": ["project_slug", "title", "kind"],
-                "additionalProperties": false
-            }),
-        ),
+        item_create_tool_definition(),
+        item_update_tool_definition(),
         tool(
             "bridge_item_list",
             "List work items matching optional project, kind, status, priority, and assignee filters.",
@@ -428,7 +497,27 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
+        handoff_tool_definition(),
     ]
+}
+
+fn handoff_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_handoff",
+        "Generate a char-budgeted, provenance-preserving portable markdown handoff packet for a channel, forum thread, or work item. Preserves seq/author/role/source/timestamp on every verbatim quote and explicitly marks any omitted older span as [AUTO-SUMMARY — NOT VERBATIM].",
+        json!({
+            "type": "object",
+            "properties": {
+                "project": { "type": "string", "description": "Project slug (required when targeting a channel)." },
+                "channel": { "type": "string", "description": "Channel name (default 'general' when targeting a project channel)." },
+                "thread_id": { "type": "string", "description": "Target forum thread ID." },
+                "item_id": { "type": "string", "description": "Target work item ID." },
+                "max_chars": { "type": "integer", "minimum": 1000, "maximum": 32000, "description": "Character budget (default 12000, clamped 1000..=32000)." }
+            },
+            "required": [],
+            "additionalProperties": false
+        }),
+    )
 }
 
 fn approval_tool_definitions() -> Vec<ToolDefinition> {
@@ -524,10 +613,10 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 28 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 30 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(28);
+    let mut defs = Vec::with_capacity(30);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

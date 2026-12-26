@@ -98,6 +98,25 @@ export interface ForumThread {
   created_at: string;
 }
 
+export interface AcceptanceCriterion {
+  id: string;
+  text: string;
+  done: boolean;
+  proof?: string | null;
+}
+
+export interface HandoffPacket {
+  project_slug: string;
+  scope_label: string;
+  char_budget: number;
+  actual_chars: number;
+  total_messages: number;
+  included_messages: number;
+  omitted_messages: number;
+  markdown: string;
+  generated_at: string;
+}
+
 export interface WorkItem {
   id: string;
   project_slug: string;
@@ -117,6 +136,10 @@ export interface WorkItem {
   branch?: string | null;
   head_sha?: string | null;
   checks_status?: string | null;
+  parent_id?: string | null;
+  blocked_by?: string[];
+  acceptance_criteria?: AcceptanceCriterion[];
+  external_readonly?: boolean;
   created_at: string;
   updated_at: string;
 }

@@ -7,11 +7,12 @@ use tokio::sync::broadcast;
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
-    ActiveWaiter, AgentPresence, AgentRole, ApprovalOptionInput, ApprovalRequest, ApprovalState,
-    AttachmentMeta, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
-    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, PermissionProfile,
-    Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
-    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    AcceptanceCriterion, ActiveWaiter, AgentPresence, AgentRole, ApprovalOptionInput,
+    ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome, DispatchControl,
+    DispatchRun, DispatchRunState, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
+    MessageSource, PermissionProfile, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord,
+    TypingIndicator, WorkItem,
 };
 
 /// Default item claim lease duration in seconds (30 minutes).
@@ -190,6 +191,21 @@ pub struct CreateItem {
     /// Latest CI/presubmit status string.
     #[serde(default)]
     pub checks_status: Option<String>,
+    /// Optional parent work item ID (strictly 1-level hierarchy within the same project).
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Work item IDs within the same project that block this item.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// Proof-linked acceptance criteria checklist.
+    #[serde(default)]
+    pub acceptance_criteria: Vec<AcceptanceCriterion>,
+    /// When `true`, marks this item as a read-only mirror of an external tracker (e.g. git tasks).
+    #[serde(default)]
+    pub external_readonly: bool,
+    /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
+    #[serde(skip)]
+    pub from_github_sync: bool,
 }
 
 /// Partial update patch for [`BridgeStore::update_item`].
@@ -230,6 +246,21 @@ pub struct UpdateItem {
     /// Updated CI/presubmit status string.
     #[serde(default)]
     pub checks_status: Option<String>,
+    /// Updated parent work item ID (strictly 1-level hierarchy). Ignored when `clear_parent == true`.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// When `true`, clears `parent_id` back to `None`.
+    #[serde(default)]
+    pub clear_parent: bool,
+    /// Replacement list of blocking item IDs within the same project.
+    #[serde(default)]
+    pub blocked_by: Option<Vec<String>>,
+    /// Replacement proof-linked acceptance criteria checklist.
+    #[serde(default)]
+    pub acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
+    /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
+    #[serde(skip)]
+    pub from_github_sync: bool,
 }
 
 /// Query filter for [`BridgeStore::list_items`].

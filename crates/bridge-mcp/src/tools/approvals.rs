@@ -133,7 +133,11 @@ pub(super) async fn handle_approval_consume(
     let args: ApprovalIdArgs = parse_args(raw_args)?;
     let id = require_non_empty("approval_id", &args.approval_id)?;
     let consumed = state.store.consume_approval(&id, &caller.agent_id).await?;
-    Ok(json!({ "approval": consumed }))
+    Ok(json!({
+        "approval": consumed,
+        "decision": consumed.decision,
+        "decision_note": consumed.decision_note,
+    }))
 }
 
 pub(super) async fn handle_approval_cancel(

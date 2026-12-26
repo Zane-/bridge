@@ -29,6 +29,11 @@ fn pr_item(
         branch: None,
         head_sha: Some(head_sha.to_string()),
         checks_status: Some("green".to_string()),
+        parent_id: None,
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        from_github_sync: false,
     }
 }
 
@@ -398,6 +403,7 @@ async fn review_queue_includes_draft_in_progress_prs_orders_after_in_review_and_
     ] {
         let mut excluded = pr_item("Excluded PR", "opus-1", "claude-opus-4-6", num, "excl-sha");
         excluded.status = Some(status);
+        excluded.from_github_sync = true;
         store
             .create_item(excluded)
             .await

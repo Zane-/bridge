@@ -11,6 +11,7 @@ import {
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
 import {
   BOARD_SEGMENTS,
@@ -53,11 +54,11 @@ export function BoardScreen() {
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
-  const { items, agents, activeProjectSlug, loading, refreshAll } = useBridgeStore();
+  const { items, agents, caller, activeProjectSlug, loading, refreshAll } = useBridgeStore();
 
   const [manualSegment, setManualSegment] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
 
-  // Reset manual segment choice when switching projects so smart non-empty default applies.
   useEffect(() => {
     setManualSegment(null);
   }, [activeProjectSlug]);
@@ -73,6 +74,16 @@ export function BoardScreen() {
       });
   }, [items, activeProjectSlug]);
 
+  const subtaskCountByParent = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const i of projectItems) {
+      if (i.parent_id) {
+        counts[i.parent_id] = (counts[i.parent_id] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [projectItems]);
+
   const defaultSegment = useMemo(() => {
     const firstNonEmpty = BOARD_SEGMENTS.find((seg) =>
       projectItems.some((item) => seg.statuses.includes(item.status)),
@@ -81,6 +92,7 @@ export function BoardScreen() {
   }, [projectItems]);
 
   const selectedSegment = manualSegment ?? defaultSegment;
+  const canWrite = caller?.role !== 'read_only';
 
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
@@ -89,6 +101,10 @@ export function BoardScreen() {
     const ownerId = item.assignee_id || item.author_id;
     const owner = findAgent(ownerId);
     const lease = item.assignee_id ? formatDurationRemaining(item.lease_expires_at) : '';
+    const ac = item.acceptance_criteria ?? [];
+    const acDone = ac.filter((c) => c.done).length;
+    const subtasksCount = subtaskCountByParent[item.id] ?? 0;
+    const blockersCount = item.blocked_by?.length ?? 0;
 
     return (
       <Pressable
@@ -106,7 +122,14 @@ export function BoardScreen() {
           opacity: pressed ? 0.78 : 1,
         })}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.xs }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: spacing.xs,
+          }}
+        >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
             <Badge label={item.priority} tone={priorityTone(item.priority)} mono />
             {item.pr_number ? (
@@ -116,6 +139,7 @@ export function BoardScreen() {
             ) : (
               <Badge label={item.kind} tone="muted" />
             )}
+            {item.external_readonly ? <Badge label="Mirrored" tone="muted" icon="lock" /> : null}
           </View>
           <Badge label={formatStatusLabel(item.status)} tone={statusBadgeTone(item.status)} />
         </View>
@@ -124,8 +148,43 @@ export function BoardScreen() {
           {item.title}
         </Text>
 
+        {/* Task metadata pills: AC progress, subtasks, blockers */}
+        {ac.length > 0 || subtasksCount > 0 || blockersCount > 0 || item.parent_id ? (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+            {ac.length > 0 ? (
+              <Badge
+                label={`${acDone}/${ac.length} AC`}
+                tone={acDone === ac.length ? 'success' : 'neutral'}
+                icon={acDone === ac.length ? 'check' : undefined}
+                mono
+              />
+            ) : null}
+            {subtasksCount > 0 ? (
+              <Badge
+                label={`${subtasksCount} subtask${subtasksCount === 1 ? '' : 's'}`}
+                tone="neutral"
+              />
+            ) : null}
+            {item.parent_id ? <Badge label="Subtask" tone="muted" /> : null}
+            {blockersCount > 0 ? (
+              <Badge
+                label={`Blocked (${blockersCount})`}
+                tone="danger"
+                icon="alert"
+              />
+            ) : null}
+          </View>
+        ) : null}
+
         {/* Who is working on this? */}
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: spacing.sm,
+          }}
+        >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 0 }}>
             <Avatar
               name={owner?.display_name || ownerId}
@@ -134,8 +193,13 @@ export function BoardScreen() {
               size={22}
               online={owner?.online}
             />
-            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-              {item.assignee_id ? owner?.display_name || item.assignee_id : `Unclaimed · ${owner?.display_name || item.author_id}`}
+            <Text
+              numberOfLines={1}
+              style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}
+            >
+              {item.assignee_id
+                ? owner?.display_name || item.assignee_id
+                : `Unclaimed · ${owner?.display_name || item.author_id}`}
             </Text>
           </View>
           <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
@@ -146,74 +210,119 @@ export function BoardScreen() {
     );
   };
 
+  const newTaskButton = canWrite ? (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => setCreateOpen(true)}
+      style={({ pressed }) => ({
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        minHeight: 34,
+        paddingHorizontal: spacing.md,
+        borderRadius: radius.full,
+        backgroundColor: colors.accent,
+        opacity: pressed ? 0.8 : 1,
+      })}
+    >
+      <Icon name="plus" size={14} color={colors.onAccent} />
+      <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+        New Task
+      </Text>
+    </Pressable>
+  ) : null;
+
   if (isDesktop) {
     return (
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator
-        style={{ flex: 1, backgroundColor: colors.canvas }}
-        contentContainerStyle={{
-          padding: spacing.lg,
-          paddingRight: spacing.xl,
-          gap: spacing.md,
-          alignItems: 'flex-start',
-          minWidth: '100%',
-        }}
-      >
-        {DESKTOP_KANBAN_COLUMNS.map((col) => {
-          const colItems = projectItems.filter((i) => i.status === col.status);
-          const isEmpty = colItems.length === 0;
-          return (
-            <View
-              key={col.status}
-              style={{
-                width: isEmpty ? 168 : 300,
-                backgroundColor: colors.surfaceMuted,
-                borderRadius: radius.lg,
-                borderCurve: 'continuous',
-                borderWidth: 1,
-                borderColor: colors.borderSubtle,
-                padding: spacing.md,
-                gap: spacing.sm,
-                maxHeight: '100%',
-                opacity: isEmpty ? 0.72 : 1,
-              }}
-            >
+      <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.lg,
+            paddingVertical: spacing.sm,
+            backgroundColor: colors.surface,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+          }}
+        >
+          <Text style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600' }]}>
+            {`${projectItems.length} item${projectItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
+          </Text>
+          {newTaskButton}
+        </View>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator
+          style={{ flex: 1 }}
+          contentContainerStyle={{
+            padding: spacing.lg,
+            paddingRight: spacing.xl,
+            gap: spacing.md,
+            alignItems: 'flex-start',
+            minWidth: '100%',
+          }}
+        >
+          {DESKTOP_KANBAN_COLUMNS.map((col) => {
+            const colItems = projectItems.filter((i) => i.status === col.status);
+            const isEmpty = colItems.length === 0;
+            return (
               <View
+                key={col.status}
                 style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  paddingHorizontal: spacing.xs,
-                  paddingBottom: spacing.xs,
+                  width: isEmpty ? 168 : 300,
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: radius.lg,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.borderSubtle,
+                  padding: spacing.md,
+                  gap: spacing.sm,
+                  maxHeight: '100%',
+                  opacity: isEmpty ? 0.72 : 1,
                 }}
               >
-                <Text style={[typography.sectionTitle, { color: colors.textSecondary }]}>
-                  {col.label}
-                </Text>
-                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                  {colItems.length}
-                </Text>
-              </View>
-              <ScrollView contentContainerStyle={{ gap: spacing.sm, paddingBottom: spacing.sm }}>
-                {isEmpty ? (
-                  <Text style={[typography.caption, { color: colors.textMuted, padding: spacing.xs }]}>
-                    Empty
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    paddingHorizontal: spacing.xs,
+                    paddingBottom: spacing.xs,
+                  }}
+                >
+                  <Text style={[typography.sectionTitle, { color: colors.textSecondary }]}>
+                    {col.label}
                   </Text>
-                ) : (
-                  colItems.map(renderWorkCard)
-                )}
-              </ScrollView>
-            </View>
-          );
-        })}
-      </ScrollView>
+                  <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                    {colItems.length}
+                  </Text>
+                </View>
+                <ScrollView contentContainerStyle={{ gap: spacing.sm, paddingBottom: spacing.sm }}>
+                  {isEmpty ? (
+                    <Text style={[typography.caption, { color: colors.textMuted, padding: spacing.xs }]}>
+                      Empty
+                    </Text>
+                  ) : (
+                    colItems.map(renderWorkCard)
+                  )}
+                </ScrollView>
+              </View>
+            );
+          })}
+        </ScrollView>
+        <CreateTaskModal
+          visible={createOpen}
+          onClose={() => setCreateOpen(false)}
+          onCreated={(item) => router.push(`/item/${encodeURIComponent(item.id)}`)}
+        />
+      </View>
     );
   }
 
-  // Mobile: Segmented status bar + clean full-width cards (ZERO horizontal Kanban scroll)
-  const activeDef =
-    BOARD_SEGMENTS.find((s) => s.key === selectedSegment) ?? BOARD_SEGMENTS[0];
+  // Mobile: Segmented status bar + New Task pill + clean full-width cards
+  const activeDef = BOARD_SEGMENTS.find((s) => s.key === selectedSegment) ?? BOARD_SEGMENTS[0];
   const segmentItems = projectItems.filter((i) => activeDef.statuses.includes(i.status));
 
   return (
@@ -225,6 +334,20 @@ export function BoardScreen() {
           borderBottomColor: colors.border,
         }}
       >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.lg,
+            paddingTop: spacing.sm,
+          }}
+        >
+          <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+            {`${projectItems.length} ITEMS`}
+          </Text>
+          {newTaskButton}
+        </View>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -317,13 +440,19 @@ export function BoardScreen() {
               {`Nothing in ${activeDef.label}`}
             </Text>
             <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
-              Switch status segments above to inspect other work.
+              Switch status segments above or tap New Task to create one.
             </Text>
           </View>
         ) : (
           segmentItems.map(renderWorkCard)
         )}
       </ScrollView>
+
+      <CreateTaskModal
+        visible={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onCreated={(item) => router.push(`/item/${encodeURIComponent(item.id)}`)}
+      />
     </View>
   );
 }

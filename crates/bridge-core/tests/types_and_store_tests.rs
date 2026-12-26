@@ -142,6 +142,10 @@ fn sample_item() -> WorkItem {
         branch: Some("feat/scaffold".to_string()),
         head_sha: Some("deadbeef".to_string()),
         checks_status: Some("passing".to_string()),
+        parent_id: None,
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
         created_at: "2026-12-26T04:50:44.000Z".to_string(),
         updated_at: "2026-12-26T04:51:00.000Z".to_string(),
     }

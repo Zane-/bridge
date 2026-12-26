@@ -374,6 +374,7 @@ impl GitHubBridge {
 
             let mut patch = UpdateItem {
                 status: Some(status),
+                from_github_sync: true,
                 ..Default::default()
             };
             if let Some(sha) = new_sha
@@ -775,6 +776,11 @@ fn build_pr_create_input(
         branch: non_empty(&pr.head_ref_name).map(str::to_string),
         head_sha: non_empty(&pr.head_ref_oid).map(str::to_string),
         checks_status,
+        parent_id: None,
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        from_github_sync: true,
     }
 }
 
@@ -790,7 +796,10 @@ fn build_pr_update_patch(
         _ => false,
     };
 
-    let mut patch = UpdateItem::default();
+    let mut patch = UpdateItem {
+        from_github_sync: true,
+        ..Default::default()
+    };
     if existing.title != pr.title && !pr.title.is_empty() {
         patch.title = Some(pr.title.clone());
     }

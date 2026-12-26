@@ -6,9 +6,9 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
-    BridgeError, ClaimItem, CreateItem, ItemFilter, ItemKind, ItemStatus, Priority, ReleaseItem,
-    ReviewFinding, ReviewQueueFilter, ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem,
-    WorkItem,
+    AcceptanceCriterion, BridgeError, ClaimItem, CreateItem, ItemFilter, ItemKind, ItemStatus,
+    Priority, ReleaseItem, ReviewFinding, ReviewQueueFilter, ReviewRecord, ReviewVerdict,
+    SubmitReview, UpdateItem, WorkItem,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,14 @@ pub struct CreateItemRequest {
     pub head_sha: Option<String>,
     #[serde(default)]
     pub checks_status: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<AcceptanceCriterion>,
+    #[serde(default)]
+    pub external_readonly: bool,
 }
 
 /// `POST /api/items`
@@ -124,6 +132,11 @@ pub async fn create_item(
             branch: body.branch,
             head_sha: body.head_sha,
             checks_status: body.checks_status,
+            parent_id: body.parent_id,
+            blocked_by: body.blocked_by,
+            acceptance_criteria: body.acceptance_criteria,
+            external_readonly: body.external_readonly,
+            from_github_sync: false,
         })
         .await?;
     Ok((StatusCode::CREATED, Json(item)))

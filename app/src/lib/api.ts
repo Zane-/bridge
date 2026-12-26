@@ -1,6 +1,7 @@
 import { Platform } from 'react-native';
 
 import type {
+  AcceptanceCriterion,
   ApprovalRequest,
   ApprovalState,
   AttachmentMeta,
@@ -9,9 +10,12 @@ import type {
   DispatchBootstrapSnapshot,
   DispatchControl,
   ForumThread,
+  HandoffPacket,
+  ItemKind,
   ItemStatus,
   Message,
   MessageReadEvent,
+  Priority,
   ReviewFinding,
   ReviewQueueEntry,
   ReviewRecord,
@@ -248,11 +252,44 @@ export function createBridgeApi(config: ApiClientConfig) {
     cancelApproval: (id: string) =>
       request<ApprovalRequest>('POST', `/api/approvals/${encodeURIComponent(id)}/cancel`, {}),
 
+    createItem: (payload: {
+      project_slug: string;
+      title: string;
+      kind: ItemKind;
+      priority?: Priority;
+      status?: ItemStatus;
+      description?: string;
+      parent_id?: string;
+      blocked_by?: string[];
+      acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+    }) => request<WorkItem>('POST', '/api/items', payload),
+
     getItem: (id: string) =>
       request<WorkItem>('GET', `/api/items/${encodeURIComponent(id)}`),
 
-    updateItem: (id: string, patch: { status?: ItemStatus; checks_status?: string }) =>
-      request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
+    updateItem: (
+      id: string,
+      patch: {
+        title?: string;
+        kind?: ItemKind;
+        status?: ItemStatus;
+        priority?: Priority;
+        description?: string;
+        checks_status?: string;
+        parent_id?: string;
+        clear_parent?: boolean;
+        blocked_by?: string[];
+        acceptance_criteria?: AcceptanceCriterion[];
+      },
+    ) => request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
+
+    getHandoff: (params: {
+      project?: string;
+      channel?: string;
+      thread_id?: string;
+      item_id?: string;
+      max_chars?: number;
+    }) => request<HandoffPacket>('GET', `/api/handoff${buildQuery(params)}`),
 
     claimItem: (id: string, payload?: { lease_secs?: number; note?: string; force?: boolean }) =>
       request<WorkItem>('POST', `/api/items/${encodeURIComponent(id)}/claim`, payload ?? {}),

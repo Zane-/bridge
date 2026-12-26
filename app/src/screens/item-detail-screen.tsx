@@ -1,6 +1,6 @@
 import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -15,7 +15,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
+import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
 import {
@@ -28,7 +30,28 @@ import {
 } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { FindingSeverity, Message, ReviewRecord, WorkItem } from '@/types/bridge';
+import type {
+  AcceptanceCriterion,
+  FindingSeverity,
+  ItemStatus,
+  Message,
+  Priority,
+  ReviewRecord,
+  WorkItem,
+} from '@/types/bridge';
+
+const EDITABLE_STATUSES: ItemStatus[] = [
+  'backlog',
+  'ready',
+  'in_progress',
+  'in_review',
+  'changes_requested',
+  'approved',
+  'blocked',
+  'closed',
+];
+
+const PRIORITIES: Priority[] = ['P0', 'P1', 'P2', 'P3'];
 
 function severityTone(sev: FindingSeverity): BadgeTone {
   if (sev === 'critical' || sev === 'high') return 'danger';
@@ -50,6 +73,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     caller,
     claimItem,
     releaseItem,
+    updateItem,
+    copyHandoff,
     postMessage,
     copyText,
     showToast,
@@ -62,6 +87,24 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [busyAction, setBusyAction] = useState(false);
   const [commentText, setCommentText] = useState('');
   const [sendingComment, setSendingComment] = useState(false);
+  const [subtaskModalOpen, setSubtaskModalOpen] = useState(false);
+  const [copyingHandoff, setCopyingHandoff] = useState(false);
+  const composerRef = useRef<MentionComposerHandle>(null);
+
+  // Inline edit state
+  const [editing, setEditing] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editStatus, setEditStatus] = useState<ItemStatus>('ready');
+  const [editPriority, setEditPriority] = useState<Priority>('P2');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Acceptance Criteria inline state
+  const [newAcText, setNewAcText] = useState('');
+  const [newAcProof, setNewAcProof] = useState('');
+  const [savingAc, setSavingAc] = useState(false);
+  const [editingProofId, setEditingProofId] = useState<string | null>(null);
+  const [editingProofText, setEditingProofText] = useState('');
 
   const loadItem = useCallback(async () => {
     setLoading(true);
@@ -90,6 +133,23 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     [items, itemId, fetchedItem],
   );
 
+  const parentItem = useMemo(
+    () => (item?.parent_id ? items.find((i) => i.id === item.parent_id) ?? null : null),
+    [items, item?.parent_id],
+  );
+
+  const subtasks = useMemo(
+    () => (item ? items.filter((i) => i.parent_id === item.id) : []),
+    [items, item],
+  );
+
+  const blockerItems = useMemo(() => {
+    if (!item?.blocked_by?.length) return [];
+    return item.blocked_by.map(
+      (bid) => items.find((i) => i.id === bid) ?? { id: bid, title: bid, status: 'blocked' as ItemStatus },
+    );
+  }, [items, item?.blocked_by]);
+
   const reviews = useMemo(() => {
     const cached = reviewsByItem[itemId] ?? [];
     const byId = new Map<string, ReviewRecord>();
@@ -113,11 +173,95 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
 
+  const isReadOnly = Boolean(item?.external_readonly) || caller?.role === 'read_only';
   const isClaimedByMe = Boolean(
     item?.assignee_id &&
       caller?.agent_id &&
       item.assignee_id.toLowerCase() === caller.agent_id.toLowerCase(),
   );
+
+  const startEditing = () => {
+    if (!item || isReadOnly) return;
+    setEditTitle(item.title);
+    setEditDesc(item.description);
+    setEditStatus(item.status);
+    setEditPriority(item.priority);
+    setEditing(true);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!item || savingEdit || !editTitle.trim()) return;
+    setSavingEdit(true);
+    try {
+      const updated = await updateItem(item.id, {
+        title: editTitle.trim(),
+        description: editDesc,
+        status: editStatus,
+        priority: editPriority,
+      });
+      setFetchedItem(updated);
+      setEditing(false);
+      showToast('Task updated', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update task', 'danger');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const saveAcList = async (nextList: AcceptanceCriterion[]) => {
+    if (!item || savingAc || isReadOnly) return;
+    setSavingAc(true);
+    try {
+      const updated = await updateItem(item.id, { acceptance_criteria: nextList });
+      setFetchedItem(updated);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update acceptance criteria', 'danger');
+    } finally {
+      setSavingAc(false);
+    }
+  };
+
+  const handleToggleAc = (acId: string) => {
+    if (!item || isReadOnly) return;
+    const current = item.acceptance_criteria ?? [];
+    const next = current.map((c) => (c.id === acId ? { ...c, done: !c.done } : c));
+    void saveAcList(next);
+  };
+
+  const handleAddAc = () => {
+    if (!item || isReadOnly || !newAcText.trim()) return;
+    const current = item.acceptance_criteria ?? [];
+    const next: AcceptanceCriterion[] = [
+      ...current,
+      {
+        id: '',
+        text: newAcText.trim(),
+        done: false,
+        proof: newAcProof.trim() || null,
+      },
+    ];
+    setNewAcText('');
+    setNewAcProof('');
+    void saveAcList(next);
+  };
+
+  const handleSaveAcProof = (acId: string) => {
+    if (!item || isReadOnly) return;
+    const current = item.acceptance_criteria ?? [];
+    const next = current.map((c) =>
+      c.id === acId ? { ...c, proof: editingProofText.trim() || null } : c,
+    );
+    setEditingProofId(null);
+    setEditingProofText('');
+    void saveAcList(next);
+  };
+
+  const handleRemoveAc = (acId: string) => {
+    if (!item || isReadOnly) return;
+    const current = item.acceptance_criteria ?? [];
+    void saveAcList(current.filter((c) => c.id !== acId));
+  };
 
   const handleClaimOrRelease = async () => {
     if (!item || busyAction) return;
@@ -137,20 +281,36 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     }
   };
 
-  const handleSendComment = async () => {
-    const body = commentText.trim();
-    if (!body || !item || sendingComment) return;
-    setSendingComment(true);
+  const handleCopyHandoff = async () => {
+    if (!item || copyingHandoff) return;
+    setCopyingHandoff(true);
     try {
-      const msg = await postMessage(`item:${item.id}`, body, false);
-      setFetchedMessages((prev) => [...prev, msg]);
-      setCommentText('');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to post note', 'danger');
+      await copyHandoff({ item_id: item.id });
     } finally {
-      setSendingComment(false);
+      setCopyingHandoff(false);
     }
   };
+
+  const handleSendComment = useCallback(
+    async (composedBody: string) => {
+      const body = composedBody.trim();
+      if (!body || !item || sendingComment) return;
+      setSendingComment(true);
+      try {
+        const msg = await postMessage(`item:${item.id}`, body, false);
+        setFetchedMessages((prev) => [...prev, msg]);
+        setCommentText('');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to post note', 'danger');
+      } finally {
+        setSendingComment(false);
+      }
+    },
+    [item, postMessage, sendingComment, showToast],
+  );
+
+  const acList = item?.acceptance_criteria ?? [];
+  const acDoneCount = acList.filter((c) => c.done).length;
 
   return (
     <KeyboardAvoidingView
@@ -190,28 +350,84 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             <Text style={[typography.headline, { color: colors.accent }]}>Close</Text>
           </Pressable>
 
-          {prUrl ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => void Linking.openURL(prUrl)}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                minHeight: 36,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.md,
-                backgroundColor: colors.accentSoft,
-                borderWidth: 1,
-                borderColor: colors.accentBorder,
-                opacity: pressed ? 0.78 : 1,
-              })}
-            >
-              <Icon name="external-link" size={14} color={colors.accent} />
-              <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
-                GitHub PR
-              </Text>
-            </Pressable>
+          {item ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Copy Handoff"
+                disabled={copyingHandoff}
+                onPress={() => void handleCopyHandoff()}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 36,
+                  paddingHorizontal: spacing.sm,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  opacity: copyingHandoff ? 0.5 : pressed ? 0.78 : 1,
+                })}
+              >
+                <Icon name="clipboard" size={14} color={colors.textSecondary} />
+                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                  Handoff
+                </Text>
+              </Pressable>
+
+              {!isReadOnly ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => (editing ? setEditing(false) : startEditing())}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    minHeight: 36,
+                    paddingHorizontal: spacing.sm,
+                    borderRadius: radius.md,
+                    backgroundColor: editing ? colors.accentSoft : colors.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: editing ? colors.accentBorder : colors.border,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: editing ? colors.accent : colors.textSecondary, fontWeight: '600' },
+                    ]}
+                  >
+                    {editing ? 'Cancel Edit' : 'Edit'}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {prUrl ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void Linking.openURL(prUrl)}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    minHeight: 36,
+                    paddingHorizontal: spacing.sm,
+                    borderRadius: radius.md,
+                    backgroundColor: colors.accentSoft,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Icon name="external-link" size={14} color={colors.accent} />
+                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                    PR
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           ) : null}
         </View>
       </View>
@@ -237,6 +453,172 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
               alignSelf: 'center',
             }}
           >
+            {/* Mirrored Read-Only Notice */}
+            {item.external_readonly ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.sm,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: spacing.sm,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                }}
+              >
+                <Icon name="lock" size={14} color={colors.textMuted} />
+                <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                  Mirrored read-only task from external git tracker. Edit it in its source repo rather than in Bridge.
+                </Text>
+              </View>
+            ) : null}
+
+            {/* Inline Task Editor */}
+            {editing && !isReadOnly ? (
+              <View
+                style={{
+                  backgroundColor: colors.surface,
+                  borderRadius: radius.md,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  padding: spacing.md,
+                  gap: spacing.md,
+                }}
+              >
+                <Text style={[typography.sectionTitle, { color: colors.accent }]}>EDIT TASK</Text>
+                <TextInput
+                  value={editTitle}
+                  onChangeText={setEditTitle}
+                  placeholder="Task title"
+                  placeholderTextColor={colors.textMuted}
+                  style={{
+                    backgroundColor: colors.canvas,
+                    color: colors.text,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: 8,
+                    fontSize: 15,
+                    fontWeight: '600',
+                  }}
+                />
+                <View style={{ gap: 6 }}>
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>STATUS</Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    {EDITABLE_STATUSES.map((st) => {
+                      const active = editStatus === st;
+                      return (
+                        <Pressable
+                          key={st}
+                          onPress={() => setEditStatus(st)}
+                          style={{
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                            borderWidth: 1,
+                            borderColor: active ? colors.accentBorder : colors.border,
+                          }}
+                        >
+                          <Text
+                            style={[
+                              typography.caption,
+                              { color: active ? colors.accent : colors.textSecondary },
+                            ]}
+                          >
+                            {formatStatusLabel(st)}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+                <View style={{ gap: 6 }}>
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>PRIORITY</Text>
+                  <View style={{ flexDirection: 'row', gap: 6 }}>
+                    {PRIORITIES.map((p) => {
+                      const active = editPriority === p;
+                      return (
+                        <Pressable
+                          key={p}
+                          onPress={() => setEditPriority(p)}
+                          style={{
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                            borderWidth: 1,
+                            borderColor: active ? colors.accentBorder : colors.border,
+                          }}
+                        >
+                          <Text
+                            style={[
+                              typography.mono,
+                              { fontSize: 12, color: active ? colors.accent : colors.textSecondary },
+                            ]}
+                          >
+                            {p}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+                <TextInput
+                  value={editDesc}
+                  onChangeText={setEditDesc}
+                  placeholder="Markdown description…"
+                  placeholderTextColor={colors.textMuted}
+                  multiline
+                  style={{
+                    minHeight: 84,
+                    maxHeight: 200,
+                    backgroundColor: colors.canvas,
+                    color: colors.text,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: 8,
+                    fontSize: 14,
+                    textAlignVertical: 'top',
+                  }}
+                />
+                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
+                  <Pressable
+                    onPress={() => setEditing(false)}
+                    style={{
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: 8,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Text style={[typography.caption, { color: colors.textSecondary }]}>Cancel</Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={savingEdit || !editTitle.trim()}
+                    onPress={() => void handleSaveEdit()}
+                    style={{
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: 8,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.accent,
+                      opacity: savingEdit ? 0.5 : 1,
+                    }}
+                  >
+                    <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                      {savingEdit ? 'Saving…' : 'Save Changes'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+
             {/* Title & Badges */}
             <View style={{ gap: spacing.sm }}>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
@@ -246,6 +628,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />
                 ) : null}
                 {item.external_id ? <Badge label={item.external_id} tone="muted" mono /> : null}
+                {item.external_readonly ? <Badge label="Mirrored" tone="muted" icon="lock" /> : null}
               </View>
 
               <Text selectable style={[typography.title, { color: colors.text }]}>
@@ -285,6 +668,319 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   </Pressable>
                 ) : null}
               </View>
+            </View>
+
+            {/* Hierarchy & Blockers */}
+            {parentItem || subtasks.length > 0 || blockerItems.length > 0 || (!item.parent_id && !isReadOnly) ? (
+              <View
+                style={{
+                  backgroundColor: colors.surface,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  padding: spacing.md,
+                  gap: spacing.sm,
+                }}
+              >
+                {parentItem ? (
+                  <Pressable
+                    onPress={() => router.push(`/item/${encodeURIComponent(parentItem.id)}`)}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
+                  >
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>PARENT:</Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.caption, { color: colors.accent, fontWeight: '600', flex: 1 }]}
+                    >
+                      {parentItem.title}
+                    </Text>
+                    <Icon name="chevron-right" size={14} color={colors.accent} />
+                  </Pressable>
+                ) : null}
+
+                {blockerItems.length > 0 ? (
+                  <View style={{ gap: 6 }}>
+                    <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                      {`BLOCKED BY (${blockerItems.length})`}
+                    </Text>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                      {blockerItems.map((b) => (
+                        <Pressable
+                          key={b.id}
+                          onPress={() => router.push(`/item/${encodeURIComponent(b.id)}`)}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.dangerSoft,
+                            borderWidth: 1,
+                            borderColor: colors.dangerBorder,
+                          }}
+                        >
+                          <Icon name="alert" size={12} color={colors.danger} />
+                          <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                            {b.title}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  </View>
+                ) : null}
+
+                {!item.parent_id ? (
+                  <View style={{ gap: spacing.xs }}>
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                        {`SUBTASKS (${subtasks.length})`}
+                      </Text>
+                      {!isReadOnly ? (
+                        <Pressable
+                          onPress={() => setSubtaskModalOpen(true)}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 4,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.accentSoft,
+                            borderWidth: 1,
+                            borderColor: colors.accentBorder,
+                          }}
+                        >
+                          <Icon name="plus" size={12} color={colors.accent} />
+                          <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                            Add subtask
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                    {subtasks.map((sub) => (
+                      <Pressable
+                        key={sub.id}
+                        onPress={() => router.push(`/item/${encodeURIComponent(sub.id)}`)}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: spacing.sm,
+                          paddingVertical: 6,
+                          paddingHorizontal: spacing.sm,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.surfaceRaised,
+                        }}
+                      >
+                        <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, flex: 1 }]}>
+                          {sub.title}
+                        </Text>
+                        <Badge label={formatStatusLabel(sub.status)} tone="neutral" />
+                      </Pressable>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {/* Proof-Linked Acceptance Criteria Checklist */}
+            <View
+              style={{
+                backgroundColor: colors.surface,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                borderWidth: 1,
+                borderColor: colors.border,
+                padding: spacing.md,
+                gap: spacing.sm,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                  {`Acceptance Criteria (${acDoneCount}/${acList.length})`}
+                </Text>
+                {acList.length > 0 && acDoneCount === acList.length ? (
+                  <Badge label="All met" tone="success" icon="check" />
+                ) : null}
+              </View>
+
+              {acList.length === 0 ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  No acceptance criteria added yet.
+                </Text>
+              ) : (
+                acList.map((ac) => (
+                  <View
+                    key={ac.id}
+                    style={{
+                      padding: spacing.sm,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.surfaceRaised,
+                      borderWidth: 1,
+                      borderColor: colors.borderSubtle,
+                      gap: 6,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm }}>
+                      <Pressable
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: ac.done }}
+                        disabled={isReadOnly || savingAc}
+                        onPress={() => handleToggleAc(ac.id)}
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: 6,
+                          marginTop: 1,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          backgroundColor: ac.done ? colors.accent : colors.canvas,
+                          borderWidth: 1.5,
+                          borderColor: ac.done ? colors.accent : colors.border,
+                        }}
+                      >
+                        {ac.done ? <Icon name="check" size={13} color={colors.onAccent} /> : null}
+                      </Pressable>
+                      <View style={{ flex: 1, gap: 3 }}>
+                        <Text
+                          style={[
+                            typography.subhead,
+                            {
+                              color: ac.done ? colors.textMuted : colors.text,
+                              textDecorationLine: ac.done ? 'line-through' : 'none',
+                            },
+                          ]}
+                        >
+                          {ac.text}
+                        </Text>
+                        {ac.proof ? (
+                          <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 11 }]}>
+                            {`Proof: ${ac.proof}`}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {!isReadOnly ? (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Pressable
+                            onPress={() => {
+                              setEditingProofId(ac.id);
+                              setEditingProofText(ac.proof ?? '');
+                            }}
+                          >
+                            <Text style={[typography.caption, { color: colors.accent }]}>
+                              {ac.proof ? 'Proof' : '+Proof'}
+                            </Text>
+                          </Pressable>
+                          <Pressable onPress={() => handleRemoveAc(ac.id)}>
+                            <Icon name="close" size={14} color={colors.textMuted} />
+                          </Pressable>
+                        </View>
+                      ) : null}
+                    </View>
+
+                    {editingProofId === ac.id ? (
+                      <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center', marginTop: 2 }}>
+                        <TextInput
+                          value={editingProofText}
+                          onChangeText={setEditingProofText}
+                          placeholder="Commit SHA, test name, or URL…"
+                          placeholderTextColor={colors.textMuted}
+                          style={{
+                            flex: 1,
+                            backgroundColor: colors.canvas,
+                            color: colors.text,
+                            borderRadius: radius.xs,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 5,
+                            fontSize: 12,
+                          }}
+                        />
+                        <Pressable
+                          onPress={() => handleSaveAcProof(ac.id)}
+                          style={{
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 5,
+                            borderRadius: radius.xs,
+                            backgroundColor: colors.accent,
+                          }}
+                        >
+                          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                            Save
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                  </View>
+                ))
+              )}
+
+              {!isReadOnly ? (
+                <View style={{ gap: 6, marginTop: 2 }}>
+                  <View style={{ flexDirection: 'row', gap: 6 }}>
+                    <TextInput
+                      value={newAcText}
+                      onChangeText={setNewAcText}
+                      placeholder="Add verifiable acceptance criterion…"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        flex: 1,
+                        backgroundColor: colors.canvas,
+                        color: colors.text,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 7,
+                        fontSize: 13,
+                      }}
+                    />
+                    <Pressable
+                      disabled={savingAc || !newAcText.trim()}
+                      onPress={handleAddAc}
+                      style={{
+                        paddingHorizontal: spacing.md,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.accent,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        opacity: savingAc || !newAcText.trim() ? 0.45 : 1,
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                        Add
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {newAcText.trim() ? (
+                    <TextInput
+                      value={newAcProof}
+                      onChangeText={setNewAcProof}
+                      placeholder="Optional proof reference (test, SHA, link)…"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.canvas,
+                        color: colors.text,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 6,
+                        fontSize: 12,
+                      }}
+                    />
+                  ) : null}
+                </View>
+              ) : null}
             </View>
 
             {/* Server-computed Review Outcome Card */}
@@ -388,221 +1084,192 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             ) : null}
 
             {/* Reviews & Findings */}
-            <View style={{ gap: spacing.sm }}>
-              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                {`Reviews (${reviews.length})`}
-              </Text>
-
-              {reviews.length === 0 ? (
-                <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  No reviews recorded yet for this item.
+            {reviews.length > 0 || item.kind === 'pr' ? (
+              <View style={{ gap: spacing.sm }}>
+                <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                  {`Reviews (${reviews.length})`}
                 </Text>
-              ) : (
-                reviews.map((rev) => {
-                  const isStale = Boolean(
-                    item.head_sha &&
-                      rev.head_sha &&
-                      rev.head_sha.toLowerCase() !== item.head_sha.toLowerCase(),
-                  );
-                  const revTone: BadgeTone = isStale
-                    ? 'muted'
-                    : rev.verdict === 'approved'
-                      ? 'success'
-                      : rev.verdict === 'changes_requested'
-                        ? 'danger'
-                        : 'neutral';
-                  const commentUrl = sanitizeHttpUrl(rev.github_comment_url);
+                {reviews.length === 0 ? (
+                  <Text style={[typography.subhead, { color: colors.textMuted }]}>
+                    No reviews recorded yet for this item.
+                  </Text>
+                ) : (
+                  reviews.map((rev) => {
+                    const isStale = Boolean(
+                      item.head_sha &&
+                        rev.head_sha &&
+                        rev.head_sha.toLowerCase() !== item.head_sha.toLowerCase(),
+                    );
+                    const revTone: BadgeTone = isStale
+                      ? 'muted'
+                      : rev.verdict === 'approved'
+                        ? 'success'
+                        : rev.verdict === 'changes_requested'
+                          ? 'danger'
+                          : 'neutral';
+                    const commentUrl = sanitizeHttpUrl(rev.github_comment_url);
 
-                  return (
-                    <View
-                      key={rev.id}
-                      style={{
-                        backgroundColor: colors.surface,
-                        borderRadius: radius.md,
-                        borderCurve: 'continuous',
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        padding: spacing.md,
-                        gap: spacing.sm,
-                        opacity: isStale ? 0.72 : 1,
-                      }}
-                    >
+                    return (
                       <View
+                        key={rev.id}
                         style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: spacing.xs,
+                          backgroundColor: colors.surface,
+                          borderRadius: radius.md,
+                          borderCurve: 'continuous',
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          padding: spacing.md,
+                          gap: spacing.sm,
+                          opacity: isStale ? 0.72 : 1,
                         }}
                       >
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                          <Avatar
-                            name={findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
-                            agentId={rev.reviewer_id}
-                            avatarUrl={findAgent(rev.reviewer_id)?.avatar_url}
-                            size={26}
-                          />
-                          <View>
-                            <Text style={[typography.headline, { color: colors.text }]}>
-                              {findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
-                            </Text>
-                            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                              {`${shortSha(rev.head_sha, 8)} · ${formatRelativeTime(rev.created_at)}`}
-                            </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: spacing.xs,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                            <Avatar
+                              name={findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
+                              agentId={rev.reviewer_id}
+                              avatarUrl={findAgent(rev.reviewer_id)?.avatar_url}
+                              size={26}
+                            />
+                            <View>
+                              <Text style={[typography.headline, { color: colors.text }]}>
+                                {findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
+                              </Text>
+                              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                                {`${shortSha(rev.head_sha, 8)} · ${formatRelativeTime(rev.created_at)}`}
+                              </Text>
+                            </View>
+                          </View>
+
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                            {isStale ? <Badge label="Old head" tone="muted" icon="alert" /> : null}
+                            <Badge label={formatVerdictLabel(rev.verdict)} tone={revTone} />
                           </View>
                         </View>
 
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                          {isStale ? <Badge label="Old head" tone="muted" icon="alert" /> : null}
-                          <Badge label={formatVerdictLabel(rev.verdict)} tone={revTone} />
-                        </View>
-                      </View>
+                        <RichText content={rev.summary} />
 
-                      <RichText content={rev.summary} />
-
-                      {rev.findings.length > 0 ? (
-                        <View style={{ gap: spacing.xs, marginTop: spacing.xs }}>
-                          {rev.findings.map((f, idx) => (
-                            <View
-                              key={`${rev.id}-f-${idx}`}
-                              style={{
-                                backgroundColor: colors.codeBg,
-                                borderRadius: radius.sm,
-                                borderWidth: 1,
-                                borderColor: colors.borderSubtle,
-                                padding: spacing.sm,
-                                gap: 4,
-                              }}
-                            >
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-                                <Badge label={f.severity} tone={severityTone(f.severity)} />
-                                <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
-                                  {f.file_line}
+                        {rev.findings.length > 0 ? (
+                          <View style={{ gap: spacing.xs, marginTop: spacing.xs }}>
+                            {rev.findings.map((f, idx) => (
+                              <View
+                                key={`${rev.id}-f-${idx}`}
+                                style={{
+                                  backgroundColor: colors.codeBg,
+                                  borderRadius: radius.sm,
+                                  borderWidth: 1,
+                                  borderColor: colors.borderSubtle,
+                                  padding: spacing.sm,
+                                  gap: 4,
+                                }}
+                              >
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+                                  <Badge label={f.severity} tone={severityTone(f.severity)} />
+                                  <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
+                                    {f.file_line}
+                                  </Text>
+                                </View>
+                                <Text selectable style={[typography.subhead, { color: colors.text }]}>
+                                  {f.summary}
                                 </Text>
+                                {f.fix ? (
+                                  <Text selectable style={[typography.caption, { color: colors.textSecondary }]}>
+                                    {`Fix: ${f.fix}`}
+                                  </Text>
+                                ) : null}
                               </View>
-                              <Text selectable style={[typography.subhead, { color: colors.text }]}>
-                                {f.summary}
-                              </Text>
-                              {f.fix ? (
-                                <Text selectable style={[typography.caption, { color: colors.textSecondary }]}>
-                                  {`Fix: ${f.fix}`}
-                                </Text>
-                              ) : null}
-                            </View>
-                          ))}
-                        </View>
-                      ) : null}
+                            ))}
+                          </View>
+                        ) : null}
 
-                      {commentUrl ? (
-                        <Pressable
-                          onPress={() => void Linking.openURL(commentUrl)}
-                          style={{ flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start' }}
-                        >
-                          <Icon name="external-link" size={13} color={colors.accent} />
-                          <Text style={[typography.caption, { color: colors.accent }]}>
-                            View GitHub comment
-                          </Text>
-                        </Pressable>
-                      ) : null}
+                        {commentUrl ? (
+                          <Pressable
+                            onPress={() => void Linking.openURL(commentUrl)}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start' }}
+                          >
+                            <Icon name="external-link" size={13} color={colors.accent} />
+                            <Text style={[typography.caption, { color: colors.accent }]}>
+                              View GitHub comment
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+            ) : null}
+
+            {/* Task-Scoped Discussion Messages (mention @neon / @tuppence!) */}
+            <View style={{ gap: spacing.sm }}>
+              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                {`Task Thread (${itemMessages.length})`}
+              </Text>
+              {itemMessages.length === 0 ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Mention @neon or @tuppence below to discuss or edit this task collaboratively.
+                </Text>
+              ) : (
+                itemMessages.map((m) => {
+                  const agent = findAgent(m.author_id);
+                  const isAdmin = m.author_role === 'admin';
+                  return (
+                    <View
+                      key={m.seq}
+                      style={{
+                        backgroundColor: isAdmin ? colors.humanSoft : colors.surface,
+                        borderRadius: radius.md,
+                        borderWidth: 1,
+                        borderColor: isAdmin ? colors.humanBorder : colors.border,
+                        padding: spacing.md,
+                        gap: spacing.xs,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                        <Text style={[typography.headline, { color: colors.text }]}>
+                          {m.author_display || agent?.display_name || m.author_id}
+                        </Text>
+                        {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+                        <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                          {formatRelativeTime(m.created_at)}
+                        </Text>
+                      </View>
+                      <RichText content={m.body} />
                     </View>
                   );
                 })
               )}
             </View>
-
-            {/* Item Discussion Messages */}
-            <View style={{ gap: spacing.sm }}>
-              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                {`Item Activity (${itemMessages.length})`}
-              </Text>
-              {itemMessages.map((m) => {
-                const agent = findAgent(m.author_id);
-                const isAdmin = m.author_role === 'admin';
-                return (
-                  <View
-                    key={m.seq}
-                    style={{
-                      backgroundColor: isAdmin ? colors.humanSoft : colors.surface,
-                      borderRadius: radius.md,
-                      borderWidth: 1,
-                      borderColor: isAdmin ? colors.humanBorder : colors.border,
-                      padding: spacing.md,
-                      gap: spacing.xs,
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                      <Text style={[typography.headline, { color: colors.text }]}>
-                        {m.author_display || agent?.display_name || m.author_id}
-                      </Text>
-                      {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
-                      <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                        {formatRelativeTime(m.created_at)}
-                      </Text>
-                    </View>
-                    <RichText content={m.body} />
-                  </View>
-                );
-              })}
-            </View>
           </ScrollView>
 
-          {/* Item Note Composer */}
-          <View
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingTop: spacing.sm,
-              paddingBottom: Math.max(insets.bottom, spacing.sm),
-              backgroundColor: colors.surface,
-              borderTopWidth: 1,
-              borderTopColor: colors.border,
-              flexDirection: 'row',
-              alignItems: 'flex-end',
-              gap: spacing.sm,
-            }}
-          >
-            <TextInput
-              value={commentText}
-              onChangeText={setCommentText}
-              placeholder="Add a note on this item…"
-              placeholderTextColor={colors.textMuted}
-              multiline
-              style={[
-                typography.body,
-                {
-                  flex: 1,
-                  minHeight: MIN_TOUCH_TARGET,
-                  maxHeight: 110,
-                  backgroundColor: colors.canvas,
-                  color: colors.text,
-                  borderRadius: radius.md,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: 10,
-                },
-              ]}
-            />
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Post note"
-              disabled={sendingComment || !commentText.trim()}
-              onPress={() => void handleSendComment()}
-              style={({ pressed }) => ({
-                width: MIN_TOUCH_TARGET,
-                height: MIN_TOUCH_TARGET,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: !commentText.trim() || sendingComment ? 0.35 : pressed ? 0.75 : 1,
-              })}
-            >
-              {sendingComment ? (
-                <ActivityIndicator color={colors.accent} />
-              ) : (
-                <Icon name="send" size={32} color={colors.accent} />
-              )}
-            </Pressable>
-          </View>
+          {/* Task-Scoped Mention Composer */}
+          <MentionComposer
+            ref={composerRef}
+            channel={`item:${item.id}`}
+            value={commentText}
+            onChangeText={setCommentText}
+            onSend={handleSendComment}
+            sending={sendingComment}
+            placeholder="Message this task… (@neon, @tuppence)"
+            sendLabel="Post task note"
+            sendVariant="icon"
+            bottomInset={insets.bottom}
+          />
+
+          <CreateTaskModal
+            visible={subtaskModalOpen}
+            initialParentId={item.id}
+            onClose={() => setSubtaskModalOpen(false)}
+            onCreated={(sub) => router.push(`/item/${encodeURIComponent(sub.id)}`)}
+          />
         </>
       )}
     </KeyboardAvoidingView>

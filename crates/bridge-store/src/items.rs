@@ -1,23 +1,32 @@
-//! Work item CRUD, lookup, filtering, atomic lease claiming, and release.
+//! Work item CRUD, lookup, filtering, hierarchy/blocker/AC invariants, and atomic claim leases.
+
+use std::collections::{BTreeSet, VecDeque};
 
 use bridge_core::{
-    BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind,
-    ItemStatus, Priority, ReleaseItem, UpdateItem, WorkItem, format_timestamp, is_expired,
-    now_rfc3339, now_utc, rfc3339_after_secs_from,
+    AcceptanceCriterion, BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS,
+    ItemFilter, ItemKind, ItemStatus, Priority, ReleaseItem, UpdateItem, WorkItem,
+    format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
 
 use crate::helpers::{
-    i64_to_u64, is_unique_violation, map_sqlite_err, parse_stored_enum, require_non_empty,
-    u64_to_i64, usize_to_i64,
+    decode_json, encode_json, i64_to_u64, is_unique_violation, map_sqlite_err, parse_stored_enum,
+    require_non_empty, u64_to_i64, usize_to_i64,
 };
+
+const MAX_BLOCKERS_PER_ITEM: usize = 20;
+const MAX_ACCEPTANCE_CRITERIA: usize = 30;
+const MAX_AC_TEXT_CHARS: usize = 300;
+const MAX_AC_PROOF_CHARS: usize = 500;
 
 pub(crate) const ITEM_COLUMNS: &str = "
     id, project_slug, external_id, title, kind, status, priority, description,
     author_id, author_model, assignee_id, lease_expires_at, lease_note,
-    pr_number, pr_url, branch, head_sha, checks_status, created_at, updated_at
+    pr_number, pr_url, branch, head_sha, checks_status,
+    parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
+    created_at, updated_at
 ";
 
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
@@ -36,6 +45,15 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
     let pr_number = pr_number_raw
         .map(|val| i64_to_u64("work_items.pr_number", val))
         .transpose()?;
+    let blocked_by_raw: String = row
+        .get(19)
+        .map_err(|err| map_sqlite_err("read work_items.blocked_by_json", &err))?;
+    let ac_raw: String = row
+        .get(20)
+        .map_err(|err| map_sqlite_err("read work_items.acceptance_criteria_json", &err))?;
+    let external_readonly_raw: i64 = row
+        .get(21)
+        .map_err(|err| map_sqlite_err("read work_items.external_readonly", &err))?;
 
     Ok(WorkItem {
         id: row
@@ -84,11 +102,17 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
         checks_status: row
             .get(17)
             .map_err(|err| map_sqlite_err("read work_items.checks_status", &err))?,
-        created_at: row
+        parent_id: row
             .get(18)
+            .map_err(|err| map_sqlite_err("read work_items.parent_id", &err))?,
+        blocked_by: decode_json("work_items.blocked_by_json", &blocked_by_raw)?,
+        acceptance_criteria: decode_json("work_items.acceptance_criteria_json", &ac_raw)?,
+        external_readonly: external_readonly_raw != 0,
+        created_at: row
+            .get(22)
             .map_err(|err| map_sqlite_err("read work_items.created_at", &err))?,
         updated_at: row
-            .get(19)
+            .get(23)
             .map_err(|err| map_sqlite_err("read work_items.updated_at", &err))?,
     })
 }
@@ -101,29 +125,226 @@ pub(crate) fn fetch_item_by_id(conn: &Connection, item_id: &str) -> BridgeResult
         .transpose()
 }
 
+fn normalize_acceptance_criteria(
+    raw: &[AcceptanceCriterion],
+) -> BridgeResult<Vec<AcceptanceCriterion>> {
+    if raw.len() > MAX_ACCEPTANCE_CRITERIA {
+        return Err(BridgeError::InvalidInput(format!(
+            "acceptance_criteria cannot exceed {MAX_ACCEPTANCE_CRITERIA} items"
+        )));
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let text = entry.text.trim();
+        if text.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "acceptance criterion 'text' must not be empty".to_string(),
+            ));
+        }
+        if text.chars().count() > MAX_AC_TEXT_CHARS {
+            return Err(BridgeError::InvalidInput(format!(
+                "acceptance criterion 'text' exceeds {MAX_AC_TEXT_CHARS} characters"
+            )));
+        }
+        let proof = entry
+            .proof
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| {
+                if p.chars().count() > MAX_AC_PROOF_CHARS {
+                    Err(BridgeError::InvalidInput(format!(
+                        "acceptance criterion 'proof' exceeds {MAX_AC_PROOF_CHARS} characters"
+                    )))
+                } else {
+                    Ok(p.to_string())
+                }
+            })
+            .transpose()?;
+        let trimmed_id = entry.id.trim();
+        let id = if trimmed_id.is_empty() {
+            let short = Uuid::new_v4().simple().to_string();
+            format!("ac-{}", &short[..8])
+        } else {
+            trimmed_id.to_string()
+        };
+        if !seen_ids.insert(id.to_ascii_lowercase()) {
+            return Err(BridgeError::InvalidInput(format!(
+                "duplicate acceptance criterion id '{id}'"
+            )));
+        }
+        out.push(AcceptanceCriterion {
+            id,
+            text: text.to_string(),
+            done: entry.done,
+            proof,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_parent_id(
+    conn: &Connection,
+    self_id: Option<&str>,
+    project_slug: &str,
+    raw_parent: Option<&str>,
+) -> BridgeResult<Option<String>> {
+    let Some(parent_id) = raw_parent.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if self_id == Some(parent_id) {
+        return Err(BridgeError::InvalidInput(
+            "work item cannot be its own parent".to_string(),
+        ));
+    }
+    let parent = fetch_item_by_id(conn, parent_id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("parent work item '{parent_id}'")))?;
+    if parent.project_slug != project_slug {
+        return Err(BridgeError::InvalidInput(format!(
+            "parent work item '{parent_id}' belongs to project '{}', not '{project_slug}'",
+            parent.project_slug
+        )));
+    }
+    if parent.parent_id.is_some() {
+        return Err(BridgeError::InvalidInput(format!(
+            "parent work item '{parent_id}' is already a subtask (hierarchy is limited to 1 level)"
+        )));
+    }
+    if let Some(id) = self_id {
+        let has_children: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_items WHERE parent_id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_err("check work item children", &err))?;
+        if has_children != 0 {
+            return Err(BridgeError::InvalidInput(format!(
+                "work item '{id}' already has subtasks and cannot become a subtask itself"
+            )));
+        }
+    }
+    Ok(Some(parent_id.to_string()))
+}
+
+fn validate_blocked_by(
+    conn: &Connection,
+    self_id: Option<&str>,
+    project_slug: &str,
+    raw_blockers: &[String],
+) -> BridgeResult<Vec<String>> {
+    let mut cleaned = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in raw_blockers {
+        let bid = raw.trim();
+        if bid.is_empty() {
+            continue;
+        }
+        if self_id == Some(bid) {
+            return Err(BridgeError::InvalidInput(
+                "work item cannot block itself".to_string(),
+            ));
+        }
+        if seen.insert(bid.to_string()) {
+            cleaned.push(bid.to_string());
+        }
+    }
+    if cleaned.len() > MAX_BLOCKERS_PER_ITEM {
+        return Err(BridgeError::InvalidInput(format!(
+            "blocked_by cannot exceed {MAX_BLOCKERS_PER_ITEM} items"
+        )));
+    }
+
+    // Verify every blocker exists in the same project and check for dependency cycles via BFS.
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    for bid in &cleaned {
+        let blocker = fetch_item_by_id(conn, bid)?
+            .ok_or_else(|| BridgeError::NotFound(format!("blocker work item '{bid}'")))?;
+        if blocker.project_slug != project_slug {
+            return Err(BridgeError::InvalidInput(format!(
+                "blocker work item '{bid}' belongs to project '{}', not '{project_slug}'",
+                blocker.project_slug
+            )));
+        }
+        if visited.insert(bid.clone()) {
+            for transitive in blocker.blocked_by {
+                queue.push_back(transitive);
+            }
+        }
+    }
+    if let Some(target_id) = self_id {
+        while let Some(next_id) = queue.pop_front() {
+            if next_id == target_id {
+                return Err(BridgeError::InvalidInput(format!(
+                    "blocked_by creates a circular dependency involving '{target_id}'"
+                )));
+            }
+            if visited.insert(next_id.clone())
+                && let Some(node) = fetch_item_by_id(conn, &next_id)?
+            {
+                for dep in node.blocked_by {
+                    queue.push_back(dep);
+                }
+            }
+        }
+    }
+
+    Ok(cleaned)
+}
+
+fn reject_forged_pr_merge(
+    pr_number: Option<u64>,
+    next_status: Option<ItemStatus>,
+    from_github_sync: bool,
+) -> BridgeResult<()> {
+    if pr_number.is_some() && next_status == Some(ItemStatus::Merged) && !from_github_sync {
+        return Err(BridgeError::InvalidInput(
+            "PR merge status is server-derived from GitHub sync and cannot be set manually"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Inserts a new work item.
 pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeResult<WorkItem> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let title = require_non_empty("title", &input.title)?.to_string();
     let author_id = require_non_empty("author_id", &input.author_id)?.to_string();
     let status = input.status.unwrap_or(ItemStatus::Ready);
+    reject_forged_pr_merge(input.pr_number, Some(status), input.from_github_sync)?;
     let pr_number_i64 = input
         .pr_number
         .map(|num| u64_to_i64("pr_number", num))
         .transpose()?;
+    let acceptance_criteria = normalize_acceptance_criteria(&input.acceptance_criteria)?;
 
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_item tx", &err))?;
 
-    let insert_result = conn.execute(
+    let parent_id = validate_parent_id(&tx, Some(&id), &project_slug, input.parent_id.as_deref())?;
+    let blocked_by = validate_blocked_by(&tx, Some(&id), &project_slug, &input.blocked_by)?;
+    let blocked_by_json = encode_json("work_items.blocked_by_json", &blocked_by)?;
+    let ac_json = encode_json("work_items.acceptance_criteria_json", &acceptance_criteria)?;
+
+    let insert_result = tx.execute(
         "INSERT INTO work_items (
             id, project_slug, external_id, title, kind, status, priority, description,
             author_id, author_model, assignee_id, lease_expires_at, lease_note,
-            pr_number, pr_url, branch, head_sha, checks_status, created_at, updated_at
+            pr_number, pr_url, branch, head_sha, checks_status,
+            parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
+            created_at, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, NULL, NULL, NULL,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?17
+            ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18, ?19,
+            ?20, ?21
         )",
         params![
             id,
@@ -141,6 +362,10 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
             input.branch,
             input.head_sha,
             input.checks_status,
+            parent_id,
+            blocked_by_json,
+            ac_json,
+            i64::from(input.external_readonly),
             now,
             now,
         ],
@@ -155,6 +380,9 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
         }
         return Err(map_sqlite_err("insert work item", &err));
     }
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit create_item tx", &err))?;
 
     Ok(WorkItem {
         id,
@@ -175,25 +403,20 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
         branch: input.branch,
         head_sha: input.head_sha,
         checks_status: input.checks_status,
+        parent_id,
+        blocked_by,
+        acceptance_criteria,
+        external_readonly: input.external_readonly,
         created_at: now.clone(),
         updated_at: now,
     })
 }
 
-/// Applies a partial update patch to an existing work item.
-pub(crate) fn update_item(
-    conn: &mut Connection,
-    item_id: &str,
+fn apply_update_fields(
+    tx: &Connection,
+    item: &mut WorkItem,
     patch: UpdateItem,
-) -> BridgeResult<WorkItem> {
-    let id = require_non_empty("item_id", item_id)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin update_item tx", &err))?;
-
-    let mut item = fetch_item_by_id(&tx, id)?
-        .ok_or_else(|| BridgeError::NotFound(format!("work item '{id}'")))?;
-
+) -> BridgeResult<()> {
     if let Some(title) = patch.title {
         item.title = require_non_empty("title", &title)?.to_string();
     }
@@ -227,19 +450,65 @@ pub(crate) fn update_item(
     if let Some(checks_status) = patch.checks_status {
         item.checks_status = Some(checks_status);
     }
+    if patch.clear_parent {
+        item.parent_id = None;
+    } else if let Some(raw_parent) = patch.parent_id {
+        item.parent_id =
+            validate_parent_id(tx, Some(&item.id), &item.project_slug, Some(&raw_parent))?;
+    }
+    if let Some(raw_blockers) = patch.blocked_by {
+        item.blocked_by =
+            validate_blocked_by(tx, Some(&item.id), &item.project_slug, &raw_blockers)?;
+    }
+    if let Some(raw_ac) = patch.acceptance_criteria {
+        item.acceptance_criteria = normalize_acceptance_criteria(&raw_ac)?;
+    }
+    Ok(())
+}
+
+/// Applies a partial update patch to an existing work item.
+pub(crate) fn update_item(
+    conn: &mut Connection,
+    item_id: &str,
+    patch: UpdateItem,
+) -> BridgeResult<WorkItem> {
+    let id = require_non_empty("item_id", item_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin update_item tx", &err))?;
+
+    let mut item = fetch_item_by_id(&tx, id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("work item '{id}'")))?;
+
+    if item.external_readonly && !patch.from_github_sync {
+        return Err(BridgeError::Conflict(format!(
+            "work item '{id}' is external_readonly (mirrored from git) and cannot be edited in Bridge"
+        )));
+    }
+
+    let effective_pr = patch.pr_number.or(item.pr_number);
+    reject_forged_pr_merge(effective_pr, patch.status, patch.from_github_sync)?;
+
+    apply_update_fields(&tx, &mut item, patch)?;
 
     let pr_number_i64 = item
         .pr_number
         .map(|num| u64_to_i64("pr_number", num))
         .transpose()?;
+    let blocked_by_json = encode_json("work_items.blocked_by_json", &item.blocked_by)?;
+    let ac_json = encode_json(
+        "work_items.acceptance_criteria_json",
+        &item.acceptance_criteria,
+    )?;
     item.updated_at = now_rfc3339();
 
     let update_res = tx.execute(
         "UPDATE work_items
          SET title = ?1, kind = ?2, status = ?3, priority = ?4, description = ?5,
              external_id = ?6, pr_number = ?7, pr_url = ?8, branch = ?9,
-             head_sha = ?10, checks_status = ?11, updated_at = ?12
-         WHERE id = ?13",
+             head_sha = ?10, checks_status = ?11, parent_id = ?12,
+             blocked_by_json = ?13, acceptance_criteria_json = ?14, updated_at = ?15
+         WHERE id = ?16",
         params![
             item.title,
             item.kind.as_str(),
@@ -252,6 +521,9 @@ pub(crate) fn update_item(
             item.branch,
             item.head_sha,
             item.checks_status,
+            item.parent_id,
+            blocked_by_json,
+            ac_json,
             item.updated_at,
             item.id,
         ],
@@ -383,7 +655,7 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
     }
 
     let lease_expires_at = rfc3339_after_secs_from(now, lease_secs)?;
-    if matches!(item.status, ItemStatus::Backlog | ItemStatus::Ready) {
+    if matches!(item.status, ItemStatus::Backlog | ItemStatus::Ready) && !item.external_readonly {
         item.status = ItemStatus::InProgress;
     }
     item.assignee_id = Some(agent_id);
@@ -422,6 +694,13 @@ pub(crate) fn release_item(conn: &mut Connection, input: &ReleaseItem) -> Bridge
 
     let mut item = fetch_item_by_id(&tx, &item_id)?
         .ok_or_else(|| BridgeError::NotFound(format!("work item '{item_id}'")))?;
+
+    if item.external_readonly && input.next_status.is_some() {
+        return Err(BridgeError::Conflict(format!(
+            "work item '{item_id}' is external_readonly and its status cannot be changed on release"
+        )));
+    }
+    reject_forged_pr_merge(item.pr_number, input.next_status, false)?;
 
     let now = now_utc();
     if let Some(ref holder) = item.assignee_id

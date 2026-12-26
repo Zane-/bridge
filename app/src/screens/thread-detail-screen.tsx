@@ -133,10 +133,12 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     pinMessage,
     ackMessages,
     updateThread,
+    copyHandoff,
     showToast,
   } = useBridgeStore();
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const [togglingFollow, setTogglingFollow] = useState(false);
+  const [copyingHandoff, setCopyingHandoff] = useState(false);
   const isFollowing = followedThreadIds.includes(threadId);
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
@@ -565,6 +567,34 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
 
           {thread ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Copy portable handoff"
+                disabled={copyingHandoff}
+                onPress={() => {
+                  if (copyingHandoff) return;
+                  setCopyingHandoff(true);
+                  void copyHandoff({ thread_id: thread.id }).finally(() =>
+                    setCopyingHandoff(false),
+                  );
+                }}
+                style={{
+                  minHeight: 36,
+                  paddingHorizontal: spacing.sm,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  opacity: copyingHandoff ? 0.55 : 1,
+                }}
+              >
+                <Icon name="clipboard" size={14} color={colors.textSecondary} />
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>Handoff</Text>
+              </Pressable>
+
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={isFollowing ? 'Unfollow thread' : 'Follow thread'}

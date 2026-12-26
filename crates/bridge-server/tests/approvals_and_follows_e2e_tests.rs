@@ -139,7 +139,26 @@ async fn approvals_rbac_atomic_decide_audit_message_and_thread_follows() -> Resu
         StatusCode::CONFLICT
     );
 
-    // One-time consume succeeds once and returns 409 Conflict on replay!
+    // Peer agent (neon-mac) CANNOT consume opus-mac's approval (403 Forbidden, row unchanged)!
+    assert_eq!(
+        server
+            .post_status(
+                &format!("/api/approvals/{approval_id}/consume"),
+                Some(&neon_tok),
+                json!({})
+            )
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    let still_unused: Value = server
+        .get_json(&format!("/api/approvals/{approval_id}"), Some(&opus_tok))
+        .await?;
+    assert!(
+        still_unused["used_at"].is_null(),
+        "failed peer consume must leave used_at untouched"
+    );
+
+    // Requester one-time consume succeeds once (returning decision_note) and returns 409 Conflict on replay!
     let consumed = server
         .post_expect_json(
             &format!("/api/approvals/{approval_id}/consume"),
@@ -149,6 +168,7 @@ async fn approvals_rbac_atomic_decide_audit_message_and_thread_follows() -> Resu
         )
         .await?;
     assert_eq!(consumed["used_by"], "opus-mac");
+    assert_eq!(consumed["decision_note"], "Looks safe for bridge.");
     assert!(consumed["used_at"].as_str().is_some());
     assert_eq!(
         server

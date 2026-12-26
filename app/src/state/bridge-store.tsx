@@ -21,6 +21,7 @@ import {
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { startWebSseStream } from '@/lib/sse';
 import type {
+  AcceptanceCriterion,
   ActiveWaiter,
   AgentPresence,
   ApprovalRequest,
@@ -32,9 +33,11 @@ import type {
   DispatchControl,
   ForumThread,
   HubEvent,
+  ItemKind,
   ItemStatus,
   Message,
   MessageReadEvent,
+  Priority,
   Project,
   ResourceLock,
   ReviewFinding,
@@ -132,6 +135,38 @@ interface BridgeStoreValue {
   syncGitHub: () => Promise<void>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
+  createItem: (payload: {
+    title: string;
+    kind: ItemKind;
+    priority?: Priority;
+    status?: ItemStatus;
+    description?: string;
+    parent_id?: string;
+    blocked_by?: string[];
+    acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+  }) => Promise<WorkItem>;
+  updateItem: (
+    id: string,
+    patch: {
+      title?: string;
+      kind?: ItemKind;
+      status?: ItemStatus;
+      priority?: Priority;
+      description?: string;
+      checks_status?: string;
+      parent_id?: string;
+      clear_parent?: boolean;
+      blocked_by?: string[];
+      acceptance_criteria?: AcceptanceCriterion[];
+    },
+  ) => Promise<WorkItem>;
+  copyHandoff: (params: {
+    project?: string;
+    channel?: string;
+    thread_id?: string;
+    item_id?: string;
+    max_chars?: number;
+  }) => Promise<void>;
   claimItem: (id: string, note?: string) => Promise<WorkItem>;
   releaseItem: (id: string, nextStatus?: ItemStatus) => Promise<WorkItem>;
   updateItemStatus: (id: string, status: ItemStatus) => Promise<WorkItem>;
@@ -1261,6 +1296,52 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }
   }, [api, refreshAll, showToast]);
 
+  const createItemAction = useCallback(
+    async (payload: {
+      title: string;
+      kind: ItemKind;
+      priority?: Priority;
+      status?: ItemStatus;
+      description?: string;
+      parent_id?: string;
+      blocked_by?: string[];
+      acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+    }) => {
+      const slug = activeProjectRef.current || 'bridge';
+      const created = await api.createItem({
+        project_slug: slug,
+        ...payload,
+      });
+      applyHubEvent({ type: 'item_updated', data: created });
+      showToast(`Created ${created.kind}: ${created.title}`, 'success');
+      return created;
+    },
+    [api, applyHubEvent, showToast],
+  );
+
+  const updateItemAction = useCallback(
+    async (
+      id: string,
+      patch: {
+        title?: string;
+        kind?: ItemKind;
+        status?: ItemStatus;
+        priority?: Priority;
+        description?: string;
+        checks_status?: string;
+        parent_id?: string;
+        clear_parent?: boolean;
+        blocked_by?: string[];
+        acceptance_criteria?: AcceptanceCriterion[];
+      },
+    ) => {
+      const updated = await api.updateItem(id, patch);
+      applyHubEvent({ type: 'item_updated', data: updated });
+      return updated;
+    },
+    [api, applyHubEvent],
+  );
+
   const claimItem = useCallback(
     async (id: string, note?: string) => {
       const updated = await api.claimItem(id, { note });
@@ -1379,6 +1460,32 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [showToast],
   );
 
+  const copyHandoffAction = useCallback(
+    async (params: {
+      project?: string;
+      channel?: string;
+      thread_id?: string;
+      item_id?: string;
+      max_chars?: number;
+    }) => {
+      try {
+        const packet = await api.getHandoff(params);
+        await Clipboard.setStringAsync(packet.markdown);
+        if (Platform.OS === 'ios') {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        }
+        const summary =
+          packet.total_messages > 0
+            ? `Copied handoff (${packet.actual_chars.toLocaleString()} chars · ${packet.included_messages}/${packet.total_messages} msgs)`
+            : `Copied handoff (${packet.actual_chars.toLocaleString()} chars)`;
+        showToast(summary, 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to build handoff', 'danger');
+      }
+    },
+    [api, showToast],
+  );
+
   const activeProject = useMemo(
     () => projects.find((p) => p.slug === activeProjectSlug) ?? projects[0] ?? null,
     [projects, activeProjectSlug],
@@ -1448,6 +1555,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       syncGitHub,
       setDispatchPaused: setDispatchPausedAction,
       resetSessionRoute: resetSessionRouteAction,
+      createItem: createItemAction,
+      updateItem: updateItemAction,
+      copyHandoff: copyHandoffAction,
       claimItem,
       releaseItem,
       updateItemStatus,
@@ -1512,6 +1622,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       syncGitHub,
       setDispatchPausedAction,
       resetSessionRouteAction,
+      createItemAction,
+      updateItemAction,
+      copyHandoffAction,
       claimItem,
       releaseItem,
       updateItemStatus,

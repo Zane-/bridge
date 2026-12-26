@@ -1,9 +1,10 @@
 //! Tool handlers for agents, projects, work items, and claim leases.
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_MESSAGE_LIMIT, ItemFilter,
-    ItemKind, ItemStatus, MAX_MESSAGE_LIMIT, Priority, ReadMessagesFilter, RegisterAgent,
-    ReleaseItem, UpsertProject, is_expired, now_utc, redact_webhook_url,
+    AcceptanceCriterion, AgentRole, BridgeError, BridgeResult, ClaimItem, CreateItem,
+    DEFAULT_MESSAGE_LIMIT, HandoffScope, ItemFilter, ItemKind, ItemStatus, MAX_MESSAGE_LIMIT,
+    Priority, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem, UpdateItem, UpsertProject,
+    build_handoff_packet, is_expired, now_rfc3339, now_utc, redact_webhook_url, thread_channel,
     validate_discord_webhook_url, validate_http_url,
 };
 use serde::Deserialize;
@@ -244,6 +245,14 @@ struct ItemCreateArgs {
     head_sha: Option<String>,
     #[serde(default)]
     checks_status: Option<String>,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    blocked_by: Vec<String>,
+    #[serde(default)]
+    acceptance_criteria: Vec<AcceptanceCriterion>,
+    #[serde(default)]
+    external_readonly: bool,
 }
 
 pub(crate) async fn handle_item_create(
@@ -273,10 +282,239 @@ pub(crate) async fn handle_item_create(
             branch: args.branch,
             head_sha: args.head_sha,
             checks_status: args.checks_status,
+            parent_id: args.parent_id,
+            blocked_by: args.blocked_by,
+            acceptance_criteria: args.acceptance_criteria,
+            external_readonly: args.external_readonly,
+            from_github_sync: false,
         })
         .await?;
 
     serde_json::to_value(item).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct ItemUpdateArgs {
+    item_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    kind: Option<ItemKind>,
+    #[serde(default)]
+    status: Option<ItemStatus>,
+    #[serde(default)]
+    priority: Option<Priority>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    external_id: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    checks_status: Option<String>,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    clear_parent: bool,
+    #[serde(default)]
+    blocked_by: Option<Vec<String>>,
+    #[serde(default)]
+    acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
+}
+
+pub(crate) async fn handle_item_update(state: &McpState, raw: Value) -> BridgeResult<Value> {
+    let args: ItemUpdateArgs = parse_args(raw)?;
+    let item_id = require_non_empty("item_id", &args.item_id)?;
+    let updated = state
+        .store
+        .update_item(
+            &item_id,
+            UpdateItem {
+                title: args.title,
+                kind: args.kind,
+                status: args.status,
+                priority: args.priority,
+                description: args.description,
+                external_id: args.external_id,
+                pr_number: None,
+                pr_url: None,
+                branch: args.branch,
+                head_sha: args.head_sha,
+                checks_status: args.checks_status,
+                parent_id: args.parent_id,
+                clear_parent: args.clear_parent,
+                blocked_by: args.blocked_by,
+                acceptance_criteria: args.acceptance_criteria,
+                from_github_sync: false,
+            },
+        )
+        .await?;
+    serde_json::to_value(updated).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HandoffArgs {
+    #[serde(default, alias = "project_slug")]
+    project: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    item_id: Option<String>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+async fn resolve_project_for_handoff(state: &McpState, slug: &str) -> BridgeResult<Project> {
+    if let Some(proj) = state.store.get_project(slug).await? {
+        return Ok(proj);
+    }
+    Ok(Project {
+        id: format!("implicit-{slug}"),
+        slug: slug.to_string(),
+        name: slug.to_string(),
+        repo: None,
+        default_branch: "main".to_string(),
+        goal: String::new(),
+        codepaths: Vec::new(),
+        conventions: String::new(),
+        discord_channel_id: None,
+        discord_webhook_url: None,
+        created_at: now_rfc3339(),
+    })
+}
+
+async fn build_item_handoff_value(
+    state: &McpState,
+    item_id: &str,
+    max_chars: Option<usize>,
+) -> BridgeResult<Value> {
+    let item = state
+        .store
+        .get_item(item_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("work item '{item_id}'")))?;
+    let project = resolve_project_for_handoff(state, &item.project_slug).await?;
+    let parent = match item.parent_id.as_deref() {
+        Some(pid) => state.store.get_item(pid).await?,
+        None => None,
+    };
+    let all_items = state
+        .store
+        .list_items(ItemFilter {
+            project_slug: Some(item.project_slug.clone()),
+            ..Default::default()
+        })
+        .await?;
+    let subtasks: Vec<_> = all_items
+        .iter()
+        .filter(|i| i.parent_id.as_deref() == Some(item.id.as_str()))
+        .cloned()
+        .collect();
+    let blockers: Vec<_> = item
+        .blocked_by
+        .iter()
+        .filter_map(|bid| all_items.iter().find(|i| &i.id == bid).cloned())
+        .collect();
+    let reviews = state.store.list_reviews(&item.id).await?;
+    let messages = state
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some(item.project_slug.clone()),
+            channel: Some(format!("item:{}", item.id)),
+            limit: Some(MAX_MESSAGE_LIMIT),
+            ..Default::default()
+        })
+        .await?;
+    let packet = build_handoff_packet(
+        &project,
+        &HandoffScope::Item {
+            item: &item,
+            parent: parent.as_ref(),
+            subtasks: &subtasks,
+            blockers: &blockers,
+            reviews: &reviews,
+        },
+        &messages,
+        max_chars,
+    );
+    serde_json::to_value(packet).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+pub(crate) async fn handle_handoff(state: &McpState, raw: Value) -> BridgeResult<Value> {
+    let args: HandoffArgs = parse_args(raw)?;
+    if let Some(item_id) = args
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return build_item_handoff_value(state, item_id, args.max_chars).await;
+    }
+
+    if let Some(thread_id) = args
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let thread = state.store.get_thread(thread_id).await?;
+        let project = resolve_project_for_handoff(state, &thread.project_slug).await?;
+        let messages = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some(thread.project_slug.clone()),
+                channel: Some(thread_channel(&thread.id)),
+                limit: Some(MAX_MESSAGE_LIMIT),
+                ..Default::default()
+            })
+            .await?;
+        let packet = build_handoff_packet(
+            &project,
+            &HandoffScope::Thread { thread: &thread },
+            &messages,
+            args.max_chars,
+        );
+        return serde_json::to_value(packet).map_err(|err| BridgeError::Storage(err.to_string()));
+    }
+
+    let project_slug = args
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BridgeError::InvalidInput(
+                "provide 'item_id', 'thread_id', or 'project' (with optional 'channel')"
+                    .to_string(),
+            )
+        })?;
+    let channel = args
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general");
+    let project = resolve_project_for_handoff(state, project_slug).await?;
+    let messages = state
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some(project_slug.to_string()),
+            channel: Some(channel.to_string()),
+            limit: Some(MAX_MESSAGE_LIMIT),
+            ..Default::default()
+        })
+        .await?;
+    let packet = build_handoff_packet(
+        &project,
+        &HandoffScope::Channel { channel },
+        &messages,
+        args.max_chars,
+    );
+    serde_json::to_value(packet).map_err(|err| BridgeError::Storage(err.to_string()))
 }
 
 #[derive(Debug, Deserialize)]

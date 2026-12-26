@@ -183,6 +183,10 @@ impl BridgeStore for InMemoryStore {
             branch: input.branch,
             head_sha: input.head_sha,
             checks_status: input.checks_status,
+            parent_id: input.parent_id,
+            blocked_by: input.blocked_by,
+            acceptance_criteria: input.acceptance_criteria,
+            external_readonly: input.external_readonly,
             created_at: now.clone(),
             updated_at: now,
         };

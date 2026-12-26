@@ -58,9 +58,17 @@ CREATE TABLE IF NOT EXISTS work_items (
     branch TEXT,
     head_sha TEXT,
     checks_status TEXT,
+    parent_id TEXT,
+    blocked_by_json TEXT NOT NULL DEFAULT '[]',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    external_readonly INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_work_items_parent
+    ON work_items (parent_id)
+    WHERE parent_id IS NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_work_items_project_pr
     ON work_items (project_slug, pr_number)
@@ -304,6 +312,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_agent_profile_columns(conn)?;
     ensure_message_role_columns(conn)?;
     ensure_approval_columns(conn)?;
+    ensure_work_item_task_columns(conn)?;
     Ok(())
 }
 
@@ -408,5 +417,40 @@ fn ensure_approval_columns(conn: &Connection) -> BridgeResult<()> {
                 .map_err(|err| map_sqlite_err(&format!("migrate approvals.{column}"), &err))?;
         }
     }
+    Ok(())
+}
+
+/// Ensures existing `work_items` tables gain first-class SQLite task columns idempotently.
+fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "work_items")?;
+    let migrations = [
+        (
+            "parent_id",
+            "ALTER TABLE work_items ADD COLUMN parent_id TEXT",
+        ),
+        (
+            "blocked_by_json",
+            "ALTER TABLE work_items ADD COLUMN blocked_by_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "acceptance_criteria_json",
+            "ALTER TABLE work_items ADD COLUMN acceptance_criteria_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "external_readonly",
+            "ALTER TABLE work_items ADD COLUMN external_readonly INTEGER NOT NULL DEFAULT 0",
+        ),
+    ];
+    for (column, ddl) in migrations {
+        if !columns.contains(column) {
+            conn.execute(ddl, [])
+                .map_err(|err| map_sqlite_err(&format!("migrate work_items.{column}"), &err))?;
+        }
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_items_parent ON work_items (parent_id) WHERE parent_id IS NOT NULL",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("create idx_work_items_parent", &err))?;
     Ok(())
 }

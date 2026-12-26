@@ -5,6 +5,7 @@ mod attachments;
 mod board;
 mod dispatch;
 mod events;
+mod handoff;
 mod items;
 mod workspace;
 
@@ -98,6 +99,8 @@ pub fn api_router() -> Router<AppState> {
             post(approvals::set_thread_follow),
         )
         .merge(approval_and_dispatch_routes())
+        // Budgeted portable handoff packets
+        .route("/api/handoff", get(handoff::get_handoff))
         // Live Server-Sent Events stream
         .route("/api/events", get(events::stream_events))
 }

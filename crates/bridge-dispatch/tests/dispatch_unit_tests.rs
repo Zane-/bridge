@@ -496,6 +496,12 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
     assert_eq!(agy_settings["toolPermission"], "request-review");
     assert_eq!(agy_settings["allowNonWorkspaceAccess"], false);
     assert_eq!(agy_settings["enableTerminalSandbox"], true);
+    let allow = agy_settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.iter().any(|v| v == "command(gh pr view)"));
+    assert!(allow.iter().any(|v| v == "command(gh pr diff)"));
+    assert!(allow.iter().any(|v| v == "command(gh pr checks)"));
+    assert!(!allow.iter().any(|v| v == "command(gh pr merge)"));
+    assert!(!allow.iter().any(|v| v == "command(gh pr comment)"));
     let deny = agy_settings["permissions"]["deny"].as_array().unwrap();
     assert!(deny.iter().any(|v| v == "write_file(*)"));
     assert!(deny.iter().any(|v| v == "command(git log --output)"));

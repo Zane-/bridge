@@ -329,7 +329,10 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
                 "command(git log)",
                 "command(git diff)",
                 "command(git rev-parse)",
-                "command(git merge-base)"
+                "command(git merge-base)",
+                "command(gh pr view)",
+                "command(gh pr diff)",
+                "command(gh pr checks)"
             ],
             "deny": [
                 "write_file(*)",

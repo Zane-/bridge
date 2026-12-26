@@ -273,14 +273,25 @@ pub(crate) fn insert_message_in_tx(
 
     let seq = tx.last_insert_rowid();
 
+    let is_thread_op = external_ref
+        .as_deref()
+        .is_some_and(|r| r.starts_with(bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX));
     let updated_thread = if let Some(ref tid) = thread_id {
-        tx.execute(
-            "UPDATE forum_threads
-             SET reply_count = reply_count + 1, last_activity_at = ?1
-             WHERE id = ?2",
-            params![created_at, tid],
-        )
-        .map_err(|err| map_sqlite_err("update forum thread reply_count", &err))?;
+        if is_thread_op {
+            tx.execute(
+                "UPDATE forum_threads SET last_activity_at = ?1 WHERE id = ?2",
+                params![created_at, tid],
+            )
+            .map_err(|err| map_sqlite_err("update forum thread last_activity_at", &err))?;
+        } else {
+            tx.execute(
+                "UPDATE forum_threads
+                 SET reply_count = reply_count + 1, last_activity_at = ?1
+                 WHERE id = ?2",
+                params![created_at, tid],
+            )
+            .map_err(|err| map_sqlite_err("update forum thread reply_count", &err))?;
+        }
         fetch_thread_by_id(tx, tid)?
     } else {
         None

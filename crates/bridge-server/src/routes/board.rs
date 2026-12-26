@@ -6,7 +6,8 @@ use axum::http::StatusCode;
 use bridge_core::{
     AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, Message, MessageReadEvent,
     MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, SetTyping,
-    ThreadFilter, TypingIndicator, UpdateThread, thread_channel,
+    ThreadFilter, TypingIndicator, UpdateThread, extract_mentions, thread_channel,
+    thread_op_external_ref,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -518,6 +519,33 @@ pub async fn create_thread(
             pinned: body.pinned,
         })
         .await?;
+
+    // If the opening post (or title) explicitly `@mentions` an agent or `@all`, record a
+    // tagged opening message in `thread:<id>` so auto-routing, `bridge_wait`, and read
+    // receipts fire immediately without incrementing `reply_count` or duplicating UI replies.
+    let combined = format!("{} {}", thread.title, thread.body);
+    if !extract_mentions(&combined).is_empty() {
+        let op_body = if thread.body.trim().is_empty() {
+            format!("**{}**", thread.title.trim())
+        } else {
+            format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
+        };
+        let _ = state
+            .store
+            .post_message(PostMessage {
+                project_slug: thread.project_slug.clone(),
+                channel: thread_channel(&thread.id),
+                author_id: thread.author_id.clone(),
+                author_display: None,
+                author_role: Some(caller.role),
+                body: op_body,
+                mentions: Vec::new(),
+                source: MessageSource::Web,
+                external_ref: Some(thread_op_external_ref(&thread.id)),
+            })
+            .await;
+    }
+
     Ok((StatusCode::CREATED, Json(thread)))
 }
 

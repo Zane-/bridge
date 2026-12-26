@@ -2,7 +2,8 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT,
-    ReadMessagesFilter, ThreadFilter, UpdateThread, redact_webhook_url, thread_channel,
+    MessageSource, PostMessage, ReadMessagesFilter, ThreadFilter, UpdateThread, extract_mentions,
+    redact_webhook_url, thread_channel, thread_op_external_ref,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -189,6 +190,29 @@ pub(crate) async fn handle_thread_create(
             pinned: args.pinned,
         })
         .await?;
+
+    let combined = format!("{} {}", thread.title, thread.body);
+    if !extract_mentions(&combined).is_empty() {
+        let op_body = if thread.body.trim().is_empty() {
+            format!("**{}**", thread.title.trim())
+        } else {
+            format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
+        };
+        let _ = state
+            .store
+            .post_message(PostMessage {
+                project_slug: thread.project_slug.clone(),
+                channel: thread_channel(&thread.id),
+                author_id: thread.author_id.clone(),
+                author_display: None,
+                author_role: Some(caller.role),
+                body: op_body,
+                mentions: Vec::new(),
+                source: MessageSource::Mcp,
+                external_ref: Some(thread_op_external_ref(&thread.id)),
+            })
+            .await;
+    }
 
     serde_json::to_value(thread).map_err(|err| BridgeError::Storage(err.to_string()))
 }

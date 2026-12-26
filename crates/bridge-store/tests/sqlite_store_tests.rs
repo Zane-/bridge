@@ -49,6 +49,7 @@ fn task_input(project: &str, title: &str, status: Option<ItemStatus>) -> CreateI
         branch: None,
         head_sha: None,
         checks_status: None,
+        is_draft: false,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),

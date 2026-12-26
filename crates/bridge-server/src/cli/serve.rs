@@ -1,5 +1,7 @@
 //! `bridge serve` runtime orchestration, Discord bridge spawning, and graceful shutdown.
 
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
 use bridge_core::{BridgeConfig, BridgeStore};
+use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_store::SqliteStore;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -16,8 +19,8 @@ use tracing::{debug, info, warn};
 use crate::auth::{AuthConfig, validate_startup_security};
 use crate::cli::{
     CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_HOST, CLI_DEFAULT_PORT,
-    CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ServeArgs, default_data_db_path, non_empty_env,
-    resolve_discord_bot_token, resolve_project_slug,
+    CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ServeArgs, default_data_db_path,
+    default_dispatch_config_path, non_empty_env, resolve_discord_bot_token, resolve_project_slug,
 };
 use crate::hooks::{
     BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks, GitHubBridgeStatus,
@@ -199,6 +202,12 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         }
     } else {
         info!("Periodic background GitHub PR sync disabled (--github-sync-secs 0)");
+    }
+
+    if let Some(dispatch_handle) =
+        maybe_spawn_embedded_dispatcher(&args, local_addr, shutdown_rx.clone())
+    {
+        bridge_handles.push(dispatch_handle);
     }
 
     info!(
@@ -391,6 +400,119 @@ async fn run_github_sync_once(
     }
 
     synced_projects
+}
+
+fn dispatch_hub_matches_port(hub_url: &str, bound_port: u16) -> bool {
+    let trimmed = hub_url.trim().trim_end_matches('/');
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let port = authority
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(if trimmed.starts_with("https://") {
+            443
+        } else {
+            80
+        });
+    port == bound_port
+}
+
+fn maybe_spawn_embedded_dispatcher(
+    args: &ServeArgs,
+    local_addr: SocketAddr,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if args.no_dispatch {
+        info!("Embedded auto-routing session dispatcher disabled (--no-dispatch)");
+        return None;
+    }
+
+    let explicit = args.dispatch_config.is_some();
+    let config_path = args
+        .dispatch_config
+        .clone()
+        .unwrap_or_else(default_dispatch_config_path);
+    if !config_path.exists() {
+        if explicit {
+            warn!(
+                path = %config_path.display(),
+                "explicit --dispatch-config does not exist; skipping embedded dispatcher"
+            );
+        } else {
+            debug!(
+                path = %config_path.display(),
+                "no dispatch.toml found; embedded auto-routing dispatcher inactive"
+            );
+        }
+        return None;
+    }
+
+    let dispatch_cfg = match DispatchConfig::load(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            warn!(
+                path = %config_path.display(),
+                error = %err,
+                "failed to load dispatch.toml; skipping embedded dispatcher"
+            );
+            return None;
+        }
+    };
+    if !dispatch_cfg.enabled {
+        info!(
+            path = %config_path.display(),
+            "Embedded auto-routing session dispatcher skipped (enabled = false in dispatch.toml)"
+        );
+        return None;
+    }
+    if !explicit && !dispatch_hub_matches_port(&dispatch_cfg.hub_url, local_addr.port()) {
+        debug!(
+            hub_url = %dispatch_cfg.hub_url,
+            bound_port = local_addr.port(),
+            "skipping implicit dispatch.toml whose hub_url targets a different port"
+        );
+        return None;
+    }
+
+    let runner = match DispatcherRunner::from_config(dispatch_cfg, false, &BTreeMap::new()) {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(
+                path = %config_path.display(),
+                error = %err,
+                "failed to initialize embedded auto-routing dispatcher"
+            );
+            return None;
+        }
+    };
+
+    info!(
+        path = %config_path.display(),
+        "Embedded auto-routing session dispatcher enabled"
+    );
+    Some(tokio::spawn(async move {
+        // Brief yield so `axum::serve` begins accepting connections on `local_addr` before
+        // the dispatcher performs its initial startup recovery + cursor fetch.
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+        if let Err(err) = runner
+            .run_until_shutdown(RunOptions::default(), shutdown_rx)
+            .await
+        {
+            warn!(error = %err, "embedded auto-routing dispatcher exited with error");
+        }
+    }))
 }
 
 async fn shutdown_signal() {
@@ -706,5 +828,42 @@ mod tests {
             ..ServeArgs::default()
         };
         assert!(resolve_serve_config(&non_loopback_without_flag).is_err());
+    }
+
+    #[test]
+    fn dispatch_hub_port_matching_and_no_dispatch_cli_flags() {
+        assert!(super::dispatch_hub_matches_port(
+            "http://127.0.0.1:7777",
+            7777
+        ));
+        assert!(super::dispatch_hub_matches_port(
+            "http://127.0.0.1:7777/",
+            7777
+        ));
+        assert!(!super::dispatch_hub_matches_port(
+            "http://127.0.0.1:7777",
+            9999
+        ));
+        assert!(super::dispatch_hub_matches_port("http://bridge.local", 80));
+        assert!(super::dispatch_hub_matches_port(
+            "https://bridge.local",
+            443
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "bridge",
+            "serve",
+            "--no-dispatch",
+            "--dispatch-config",
+            "/tmp/custom-dispatch.toml",
+        ])
+        .expect("parse serve dispatch flags");
+        assert!(matches!(
+            parsed.command,
+            Commands::Serve(ref args)
+                if args.no_dispatch
+                    && args.dispatch_config.as_deref()
+                        == Some(std::path::Path::new("/tmp/custom-dispatch.toml"))
+        ));
     }
 }

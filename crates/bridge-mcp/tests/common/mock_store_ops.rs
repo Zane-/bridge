@@ -189,6 +189,7 @@ impl MockStore {
             branch: input.branch,
             head_sha: input.head_sha,
             checks_status: input.checks_status,
+            is_draft: input.is_draft,
             parent_id: input.parent_id,
             blocked_by: input.blocked_by,
             acceptance_criteria: input.acceptance_criteria,
@@ -226,6 +227,9 @@ impl MockStore {
         }
         if let Some(v) = patch.head_sha {
             item.head_sha = Some(v);
+        }
+        if let Some(v) = patch.is_draft {
+            item.is_draft = v;
         }
         item.updated_at = now_rfc3339();
         let cloned = item.clone();

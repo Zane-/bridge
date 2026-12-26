@@ -26,7 +26,7 @@ pub(crate) const ITEM_COLUMNS: &str = "
     author_id, author_model, assignee_id, lease_expires_at, lease_note,
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-    created_at, updated_at, claimed_at
+    created_at, updated_at, claimed_at, is_draft
 ";
 
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
@@ -54,6 +54,9 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
     let external_readonly_raw: i64 = row
         .get(21)
         .map_err(|err| map_sqlite_err("read work_items.external_readonly", &err))?;
+    let is_draft_raw: i64 = row
+        .get(25)
+        .map_err(|err| map_sqlite_err("read work_items.is_draft", &err))?;
 
     Ok(WorkItem {
         id: row
@@ -105,6 +108,7 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
         checks_status: row
             .get(17)
             .map_err(|err| map_sqlite_err("read work_items.checks_status", &err))?,
+        is_draft: is_draft_raw != 0,
         parent_id: row
             .get(18)
             .map_err(|err| map_sqlite_err("read work_items.parent_id", &err))?,
@@ -339,15 +343,15 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
         "INSERT INTO work_items (
             id, project_slug, external_id, title, kind, status, priority, description,
             author_id, author_model, assignee_id, lease_expires_at, lease_note,
-            pr_number, pr_url, branch, head_sha, checks_status,
+            pr_number, pr_url, branch, head_sha, checks_status, is_draft,
             parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
             created_at, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, NULL, NULL, NULL,
-            ?11, ?12, ?13, ?14, ?15,
-            ?16, ?17, ?18, ?19,
-            ?20, ?21
+            ?11, ?12, ?13, ?14, ?15, ?16,
+            ?17, ?18, ?19, ?20,
+            ?21, ?22
         )",
         params![
             id,
@@ -365,6 +369,7 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
             input.branch,
             input.head_sha,
             input.checks_status,
+            i64::from(input.is_draft),
             parent_id,
             blocked_by_json,
             ac_json,
@@ -407,6 +412,7 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
         branch: input.branch,
         head_sha: input.head_sha,
         checks_status: input.checks_status,
+        is_draft: input.is_draft,
         parent_id,
         blocked_by,
         acceptance_criteria,
@@ -453,6 +459,9 @@ fn apply_update_fields(
     }
     if let Some(checks_status) = patch.checks_status {
         item.checks_status = Some(checks_status);
+    }
+    if let Some(is_draft) = patch.is_draft {
+        item.is_draft = is_draft;
     }
     if patch.clear_parent {
         item.parent_id = None;
@@ -510,9 +519,9 @@ pub(crate) fn update_item(
         "UPDATE work_items
          SET title = ?1, kind = ?2, status = ?3, priority = ?4, description = ?5,
              external_id = ?6, pr_number = ?7, pr_url = ?8, branch = ?9,
-             head_sha = ?10, checks_status = ?11, parent_id = ?12,
-             blocked_by_json = ?13, acceptance_criteria_json = ?14, updated_at = ?15
-         WHERE id = ?16",
+             head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
+             blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16
+         WHERE id = ?17",
         params![
             item.title,
             item.kind.as_str(),
@@ -525,6 +534,7 @@ pub(crate) fn update_item(
             item.branch,
             item.head_sha,
             item.checks_status,
+            i64::from(item.is_draft),
             item.parent_id,
             blocked_by_json,
             ac_json,

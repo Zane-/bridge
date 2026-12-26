@@ -3,7 +3,7 @@ import React, { useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, Text, View } from 'react-native';
 
 import { Icon } from '@/components/icon';
-import { formatRelativeTime } from '@/lib/format';
+import { RelativeTime } from '@/components/relative-time';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Message } from '@/types/bridge';
 
@@ -258,9 +258,16 @@ export const PinnedMessagesBar = React.memo(function PinnedMessagesBar({
               }}
             >
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                  {`${resolveName(msg)} · ${formatRelativeTime(msg.created_at)}`}
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                  <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                    {resolveName(msg)}
+                  </Text>
+                  <RelativeTime
+                    iso={msg.created_at}
+                    prefix="· "
+                    style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
+                  />
+                </View>
                 <Text numberOfLines={3} style={[typography.caption, { color: colors.textSecondary }]}>
                   {buildMessageExcerpt(msg.body, 220)}
                 </Text>

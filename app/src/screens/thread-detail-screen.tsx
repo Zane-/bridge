@@ -35,8 +35,8 @@ import {
   PinnedMessagesBar,
 } from '@/components/message-actions';
 import { MessageRow } from '@/components/message-row';
+import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
-import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
@@ -328,8 +328,13 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
               size={24}
             />
             <Text style={[typography.caption, { color: colors.textMuted }]}>
-              {`${authorName} · ${formatRelativeTime(thread.created_at)}`}
+              {authorName}
             </Text>
+            <RelativeTime
+              iso={thread.created_at}
+              prefix="· "
+              style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
+            />
           </View>
         </View>
 

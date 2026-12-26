@@ -5,8 +5,9 @@ import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { MessageActions } from '@/components/message-actions';
 import { ReadReceiptsStack } from '@/components/read-receipts';
+import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
-import { formatRelativeTime, formatSourceLabel } from '@/lib/format';
+import { formatSourceLabel } from '@/lib/format';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, Message } from '@/types/bridge';
 
@@ -123,8 +124,13 @@ function MessageRowInner({
           {isVerifiedAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
           {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
           <Text style={[typography.caption, { color: colors.textMuted }]}>
-            {`${formatSourceLabel(item.source)} · ${formatRelativeTime(item.created_at)}`}
+            {formatSourceLabel(item.source)}
           </Text>
+          <RelativeTime
+            iso={item.created_at}
+            prefix="· "
+            style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
+          />
         </View>
         <RichText content={item.body} foldLong={foldLong} />
         <View style={styles.footerRow}>
@@ -179,9 +185,11 @@ function MessageRowInner({
           <Text style={[typography.caption, { color: colors.textMuted }]}>
             {formatSourceLabel(item.source)}
           </Text>
-          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-            {`· ${formatRelativeTime(item.created_at)}`}
-          </Text>
+          <RelativeTime
+            iso={item.created_at}
+            prefix="· "
+            style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
+          />
         </View>
 
         <RichText content={item.body} foldLong={foldLong} />

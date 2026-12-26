@@ -4,7 +4,8 @@ import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from '
 
 import { Avatar } from '@/components/avatar';
 import { Icon } from '@/components/icon';
-import { formatExactTimestamp, formatRelativeTime } from '@/lib/format';
+import { RelativeTime } from '@/components/relative-time';
+import { formatExactTimestamp } from '@/lib/format';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, MessageRead } from '@/types/bridge';
 
@@ -297,15 +298,14 @@ export const ReadReceiptsStack = React.memo(function ReadReceiptsStack({
                         >
                           {formatExactTimestamp(entry.read_at)}
                         </Text>
-                        <Text
+                        <RelativeTime
+                          iso={entry.read_at}
                           style={[
                             typography.caption,
                             typography.tabular,
                             { color: colors.textMuted },
                           ]}
-                        >
-                          {formatRelativeTime(entry.read_at)}
-                        </Text>
+                        />
                       </View>
                     </View>
                   );

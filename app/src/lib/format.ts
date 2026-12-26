@@ -126,6 +126,22 @@ export function formatClockTime(timestampMs: number | null): string {
   return `${hh}:${mm}`;
 }
 
+export function formatExactTimestamp(iso?: string | null): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const d = new Date(ts);
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const month = months[d.getMonth()] ?? '';
+  const day = d.getDate();
+  const rawHours = d.getHours();
+  const suffix = rawHours >= 12 ? 'PM' : 'AM';
+  const hour12 = rawHours % 12 === 0 ? 12 : rawHours % 12;
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${month} ${day} · ${hour12}:${mm}:${ss} ${suffix}`;
+}
+
 export function formatDurationRemaining(iso?: string | null, nowMs = Date.now()): string {
   if (!iso) return '';
   const target = Date.parse(iso);

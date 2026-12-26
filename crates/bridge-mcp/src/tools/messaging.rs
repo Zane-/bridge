@@ -131,6 +131,45 @@ pub(crate) async fn handle_read(state: &McpState, raw: Value) -> BridgeResult<Va
     }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AckArgs {
+    #[serde(default)]
+    seq: Option<i64>,
+    #[serde(default)]
+    seqs: Vec<i64>,
+    #[serde(default)]
+    reader_id: Option<String>,
+}
+
+pub(crate) async fn handle_ack(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: AckArgs = parse_args(raw)?;
+    let reader_id = resolve_actor(args.reader_id, caller, "reader_id")?;
+    if !reader_id.eq_ignore_ascii_case(&caller.agent_id)
+        && caller.role != bridge_core::AgentRole::Admin
+    {
+        return Err(BridgeError::Forbidden);
+    }
+    let mut seqs = args.seqs;
+    if let Some(single) = args.seq {
+        seqs.push(single);
+    }
+    if seqs.is_empty() {
+        return Err(BridgeError::InvalidInput(
+            "provide 'seq' or non-empty 'seqs'".to_string(),
+        ));
+    }
+    let updated = state.store.ack_messages(&reader_id, &seqs).await?;
+    Ok(json!({
+        "reader_id": reader_id,
+        "acked": updated.len(),
+        "messages": updated,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct WaitArgs {
     #[serde(default, alias = "since")]
@@ -473,6 +512,7 @@ mod tests {
                 source: MessageSource::Web,
                 external_ref: None,
                 pinned: false,
+                reads: Vec::new(),
                 created_at: "2026-12-26T10:00:00.000Z".to_string(),
             };
             self.messages.lock().unwrap().push(msg.clone());

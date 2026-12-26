@@ -118,7 +118,8 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { api, agents, threads, messages, pinMessage, updateThread, showToast } = useBridgeStore();
+  const { api, agents, caller, threads, messages, pinMessage, ackMessages, updateThread, showToast } =
+    useBridgeStore();
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
@@ -194,6 +195,25 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
 
   const pinnedReplies = useMemo(() => replies.filter((r) => Boolean(r.pinned)), [replies]);
 
+  // Auto-ack unacked thread replies while viewing this thread
+  useEffect(() => {
+    if (!caller?.agent_id || replies.length === 0) return undefined;
+    const me = caller.agent_id.toLowerCase();
+    const unacked = replies
+      .slice(-40)
+      .filter(
+        (m) =>
+          m.author_id.toLowerCase() !== me &&
+          !(m.reads ?? []).some((r) => r.reader_id.toLowerCase() === me),
+      )
+      .map((m) => m.seq);
+    if (unacked.length === 0) return undefined;
+    const timer = setTimeout(() => {
+      void ackMessages(unacked);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [ackMessages, caller?.agent_id, replies]);
+
   const handleTogglePinReply = useCallback(
     async (msg: Message) => {
       if (pinningSeqRef.current !== null) return;
@@ -268,6 +288,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
           item={reply}
           displayName={displayName}
           avatarUrl={agent?.avatar_url}
+          agentsById={agentsById}
           pinBusy={pinningSeq === reply.seq}
           variant="card"
           foldLong
@@ -277,7 +298,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
         />
       );
     },
-    [findAgent, handleQuoteReply, handleReplyToMessage, handleTogglePinReply, pinningSeq],
+    [agentsById, findAgent, handleQuoteReply, handleReplyToMessage, handleTogglePinReply, pinningSeq],
   );
 
   const threadHeader = useMemo(() => {

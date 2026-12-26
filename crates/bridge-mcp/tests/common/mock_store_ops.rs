@@ -534,6 +534,7 @@ impl MockStore {
             source: input.source,
             external_ref: input.external_ref,
             pinned: false,
+            reads: Vec::new(),
             created_at: now_rfc3339(),
         };
         data.messages.push(msg.clone());

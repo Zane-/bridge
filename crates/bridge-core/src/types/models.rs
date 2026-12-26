@@ -262,6 +262,15 @@ pub struct ResourceLock {
     pub expires_at: String,
 }
 
+/// Read-receipt acknowledgment recorded when an agent or human reads a [`Message`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageRead {
+    /// Agent or human ID that acknowledged reading the message.
+    pub reader_id: String,
+    /// RFC 3339 UTC timestamp when the reader first acknowledged the message.
+    pub read_at: String,
+}
+
 /// Ordered channel message stored on the Bridge board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -292,6 +301,9 @@ pub struct Message {
     /// Whether this message is pinned in its channel or thread.
     #[serde(default)]
     pub pinned: bool,
+    /// Read receipts from peers/humans who acknowledged this message, ordered by `read_at` ascending.
+    #[serde(default)]
+    pub reads: Vec<MessageRead>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }

@@ -174,6 +174,13 @@ export function createBridgeApi(config: ApiClientConfig) {
     pinMessage: (seq: number, pinned: boolean) =>
       request<Message>('PATCH', `/api/messages/${encodeURIComponent(String(seq))}/pin`, { pinned }),
 
+    ackMessages: (seqs: number[]) =>
+      request<{ reader_id: string; acked: number; messages: Message[] }>(
+        'POST',
+        '/api/messages/ack',
+        { seqs },
+      ),
+
     uploadAttachment: (payload: {
       project_slug?: string;
       filename: string;

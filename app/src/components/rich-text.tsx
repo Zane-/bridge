@@ -39,13 +39,37 @@ export const RichText = React.memo(function RichText({
     const first = blocks[0];
     if (!first) return [];
     if (first.kind === 'paragraph') {
-      const plain = content.split(/\n\s*\n/)[0] ?? content;
-      if (plain.length > 260) {
-        return [{ kind: 'paragraph', runs: parseInlineRuns(`${plain.slice(0, 250).trimEnd()}…`) }];
+      const plainLen = first.runs.reduce((acc, r) => {
+        if ('text' in r) return acc + r.text.length;
+        if ('label' in r) return acc + r.label.length;
+        if ('handle' in r) return acc + r.handle.length;
+        if ('raw' in r) return acc + r.raw.length;
+        if ('sha' in r) return acc + 8;
+        return acc;
+      }, 0);
+      if (plainLen > 260) {
+        let remaining = 250;
+        const truncated: InlineRun[] = [];
+        for (const run of first.runs) {
+          if (remaining <= 0) break;
+          if (run.kind === 'text') {
+            if (run.text.length <= remaining) {
+              truncated.push(run);
+              remaining -= run.text.length;
+            } else {
+              truncated.push({ kind: 'text', text: `${run.text.slice(0, remaining).trimEnd()}…` });
+              remaining = 0;
+            }
+          } else {
+            truncated.push(run);
+            remaining -= 10;
+          }
+        }
+        return [{ kind: 'paragraph', runs: truncated }];
       }
     }
     return [first];
-  }, [blocks, content, expanded, foldable]);
+  }, [blocks, expanded, foldable]);
 
   const trimmedServerUrl = useMemo(() => serverUrl.trim().replace(/\/+$/, ''), [serverUrl]);
 

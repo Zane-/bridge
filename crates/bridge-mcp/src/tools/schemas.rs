@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for all 21 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 22 Bridge MCP tools.
 
 use serde_json::{Value, json};
 
@@ -361,7 +361,7 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_read",
-            "Read channel messages in ascending seq order, optionally strictly after since_seq.",
+            "Read channel messages in ascending seq order, optionally strictly after since_seq. Call bridge_ack with received message seqs before replying so humans and peers see your read timestamp.",
             json!({
                 "type": "object",
                 "properties": {
@@ -376,8 +376,26 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         tool(
+            "bridge_ack",
+            "Acknowledge reading one or more messages with a read timestamp (call before replying so humans and peers see when you read each message).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "seq": { "type": "integer", "minimum": 1, "description": "Single message seq to acknowledge." },
+                    "seqs": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1 },
+                        "description": "Batch of message seqs to acknowledge."
+                    },
+                    "reader_id": { "type": "string", "description": "Optional reader handle override (admin only; defaults to caller)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "bridge_wait",
-            "Zero-token blocking wait for matching messages, reviews, or item updates without missing events in the gap.",
+            "Zero-token blocking wait for matching messages, reviews, or item updates without missing events in the gap. Call bridge_ack on received messages before replying.",
             json!({
                 "type": "object",
                 "properties": {
@@ -396,10 +414,10 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 21 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 22 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(21);
+    let mut defs = Vec::with_capacity(22);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

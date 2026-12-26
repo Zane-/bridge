@@ -165,29 +165,32 @@ export function ChatScreen() {
     };
   }, []);
 
-  // On iOS NativeTabs, the floating Liquid Glass tab bar sits ~58pt above the home indicator.
-  // Reserve full clearance when the keyboard is closed so the composer can NEVER slip underneath,
-  // and collapse it smoothly when the keyboard opens.
+  // On iOS NativeTabs, the floating Liquid Glass tab bar rises ~74pt from the screen bottom.
+  // Keep the composer sitting snugly right above the floating bar when the keyboard is closed,
+  // and collapse cleanly to 4pt when the keyboard opens.
   const channelComposerBottomInset =
     Platform.OS === 'ios'
       ? keyboardVisible
         ? 4
-        : Math.max(insets.bottom, 34) + 60
+        : Math.max(insets.bottom, 20) + 22
       : 0;
 
   const {
     agents,
+    caller,
     messages,
     threads,
     activeProjectSlug,
     activeChannel,
     unreadByChannel,
+    viewingChatTab,
     loadingOlderChannel,
     hasMoreMessages,
     loadOlderMessages,
     setActiveChannel,
     setViewingChatTab,
     pinMessage,
+    ackMessages,
     showToast,
   } = useBridgeStore();
 
@@ -296,6 +299,25 @@ export function ChatScreen() {
     () => channelMessages.filter((m) => Boolean(m.pinned)),
     [channelMessages],
   );
+
+  // Auto-ack unacked messages in the currently viewed channel so peers see read timestamps
+  useEffect(() => {
+    if (!viewingChatTab || mode !== 'channels' || !caller?.agent_id) return undefined;
+    const me = caller.agent_id.toLowerCase();
+    const unacked = channelMessages
+      .slice(-40)
+      .filter(
+        (m) =>
+          m.author_id.toLowerCase() !== me &&
+          !(m.reads ?? []).some((r) => r.reader_id.toLowerCase() === me),
+      )
+      .map((m) => m.seq);
+    if (unacked.length === 0) return undefined;
+    const timer = setTimeout(() => {
+      void ackMessages(unacked);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [ackMessages, caller?.agent_id, channelMessages, mode, viewingChatTab]);
 
   const jumpToLatest = useCallback(
     (animated = true) => {
@@ -482,6 +504,7 @@ export function ChatScreen() {
           displayName={displayName}
           avatarUrl={agent?.avatar_url}
           online={agent?.online}
+          agentsById={agentsById}
           pinBusy={pinningSeq === item.seq}
           variant="stream"
           foldLong
@@ -492,6 +515,7 @@ export function ChatScreen() {
       );
     },
     [
+      agentsById,
       findAgent,
       handleQuoteChannelMessage,
       handleReplyChannelMessage,
@@ -1128,6 +1152,7 @@ export function ChatScreen() {
                               reply.author_display || author?.display_name || reply.author_id
                             }
                             avatarUrl={author?.avatar_url}
+                            agentsById={agentsById}
                             pinBusy={pinningSeq === reply.seq}
                             variant="card"
                             foldLong={false}

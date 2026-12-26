@@ -128,6 +128,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external_ref
 CREATE INDEX IF NOT EXISTS idx_messages_project_channel_seq
     ON messages (project_slug, channel, seq);
 
+CREATE TABLE IF NOT EXISTS message_reads (
+    message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    reader_id TEXT NOT NULL,
+    read_at TEXT NOT NULL,
+    PRIMARY KEY (message_seq, reader_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_reads_seq
+    ON message_reads (message_seq, read_at ASC);
+
 CREATE TABLE IF NOT EXISTS forum_threads (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

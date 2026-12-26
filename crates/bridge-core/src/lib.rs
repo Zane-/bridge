@@ -27,7 +27,7 @@ pub use time::{
 };
 pub use types::{
     AgentPresence, AgentRole, AttachmentMeta, DEFAULT_THREAD_CATEGORY, FindingSeverity,
-    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, Priority, Project,
-    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, StoredAttachment, TokenRecord,
-    WorkItem,
+    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageRead, MessageSource, Priority,
+    Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, StoredAttachment,
+    TokenRecord, WorkItem,
 };

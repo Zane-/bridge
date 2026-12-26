@@ -153,6 +153,11 @@ export interface ResourceLock {
   expires_at: string;
 }
 
+export interface MessageRead {
+  reader_id: string;
+  read_at: string;
+}
+
 export interface Message {
   seq: number;
   project_slug: string;
@@ -165,6 +170,7 @@ export interface Message {
   source: MessageSource;
   external_ref?: string | null;
   pinned?: boolean;
+  reads?: MessageRead[];
   created_at: string;
 }
 

@@ -97,6 +97,7 @@ interface BridgeStoreValue {
   refreshAll: (projectOverride?: string) => Promise<void>;
   postMessage: (channel: string, body: string, mirrorToDiscord?: boolean) => Promise<Message>;
   pinMessage: (seq: number, pinned: boolean) => Promise<Message>;
+  ackMessages: (seqs: number[]) => Promise<void>;
   uploadAttachment: (payload: {
     filename: string;
     content_type?: string;
@@ -157,6 +158,21 @@ function upsertByKey<T>(list: T[], item: T, keyOf: (v: T) => string): T[] {
   return next;
 }
 
+function sameReads(
+  a?: Message['reads'],
+  b?: Message['reads'],
+): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i].reader_id !== lb[i].reader_id || la[i].read_at !== lb[i].read_at) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function sameMessage(a: Message, b: Message): boolean {
   return (
     a.seq === b.seq &&
@@ -167,6 +183,7 @@ function sameMessage(a: Message, b: Message): boolean {
     (a.author_role ?? null) === (b.author_role ?? null) &&
     a.body === b.body &&
     Boolean(a.pinned) === Boolean(b.pinned) &&
+    sameReads(a.reads, b.reads) &&
     a.source === b.source &&
     a.created_at === b.created_at
   );
@@ -313,6 +330,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const lastRenderedSyncRef = useRef<number | null>(null);
   const messagesRef = useRef<Message[]>(messages);
   const loadingOlderRef = useRef<Set<string>>(new Set());
+  const ackedSeqsRef = useRef<Set<number>>(new Set());
+  const callerRef = useRef<CallerInfo | null>(caller);
+  callerRef.current = caller;
   const toastIdRef = useRef(1);
   const summaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -899,6 +919,47 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, applyHubEvent, showToast],
   );
 
+  const ackMessages = useCallback(
+    async (seqs: number[]) => {
+      const me = callerRef.current?.agent_id?.toLowerCase();
+      if (!me || seqs.length === 0) return;
+
+      const bySeq = new Map<number, Message>();
+      for (const m of messagesRef.current) bySeq.set(m.seq, m);
+
+      const pending: number[] = [];
+      for (const seq of seqs) {
+        if (seq <= 0 || ackedSeqsRef.current.has(seq)) continue;
+        const msg = bySeq.get(seq);
+        if (msg) {
+          if (msg.author_id.toLowerCase() === me) {
+            ackedSeqsRef.current.add(seq);
+            continue;
+          }
+          if (msg.reads?.some((r) => r.reader_id.toLowerCase() === me)) {
+            ackedSeqsRef.current.add(seq);
+            continue;
+          }
+        }
+        ackedSeqsRef.current.add(seq);
+        pending.push(seq);
+      }
+      if (pending.length === 0) return;
+
+      try {
+        const res = await api.ackMessages(pending);
+        if (res.messages && res.messages.length > 0) {
+          setMessages((prev) => mergeMessages(prev, res.messages));
+        }
+      } catch {
+        for (const seq of pending) {
+          ackedSeqsRef.current.delete(seq);
+        }
+      }
+    },
+    [api],
+  );
+
   const uploadAttachment = useCallback(
     async (payload: { filename: string; content_type?: string; data_base64: string }) => {
       const slug = activeProjectRef.current || projects[0]?.slug || 'default';
@@ -1077,6 +1138,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAll,
       postMessage,
       pinMessage,
+      ackMessages,
       uploadAttachment,
       createThread,
       updateThread,
@@ -1129,6 +1191,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAll,
       postMessage,
       pinMessage,
+      ackMessages,
       uploadAttachment,
       createThread,
       updateThread,

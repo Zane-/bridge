@@ -195,6 +195,7 @@ fn sample_message() -> Message {
         source: MessageSource::Mcp,
         external_ref: Some("ext-7".to_string()),
         pinned: false,
+        reads: vec![],
         created_at: "2026-12-26T04:52:00.000Z".to_string(),
     }
 }

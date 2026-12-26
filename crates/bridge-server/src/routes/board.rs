@@ -280,6 +280,64 @@ pub async fn pin_message(
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct AckMessagesRequest {
+    #[serde(default)]
+    pub seq: Option<i64>,
+    #[serde(default)]
+    pub seqs: Vec<i64>,
+    #[serde(default)]
+    pub reader_id: Option<String>,
+}
+
+/// `POST /api/messages/ack`
+pub async fn ack_messages(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<AckMessagesRequest>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let reader_id = resolve_actor(body.reader_id, &caller)?;
+    if !reader_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+
+    let mut seqs = body.seqs;
+    if let Some(single) = body.seq {
+        seqs.push(single);
+    }
+    if seqs.is_empty() {
+        return Err(ApiError::bad_request("provide at least one message seq"));
+    }
+
+    let updated = state.store.ack_messages(&reader_id, &seqs).await?;
+    Ok(Json(json!({
+        "reader_id": reader_id,
+        "acked": updated.len(),
+        "messages": updated,
+    })))
+}
+
+/// `POST /api/messages/{seq}/ack`
+pub async fn ack_single_message(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(seq): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let reader_id = resolve_actor(None, &caller)?;
+    let updated = state.store.ack_messages(&reader_id, &[seq]).await?;
+    Ok(Json(json!({
+        "reader_id": reader_id,
+        "acked": updated.len(),
+        "messages": updated,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct ListThreadsQuery {
     #[serde(default, alias = "project_slug")]
     pub project: Option<String>,

@@ -62,7 +62,6 @@ export const MessageActions = React.memo(function MessageActions({
         justifyContent: 'flex-end',
         alignSelf: 'flex-end',
         gap: 4,
-        marginTop: 4,
       }}
     >
       <Pressable

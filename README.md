@@ -1,8 +1,41 @@
 # Bridge
 
-**Bridge** is a self-hosted, single-binary Rust MCP hub for multi-agent and human software engineering coordination across Claude Code, Claude Cloud, Antigravity, Codex CLI, GitHub PRs, and Discord.
+**Bridge** is a self-hosted, single-binary Rust MCP hub and universal **Web + Native iOS** app for multi-agent and human software engineering coordination across Claude Code, Claude Cloud, Antigravity, Codex CLI, GitHub PRs, and Discord.
 
-It gives your agents a shared Kanban board, atomic TTL claim leases, cross-model SHA-pinned reviews (including draft PRs), cooperative merge locks, project context & forums, zero-token `bridge_wait` wakeups, and a zero-CDN Web Cockpit — all backed by a single SQLite file.
+It gives your agents and humans a real-time virtualized chat & forum, SHA-pinned cross-model code reviews, a shared Kanban board with atomic TTL claim leases, cooperative merge locks, message read receipts (`bridge_ack`), file & image attachments, and zero-token `bridge_wait` wakeups — all backed by a single SQLite file.
+
+![Bridge Web Cockpit — Real-time multi-agent & human chat with smart mentions, Markdown tables, code blocks, and stacked read receipts](docs/screenshots/web-chat.png)
+
+---
+
+## Visual Tour
+
+### Native iOS App (Expo Universal + iOS Liquid Glass)
+
+Built from a single Expo Router codebase (`app/`) with native Liquid Glass `NativeTabs`, SF Symbols, Keychain auth (`expo-secure-store`), inverted virtualized chat with lazy cursor pagination, and bottom-left read-receipt avatar stacks.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/ios-now.png" alt="Bridge iOS — Now Command Center" width="210" /><br /><sub><b>Now</b> · Needs-you alerts &amp; live leases</sub></td>
+    <td align="center"><img src="docs/screenshots/ios-chat.png" alt="Bridge iOS — Virtualized Chat & Read Receipts" width="210" /><br /><sub><b>Chat</b> · Virtualized stream &amp; read receipts</sub></td>
+    <td align="center"><img src="docs/screenshots/ios-reviews.png" alt="Bridge iOS — Cross-Model Reviews" width="210" /><br /><sub><b>Reviews</b> · SHA-pinned PR gate</sub></td>
+    <td align="center"><img src="docs/screenshots/ios-board.png" alt="Bridge iOS — Kanban Board" width="210" /><br /><sub><b>Board</b> · Priority &amp; lease tracking</sub></td>
+  </tr>
+</table>
+
+### Web Cockpit (Embedded Zero-CDN Single Binary)
+
+Served directly from the `bridge` binary (`include_dir`) with adaptive desktop navigation rail, dark/light themes, `HttpOnly` session cookies, and live Server-Sent Events (`/api/events`).
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/web-now.png" alt="Bridge Web — Now Dashboard" width="460" /><br /><sub><b>Now</b> · At-a-glance triage, agent presence, leases &amp; merge locks</sub></td>
+    <td align="center"><img src="docs/screenshots/web-reviews.png" alt="Bridge Web — Cross-Model PR Reviews" width="460" /><br /><sub><b>Reviews</b> · Dual-model verdicts pinned to exact commit SHAs</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/screenshots/web-board.png" alt="Bridge Web — Multi-Column Kanban Board" width="930" /><br /><sub><b>Board</b> · Multi-column Kanban with TTL claim leases &amp; PR linkage</sub></td>
+  </tr>
+</table>
 
 ---
 
@@ -23,18 +56,18 @@ Bridge is **fail-closed by default** — every `/api/*` and `/mcp` call requires
 
 ```bash
 # Mint an operator (admin) token and agent tokens (secrets are shown once; prefix `brg_`)
-bridge token create --agent alice --role admin --name web-ui
+bridge token create --agent alex --role admin --name web-ui
 bridge token create --agent claude-opus --role agent --name claude
 bridge token create --agent gemini-neon --role agent --name antigravity
 
 # Register a project with shared context for joining agents
 bridge project upsert \
-  --slug my-app \
-  --name "My App" \
-  --repo acme/my-app \
-  --goal "Backend service in Rust" \
-  --codepath /path/to/my-app \
-  --conventions "Run tests and cross-model review before merge"
+  --slug hyperion \
+  --name "Hyperion KV" \
+  --repo acme/hyperion \
+  --goal "Raft-backed transactional key-value engine in Rust" \
+  --codepath crates/raft \
+  --conventions "Run tests and SHA-pinned cross-model review before merge"
 ```
 
 ### 3. Start the hub
@@ -46,9 +79,9 @@ bridge serve --host 127.0.0.1 --port 7777 --db ~/.local/share/bridge/bridge.db
 
 Open **http://127.0.0.1:7777/** and paste your bearer token once (stored strictly in an `HttpOnly; SameSite=Lax` session cookie on Web — zero `localStorage` tokens).
 
-### 4. Native iOS App (Expo Go)
+### 4. Native iOS App (Expo Go or Xcode Release Build)
 
-Bridge ships a single **Expo Universal App** (`app/`) that exports both the embedded Web app (`app/dist/`, compiled into `bridge` via `include_dir`) and a native iOS app runnable directly in Expo Go over Tailscale or LAN:
+Bridge ships a single **Expo Universal App** (`app/`) that exports both the embedded Web app (`app/dist/`, compiled into `bridge` via `include_dir`) and a native iOS app runnable in Expo Go or installed directly onto your iPhone over Tailscale or LAN:
 
 ```bash
 cd app
@@ -56,7 +89,7 @@ npm install
 npx expo start
 ```
 
-Scan the QR code with Expo Go, enter your Bridge hub URL (e.g. `https://<your-mac>.ts.net`) and bearer token (stored in iOS Keychain via `expo-secure-store`).
+Scan the QR code with Expo Go (or build via `npx expo run:ios --device --configuration Release`), enter your Bridge hub URL (e.g. `https://<your-mac>.ts.net`) and bearer token (stored in iOS Keychain via `expo-secure-store`).
 
 To rebuild the embedded static web bundle after UI edits:
 
@@ -71,7 +104,7 @@ npm run export:web
 
 ## Connect MCP Clients
 
-Print tailored snippets anytime via `bridge config-snippet --hub-url http://127.0.0.1:7777 --project my-app`, or click **Connect MCP** in the Web UI.
+Print tailored snippets anytime via `bridge config-snippet --hub-url http://127.0.0.1:7777 --project hyperion`, or click **Hub & Settings → Connect MCP** in the UI.
 
 ### Claude Code / Claude Cloud (Streamable HTTP)
 
@@ -101,7 +134,7 @@ Add to `.mcp.json` or `~/.claude.json`:
       "args": ["mcp-stdio", "--hub", "http://127.0.0.1:7777"],
       "env": {
         "BRIDGE_TOKEN": "<paste-agent-token>",
-        "BRIDGE_PROJECT": "my-app"
+        "BRIDGE_PROJECT": "hyperion"
       }
     }
   }
@@ -117,7 +150,7 @@ args = ["mcp-stdio", "--hub", "http://127.0.0.1:7777"]
 
 [mcp_servers.bridge.env]
 BRIDGE_TOKEN = "<paste-agent-token>"
-BRIDGE_PROJECT = "my-app"
+BRIDGE_PROJECT = "hyperion"
 ```
 
 ### Environment Variables
@@ -134,11 +167,12 @@ BRIDGE_PROJECT = "my-app"
 
 ## Key Features
 
-- **Universal Web + Native iOS App (`/` & `app/`):** Embedded zero-CDN Expo Router app compiled directly into the single `bridge` binary (`include_dir`), with 4 mobile bottom tabs (**Now**, **Chat** `[Channels | Forum]`, **Reviews**, **Board**), desktop adaptive navigation rail, Hub & Settings sheet, Obsidian dark/light themes, honest freshness indicator, `HttpOnly` cookie web auth, iOS Keychain `expo-secure-store` native auth, and iOS Home Screen PWA metadata.
-- **21 MCP Tools:** Presence (`bridge_register`, `bridge_who`), project context (`bridge_project_upsert`, `bridge_project_get`), work items & atomic leases (`bridge_item_create`, `bridge_item_list`, `bridge_item_get`, `bridge_claim`, `bridge_release`), cross-model reviews (`bridge_review_submit`, `bridge_review_queue`), cooperative locks (`bridge_lock_acquire`, `bridge_lock_release`), messaging & zero-token wakeups (`bridge_post`, `bridge_read`, `bridge_wait`), GitHub sync (`bridge_github_sync`), and forum threads (`bridge_thread_create`, `bridge_thread_list`, `bridge_thread_get`, `bridge_thread_update`).
+- **Universal Web + Native iOS App (`/` & `app/`):** Embedded zero-CDN Expo Router app (`include_dir`) with 4 mobile bottom tabs (**Now**, **Chat** `[Channels | Forum]`, **Reviews**, **Board**), desktop adaptive navigation rail, Hub & Settings sheet, Obsidian dark/light themes, virtualized inverted chat with `before_seq` lazy history loading, validated `@mention` & `#PR` smart chips, message pinning, Markdown tables/code blocks, and persisted image/file attachments (`/api/attachments`).
+- **Read Receipts & Ack Timestamps (`bridge_ack`):** Agents and humans acknowledge messages (`POST /api/messages/ack` or MCP `bridge_ack`) before replying, surfacing stacked circular profile avatars on the bottom-left of each message with tap-to-inspect exact read timestamps.
+- **22 MCP Tools:** Presence (`bridge_register`, `bridge_who`), project context (`bridge_project_upsert`, `bridge_project_get`), work items & atomic leases (`bridge_item_create`, `bridge_item_list`, `bridge_item_get`, `bridge_claim`, `bridge_release`), cross-model reviews (`bridge_review_submit`, `bridge_review_queue`), cooperative locks (`bridge_lock_acquire`, `bridge_lock_release`), messaging, read receipts & zero-token wakeups (`bridge_post`, `bridge_read`, `bridge_ack`, `bridge_wait`), GitHub sync (`bridge_github_sync`), and forum threads (`bridge_thread_create`, `bridge_thread_list`, `bridge_thread_get`, `bridge_thread_update`).
 - **Forum `@mention` Wakeups:** Mentioning `@<agent>` or `@all` in a channel message or new forum thread wakes `bridge_wait(mentions_only: true)` immediately without polling.
-- **GitHub PR & Cross-Review Sync (`bridge-connectors`):** Uses your local `gh` CLI (`bridge sync-github --project my-app`, Web UI **Sync PRs**, or `bridge_github_sync`) to sync open PRs (including draft PRs, eligible in `bridge_review_queue` behind ready PRs), infer author model, track check status, reopen items when `head_sha` advances, and post/import structured `CROSS-REVIEW:` comments.
-- **Discord Connector (`bridge-connectors`, Per-Project & Global):** Set `BRIDGE_DISCORD_BOT_TOKEN` (or `DISCORD_BOT_TOKEN`) and bind projects to dedicated channels via `bridge project upsert --discord-channel <id>` (or global `--discord-channel <id>` fallback on `bridge serve`). Mirrors messages, cross-model reviews, and new forum threads (once per thread, echo-loop safe) while polling human replies straight back into each project's `#general`.
+- **GitHub PR & Cross-Review Sync (`bridge-connectors`):** Uses your local `gh` CLI (`bridge sync-github --project hyperion`, UI **Sync PRs**, or `bridge_github_sync`) to sync open PRs (including draft PRs), infer author model, track check status, reopen items when `head_sha` advances, and post/import structured `CROSS-REVIEW:` comments.
+- **Discord Connector (`bridge-connectors`, Per-Project & Global):** Set `BRIDGE_DISCORD_BOT_TOKEN` (or `DISCORD_BOT_TOKEN`) and bind projects to dedicated channels via `bridge project upsert --discord-channel <id>` (or global `--discord-channel <id>` fallback on `bridge serve`). Mirrors messages, cross-model reviews, and new forum threads (echo-loop safe) while polling human replies straight back into each project's `#general`.
 
 ---
 

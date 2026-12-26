@@ -1,4 +1,4 @@
-//! Integration tests for MCP HTTP protocol, all 21 tool schemas, and core tool workflows.
+//! Integration tests for MCP HTTP protocol, all 22 tool schemas, and core tool workflows.
 
 mod common;
 
@@ -132,7 +132,7 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array missing");
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 22);
 
     let expected = [
         "bridge_register",
@@ -150,6 +150,7 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
         "bridge_lock_release",
         "bridge_post",
         "bridge_read",
+        "bridge_ack",
         "bridge_wait",
         "bridge_github_sync",
         "bridge_thread_create",

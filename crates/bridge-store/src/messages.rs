@@ -1,11 +1,11 @@
 //! Ordered channel message persistence, mention extraction, deduplication, and thread reply sync.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT,
-    Message, MessageSource, PostMessage, ReadMessagesFilter, extract_mentions, now_rfc3339,
-    resolve_mentions_against_agents,
+    Message, MessageRead, MessageSource, PostMessage, ReadMessagesFilter, extract_mentions,
+    now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -80,10 +80,59 @@ fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
             .get::<_, i64>(11)
             .map_err(|err| map_sqlite_err("read messages.pinned", &err))?
             != 0,
+        reads: Vec::new(),
         created_at: row
             .get(10)
             .map_err(|err| map_sqlite_err("read messages.created_at", &err))?,
     })
+}
+
+const MAX_ACK_BATCH: usize = 200;
+
+/// Populates `reads` on every message in `messages` in a single batched SQL query.
+fn attach_reads(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let seqs: Vec<i64> = messages.iter().map(|m| m.seq).collect();
+    let placeholders = std::iter::repeat_n("?", seqs.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT message_seq, reader_id, read_at FROM message_reads
+         WHERE message_seq IN ({placeholders})
+         ORDER BY message_seq ASC, read_at ASC, reader_id ASC"
+    );
+    let values: Vec<Value> = seqs.into_iter().map(Value::Integer).collect();
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare attach_reads", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query attach_reads", &err))?;
+
+    let mut grouped: BTreeMap<i64, Vec<MessageRead>> = BTreeMap::new();
+    for row in rows {
+        let (seq, reader_id, read_at) =
+            row.map_err(|err| map_sqlite_err("decode message_reads row", &err))?;
+        grouped
+            .entry(seq)
+            .or_default()
+            .push(MessageRead { reader_id, read_at });
+    }
+
+    for msg in messages {
+        if let Some(reads) = grouped.remove(&msg.seq) {
+            msg.reads = reads;
+        }
+    }
+    Ok(())
 }
 
 fn lookup_verified_token_role(
@@ -111,10 +160,15 @@ fn fetch_message_by_external_ref(
     external_ref: &str,
 ) -> BridgeResult<Option<Message>> {
     let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE external_ref = ?1");
-    conn.query_row(&sql, params![external_ref], |row| Ok(row_to_message(row)))
+    let mut msg = conn
+        .query_row(&sql, params![external_ref], |row| Ok(row_to_message(row)))
         .optional()
         .map_err(|err| map_sqlite_err("query message by external_ref", &err))?
-        .transpose()
+        .transpose()?;
+    if let Some(ref mut m) = msg {
+        attach_reads(conn, std::slice::from_mut(m))?;
+    }
+    Ok(msg)
 }
 
 fn merge_mentions(body: &str, explicit: &[String]) -> Vec<String> {
@@ -251,6 +305,7 @@ pub(crate) fn post_message(
         source: input.source,
         external_ref,
         pinned: false,
+        reads: Vec::new(),
         created_at,
     };
 
@@ -289,14 +344,100 @@ pub(crate) fn set_message_pinned(
     }
 
     let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE seq = ?1");
-    let message = tx
+    let mut message = tx
         .query_row(&sql, params![seq], |row| Ok(row_to_message(row)))
         .map_err(|err| map_sqlite_err("read updated message", &err))??;
+    attach_reads(&tx, std::slice::from_mut(&mut message))?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_message_pinned tx", &err))?;
 
     Ok(message)
+}
+
+/// Records idempotent read receipts for `reader_id` on `seqs` (skipping unknown or self-authored
+/// messages and preserving the first read timestamp). Returns only messages whose receipts changed.
+pub(crate) fn ack_messages(
+    conn: &mut Connection,
+    reader_id: &str,
+    seqs: &[i64],
+) -> BridgeResult<Vec<Message>> {
+    let reader = require_non_empty("reader_id", reader_id)?.to_string();
+    let unique_seqs: Vec<i64> = seqs
+        .iter()
+        .copied()
+        .filter(|seq| *seq > 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(MAX_ACK_BATCH)
+        .collect();
+    if unique_seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let read_at = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin ack_messages tx", &err))?;
+
+    let mut changed_seqs = Vec::new();
+    for seq in unique_seqs {
+        let author: Option<String> = tx
+            .query_row(
+                "SELECT author_id FROM messages WHERE seq = ?1",
+                params![seq],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err("lookup message author for ack", &err))?;
+
+        let Some(author_id) = author else {
+            continue;
+        };
+        if author_id.eq_ignore_ascii_case(&reader) {
+            continue;
+        }
+
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO message_reads (message_seq, reader_id, read_at)
+                 VALUES (?1, ?2, ?3)",
+                params![seq, reader, read_at],
+            )
+            .map_err(|err| map_sqlite_err("insert message_read", &err))?;
+        if inserted > 0 {
+            changed_seqs.push(seq);
+        }
+    }
+
+    let mut updated = Vec::with_capacity(changed_seqs.len());
+    if !changed_seqs.is_empty() {
+        let placeholders = std::iter::repeat_n("?", changed_seqs.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE seq IN ({placeholders}) ORDER BY seq ASC"
+        );
+        let values: Vec<Value> = changed_seqs.into_iter().map(Value::Integer).collect();
+        {
+            let mut stmt = tx
+                .prepare(&sql)
+                .map_err(|err| map_sqlite_err("prepare fetch acked messages", &err))?;
+            let rows = stmt
+                .query_map(params_from_iter(values), |row| Ok(row_to_message(row)))
+                .map_err(|err| map_sqlite_err("query fetch acked messages", &err))?;
+            for row in rows {
+                let parsed = row.map_err(|err| map_sqlite_err("decode acked message", &err))?;
+                updated.push(parsed?);
+            }
+        }
+        attach_reads(&tx, &mut updated)?;
+    }
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit ack_messages tx", &err))?;
+
+    Ok(updated)
 }
 
 /// Reads messages matching `filter` in strictly ascending `seq` order.
@@ -370,6 +511,7 @@ pub(crate) fn read_messages(
     if fetch_latest {
         messages.reverse();
     }
+    attach_reads(conn, &mut messages)?;
     Ok(messages)
 }
 

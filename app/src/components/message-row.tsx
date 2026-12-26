@@ -4,16 +4,18 @@ import { StyleSheet, Text, View } from 'react-native';
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { MessageActions } from '@/components/message-actions';
+import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RichText } from '@/components/rich-text';
 import { formatRelativeTime, formatSourceLabel } from '@/lib/format';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { Message } from '@/types/bridge';
+import type { AgentPresence, Message } from '@/types/bridge';
 
 export interface MessageRowProps {
   item: Message;
   displayName: string;
   avatarUrl?: string | null;
   online?: boolean;
+  agentsById: Map<string, AgentPresence>;
   pinBusy: boolean;
   variant?: 'stream' | 'card';
   foldLong?: boolean;
@@ -55,13 +57,33 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     flexWrap: 'wrap',
   },
+  footerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    marginTop: 4,
+  },
 });
+
+function sameReads(a?: Message['reads'], b?: Message['reads']): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i].reader_id !== lb[i].reader_id || la[i].read_at !== lb[i].read_at) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function MessageRowInner({
   item,
   displayName,
   avatarUrl,
   online,
+  agentsById,
   pinBusy,
   variant = 'stream',
   foldLong = true,
@@ -78,12 +100,13 @@ function MessageRowInner({
   const handleTogglePin = useCallback(() => onTogglePin(item), [onTogglePin, item]);
 
   if (variant === 'card') {
+    const cardBg = isVerifiedAdmin ? colors.humanSoft : colors.surface;
     return (
       <View
         style={[
           styles.cardRow,
           {
-            backgroundColor: isVerifiedAdmin ? colors.humanSoft : colors.surface,
+            backgroundColor: cardBg,
             borderColor: isVerifiedAdmin ? colors.humanBorder : colors.border,
           },
         ]}
@@ -104,17 +127,26 @@ function MessageRowInner({
           </Text>
         </View>
         <RichText content={item.body} foldLong={foldLong} />
-        <MessageActions
-          pinned={Boolean(item.pinned)}
-          pinBusy={pinBusy}
-          onQuote={handleQuote}
-          onReply={handleReply}
-          onTogglePin={handleTogglePin}
-        />
+        <View style={styles.footerRow}>
+          <ReadReceiptsStack
+            reads={item.reads}
+            authorId={item.author_id}
+            agentsById={agentsById}
+            ringColor={cardBg}
+          />
+          <MessageActions
+            pinned={Boolean(item.pinned)}
+            pinBusy={pinBusy}
+            onQuote={handleQuote}
+            onReply={handleReply}
+            onTogglePin={handleTogglePin}
+          />
+        </View>
       </View>
     );
   }
 
+  const rowBg = isVerifiedAdmin ? colors.humanSoft : colors.canvas;
   return (
     <View
       style={[
@@ -154,13 +186,21 @@ function MessageRowInner({
 
         <RichText content={item.body} foldLong={foldLong} />
 
-        <MessageActions
-          pinned={Boolean(item.pinned)}
-          pinBusy={pinBusy}
-          onQuote={handleQuote}
-          onReply={handleReply}
-          onTogglePin={handleTogglePin}
-        />
+        <View style={styles.footerRow}>
+          <ReadReceiptsStack
+            reads={item.reads}
+            authorId={item.author_id}
+            agentsById={agentsById}
+            ringColor={rowBg}
+          />
+          <MessageActions
+            pinned={Boolean(item.pinned)}
+            pinBusy={pinBusy}
+            onQuote={handleQuote}
+            onReply={handleReply}
+            onTogglePin={handleTogglePin}
+          />
+        </View>
       </View>
     </View>
   );
@@ -171,6 +211,7 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
     prev.item.seq === next.item.seq &&
     prev.item.body === next.item.body &&
     Boolean(prev.item.pinned) === Boolean(next.item.pinned) &&
+    sameReads(prev.item.reads, next.item.reads) &&
     prev.item.author_display === next.item.author_display &&
     prev.item.author_role === next.item.author_role &&
     prev.item.source === next.item.source &&
@@ -178,6 +219,7 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
     prev.displayName === next.displayName &&
     prev.avatarUrl === next.avatarUrl &&
     prev.online === next.online &&
+    prev.agentsById === next.agentsById &&
     prev.pinBusy === next.pinBusy &&
     prev.variant === next.variant &&
     prev.foldLong === next.foldLong &&

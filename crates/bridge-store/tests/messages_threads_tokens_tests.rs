@@ -179,6 +179,74 @@ async fn messages_before_cursor_pagination() {
 }
 
 #[tokio::test]
+async fn messages_read_receipts_ack_is_idempotent_and_skips_self() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut rx = store.subscribe();
+
+    let m1 = store
+        .post_message(msg_input(
+            "general",
+            "zane",
+            "Please check PR 418",
+            MessageSource::Web,
+            None,
+        ))
+        .await
+        .expect("post m1");
+    let _ = rx.try_recv();
+
+    // Self-ack is ignored.
+    let self_ack = store
+        .ack_messages("zane", &[m1.seq])
+        .await
+        .expect("self ack");
+    assert_eq!(self_ack.len(), 0);
+
+    // First ack from neon-mac records timestamp and broadcasts HubEvent::MessageUpdated.
+    let neon_ack = store
+        .ack_messages("neon-mac", &[m1.seq])
+        .await
+        .expect("neon ack");
+    assert_eq!(neon_ack.len(), 1);
+    assert_eq!(neon_ack[0].reads.len(), 1);
+    assert_eq!(neon_ack[0].reads[0].reader_id, "neon-mac");
+    let first_ts = neon_ack[0].reads[0].read_at.clone();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::MessageUpdated(m)) if m.seq == m1.seq && m.reads.len() == 1
+    ));
+
+    // Repeated ack from neon-mac is a no-op and preserves original timestamp.
+    let repeat_ack = store
+        .ack_messages("neon-mac", &[m1.seq])
+        .await
+        .expect("repeat ack");
+    assert_eq!(repeat_ack.len(), 0);
+
+    // Second reader (opus-mac) appends cleanly and persists on read_messages.
+    let opus_ack = store
+        .ack_messages("opus-mac", &[m1.seq])
+        .await
+        .expect("opus ack");
+    assert_eq!(opus_ack.len(), 1);
+    assert_eq!(opus_ack[0].reads.len(), 2);
+
+    let loaded = store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some("general".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("read back");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].reads.len(), 2);
+    assert_eq!(loaded[0].reads[0].reader_id, "neon-mac");
+    assert_eq!(loaded[0].reads[0].read_at, first_ts);
+    assert_eq!(loaded[0].reads[1].reader_id, "opus-mac");
+}
+
+#[tokio::test]
 async fn messages_mention_extraction_and_filtering() {
     let store = SqliteStore::open_in_memory().expect("open store");
 

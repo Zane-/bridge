@@ -1,4 +1,3 @@
-import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
@@ -483,33 +482,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not pick file', 'danger');
-      }
-    }, [queueAndUpload, showToast]);
-
-    const handlePasteClipboardImage = useCallback(async () => {
-      try {
-        const hasImg = await Clipboard.hasImageAsync();
-        if (!hasImg) {
-          showToast('No image found on clipboard', 'info');
-          return;
-        }
-        const img = await Clipboard.getImageAsync({ format: 'png' });
-        if (!img?.data) {
-          showToast('Could not read clipboard image', 'warning');
-          return;
-        }
-        const dataUri = img.data.startsWith('data:')
-          ? img.data
-          : `data:image/png;base64,${img.data}`;
-        await queueAndUpload({
-          filename: `pasted-${Date.now()}.png`,
-          contentType: 'image/png',
-          dataBase64: dataUri,
-          previewUri: dataUri,
-          isImage: true,
-        });
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Clipboard image paste failed', 'danger');
       }
     }, [queueAndUpload, showToast]);
 
@@ -1027,30 +999,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               File
             </Text>
           </Pressable>
-
-          {Platform.OS !== 'web' ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Paste image from clipboard"
-              onPress={() => void handlePasteClipboardImage()}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                paddingHorizontal: 9,
-                paddingVertical: 5,
-                borderRadius: radius.full,
-                backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
-                borderWidth: 1,
-                borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
-              })}
-            >
-              <Icon name="clipboard" size={13} color={colors.textSecondary} />
-              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                Paste img
-              </Text>
-            </Pressable>
-          ) : null}
 
           <Pressable
             accessibilityRole="button"

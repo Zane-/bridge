@@ -379,6 +379,7 @@ impl BridgeStore for InMemoryStore {
             source: input.source,
             external_ref: input.external_ref,
             pinned: false,
+            reads: Vec::new(),
             created_at: now_rfc3339(),
         };
         g.messages.push(msg.clone());

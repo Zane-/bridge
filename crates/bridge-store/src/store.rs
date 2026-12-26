@@ -298,6 +298,18 @@ impl BridgeStore for SqliteStore {
         Ok(msg)
     }
 
+    async fn ack_messages(&self, reader_id: &str, seqs: &[i64]) -> BridgeResult<Vec<Message>> {
+        let reader = reader_id.to_string();
+        let seqs_owned = seqs.to_vec();
+        let updated = self
+            .with_conn(move |conn| messages::ack_messages(conn, &reader, &seqs_owned))
+            .await?;
+        for msg in &updated {
+            self.emit(HubEvent::MessageUpdated(msg.clone()));
+        }
+        Ok(updated)
+    }
+
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {
         self.with_conn(move |conn| attachments::create_attachment(conn, &input))
             .await

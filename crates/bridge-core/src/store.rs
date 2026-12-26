@@ -605,6 +605,16 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Records idempotent read receipts for `reader_id` across `seqs` (preserving first read
+    /// timestamp, skipping self-authored messages) and broadcasts [`HubEvent::MessageUpdated`]
+    /// for each newly acknowledged message.
+    async fn ack_messages(&self, reader_id: &str, seqs: &[i64]) -> BridgeResult<Vec<Message>> {
+        let _ = (reader_id, seqs);
+        Err(crate::BridgeError::Storage(
+            "ack_messages is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- Attachments ---
 
     /// Persists an uploaded attachment and returns its public metadata.

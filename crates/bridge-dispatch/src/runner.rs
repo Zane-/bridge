@@ -11,7 +11,7 @@ use bridge_core::{
     ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message, Project, SessionRoute,
     SessionState, now_rfc3339, now_utc,
 };
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -202,11 +202,36 @@ impl DispatcherRunner {
         })
     }
 
-    /// Runs the dispatcher daemon (or one pass when `opts.once` is set).
+    /// Runs the dispatcher daemon until `Ctrl-C` (or one pass when `opts.once` is set).
     ///
     /// # Errors
     /// Returns an error if startup recovery or Hub connectivity fails fatally.
     pub async fn run(&self, opts: RunOptions) -> Result<DispatchStats> {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctrl_c_task = if opts.once {
+            None
+        } else {
+            Some(tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(true);
+            }))
+        };
+        let result = self.run_until_shutdown(opts, shutdown_rx).await;
+        if let Some(handle) = ctrl_c_task {
+            handle.abort();
+        }
+        result
+    }
+
+    /// Runs the dispatcher daemon until `shutdown_rx` signals `true` (or one pass when `opts.once` is set).
+    ///
+    /// # Errors
+    /// Returns an error if startup recovery or Hub connectivity fails fatally.
+    pub async fn run_until_shutdown(
+        &self,
+        opts: RunOptions,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<DispatchStats> {
         if !self.config.enabled && !opts.dry_run {
             bail!(
                 "dispatcher is disabled (`enabled = false` in config); pass --dry-run to inspect routing or opt in explicitly"
@@ -259,10 +284,16 @@ impl DispatcherRunner {
 
         let mut totals = DispatchStats::default();
         loop {
+            if *shutdown_rx.borrow() {
+                info!(worker_id = %self.worker_id, "shutting down bridge dispatcher");
+                break;
+            }
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!(worker_id = %self.worker_id, "shutting down bridge dispatcher on Ctrl-C");
-                    break;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        info!(worker_id = %self.worker_id, "shutting down bridge dispatcher");
+                        break;
+                    }
                 }
                 Some(signal) = rx.recv() => {
                     match signal {

@@ -195,6 +195,13 @@ pub struct ServeArgs {
     /// Optional default project slug for inbound Discord messages (env `BRIDGE_PROJECT`).
     #[arg(long)]
     pub default_project: Option<String>,
+    /// Optional path to `dispatch.toml` for the embedded auto-routing session dispatcher
+    /// (defaults to `~/.local/share/bridge/dispatch.toml` when present and `enabled = true`).
+    #[arg(long)]
+    pub dispatch_config: Option<PathBuf>,
+    /// Disable the embedded auto-routing session dispatcher even when `dispatch.toml` is enabled.
+    #[arg(long)]
+    pub no_dispatch: bool,
 }
 
 impl Default for ServeArgs {
@@ -211,6 +218,8 @@ impl Default for ServeArgs {
             github_repo: None,
             github_sync_secs: CLI_DEFAULT_GITHUB_SYNC_SECS,
             default_project: None,
+            dispatch_config: None,
+            no_dispatch: false,
         }
     }
 }

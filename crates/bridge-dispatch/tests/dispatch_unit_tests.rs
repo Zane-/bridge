@@ -499,6 +499,12 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
     assert_eq!(agy_settings["toolPermission"], "request-review");
     assert_eq!(agy_settings["allowNonWorkspaceAccess"], false);
     assert_eq!(agy_settings["enableTerminalSandbox"], true);
+    let allow = agy_settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.iter().any(|v| v == "command(gh pr view)"));
+    assert!(allow.iter().any(|v| v == "command(gh pr diff)"));
+    assert!(allow.iter().any(|v| v == "command(gh pr checks)"));
+    assert!(!allow.iter().any(|v| v == "command(gh pr merge)"));
+    assert!(!allow.iter().any(|v| v == "command(gh pr comment)"));
     let deny = agy_settings["permissions"]["deny"].as_array().unwrap();
     assert!(deny.iter().any(|v| v == "write_file(*)"));
     assert!(deny.iter().any(|v| v == "command(git log --output)"));
@@ -536,6 +542,47 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
     assert!(
         elapsed < std::time::Duration::from_secs(4),
         "expected process-group kill within timeout, took {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_scrubs_parent_secrets_from_child_env() {
+    // Cargo always populates `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME` in the test process env.
+    // Neither is in the child env allow-list, proving non-allowlisted secrets (e.g.
+    // `DISCORD_BOT_TOKEN`, `BRIDGE_TOKEN`, broker keys) are stripped via `env_clear()`.
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "expected CARGO_MANIFEST_DIR in parent env"
+    );
+    let spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/usr/bin/env"),
+        args: vec![],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+    };
+    let out = bridge_dispatch::execute_command_spec(&spec, 5)
+        .await
+        .expect("run /usr/bin/env");
+    let keys: Vec<&str> = out
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(
+        !keys.contains(&"CARGO_MANIFEST_DIR"),
+        "parent env leaked into child: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"DISCORD_BOT_TOKEN"),
+        "secret env leaked into child: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"BRIDGE_TOKEN"),
+        "bridge token leaked into child: {keys:?}"
+    );
+    assert!(
+        keys.contains(&"PATH"),
+        "expected PATH preserved in sanitized child env: {keys:?}"
     );
 }
 

@@ -132,6 +132,7 @@ pub async fn create_item(
             branch: body.branch,
             head_sha: body.head_sha,
             checks_status: body.checks_status,
+            is_draft: false,
             parent_id: body.parent_id,
             blocked_by: body.blocked_by,
             acceptance_criteria: body.acceptance_criteria,

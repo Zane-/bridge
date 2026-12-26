@@ -29,6 +29,7 @@ fn pr_item(
         branch: None,
         head_sha: Some(head_sha.to_string()),
         checks_status: Some("green".to_string()),
+        is_draft: false,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),

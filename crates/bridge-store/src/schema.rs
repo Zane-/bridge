@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     branch TEXT,
     head_sha TEXT,
     checks_status TEXT,
+    is_draft INTEGER NOT NULL DEFAULT 0,
     parent_id TEXT,
     blocked_by_json TEXT NOT NULL DEFAULT '[]',
     acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
@@ -450,6 +451,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         (
             "claimed_at",
             "ALTER TABLE work_items ADD COLUMN claimed_at TEXT",
+        ),
+        (
+            "is_draft",
+            "ALTER TABLE work_items ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0",
         ),
     ];
     for (column, ddl) in migrations {

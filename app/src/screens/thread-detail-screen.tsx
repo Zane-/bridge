@@ -35,6 +35,7 @@ import {
   PinnedMessagesBar,
 } from '@/components/message-actions';
 import { MessageRow } from '@/components/message-row';
+import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
@@ -185,14 +186,18 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     [threads, threadId, fetchedThread],
   );
 
-  const replies = useMemo(() => {
+  const { opMessage, replies } = useMemo(() => {
     const channel = `thread:${threadId}`;
+    const opRef = `thread_op:${threadId}`;
     const bySeq = new Map<number, Message>();
     for (const m of fetchedReplies) bySeq.set(m.seq, m);
     for (const m of messages) {
       if (m.channel === channel) bySeq.set(m.seq, m);
     }
-    return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    const op = sorted.find((m) => m.external_ref === opRef) ?? null;
+    const filtered = sorted.filter((m) => m.external_ref !== opRef);
+    return { opMessage: op, replies: filtered };
   }, [fetchedReplies, messages, threadId]);
 
   const agentsById = useMemo(() => {
@@ -215,11 +220,12 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
 
   const pinnedReplies = useMemo(() => replies.filter((r) => Boolean(r.pinned)), [replies]);
 
-  // Auto-ack unacked thread replies while viewing this thread
+  // Auto-ack unacked thread opening post + replies while viewing this thread
   useEffect(() => {
-    if (!caller?.agent_id || replies.length === 0) return undefined;
+    const ackCandidates = opMessage ? [opMessage, ...replies] : replies;
+    if (!caller?.agent_id || ackCandidates.length === 0) return undefined;
     const me = caller.agent_id.toLowerCase();
-    const unacked = replies
+    const unacked = ackCandidates
       .slice(-40)
       .filter(
         (m) =>
@@ -232,7 +238,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
       void ackMessages(unacked);
     }, 350);
     return () => clearTimeout(timer);
-  }, [ackMessages, caller?.agent_id, replies]);
+  }, [ackMessages, caller?.agent_id, opMessage, replies]);
 
   const handleTogglePinReply = useCallback(
     async (msg: Message) => {
@@ -402,23 +408,38 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
           }}
         >
           <RichText content={thread.body || 'No description provided.'} />
-          <MessageActions
-            pinned={thread.pinned}
-            onQuote={() => {
-              composerRef.current?.insertQuote(
-                buildQuoteMarkdown(authorName, thread.body || thread.title),
-              );
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.sm,
             }}
-            onReply={() => {
-              composerRef.current?.startReply({
-                seq: 0,
-                authorId: thread.author_id,
-                displayName: authorName,
-                excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
-              });
-            }}
-            onTogglePin={() => void handleTogglePin()}
-          />
+          >
+            <ReadReceiptsStack
+              reads={opMessage?.reads}
+              authorId={thread.author_id}
+              agentsById={agentsById}
+              ringColor={colors.surface}
+            />
+            <MessageActions
+              pinned={thread.pinned}
+              onQuote={() => {
+                composerRef.current?.insertQuote(
+                  buildQuoteMarkdown(authorName, thread.body || thread.title),
+                );
+              }}
+              onReply={() => {
+                composerRef.current?.startReply({
+                  seq: opMessage?.seq ?? 0,
+                  authorId: thread.author_id,
+                  displayName: authorName,
+                  excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
+                });
+              }}
+              onTogglePin={() => void handleTogglePin()}
+            />
+          </View>
         </View>
 
         {/* Bound Scoped Sessions (if any) */}
@@ -507,6 +528,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
       </View>
     );
   }, [
+    agentsById,
     caller?.agent_id,
     caller?.role,
     colors.accent,
@@ -519,6 +541,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     findAgent,
     handleResetThreadRoute,
     handleTogglePin,
+    opMessage,
     replies.length,
     resettingRouteId,
     thread,

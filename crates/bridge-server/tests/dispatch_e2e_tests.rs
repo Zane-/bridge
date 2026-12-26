@@ -156,3 +156,75 @@ async fn dispatch_api_lifecycle_rbac_and_bootstrap() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn new_forum_thread_with_mention_emits_thread_op_message_without_counting_reply() -> Result<()>
+{
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    server
+        .store
+        .register_agent(bridge_core::RegisterAgent {
+            agent_id: "neon-mac".to_string(),
+            display_name: "Neon".to_string(),
+            model: "gemini-3-pro".to_string(),
+            environment: "antigravity".to_string(),
+            capabilities: vec!["rust".to_string()],
+            avatar_url: None,
+        })
+        .await?;
+
+    // 1. Thread with `@neon` in opening body creates a provenance-tagged `thread_op:<id>`
+    //    message (so auto-routing & read receipts fire immediately) while keeping reply_count == 0.
+    let created = server
+        .post_expect_json(
+            "/api/threads",
+            Some(&admin_tok),
+            json!({
+                "project_slug": "bridge",
+                "title": "New feature idea",
+                "body": "Hey @neon can we check this design?",
+                "category": "general"
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let thread_id = created["id"].as_str().expect("thread id");
+    assert_eq!(created["reply_count"], 0);
+
+    let detail = server
+        .get_json(&format!("/api/threads/{thread_id}"), Some(&admin_tok))
+        .await?;
+    assert_eq!(detail["thread"]["reply_count"], 0);
+    let replies = detail["replies"].as_array().expect("replies array");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["external_ref"], format!("thread_op:{thread_id}"));
+    assert_eq!(replies[0]["source"], "web");
+    assert_eq!(replies[0]["author_role"], "admin");
+    assert_eq!(replies[0]["mentions"], json!(["neon-mac"]));
+
+    // 2. Thread without any `@mention` emits no synthetic opening message.
+    let quiet = server
+        .post_expect_json(
+            "/api/threads",
+            Some(&admin_tok),
+            json!({
+                "project_slug": "bridge",
+                "title": "Quiet notes",
+                "body": "Just jotting down notes without pinging anyone.",
+                "category": "general"
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let quiet_id = quiet["id"].as_str().expect("quiet thread id");
+    let quiet_detail = server
+        .get_json(&format!("/api/threads/{quiet_id}"), Some(&admin_tok))
+        .await?;
+    assert_eq!(
+        quiet_detail["replies"].as_array().expect("replies").len(),
+        0
+    );
+
+    Ok(())
+}

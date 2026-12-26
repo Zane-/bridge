@@ -571,7 +571,7 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
     let (head_review, last_reviewed_sha) = evaluate_head_reviews(&eligible_reviews, head_sha);
 
     let is_pr = item.kind == bridge_core::ItemKind::Pr;
-    let is_draft = is_pr && item.status == ItemStatus::InProgress;
+    let is_draft = is_pr && (item.is_draft || item.status == ItemStatus::InProgress);
     let expected_reviewer = expected_reviewer_name(author_slot, &neon_mark);
 
     let ctx = GateContext {
@@ -631,6 +631,7 @@ mod tests {
             branch: Some("fix/oms".to_string()),
             head_sha: Some("1234567890abcdef".to_string()),
             checks_status: Some("passing".to_string()),
+            is_draft: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -897,6 +898,32 @@ mod tests {
                 .iter()
                 .any(|b| b.contains("Presubmit/checks"))
         );
+
+        // Even with green checks AND status == Approved, explicit `is_draft = true` keeps PR gated.
+        pr.checks_status = Some("passing".to_string());
+        pr.is_draft = true;
+        let approved_but_still_draft = compute_review_summary(&pr, std::slice::from_ref(&rev));
+        assert_eq!(
+            approved_but_still_draft.review_status,
+            "Draft · approved on head"
+        );
+        assert_eq!(
+            approved_but_still_draft.review_bucket,
+            ReviewBucket::Running
+        );
+        assert!(!approved_but_still_draft.merge_gate_passed);
+        assert!(approved_but_still_draft.is_draft);
+        assert_eq!(
+            approved_but_still_draft.next_actor.as_deref(),
+            Some("Author")
+        );
+        assert!(
+            approved_but_still_draft
+                .gate_blockers
+                .iter()
+                .any(|b| b.contains("draft"))
+        );
+        pr.is_draft = false;
 
         // Even with green checks, a draft PR stays gated until marked ready.
         pr.checks_status = Some("passing".to_string());

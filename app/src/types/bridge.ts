@@ -147,6 +147,7 @@ export interface WorkItem {
   branch?: string | null;
   head_sha?: string | null;
   checks_status?: string | null;
+  is_draft?: boolean;
   parent_id?: string | null;
   blocked_by?: string[];
   acceptance_criteria?: AcceptanceCriterion[];

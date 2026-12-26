@@ -28,7 +28,8 @@ pub use store::{
     ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_LIMIT,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage,
     ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter, SetTyping,
-    SubmitReview, ThreadFilter, UpdateItem, UpdateThread, UpsertProject, thread_channel,
+    SubmitReview, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateItem, UpdateThread,
+    UpsertProject, thread_channel, thread_op_external_ref,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,

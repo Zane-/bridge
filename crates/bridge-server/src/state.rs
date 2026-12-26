@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bridge_core::BridgeStore;
 use bridge_mcp::{BridgeHooks, McpState};
+use tokio::sync::watch;
 
 use crate::auth::AuthConfig;
 use crate::hooks::BridgeRuntimeStatus;
@@ -21,6 +22,8 @@ pub struct AppState {
     pub bridges: BridgeRuntimeStatus,
     /// Public or local base URL used when generating client configuration snippets.
     pub hub_public_url: String,
+    /// Graceful server shutdown signal used to close open SSE streams immediately on exit.
+    pub shutdown_rx: watch::Receiver<bool>,
 }
 
 impl AppState {
@@ -33,13 +36,22 @@ impl AppState {
         bridges: BridgeRuntimeStatus,
         hub_public_url: impl Into<String>,
     ) -> Self {
+        let (_tx, shutdown_rx) = watch::channel(false);
         Self {
             store,
             hooks,
             auth,
             bridges,
             hub_public_url: hub_public_url.into(),
+            shutdown_rx,
         }
+    }
+
+    /// Attaches a live shutdown signal receiver so open SSE streams terminate on server exit.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = shutdown_rx;
+        self
     }
 
     /// Builds the [`McpState`] sharing this server's `store` and `hooks`.

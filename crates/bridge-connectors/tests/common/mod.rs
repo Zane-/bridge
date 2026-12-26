@@ -184,6 +184,7 @@ impl BridgeStore for InMemoryStore {
             branch: input.branch,
             head_sha: input.head_sha,
             checks_status: input.checks_status,
+            is_draft: input.is_draft,
             parent_id: input.parent_id,
             blocked_by: input.blocked_by,
             acceptance_criteria: input.acceptance_criteria,
@@ -235,6 +236,9 @@ impl BridgeStore for InMemoryStore {
         }
         if let Some(v) = patch.checks_status {
             item.checks_status = Some(v);
+        }
+        if let Some(v) = patch.is_draft {
+            item.is_draft = v;
         }
         item.updated_at = now_rfc3339();
         let cloned = item.clone();

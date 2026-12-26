@@ -776,6 +776,7 @@ fn build_pr_create_input(
         branch: non_empty(&pr.head_ref_name).map(str::to_string),
         head_sha: non_empty(&pr.head_ref_oid).map(str::to_string),
         checks_status,
+        is_draft: pr.is_draft,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
@@ -821,6 +822,9 @@ fn build_pr_update_patch(
     }
     if checks_status.is_some() && existing.checks_status != checks_status {
         patch.checks_status = checks_status;
+    }
+    if existing.is_draft != pr.is_draft {
+        patch.is_draft = Some(pr.is_draft);
     }
 
     if pr.is_merged() {
@@ -870,6 +874,7 @@ fn has_update(patch: &UpdateItem) -> bool {
         || patch.branch.is_some()
         || patch.head_sha.is_some()
         || patch.checks_status.is_some()
+        || patch.is_draft.is_some()
 }
 
 fn sha_matches(full_or_a: &str, short_or_b: &str) -> bool {

@@ -227,6 +227,9 @@ pub struct WorkItem {
     /// Latest CI/presubmit status summary (e.g. `"passing"`, `"failing"`, `"pending"`).
     #[serde(default)]
     pub checks_status: Option<String>,
+    /// Whether an associated GitHub pull request is currently a draft.
+    #[serde(default)]
+    pub is_draft: bool,
     /// Optional parent work item ID (strictly 1-level hierarchy within the same project).
     #[serde(default)]
     pub parent_id: Option<String>,

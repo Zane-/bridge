@@ -15,6 +15,17 @@ use crate::types::{
     TokenRecord, TypingIndicator, WorkItem,
 };
 
+/// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
+/// thread's opening post trigger auto-routing, `bridge_wait`, and read receipts without
+/// duplicating the body in replies or incrementing `reply_count`.
+pub const THREAD_OP_EXTERNAL_REF_PREFIX: &str = "thread_op:";
+
+/// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
+#[must_use]
+pub fn thread_op_external_ref(thread_id: &str) -> String {
+    format!("{THREAD_OP_EXTERNAL_REF_PREFIX}{}", thread_id.trim())
+}
+
 /// Default item claim lease duration in seconds (30 minutes).
 pub const DEFAULT_LEASE_SECS: u64 = 1_800;
 
@@ -191,6 +202,9 @@ pub struct CreateItem {
     /// Latest CI/presubmit status string.
     #[serde(default)]
     pub checks_status: Option<String>,
+    /// Whether an associated PR is currently a draft.
+    #[serde(default)]
+    pub is_draft: bool,
     /// Optional parent work item ID (strictly 1-level hierarchy within the same project).
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -246,6 +260,9 @@ pub struct UpdateItem {
     /// Updated CI/presubmit status string.
     #[serde(default)]
     pub checks_status: Option<String>,
+    /// Updated PR draft flag.
+    #[serde(default)]
+    pub is_draft: Option<bool>,
     /// Updated parent work item ID (strictly 1-level hierarchy). Ignored when `clear_parent == true`.
     #[serde(default)]
     pub parent_id: Option<String>,

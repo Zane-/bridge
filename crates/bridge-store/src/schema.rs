@@ -66,10 +66,6 @@ CREATE TABLE IF NOT EXISTS work_items (
     updated_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_work_items_parent
-    ON work_items (parent_id)
-    WHERE parent_id IS NOT NULL;
-
 CREATE UNIQUE INDEX IF NOT EXISTS idx_work_items_project_pr
     ON work_items (project_slug, pr_number)
     WHERE pr_number IS NOT NULL;
@@ -453,4 +449,79 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
     )
     .map_err(|err| map_sqlite_err("create idx_work_items_parent", &err))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn init_schema_migrates_legacy_work_items_and_approvals_tables_cleanly() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate a legacy DB created before Step 2 and Step 3 columns existed.
+        conn.execute_batch(
+            "CREATE TABLE work_items (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_slug TEXT NOT NULL,
+                external_id TEXT,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                author_id TEXT NOT NULL,
+                author_model TEXT,
+                assignee_id TEXT,
+                lease_expires_at TEXT,
+                lease_note TEXT,
+                pr_number INTEGER,
+                pr_url TEXT,
+                branch TEXT,
+                head_sha TEXT,
+                checks_status TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE approvals (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_slug TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                message_seq INTEGER,
+                requester_id TEXT NOT NULL,
+                action_kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                target TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                options_json TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending',
+                decision TEXT,
+                decision_note TEXT,
+                decided_by TEXT,
+                decided_at TEXT,
+                expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        // Must migrate cleanly without failing on idx_work_items_parent!
+        init_schema(&conn).unwrap();
+        // Idempotent second run must also succeed cleanly.
+        init_schema(&conn).unwrap();
+
+        let item_cols = table_columns(&conn, "work_items").unwrap();
+        assert!(item_cols.contains("parent_id"));
+        assert!(item_cols.contains("blocked_by_json"));
+        assert!(item_cols.contains("acceptance_criteria_json"));
+        assert!(item_cols.contains("external_readonly"));
+
+        let apr_cols = table_columns(&conn, "approvals").unwrap();
+        assert!(apr_cols.contains("option_specs_json"));
+        assert!(apr_cols.contains("decision_approved"));
+        assert!(apr_cols.contains("used_at"));
+        assert!(apr_cols.contains("used_by"));
+    }
 }

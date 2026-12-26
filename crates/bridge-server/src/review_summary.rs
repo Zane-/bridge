@@ -312,7 +312,11 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
     let has_stale_head =
         head_sha.is_some() && !eligible_reviews.is_empty() && latest_current_by_reviewer.is_empty();
 
-    let (review_status, review_bucket) = if item.status == ItemStatus::Blocked {
+    let (review_status, review_bucket) = if item.status == ItemStatus::Merged {
+        ("Merged".to_string(), ReviewBucket::Ready)
+    } else if item.status == ItemStatus::Closed {
+        ("Closed".to_string(), ReviewBucket::Ready)
+    } else if item.status == ItemStatus::Blocked {
         ("Needs Zane".to_string(), ReviewBucket::NeedsZane)
     } else if head_sha.is_none() {
         ("No head SHA".to_string(), ReviewBucket::NeedsReviewer)
@@ -591,5 +595,35 @@ mod tests {
         assert_eq!(summary.review_marks.neon.state, MarkState::Approved);
         assert_eq!(summary.review_marks.neon.label, "Approved");
         assert!(!summary.review_marks.neon.stale);
+    }
+
+    #[test]
+    fn merged_and_closed_items_report_terminal_status() {
+        let mut merged = sample_pr("opus-mac", "Claude", ItemStatus::Merged);
+        let approved = sample_review(
+            "r1",
+            "neon-mac",
+            "Gemini Neon",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-26T09:00:00Z",
+        );
+        let summary = compute_review_summary(&merged, &[approved]);
+        assert_eq!(summary.review_status, "Merged");
+        assert_eq!(summary.review_bucket, ReviewBucket::Ready);
+        assert_eq!(summary.review_marks.neon.state, MarkState::Approved);
+        assert_eq!(summary.review_marks.tuppence.state, MarkState::Author);
+
+        // Even with missing head_sha or unreviewed history, merged/closed never claims
+        // "Ready to merge" or "Waiting for Neon".
+        merged.head_sha = None;
+        let merged_no_sha = compute_review_summary(&merged, &[]);
+        assert_eq!(merged_no_sha.review_status, "Merged");
+        assert_eq!(merged_no_sha.review_bucket, ReviewBucket::Ready);
+
+        let closed = sample_pr("neon-mac", "Gemini Neon", ItemStatus::Closed);
+        let closed_summary = compute_review_summary(&closed, &[]);
+        assert_eq!(closed_summary.review_status, "Closed");
+        assert_eq!(closed_summary.review_bucket, ReviewBucket::Ready);
     }
 }

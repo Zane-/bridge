@@ -2,6 +2,7 @@ import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -46,7 +47,19 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const [sending, setSending] = useState(false);
   const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
   const composerRef = useRef<MentionComposerHandle>(null);
+
+  useEffect(() => {
+    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const subShow = Keyboard.addListener(showEv, () => setKeyboardVisible(true));
+    const subHide = Keyboard.addListener(hideEv, () => setKeyboardVisible(false));
+    return () => {
+      subShow.remove();
+      subHide.remove();
+    };
+  }, []);
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
@@ -131,18 +144,14 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
         displayName: name,
         excerpt: buildMessageExcerpt(msg.body, 110),
       });
-      const mentionPrefix = `@${msg.author_id} `;
-      setReplyText((prev) => {
-        if (prev.toLowerCase().includes(`@${msg.author_id.toLowerCase()}`)) return prev;
-        return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
-      });
+      composerRef.current?.addMention(msg.author_id);
       requestAnimationFrame(() => composerRef.current?.focus());
     },
     [resolveReplyName],
   );
 
-  const handleSendReply = async () => {
-    const body = replyText.trim();
+  const handleSendReply = async (composedBody: string) => {
+    const body = composedBody.trim();
     if (!body || sending || !thread || thread.locked) return;
     setSending(true);
     try {
@@ -378,13 +387,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
                     displayName: name,
                     excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
                   });
-                  const mentionPrefix = `@${thread.author_id} `;
-                  setReplyText((prev) => {
-                    if (prev.toLowerCase().includes(`@${thread.author_id.toLowerCase()}`)) {
-                      return prev;
-                    }
-                    return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
-                  });
+                  composerRef.current?.addMention(thread.author_id);
                   requestAnimationFrame(() => composerRef.current?.focus());
                 }}
                 onTogglePin={() => void handleTogglePin()}
@@ -462,7 +465,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
               placeholder="Write a reply… (@all, @neon, @tuppence)"
               sendLabel="Post reply"
               sendVariant="icon"
-              bottomInset={Math.max(insets.bottom, spacing.xs)}
+              bottomInset={keyboardVisible ? 4 : Math.max(insets.bottom, spacing.sm)}
               replyContext={replyContext}
               onClearReply={() => setReplyContext(null)}
             />

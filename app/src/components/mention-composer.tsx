@@ -1,7 +1,12 @@
+import * as Clipboard from 'expo-clipboard';
+import * as DocumentPicker from 'expo-document-picker';
 import * as Haptics from 'expo-haptics';
+import { Image } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
 import React, {
   forwardRef,
   useCallback,
+  useEffect,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -20,9 +25,10 @@ import {
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
-import { classifyModel } from '@/lib/format';
+import { classifyModel, formatBytes } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
+import type { AttachmentMeta } from '@/types/bridge';
 
 export interface ReplyContext {
   seq: number;
@@ -33,12 +39,13 @@ export interface ReplyContext {
 
 export interface MentionComposerHandle {
   focus: () => void;
+  addMention: (handle: string) => void;
 }
 
 export interface MentionComposerProps {
   value: string;
   onChangeText: (text: string) => void;
-  onSend: () => void | Promise<void>;
+  onSend: (composedBody: string) => void | Promise<void>;
   sending: boolean;
   placeholder: string;
   sendLabel?: string;
@@ -55,6 +62,16 @@ interface MentionOption {
   kind: 'all' | 'agent' | 'human';
   avatarUrl?: string | null;
   online?: boolean;
+}
+
+interface PendingAttachment {
+  localId: string;
+  filename: string;
+  previewUri?: string;
+  isImage: boolean;
+  uploading: boolean;
+  meta?: AttachmentMeta;
+  error?: string;
 }
 
 interface ActiveMention {
@@ -77,6 +94,36 @@ function findActiveMention(text: string, cursor: number): ActiveMention | null {
   };
 }
 
+function extractPrNumbers(text: string): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const re = /(?<![a-zA-Z0-9_])#([1-9][0-9]{1,6})\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n) && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Could not read file payload'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read file'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposerProps>(
   function MentionComposer(
     {
@@ -94,21 +141,18 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     ref,
   ) {
     const { colors } = useAppTheme();
-    const { agents, messages, caller } = useBridgeStore();
+    const { agents, messages, caller, uploadAttachment, showToast, setQuickRef, serverUrl, authToken } =
+      useBridgeStore();
     const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
-    const [cursor, setCursor] = useState(value.length);
+    const [selection, setSelection] = useState<{ start: number; end: number }>({
+      start: value.length,
+      end: value.length,
+    });
     const [highlightIndex, setHighlightIndex] = useState(0);
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-
-    useImperativeHandle(
-      ref,
-      () => ({
-        focus: () => {
-          inputRef.current?.focus();
-        },
-      }),
-      [],
-    );
+    const [mentionChips, setMentionChips] = useState<string[]>([]);
+    const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+    const [showFormatBar, setShowFormatBar] = useState(false);
 
     const mentionOptions = useMemo<MentionOption[]>(() => {
       const seen = new Set<string>(['all']);
@@ -147,8 +191,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           seen.add(key);
           list.push({
             handle: caller.agent_id,
-            displayName:
-              caller.agent_id.charAt(0).toUpperCase() + caller.agent_id.slice(1),
+            displayName: caller.agent_id.charAt(0).toUpperCase() + caller.agent_id.slice(1),
             subtitle: caller.role === 'admin' ? 'Human · admin' : caller.role,
             kind: 'human',
           });
@@ -172,7 +215,48 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       return list;
     }, [agents, caller, messages]);
 
-    const activeMention = useMemo(() => findActiveMention(value, cursor), [value, cursor]);
+    const optionByHandle = useMemo(() => {
+      const map = new Map<string, MentionOption>();
+      for (const opt of mentionOptions) {
+        map.set(opt.handle.toLowerCase(), opt);
+        // Also resolve short display names like @neon -> neon-mac, @tuppence -> opus-mac
+        const dn = opt.displayName.toLowerCase();
+        if (dn && !dn.includes(' ') && !map.has(dn)) {
+          map.set(dn, opt);
+        }
+      }
+      return map;
+    }, [mentionOptions]);
+
+    const addMentionChip = useCallback(
+      (rawHandle: string) => {
+        const normalized = rawHandle.trim().replace(/^@/, '').toLowerCase();
+        if (!normalized) return;
+        const resolved = optionByHandle.get(normalized)?.handle ?? normalized;
+        setMentionChips((prev) =>
+          prev.some((h) => h.toLowerCase() === resolved.toLowerCase()) ? prev : [...prev, resolved],
+        );
+      },
+      [optionByHandle],
+    );
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => {
+          inputRef.current?.focus();
+        },
+        addMention: (handle: string) => {
+          addMentionChip(handle);
+        },
+      }),
+      [addMentionChip],
+    );
+
+    const activeMention = useMemo(
+      () => findActiveMention(value, selection.end),
+      [value, selection.end],
+    );
 
     const filteredOptions = useMemo(() => {
       if (!activeMention) return [];
@@ -187,36 +271,59 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       );
     }, [activeMention, dismissedAt, mentionOptions]);
 
+    const prChips = useMemo(() => extractPrNumbers(value), [value]);
     const showPopover = filteredOptions.length > 0;
     const safeHighlight =
       filteredOptions.length > 0 ? Math.min(highlightIndex, filteredOptions.length - 1) : 0;
 
+    // Auto-convert completed valid @mentions (followed by whitespace) into validated mention chips!
     const handleChangeText = useCallback(
       (next: string) => {
+        const completed = /(^|[\s([{\u2014-])@([A-Za-z0-9_.-]+)(\s)$/.exec(next);
+        if (completed) {
+          const typedHandle = completed[2].toLowerCase();
+          const matched = optionByHandle.get(typedHandle);
+          if (matched) {
+            const stripped = next.slice(0, next.length - completed[2].length - 2);
+            const cleanNext = stripped.endsWith(' ') || stripped === '' ? stripped : `${stripped} `;
+            addMentionChip(matched.handle);
+            onChangeText(cleanNext);
+            setSelection({ start: cleanNext.length, end: cleanNext.length });
+            setHighlightIndex(0);
+            setDismissedAt(null);
+            if (Platform.OS === 'ios') {
+              void Haptics.selectionAsync();
+            }
+            return;
+          }
+        }
+
+        const delta = next.length - value.length;
         onChangeText(next);
-        setCursor((prev) => {
-          const delta = next.length - value.length;
-          return prev < value.length
-            ? Math.max(0, Math.min(next.length, prev + delta))
-            : next.length;
+        setSelection((prev) => {
+          const pos =
+            prev.end < value.length
+              ? Math.max(0, Math.min(next.length, prev.end + delta))
+              : next.length;
+          return { start: pos, end: pos };
         });
         setHighlightIndex(0);
         setDismissedAt(null);
       },
-      [onChangeText, value.length],
+      [addMentionChip, onChangeText, optionByHandle, value.length],
     );
 
-    const insertMention = useCallback(
+    const selectMentionOption = useCallback(
       (option: MentionOption) => {
         if (!activeMention) return;
         const prefix = value.slice(0, activeMention.start);
         const suffix = value.slice(activeMention.end);
-        const spacer = suffix.startsWith(' ') ? '' : ' ';
-        const inserted = `@${option.handle}${spacer}`;
-        const nextText = `${prefix}${inserted}${suffix}`;
-        const nextCursor = prefix.length + inserted.length;
+        // Replace the @query text cleanly with a validated Mention Chip above the input!
+        const nextText = `${prefix}${suffix.replace(/^\s+/, '')}`.replace(/^\s+/, '');
+        const nextCursor = Math.min(prefix.length, nextText.length);
+        addMentionChip(option.handle);
         onChangeText(nextText);
-        setCursor(nextCursor);
+        setSelection({ start: nextCursor, end: nextCursor });
         setHighlightIndex(0);
         setDismissedAt(null);
         if (Platform.OS === 'ios') {
@@ -226,8 +333,310 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           inputRef.current?.focus();
         });
       },
-      [activeMention, onChangeText, value],
+      [activeMention, addMentionChip, onChangeText, value],
     );
+
+    const queueAndUpload = useCallback(
+      async (item: {
+        filename: string;
+        contentType: string;
+        dataBase64: string;
+        previewUri?: string;
+        isImage: boolean;
+      }) => {
+        const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        setAttachments((prev) => [
+          ...prev,
+          {
+            localId,
+            filename: item.filename,
+            previewUri: item.previewUri,
+            isImage: item.isImage,
+            uploading: true,
+          },
+        ]);
+        try {
+          const meta = await uploadAttachment({
+            filename: item.filename,
+            content_type: item.contentType,
+            data_base64: item.dataBase64,
+          });
+          setAttachments((prev) =>
+            prev.map((a) =>
+              a.localId === localId
+                ? { ...a, uploading: false, meta, isImage: meta.is_image, filename: meta.filename }
+                : a,
+            ),
+          );
+          if (Platform.OS === 'ios') {
+            void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Upload failed';
+          setAttachments((prev) => prev.filter((a) => a.localId !== localId));
+          showToast(message, 'danger');
+        }
+      },
+      [showToast, uploadAttachment],
+    );
+
+    const handlePickPhoto = useCallback(async () => {
+      if (Platform.OS === 'web') {
+        const doc = (globalThis as unknown as { document?: Document }).document;
+        if (!doc) return;
+        const input = doc.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.multiple = true;
+        input.onchange = () => {
+          const files = input.files ? Array.from(input.files) : [];
+          for (const file of files) {
+            void blobToBase64(file).then((dataUri) =>
+              queueAndUpload({
+                filename: file.name || 'image.png',
+                contentType: file.type || 'image/png',
+                dataBase64: dataUri,
+                previewUri: dataUri,
+                isImage: true,
+              }),
+            );
+          }
+        };
+        input.click();
+        return;
+      }
+
+      try {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!perm.granted) {
+          showToast('Allow Photos access in Settings to attach images', 'warning');
+          return;
+        }
+        const res = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ['images'],
+          allowsMultipleSelection: true,
+          quality: 0.82,
+          base64: true,
+        });
+        if (res.canceled || !res.assets?.length) return;
+        for (const asset of res.assets) {
+          if (!asset.base64) continue;
+          const mime = asset.mimeType || 'image/jpeg';
+          const ext = mime.includes('png') ? 'png' : 'jpg';
+          const filename = asset.fileName || `photo-${Date.now()}.${ext}`;
+          void queueAndUpload({
+            filename,
+            contentType: mime,
+            dataBase64: asset.base64,
+            previewUri: asset.uri,
+            isImage: true,
+          });
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not pick photo', 'danger');
+      }
+    }, [queueAndUpload, showToast]);
+
+    const handlePickFile = useCallback(async () => {
+      if (Platform.OS === 'web') {
+        const doc = (globalThis as unknown as { document?: Document }).document;
+        if (!doc) return;
+        const input = doc.createElement('input');
+        input.type = 'file';
+        input.multiple = true;
+        input.onchange = () => {
+          const files = input.files ? Array.from(input.files) : [];
+          for (const file of files) {
+            void blobToBase64(file).then((dataUri) =>
+              queueAndUpload({
+                filename: file.name || 'attachment.bin',
+                contentType: file.type || 'application/octet-stream',
+                dataBase64: dataUri,
+                previewUri: file.type.startsWith('image/') ? dataUri : undefined,
+                isImage: file.type.startsWith('image/'),
+              }),
+            );
+          }
+        };
+        input.click();
+        return;
+      }
+
+      try {
+        const res = await DocumentPicker.getDocumentAsync({
+          copyToCacheDirectory: true,
+          multiple: true,
+        });
+        if (res.canceled || !res.assets?.length) return;
+        for (const asset of res.assets) {
+          const response = await fetch(asset.uri);
+          const blob = await response.blob();
+          const dataUri = await blobToBase64(blob);
+          const mime = asset.mimeType || blob.type || 'application/octet-stream';
+          void queueAndUpload({
+            filename: asset.name || 'file.bin',
+            contentType: mime,
+            dataBase64: dataUri,
+            previewUri: mime.startsWith('image/') ? asset.uri : undefined,
+            isImage: mime.startsWith('image/'),
+          });
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not pick file', 'danger');
+      }
+    }, [queueAndUpload, showToast]);
+
+    const handlePasteClipboardImage = useCallback(async () => {
+      try {
+        const hasImg = await Clipboard.hasImageAsync();
+        if (!hasImg) {
+          showToast('No image found on clipboard', 'info');
+          return;
+        }
+        const img = await Clipboard.getImageAsync({ format: 'png' });
+        if (!img?.data) {
+          showToast('Could not read clipboard image', 'warning');
+          return;
+        }
+        const dataUri = img.data.startsWith('data:')
+          ? img.data
+          : `data:image/png;base64,${img.data}`;
+        await queueAndUpload({
+          filename: `pasted-${Date.now()}.png`,
+          contentType: 'image/png',
+          dataBase64: dataUri,
+          previewUri: dataUri,
+          isImage: true,
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Clipboard image paste failed', 'danger');
+      }
+    }, [queueAndUpload, showToast]);
+
+    // Web Cmd+V / Ctrl+V image paste capture directly on window when input is active
+    useEffect(() => {
+      if (Platform.OS !== 'web') return undefined;
+      const win = globalThis as unknown as {
+        addEventListener?: (t: string, fn: (e: ClipboardEvent) => void) => void;
+        removeEventListener?: (t: string, fn: (e: ClipboardEvent) => void) => void;
+      };
+      const onPaste = (e: ClipboardEvent) => {
+        const items = e.clipboardData?.items;
+        if (!items) return;
+        for (let i = 0; i < items.length; i += 1) {
+          const entry = items[i];
+          if (entry && entry.type.startsWith('image/')) {
+            const file = entry.getAsFile();
+            if (!file) continue;
+            e.preventDefault();
+            void blobToBase64(file).then((dataUri) =>
+              queueAndUpload({
+                filename: file.name || `pasted-${Date.now()}.png`,
+                contentType: file.type || 'image/png',
+                dataBase64: dataUri,
+                previewUri: dataUri,
+                isImage: true,
+              }),
+            );
+          }
+        }
+      };
+      win.addEventListener?.('paste', onPaste);
+      return () => win.removeEventListener?.('paste', onPaste);
+    }, [queueAndUpload]);
+
+    const applyMarkdownFormat = useCallback(
+      (kind: 'bold' | 'italic' | 'code' | 'quote' | 'mention') => {
+        if (Platform.OS === 'ios') {
+          void Haptics.selectionAsync();
+        }
+        const start = Math.max(0, Math.min(selection.start, value.length));
+        const end = Math.max(start, Math.min(selection.end, value.length));
+        const selected = value.slice(start, end);
+        const before = value.slice(0, start);
+        const after = value.slice(end);
+
+        if (kind === 'mention') {
+          const spacer = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+          const next = `${before}${spacer}@${after}`;
+          const pos = before.length + spacer.length + 1;
+          onChangeText(next);
+          setSelection({ start: pos, end: pos });
+          setDismissedAt(null);
+          requestAnimationFrame(() => inputRef.current?.focus());
+          return;
+        }
+
+        let insert = '';
+        let cursorOffset = 0;
+        if (kind === 'bold') {
+          insert = selected ? `**${selected}**` : '**bold**';
+          cursorOffset = selected ? insert.length : 2;
+        } else if (kind === 'italic') {
+          insert = selected ? `*${selected}*` : '*italic*';
+          cursorOffset = selected ? insert.length : 1;
+        } else if (kind === 'code') {
+          insert = selected
+            ? selected.includes('\n')
+              ? `\`\`\`\n${selected}\n\`\`\``
+              : `\`${selected}\``
+            : '`code`';
+          cursorOffset = selected ? insert.length : 1;
+        } else if (kind === 'quote') {
+          const nl = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
+          insert = selected ? `${nl}> ${selected}\n` : `${nl}> `;
+          cursorOffset = insert.length;
+        }
+
+        const next = `${before}${insert}${after}`;
+        const pos = before.length + cursorOffset;
+        onChangeText(next);
+        setSelection({ start: pos, end: pos });
+        requestAnimationFrame(() => inputRef.current?.focus());
+      },
+      [onChangeText, selection.end, selection.start, value],
+    );
+
+    const anyUploading = attachments.some((a) => a.uploading);
+    const readyAttachments = useMemo(
+      () => attachments.filter((a) => !a.uploading && a.meta),
+      [attachments],
+    );
+    const canSend =
+      !sending && !anyUploading && (Boolean(value.trim()) || readyAttachments.length > 0);
+
+    const handleSubmit = useCallback(async () => {
+      if (!canSend) return;
+      const parts: string[] = [];
+
+      // Prefix validated mention chips (deduplicated against mentions already typed in body)
+      const bodyLower = value.toLowerCase();
+      const missingMentions = mentionChips.filter(
+        (h) => !bodyLower.includes(`@${h.toLowerCase()}`),
+      );
+      const mentionPrefix =
+        missingMentions.length > 0 ? `${missingMentions.map((h) => `@${h}`).join(' ')} ` : '';
+
+      const textPart = `${mentionPrefix}${value.trim()}`.trim();
+      if (textPart) parts.push(textPart);
+
+      for (const att of readyAttachments) {
+        if (!att.meta) continue;
+        const safeLabel = att.meta.filename.replace(/[\[\]]/g, '');
+        parts.push(
+          att.meta.is_image
+            ? `![${safeLabel}](${att.meta.url})`
+            : `[${safeLabel}](${att.meta.url})`,
+        );
+      }
+
+      const finalBody = parts.join('\n\n').trim();
+      if (!finalBody) return;
+
+      await onSend(finalBody);
+      setMentionChips([]);
+      setAttachments([]);
+    }, [canSend, mentionChips, onSend, readyAttachments, value]);
 
     const handleKeyPress = useCallback(
       (e: { nativeEvent: unknown; preventDefault?: () => void }) => {
@@ -250,7 +659,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             const chosen = filteredOptions[safeHighlight];
             if (chosen) {
               e.preventDefault?.();
-              insertMention(chosen);
+              selectMentionOption(chosen);
               return;
             }
           }
@@ -262,11 +671,21 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         }
         if (native.key === 'Enter' && !native.shiftKey) {
           e.preventDefault?.();
-          void onSend();
+          void handleSubmit();
         }
       },
-      [activeMention, filteredOptions, insertMention, onSend, safeHighlight, showPopover],
+      [
+        activeMention,
+        filteredOptions,
+        handleSubmit,
+        safeHighlight,
+        selectMentionOption,
+        showPopover,
+      ],
     );
+
+    const mediaHeaders =
+      Platform.OS !== 'web' && authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
 
     return (
       <View
@@ -327,7 +746,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                     key={opt.handle}
                     accessibilityRole="button"
                     accessibilityLabel={`Mention @${opt.handle}`}
-                    onPress={() => insertMention(opt)}
+                    onPress={() => selectMentionOption(opt)}
                     style={({ pressed }) => ({
                       flexDirection: 'row',
                       alignItems: 'center',
@@ -458,53 +877,412 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           </View>
         ) : null}
 
-        {/* Input Row */}
+        {/* Attachment Preview Tray above Composer */}
+        {attachments.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="always"
+            contentContainerStyle={{
+              paddingHorizontal: spacing.md,
+              paddingTop: spacing.sm,
+              gap: spacing.sm,
+            }}
+          >
+            {attachments.map((att) => {
+              const imgUri =
+                att.previewUri ||
+                (att.meta?.is_image
+                  ? `${serverUrl.trim().replace(/\/+$/, '')}${att.meta.url}`
+                  : undefined);
+              return (
+                <View
+                  key={att.localId}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.xs,
+                    backgroundColor: colors.surfaceRaised,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    padding: 6,
+                    paddingRight: 8,
+                    maxWidth: 220,
+                  }}
+                >
+                  {att.isImage && imgUri ? (
+                    <Image
+                      source={
+                        !imgUri.startsWith('data:') && !imgUri.startsWith('file:') && mediaHeaders
+                          ? { uri: imgUri, headers: mediaHeaders }
+                          : { uri: imgUri }
+                      }
+                      contentFit="cover"
+                      style={{ width: 38, height: 38, borderRadius: radius.xs }}
+                    />
+                  ) : (
+                    <View
+                      style={{
+                        width: 34,
+                        height: 34,
+                        borderRadius: radius.xs,
+                        backgroundColor: colors.accentSoft,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Icon name="file" size={16} color={colors.accent} />
+                    </View>
+                  )}
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.caption, { color: colors.text, fontWeight: '600' }]}
+                    >
+                      {att.filename}
+                    </Text>
+                    <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                      {att.uploading
+                        ? 'Uploading…'
+                        : att.meta
+                          ? formatBytes(att.meta.size_bytes)
+                          : 'Ready'}
+                    </Text>
+                  </View>
+                  {att.uploading ? (
+                    <ActivityIndicator size="small" color={colors.accent} />
+                  ) : (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Remove ${att.filename}`}
+                      hitSlop={8}
+                      onPress={() =>
+                        setAttachments((prev) => prev.filter((a) => a.localId !== att.localId))
+                      }
+                      style={{ padding: 2 }}
+                    >
+                      <Icon name="close" size={14} color={colors.textMuted} />
+                    </Pressable>
+                  )}
+                </View>
+              );
+            })}
+          </ScrollView>
+        ) : null}
+
+        {/* Attachment & Markdown Formatting Toolbar (above Input & Send Button) */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="always"
+          contentContainerStyle={{
+            paddingHorizontal: spacing.md,
+            paddingTop: spacing.xs + 2,
+            gap: 6,
+            alignItems: 'center',
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Attach photo"
+            onPress={() => void handlePickPhoto()}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: radius.full,
+              backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
+              borderWidth: 1,
+              borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
+            })}
+          >
+            <Icon name="photo" size={13} color={colors.accent} />
+            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+              Photo
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Attach file"
+            onPress={() => void handlePickFile()}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: radius.full,
+              backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
+              borderWidth: 1,
+              borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
+            })}
+          >
+            <Icon name="paperclip" size={13} color={colors.textSecondary} />
+            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+              File
+            </Text>
+          </Pressable>
+
+          {Platform.OS !== 'web' ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Paste image from clipboard"
+              onPress={() => void handlePasteClipboardImage()}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: radius.full,
+                backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
+                borderWidth: 1,
+                borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
+              })}
+            >
+              <Icon name="clipboard" size={13} color={colors.textSecondary} />
+              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                Paste img
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Insert @mention"
+            onPress={() => applyMarkdownFormat('mention')}
+            style={({ pressed }) => ({
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: radius.full,
+              backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
+              borderWidth: 1,
+              borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
+            })}
+          >
+            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+              @
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Toggle markdown formatting tools"
+            onPress={() => setShowFormatBar((prev) => !prev)}
+            style={({ pressed }) => ({
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: radius.full,
+              backgroundColor:
+                showFormatBar || pressed ? colors.accentSoft : colors.surfaceMuted,
+              borderWidth: 1,
+              borderColor:
+                showFormatBar || pressed ? colors.accentBorder : colors.borderSubtle,
+            })}
+          >
+            <Text
+              style={[
+                typography.caption,
+                { color: showFormatBar ? colors.accent : colors.textSecondary, fontWeight: '700' },
+              ]}
+            >
+              Aa
+            </Text>
+          </Pressable>
+
+          {showFormatBar ? (
+            <>
+              {(
+                [
+                  { key: 'bold', label: 'B', style: { fontWeight: '800' as const } },
+                  { key: 'italic', label: 'I', style: { fontStyle: 'italic' as const, fontWeight: '600' as const } },
+                  { key: 'code', label: '</>', style: { fontWeight: '600' as const } },
+                  { key: 'quote', label: '❝', style: { fontWeight: '600' as const } },
+                ] as const
+              ).map((btn) => (
+                <Pressable
+                  key={btn.key}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Format ${btn.key}`}
+                  onPress={() => applyMarkdownFormat(btn.key)}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    borderRadius: radius.full,
+                    backgroundColor: pressed ? colors.accentSoft : colors.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: colors.borderSubtle,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.text }, btn.style]}>
+                    {btn.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </>
+          ) : null}
+        </ScrollView>
+
+        {/* Input Box (with Validated Mention & PR Smart Chips inside!) + Send Button */}
         <View
           style={{
             paddingHorizontal: spacing.md,
-            paddingVertical: spacing.sm,
+            paddingTop: spacing.xs + 2,
+            paddingBottom: spacing.sm,
             flexDirection: 'row',
             alignItems: 'flex-end',
             gap: spacing.sm,
           }}
         >
-          <TextInput
-            ref={inputRef}
-            value={value}
-            onChangeText={handleChangeText}
-            onSelectionChange={(e) => {
-              const end = e.nativeEvent.selection?.end;
-              if (typeof end === 'number') {
-                setCursor(end);
-              }
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: colors.canvas,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: showPopover ? colors.accentBorder : colors.border,
+              paddingHorizontal: spacing.sm + 2,
+              paddingVertical: 6,
+              gap: 6,
             }}
-            placeholder={placeholder}
-            placeholderTextColor={colors.textMuted}
-            multiline
-            maxLength={4000}
-            onKeyPress={handleKeyPress}
-            style={[
-              typography.body,
-              {
-                flex: 1,
-                minHeight: MIN_TOUCH_TARGET,
-                maxHeight: 128,
-                backgroundColor: colors.canvas,
-                color: colors.text,
-                borderRadius: radius.md,
-                borderWidth: 1,
-                borderColor: showPopover ? colors.accentBorder : colors.border,
-                paddingHorizontal: spacing.md,
-                paddingVertical: 10,
-              },
-            ]}
-          />
+          >
+            {/* Validated Mention & PR Smart Chips */}
+            {mentionChips.length > 0 || prChips.length > 0 ? (
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingTop: 2 }}>
+                {mentionChips.map((handle) => {
+                  const opt = optionByHandle.get(handle.toLowerCase());
+                  const label =
+                    opt?.kind === 'all'
+                      ? '@all'
+                      : opt
+                        ? `${opt.displayName} · @${opt.handle}`
+                        : `@${handle}`;
+                  return (
+                    <View
+                      key={handle}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingLeft: 6,
+                        paddingRight: 6,
+                        paddingVertical: 3,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.accentSoft,
+                        borderWidth: 1,
+                        borderColor: colors.accentBorder,
+                      }}
+                    >
+                      {opt?.kind === 'all' ? (
+                        <Icon name="sparkles" size={12} color={colors.accent} />
+                      ) : opt ? (
+                        <Avatar
+                          name={opt.displayName}
+                          agentId={opt.handle}
+                          avatarUrl={opt.avatarUrl}
+                          size={16}
+                          online={opt.online}
+                          isAdmin={opt.kind === 'human'}
+                        />
+                      ) : (
+                        <Icon name="check" size={11} color={colors.accent} />
+                      )}
+                      <Text
+                        style={[
+                          typography.caption,
+                          { color: colors.accent, fontWeight: '700', fontSize: 12 },
+                        ]}
+                      >
+                        {label}
+                      </Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove mention @${handle}`}
+                        hitSlop={8}
+                        onPress={() => {
+                          if (Platform.OS === 'ios') void Haptics.selectionAsync();
+                          setMentionChips((prev) => prev.filter((h) => h !== handle));
+                        }}
+                      >
+                        <Icon name="close" size={11} color={colors.accent} />
+                      </Pressable>
+                    </View>
+                  );
+                })}
+                {prChips.map((num) => (
+                  <Pressable
+                    key={`pr-${num}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Preview PR #${num}`}
+                    onPress={() => setQuickRef({ kind: 'pr', prNumber: num })}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.neutralSoft,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Icon name="code-branch" size={11} color={colors.accent} />
+                    <Text
+                      style={[
+                        typography.mono,
+                        { color: colors.accent, fontSize: 11.5, fontWeight: '700' },
+                      ]}
+                    >
+                      {`#${num}`}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
+
+            <TextInput
+              ref={inputRef}
+              value={value}
+              onChangeText={handleChangeText}
+              onSelectionChange={(e) => {
+                const sel = e.nativeEvent.selection;
+                if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
+                  setSelection({ start: sel.start, end: sel.end });
+                }
+              }}
+              placeholder={
+                mentionChips.length > 0 ? 'Add your message…' : placeholder
+              }
+              placeholderTextColor={colors.textMuted}
+              multiline
+              maxLength={4000}
+              onKeyPress={handleKeyPress}
+              style={[
+                typography.body,
+                {
+                  minHeight: 32,
+                  maxHeight: 120,
+                  color: colors.text,
+                  paddingHorizontal: 2,
+                  paddingVertical: 4,
+                },
+              ]}
+            />
+          </View>
+
           {sendVariant === 'button' ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={sendLabel}
-              disabled={sending || !value.trim()}
-              onPress={() => void onSend()}
+              disabled={!canSend}
+              onPress={() => void handleSubmit()}
               style={({ pressed }) => ({
                 minHeight: MIN_TOUCH_TARGET,
                 paddingHorizontal: spacing.lg,
@@ -513,10 +1291,10 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                 backgroundColor: colors.accent,
                 alignItems: 'center',
                 justifyContent: 'center',
-                opacity: !value.trim() || sending ? 0.4 : pressed ? 0.8 : 1,
+                opacity: !canSend ? 0.4 : pressed ? 0.8 : 1,
               })}
             >
-              {sending ? (
+              {sending || anyUploading ? (
                 <ActivityIndicator color={colors.onAccent} />
               ) : (
                 <Text style={[typography.headline, { color: colors.onAccent }]}>Reply</Text>
@@ -526,18 +1304,18 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={sendLabel}
-              disabled={sending || !value.trim()}
-              onPress={() => void onSend()}
+              disabled={!canSend}
+              onPress={() => void handleSubmit()}
               style={({ pressed }) => ({
                 width: MIN_TOUCH_TARGET,
                 height: MIN_TOUCH_TARGET,
                 borderRadius: radius.full,
                 alignItems: 'center',
                 justifyContent: 'center',
-                opacity: !value.trim() || sending ? 0.35 : pressed ? 0.75 : 1,
+                opacity: !canSend ? 0.35 : pressed ? 0.75 : 1,
               })}
             >
-              {sending ? (
+              {sending || anyUploading ? (
                 <ActivityIndicator color={colors.accent} />
               ) : (
                 <Icon name="send" size={32} color={colors.accent} />

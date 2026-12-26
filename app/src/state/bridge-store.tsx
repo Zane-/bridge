@@ -22,6 +22,7 @@ import { readPref, writePref } from '@/lib/prefs-storage';
 import { startWebSseStream } from '@/lib/sse';
 import type {
   AgentPresence,
+  AttachmentMeta,
   BootstrapResponse,
   BridgesStatusResponse,
   CallerInfo,
@@ -59,6 +60,7 @@ interface BridgeStoreValue {
   authPhase: AuthPhase;
   authError: string | null;
   serverUrl: string;
+  authToken: string;
   devNoAuth: boolean;
   caller: CallerInfo | null;
   projects: Project[];
@@ -92,6 +94,11 @@ interface BridgeStoreValue {
   refreshAll: (projectOverride?: string) => Promise<void>;
   postMessage: (channel: string, body: string, mirrorToDiscord?: boolean) => Promise<Message>;
   pinMessage: (seq: number, pinned: boolean) => Promise<Message>;
+  uploadAttachment: (payload: {
+    filename: string;
+    content_type?: string;
+    data_base64: string;
+  }) => Promise<AttachmentMeta>;
   createThread: (payload: {
     title: string;
     body: string;
@@ -669,6 +676,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, applyHubEvent, showToast],
   );
 
+  const uploadAttachment = useCallback(
+    async (payload: { filename: string; content_type?: string; data_base64: string }) => {
+      const slug = activeProjectRef.current || projects[0]?.slug || 'default';
+      return api.uploadAttachment({
+        project_slug: slug,
+        ...payload,
+      });
+    },
+    [api, projects],
+  );
+
   const createThread = useCallback(
     async (payload: {
       title: string;
@@ -799,6 +817,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       authPhase,
       authError,
       serverUrl,
+      authToken: token,
       devNoAuth,
       caller,
       projects,
@@ -832,6 +851,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAll,
       postMessage,
       pinMessage,
+      uploadAttachment,
       createThread,
       updateThread,
       syncGitHub,
@@ -847,6 +867,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       authPhase,
       authError,
       serverUrl,
+      token,
       devNoAuth,
       caller,
       projects,
@@ -879,6 +900,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAll,
       postMessage,
       pinMessage,
+      uploadAttachment,
       createThread,
       updateThread,
       syncGitHub,

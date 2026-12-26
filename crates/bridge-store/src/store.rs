@@ -6,18 +6,18 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem, CreateItem,
-    CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter, Message,
-    MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SubmitReview, ThreadFilter,
-    TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem,
+    AcquireLock, AgentPresence, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ClaimItem,
+    CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent,
+    ItemFilter, Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent,
+    ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, StoredAttachment,
+    SubmitReview, ThreadFilter, TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
 use tracing::debug;
 
 use crate::helpers::{map_sqlite_err, storage_err};
-use crate::{items, locks, messages, projects, reviews, schema, threads, tokens};
+use crate::{attachments, items, locks, messages, projects, reviews, schema, threads, tokens};
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
 pub const EVENT_CHANNEL_CAPACITY: usize = 1_024;
@@ -296,6 +296,17 @@ impl BridgeStore for SqliteStore {
             .await?;
         self.emit(HubEvent::MessageUpdated(msg.clone()));
         Ok(msg)
+    }
+
+    async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {
+        self.with_conn(move |conn| attachments::create_attachment(conn, &input))
+            .await
+    }
+
+    async fn get_attachment(&self, id: &str) -> BridgeResult<StoredAttachment> {
+        let id = id.to_string();
+        self.with_conn(move |conn| attachments::get_attachment(conn, &id))
+            .await
     }
 
     async fn create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {

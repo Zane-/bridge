@@ -7,9 +7,9 @@ use tokio::sync::broadcast;
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
-    AgentPresence, AgentRole, ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource,
-    Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, TokenRecord,
-    WorkItem,
+    AgentPresence, AgentRole, AttachmentMeta, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
+    MessageSource, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
+    StoredAttachment, TokenRecord, WorkItem,
 };
 
 /// Default item claim lease duration in seconds (30 minutes).
@@ -26,6 +26,24 @@ pub const DEFAULT_MESSAGE_LIMIT: usize = 50;
 
 /// Upper bound on messages returned by a single [`BridgeStore::read_messages`] call.
 pub const MAX_MESSAGE_LIMIT: usize = 500;
+
+/// Maximum raw byte size of a single uploaded attachment (8 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Input payload for storing a new uploaded attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateAttachment {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Uploading agent or user ID.
+    pub uploader_id: String,
+    /// Original filename (sanitized on storage).
+    pub filename: String,
+    /// Declared MIME type.
+    pub content_type: String,
+    /// Raw decoded attachment bytes.
+    pub data: Vec<u8>,
+}
 
 fn default_branch() -> String {
     "main".to_string()
@@ -581,6 +599,24 @@ pub trait BridgeStore: Send + Sync {
         let _ = (seq, pinned);
         Err(crate::BridgeError::Storage(
             "set_message_pinned is not implemented for this store".to_string(),
+        ))
+    }
+
+    // --- Attachments ---
+
+    /// Persists an uploaded attachment and returns its public metadata.
+    async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_attachment is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Loads an attachment and its raw bytes by ID.
+    async fn get_attachment(&self, id: &str) -> BridgeResult<StoredAttachment> {
+        let _ = id;
+        Err(crate::BridgeError::Storage(
+            "get_attachment is not implemented for this store".to_string(),
         ))
     }
 

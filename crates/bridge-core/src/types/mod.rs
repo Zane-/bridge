@@ -7,6 +7,6 @@ pub use enums::{
     AgentRole, FindingSeverity, ItemKind, ItemStatus, MessageSource, Priority, ReviewVerdict,
 };
 pub use models::{
-    AgentPresence, DEFAULT_THREAD_CATEGORY, ForumThread, HubEvent, Message, Project, ResourceLock,
-    ReviewFinding, ReviewRecord, TokenRecord, WorkItem,
+    AgentPresence, AttachmentMeta, DEFAULT_THREAD_CATEGORY, ForumThread, HubEvent, Message,
+    Project, ResourceLock, ReviewFinding, ReviewRecord, StoredAttachment, TokenRecord, WorkItem,
 };

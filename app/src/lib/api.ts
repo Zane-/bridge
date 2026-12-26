@@ -1,6 +1,7 @@
 import { Platform } from 'react-native';
 
 import type {
+  AttachmentMeta,
   BootstrapResponse,
   ConfigSnippetsResponse,
   ForumThread,
@@ -171,6 +172,13 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     pinMessage: (seq: number, pinned: boolean) =>
       request<Message>('PATCH', `/api/messages/${encodeURIComponent(String(seq))}/pin`, { pinned }),
+
+    uploadAttachment: (payload: {
+      project_slug?: string;
+      filename: string;
+      content_type?: string;
+      data_base64: string;
+    }) => request<AttachmentMeta>('POST', '/api/attachments', payload),
 
     listThreads: (params?: { project?: string; category?: string }) =>
       request<ForumThread[]>('GET', `/api/threads${buildQuery(params)}`),

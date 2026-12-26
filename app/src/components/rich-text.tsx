@@ -1,7 +1,9 @@
+import { Image } from 'expo-image';
 import * as Linking from 'expo-linking';
 import React, { useMemo, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 
+import { Icon } from '@/components/icon';
 import {
   type InlineRun,
   type MarkdownBlock,
@@ -21,11 +23,13 @@ export interface RichTextProps {
 
 export function RichText({ content, foldLong = false, selectable = true }: RichTextProps) {
   const { colors } = useAppTheme();
-  const { setQuickRef } = useBridgeStore();
+  const { setQuickRef, serverUrl, authToken } = useBridgeStore();
   const [expanded, setExpanded] = useState(false);
+  const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
 
   const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
-  const foldable = foldLong && shouldFoldBlocks(blocks, content);
+  const hasImageBlock = useMemo(() => blocks.some((b) => b.kind === 'image'), [blocks]);
+  const foldable = foldLong && !hasImageBlock && shouldFoldBlocks(blocks, content);
   const visibleBlocks = useMemo<MarkdownBlock[]>(() => {
     if (!foldable || expanded) return blocks;
     const first = blocks[0];
@@ -39,6 +43,17 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
     return [first];
   }, [blocks, content, expanded, foldable]);
 
+  const resolveMediaUrl = (url: string): string => {
+    if (url.startsWith('/')) {
+      const base = serverUrl.trim().replace(/\/+$/, '');
+      return base ? `${base}${url}` : url;
+    }
+    return url;
+  };
+
+  const mediaHeaders =
+    Platform.OS !== 'web' && authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
+
   const renderRuns = (runs: InlineRun[], baseStyle: object, keyPrefix: string) => (
     <Text selectable={selectable} style={[typography.body, { color: colors.text }, baseStyle]}>
       {runs.map((run, idx) => {
@@ -49,6 +64,21 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
           case 'bold':
             return (
               <Text key={key} style={{ fontWeight: '700', color: colors.text }}>
+                {run.text}
+              </Text>
+            );
+          case 'italic':
+            return (
+              <Text key={key} style={{ fontStyle: 'italic' }}>
+                {run.text}
+              </Text>
+            );
+          case 'strike':
+            return (
+              <Text
+                key={key}
+                style={{ textDecorationLine: 'line-through', color: colors.textMuted }}
+              >
                 {run.text}
               </Text>
             );
@@ -121,6 +151,23 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
                 {` ${shortSha(run.sha, 8)} `}
               </Text>
             );
+          case 'attachment': {
+            const fullUrl = resolveMediaUrl(run.url);
+            return (
+              <Text
+                key={key}
+                accessibilityRole="link"
+                onPress={() => void Linking.openURL(fullUrl)}
+                style={{
+                  color: colors.accent,
+                  fontWeight: '600',
+                  backgroundColor: colors.accentSoft,
+                }}
+              >
+                {` 📎 ${run.label} `}
+              </Text>
+            );
+          }
           case 'link':
             return (
               <Text
@@ -161,6 +208,55 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
           }
           case 'paragraph':
             return <View key={key}>{renderRuns(block.runs, {}, key)}</View>;
+          case 'image': {
+            const uri = resolveMediaUrl(block.url);
+            return (
+              <Pressable
+                key={key}
+                accessibilityRole="button"
+                accessibilityLabel={`View image ${block.alt}`}
+                onPress={() => setZoomImage({ uri, alt: block.alt })}
+                style={({ pressed }) => ({
+                  alignSelf: 'flex-start',
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  overflow: 'hidden',
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surfaceMuted,
+                  opacity: pressed ? 0.85 : 1,
+                  maxWidth: '100%',
+                })}
+              >
+                <Image
+                  source={mediaHeaders ? { uri, headers: mediaHeaders } : { uri }}
+                  contentFit="cover"
+                  style={{ width: 260, height: 185, maxWidth: '100%' }}
+                />
+                {block.alt && block.alt !== 'Image' ? (
+                  <View
+                    style={{
+                      paddingHorizontal: spacing.sm,
+                      paddingVertical: 5,
+                      borderTopWidth: 1,
+                      borderTopColor: colors.borderSubtle,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                    }}
+                  >
+                    <Icon name="photo" size={12} color={colors.textMuted} />
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.caption, { color: colors.textSecondary, maxWidth: 220 }]}
+                    >
+                      {block.alt}
+                    </Text>
+                  </View>
+                ) : null}
+              </Pressable>
+            );
+          }
           case 'quote':
             return (
               <View
@@ -335,6 +431,55 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
           </Text>
         </Pressable>
       ) : null}
+
+      {/* Fullscreen Image Lightbox */}
+      <Modal
+        visible={zoomImage !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setZoomImage(null)}
+      >
+        <Pressable
+          onPress={() => setZoomImage(null)}
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(6, 10, 18, 0.92)',
+            justifyContent: 'center',
+            alignItems: 'center',
+            padding: spacing.lg,
+          }}
+        >
+          {zoomImage ? (
+            <View style={{ width: '100%', maxWidth: 960, alignItems: 'center', gap: spacing.md }}>
+              <Image
+                source={
+                  mediaHeaders
+                    ? { uri: zoomImage.uri, headers: mediaHeaders }
+                    : { uri: zoomImage.uri }
+                }
+                contentFit="contain"
+                style={{ width: '100%', height: 480, borderRadius: radius.md }}
+              />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
+                <Text style={[typography.subhead, { color: '#ffffff' }]}>{zoomImage.alt}</Text>
+                <Pressable
+                  onPress={() => setZoomImage(null)}
+                  style={{
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: 6,
+                    borderRadius: radius.full,
+                    backgroundColor: 'rgba(255,255,255,0.16)',
+                  }}
+                >
+                  <Text style={[typography.caption, { color: '#ffffff', fontWeight: '600' }]}>
+                    Close
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </Pressable>
+      </Modal>
     </View>
   );
 }

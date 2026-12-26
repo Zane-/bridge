@@ -15,18 +15,19 @@ pub use auth::{
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use error::{BridgeError, BridgeResult};
 pub use store::{
-    AcquireLock, BridgeStore, ClaimItem, CreateItem, CreateThread, CreateToken, CreatedToken,
-    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
-    DEFAULT_MESSAGE_LIMIT, ItemFilter, MAX_MESSAGE_LIMIT, PostMessage, ReadMessagesFilter,
-    RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter, SubmitReview, ThreadFilter,
-    UpdateItem, UpdateThread, UpsertProject, thread_channel,
+    AcquireLock, BridgeStore, ClaimItem, CreateAttachment, CreateItem, CreateThread, CreateToken,
+    CreatedToken, DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
+    DEFAULT_MESSAGE_LIMIT, ItemFilter, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_LIMIT, PostMessage,
+    ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter, SubmitReview,
+    ThreadFilter, UpdateItem, UpdateThread, UpsertProject, thread_channel,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from,
 };
 pub use types::{
-    AgentPresence, AgentRole, DEFAULT_THREAD_CATEGORY, FindingSeverity, ForumThread, HubEvent,
-    ItemKind, ItemStatus, Message, MessageSource, Priority, Project, ResourceLock, ReviewFinding,
-    ReviewRecord, ReviewVerdict, TokenRecord, WorkItem,
+    AgentPresence, AgentRole, AttachmentMeta, DEFAULT_THREAD_CATEGORY, FindingSeverity,
+    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, Priority, Project,
+    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, StoredAttachment, TokenRecord,
+    WorkItem,
 };

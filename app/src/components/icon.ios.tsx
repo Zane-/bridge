@@ -34,7 +34,11 @@ export type IconName =
   | 'user'
   | 'logout'
   | 'quote'
-  | 'reply';
+  | 'reply'
+  | 'paperclip'
+  | 'photo'
+  | 'clipboard'
+  | 'file';
 
 export interface IconProps {
   name: IconName;
@@ -77,6 +81,10 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   logout: { default: 'rectangle.portrait.and.arrow.right' },
   quote: { default: 'text.quote' },
   reply: { default: 'arrowshape.turn.up.left' },
+  paperclip: { default: 'paperclip' },
+  photo: { default: 'photo' },
+  clipboard: { default: 'doc.on.clipboard' },
+  file: { default: 'doc.text' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

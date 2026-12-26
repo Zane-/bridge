@@ -39,6 +39,10 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   logout: '→',
   quote: '❝',
   reply: '↩',
+  paperclip: '📎',
+  photo: '▣',
+  clipboard: '📋',
+  file: '▤',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

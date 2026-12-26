@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   FlatList,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -11,6 +12,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
@@ -51,9 +53,32 @@ const FORUM_CATEGORIES: { key: string; label: string }[] = [
 export function ChatScreen() {
   const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
   const pathname = usePathname();
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const subShow = Keyboard.addListener(showEv, () => setKeyboardVisible(true));
+    const subHide = Keyboard.addListener(hideEv, () => setKeyboardVisible(false));
+    return () => {
+      subShow.remove();
+      subHide.remove();
+    };
+  }, []);
+
+  // On iOS NativeTabs, the floating Liquid Glass tab bar sits ~58pt above the home indicator.
+  // Reserve full clearance when the keyboard is closed so the composer can NEVER slip underneath,
+  // and collapse it smoothly when the keyboard opens.
+  const channelComposerBottomInset =
+    Platform.OS === 'ios'
+      ? keyboardVisible
+        ? 4
+        : Math.max(insets.bottom, 34) + 60
+      : 0;
 
   const {
     agents,
@@ -252,11 +277,7 @@ export function ChatScreen() {
         displayName: name,
         excerpt: buildMessageExcerpt(msg.body, 110),
       });
-      const mentionPrefix = `@${msg.author_id} `;
-      setComposerText((prev) => {
-        if (prev.toLowerCase().includes(`@${msg.author_id.toLowerCase()}`)) return prev;
-        return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
-      });
+      channelComposerRef.current?.addMention(msg.author_id);
       requestAnimationFrame(() => channelComposerRef.current?.focus());
     },
     [resolveMessageAuthorName],
@@ -281,18 +302,14 @@ export function ChatScreen() {
         displayName: name,
         excerpt: buildMessageExcerpt(msg.body, 110),
       });
-      const mentionPrefix = `@${msg.author_id} `;
-      setReplyText((prev) => {
-        if (prev.toLowerCase().includes(`@${msg.author_id.toLowerCase()}`)) return prev;
-        return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
-      });
+      threadComposerRef.current?.addMention(msg.author_id);
       requestAnimationFrame(() => threadComposerRef.current?.focus());
     },
     [resolveMessageAuthorName],
   );
 
-  const handleSendMessage = async () => {
-    const body = composerText.trim();
+  const handleSendMessage = async (composedBody: string) => {
+    const body = composedBody.trim();
     if (!body || sending) return;
     setSending(true);
     try {
@@ -309,9 +326,9 @@ export function ChatScreen() {
     }
   };
 
-  const handleSendDesktopReply = async () => {
+  const handleSendDesktopReply = async (composedBody: string) => {
     if (!activeDesktopThread) return;
-    const body = replyText.trim();
+    const body = composedBody.trim();
     if (!body || sendingReply) return;
     setSendingReply(true);
     try {
@@ -512,7 +529,7 @@ export function ChatScreen() {
       {mode === 'channels' ? (
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          keyboardVerticalOffset={Platform.OS === 'ios' ? 96 : 0}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top + 54 : 0}
           style={{ flex: 1, minHeight: 0 }}
         >
           {/* Channel Switcher Pills */}
@@ -643,7 +660,7 @@ export function ChatScreen() {
             }
           />
 
-          {/* Bottom Composer with @mention Autocomplete */}
+          {/* Bottom Composer with @mention Autocomplete, Smart Chips & Attachments */}
           <MentionComposer
             ref={channelComposerRef}
             value={composerText}
@@ -653,6 +670,7 @@ export function ChatScreen() {
             placeholder={`Message #${activeChannel} (@all, @neon, @tuppence, #PR)…`}
             sendLabel="Send message"
             sendVariant="icon"
+            bottomInset={channelComposerBottomInset}
             replyContext={channelReply}
             onClearReply={() => setChannelReply(null)}
           />

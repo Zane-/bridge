@@ -1,12 +1,13 @@
 //! Protected REST and SSE route handlers mounted under `/api/*`.
 
+mod attachments;
 mod board;
 mod events;
 mod items;
 mod workspace;
 
 use axum::Router;
-use axum::extract::Extension;
+use axum::extract::{DefaultBodyLimit, Extension};
 use axum::routing::{delete, get, patch, post};
 use bridge_core::BridgeError;
 use bridge_mcp::McpCaller;
@@ -68,6 +69,13 @@ pub fn api_router() -> Router<AppState> {
             get(board::list_messages).post(board::post_message),
         )
         .route("/api/messages/{seq}/pin", patch(board::pin_message))
+        .route(
+            "/api/attachments",
+            post(attachments::upload_attachment).layer(DefaultBodyLimit::max(
+                attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES,
+            )),
+        )
+        .route("/api/attachments/{id}", get(attachments::get_attachment))
         .route(
             "/api/threads",
             get(board::list_threads).post(board::create_thread),

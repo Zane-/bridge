@@ -168,6 +168,18 @@ export interface Message {
   created_at: string;
 }
 
+export interface AttachmentMeta {
+  id: string;
+  project_slug: string;
+  uploader_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  is_image: boolean;
+  url: string;
+  created_at: string;
+}
+
 export interface GitHubBridgeStatus {
   enabled: boolean;
   connected: boolean;

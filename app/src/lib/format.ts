@@ -51,6 +51,22 @@ export const BUCKET_ORDER: Record<ReviewBucket, number> = {
   ready: 4,
 };
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function sanitizeAttachmentOrHttpUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (/^\/api\/attachments\/[A-Za-z0-9-]{8,64}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return sanitizeHttpUrl(trimmed);
+}
+
 export function shortSha(sha?: string | null, length = 8): string {
   if (!sha) return '';
   return sha.trim().slice(0, length);
@@ -192,22 +208,26 @@ export function extractMentions(text: string): string[] {
 export type InlineRun =
   | { kind: 'text'; text: string }
   | { kind: 'bold'; text: string }
+  | { kind: 'italic'; text: string }
+  | { kind: 'strike'; text: string }
   | { kind: 'code'; text: string }
   | { kind: 'mention'; handle: string }
   | { kind: 'pr'; prNumber: number; raw: string }
   | { kind: 'sha'; sha: string }
+  | { kind: 'attachment'; url: string; label: string }
   | { kind: 'link'; url: string; label: string };
 
 export type MarkdownBlock =
   | { kind: 'heading'; level: 1 | 2 | 3; runs: InlineRun[] }
   | { kind: 'paragraph'; runs: InlineRun[] }
+  | { kind: 'image'; alt: string; url: string }
   | { kind: 'code'; lang: string; content: string }
   | { kind: 'table'; headers: string[]; rows: string[][] }
   | { kind: 'list'; items: InlineRun[][] }
   | { kind: 'quote'; runs: InlineRun[] };
 
 const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+\*\*|https?:\/\/[^\s<>"'`]+|(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}|(?<![a-zA-Z0-9_])#[1-9][0-9]{1,6}\b|\b[0-9a-f]{7,40}\b)/g;
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*)|\[[^\]\n]+\]\((?:\/api\/attachments\/[A-Za-z0-9-]{8,64}|https?:\/\/[^)\s]+)\)|https?:\/\/[^\s<>"'`]+|(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}|(?<![a-zA-Z0-9_])#[1-9][0-9]{1,6}\b|\b[0-9a-f]{7,40}\b)/g;
 
 function looksLikeCommitSha(token: string): boolean {
   if (token.length < 7 || token.length > 40) return false;
@@ -240,6 +260,24 @@ export function parseInlineRuns(text: string): InlineRun[] {
       }
     } else if (token.startsWith('**') && token.endsWith('**') && token.length >= 4) {
       runs.push({ kind: 'bold', text: token.slice(2, -2) });
+    } else if (token.startsWith('~~') && token.endsWith('~~') && token.length >= 4) {
+      runs.push({ kind: 'strike', text: token.slice(2, -2) });
+    } else if (token.startsWith('*') && token.endsWith('*') && token.length >= 3) {
+      runs.push({ kind: 'italic', text: token.slice(1, -1) });
+    } else if (token.startsWith('[') && token.endsWith(')')) {
+      const linkMatch = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/.exec(token);
+      if (linkMatch) {
+        const safe = sanitizeAttachmentOrHttpUrl(linkMatch[2]);
+        if (safe?.startsWith('/api/attachments/')) {
+          runs.push({ kind: 'attachment', url: safe, label: linkMatch[1] });
+        } else if (safe) {
+          runs.push({ kind: 'link', url: safe, label: linkMatch[1] });
+        } else {
+          runs.push({ kind: 'text', text: token });
+        }
+      } else {
+        runs.push({ kind: 'text', text: token });
+      }
     } else if (token.startsWith('http://') || token.startsWith('https://')) {
       let urlPart = token;
       let trailing = '';
@@ -338,6 +376,17 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
+    // Standalone Markdown image block: ![alt](/api/attachments/...) or ![alt](https://...)
+    const imageMatch = /^!\[([^\]\n]*)\]\(([^)\s]+)\)$/.exec(trimmed);
+    if (imageMatch) {
+      const safe = sanitizeAttachmentOrHttpUrl(imageMatch[2]);
+      if (safe) {
+        blocks.push({ kind: 'image', alt: imageMatch[1] || 'Image', url: safe });
+        i += 1;
+        continue;
+      }
+    }
+
     // Heading
     const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
@@ -378,6 +427,7 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
         !cur ||
         cur.startsWith('```') ||
         cur.startsWith('>') ||
+        /^!\[[^\]\n]*\]\([^)\s]+\)$/.test(cur) ||
         /^(#{1,3})\s+/.test(cur) ||
         /^([-*+]|\d+\.)\s+/.test(cur) ||
         (cur.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))

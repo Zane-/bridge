@@ -203,6 +203,32 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           <path d="M4.5 12.5H14a6 6 0 0 1 6 6v.5" />
         </>
       );
+    case 'paperclip':
+      return (
+        <path d="M21 11.5l-8.8 8.8a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.4-8.4" />
+      );
+    case 'photo':
+      return (
+        <>
+          <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+          <circle cx="8.8" cy="10" r="1.5" />
+          <path d="M20.5 15.5l-4.5-4.5-6.5 6.5" />
+        </>
+      );
+    case 'clipboard':
+      return (
+        <>
+          <rect x="6" y="5" width="12" height="15.5" rx="2" />
+          <path d="M9 5V3.5h6V5" />
+        </>
+      );
+    case 'file':
+      return (
+        <>
+          <path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5L14 3.5Z" />
+          <path d="M14 3.5v5h5M8.5 13h7M8.5 16.5h5" />
+        </>
+      );
   }
 }
 

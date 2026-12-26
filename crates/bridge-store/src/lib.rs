@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod attachments;
 mod helpers;
 mod items;
 mod locks;

@@ -370,3 +370,35 @@ pub struct TokenRecord {
     #[serde(default)]
     pub revoked_at: Option<String>,
 }
+
+/// Public metadata for an uploaded file or image attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    /// Unique attachment UUID.
+    pub id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Agent or user ID that uploaded the attachment.
+    pub uploader_id: String,
+    /// Sanitized original filename.
+    pub filename: String,
+    /// Normalized MIME type (e.g. `"image/png"`, `"application/pdf"`).
+    pub content_type: String,
+    /// Size of the raw attachment payload in bytes.
+    pub size_bytes: u64,
+    /// `true` when this attachment is a safe inline raster image (`png`, `jpeg`, `gif`, `webp`).
+    pub is_image: bool,
+    /// Relative authenticated retrieval URL (`/api/attachments/<id>`).
+    pub url: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+}
+
+/// Full attachment record including raw bytes for authenticated download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    /// Attachment metadata.
+    pub meta: AttachmentMeta,
+    /// Raw attachment payload bytes.
+    pub data: Vec<u8>,
+}

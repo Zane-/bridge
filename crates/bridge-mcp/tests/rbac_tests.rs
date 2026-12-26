@@ -52,6 +52,10 @@ async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
             "bridge_post",
             json!({ "project_slug": "x", "channel": "general", "body": "hi" }),
         ),
+        (
+            "bridge_typing",
+            json!({ "project_slug": "x", "channel": "general", "typing": true }),
+        ),
         ("bridge_github_sync", json!({ "project_slug": "x" })),
         (
             "bridge_thread_create",

@@ -14,6 +14,7 @@ import type {
   ReviewVerdict,
   SessionResponse,
   ThreadDetailResponse,
+  TypingIndicator,
   WorkItem,
 } from '@/types/bridge';
 
@@ -184,6 +185,18 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     listMessageReads: (params?: { project?: string; since?: string; limit?: number }) =>
       request<MessageReadEvent[]>('GET', `/api/messages/reads${buildQuery(params)}`),
+
+    listTyping: (params?: { project?: string; channel?: string }) =>
+      request<TypingIndicator[]>('GET', `/api/typing${buildQuery(params)}`),
+
+    setTyping: (payload: {
+      project_slug: string;
+      channel: string;
+      typing?: boolean;
+      status?: string;
+      ttl_secs?: number;
+    }) =>
+      request<{ typing: boolean; indicator: TypingIndicator | null }>('POST', '/api/typing', payload),
 
     uploadAttachment: (payload: {
       project_slug?: string;

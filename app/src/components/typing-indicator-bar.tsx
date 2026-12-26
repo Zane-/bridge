@@ -1,0 +1,246 @@
+import React, { useEffect, useMemo, useRef } from 'react';
+import { Animated, Easing, Text, View } from 'react-native';
+
+import { Avatar } from '@/components/avatar';
+import { useChannelTyping } from '@/state/bridge-store';
+import { spacing, typography, useAppTheme } from '@/theme';
+import type { AgentPresence, TypingIndicator } from '@/types/bridge';
+
+const PulsingDots = React.memo(function PulsingDots({ color }: { color: string }) {
+  const dot0 = useRef(new Animated.Value(0)).current;
+  const dot1 = useRef(new Animated.Value(0)).current;
+  const dot2 = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    const makePulse = (val: Animated.Value, delay: number) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.delay(delay),
+          Animated.timing(val, {
+            toValue: 1,
+            duration: 320,
+            easing: Easing.inOut(Easing.ease),
+            useNativeDriver: true,
+          }),
+          Animated.timing(val, {
+            toValue: 0,
+            duration: 360,
+            easing: Easing.inOut(Easing.ease),
+            useNativeDriver: true,
+          }),
+          Animated.delay(Math.max(0, 480 - delay)),
+        ]),
+      );
+
+    const a0 = makePulse(dot0, 0);
+    const a1 = makePulse(dot1, 140);
+    const a2 = makePulse(dot2, 280);
+    a0.start();
+    a1.start();
+    a2.start();
+    return () => {
+      a0.stop();
+      a1.stop();
+      a2.stop();
+    };
+  }, [dot0, dot1, dot2]);
+
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 14 }}>
+      {[dot0, dot1, dot2].map((val, idx) => (
+        <Animated.View
+          key={idx}
+          style={{
+            width: 4.5,
+            height: 4.5,
+            borderRadius: 2.25,
+            backgroundColor: color,
+            opacity: val.interpolate({
+              inputRange: [0, 1],
+              outputRange: [0.32, 1],
+            }),
+            transform: [
+              {
+                translateY: val.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0, -2.5],
+                }),
+              },
+            ],
+          }}
+        />
+      ))}
+    </View>
+  );
+});
+
+function formatTypingLabel(
+  typers: TypingIndicator[],
+  agentsById: Map<string, AgentPresence>,
+): string {
+  const resolveName = (agentId: string) =>
+    agentsById.get(agentId.toLowerCase())?.display_name || agentId;
+
+  if (typers.length === 1) {
+    const first = typers[0];
+    const name = resolveName(first.agent_id);
+    const rawStatus = first.status?.trim();
+    if (rawStatus && rawStatus.toLowerCase() !== 'typing') {
+      const cleaned = rawStatus.replace(/\.+$/, '').replace(/…$/, '');
+      return `${name} is ${cleaned}…`;
+    }
+    return `${name} is typing…`;
+  }
+
+  if (typers.length === 2) {
+    const n1 = resolveName(typers[0].agent_id);
+    const n2 = resolveName(typers[1].agent_id);
+    return `${n1} and ${n2} are typing…`;
+  }
+
+  const n1 = resolveName(typers[0].agent_id);
+  const n2 = resolveName(typers[1].agent_id);
+  const extra = typers.length - 2;
+  return `${n1}, ${n2}, and ${extra} ${extra === 1 ? 'other' : 'others'} are typing…`;
+}
+
+export interface TypingIndicatorBarProps {
+  channel: string;
+  projectSlug?: string;
+  agentsById: Map<string, AgentPresence>;
+}
+
+/**
+ * Isolated live typing bar subscribed only to `BridgeTypingContext` so typing events
+ * never re-render the parent screen or message list.
+ */
+export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
+  channel,
+  projectSlug,
+  agentsById,
+}: TypingIndicatorBarProps) {
+  const { colors } = useAppTheme();
+  const typers = useChannelTyping(channel, projectSlug);
+
+  const label = useMemo(
+    () => (typers.length > 0 ? formatTypingLabel(typers, agentsById) : ''),
+    [agentsById, typers],
+  );
+
+  if (typers.length === 0) return null;
+
+  const visibleAvatars = typers.slice(0, 3);
+
+  return (
+    <View
+      accessibilityRole="text"
+      accessibilityLiveRegion="polite"
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: spacing.xs + 2,
+        paddingHorizontal: spacing.md,
+        paddingVertical: 6,
+        backgroundColor: colors.surfaceMuted,
+        borderTopWidth: 1,
+        borderTopColor: colors.borderSubtle,
+      }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        {visibleAvatars.map((ind, idx) => {
+          const agent = agentsById.get(ind.agent_id.toLowerCase());
+          const displayName = agent?.display_name || ind.agent_id;
+          return (
+            <View
+              key={ind.agent_id}
+              style={{
+                marginLeft: idx === 0 ? 0 : -5,
+                borderRadius: 11,
+                borderWidth: 1.5,
+                borderColor: colors.surfaceMuted,
+                backgroundColor: colors.surfaceMuted,
+                zIndex: visibleAvatars.length - idx,
+              }}
+            >
+              <Avatar
+                name={displayName}
+                agentId={ind.agent_id}
+                avatarUrl={agent?.avatar_url}
+                size={18}
+              />
+            </View>
+          );
+        })}
+      </View>
+
+      <PulsingDots color={colors.accent} />
+
+      <Text
+        numberOfLines={1}
+        style={[
+          typography.caption,
+          {
+            color: colors.textSecondary,
+            fontWeight: '600',
+            flex: 1,
+            minWidth: 0,
+          },
+        ]}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+});
+
+/**
+ * Tiny isolated live dot for channel pills and forum thread cards when someone is actively typing.
+ */
+export const ChannelTypingDot = React.memo(function ChannelTypingDot({
+  channel,
+  projectSlug,
+}: {
+  channel: string;
+  projectSlug?: string;
+}) {
+  const { colors } = useAppTheme();
+  const typers = useChannelTyping(channel, projectSlug);
+  const pulse = useRef(new Animated.Value(0.45)).current;
+
+  useEffect(() => {
+    if (typers.length === 0) return undefined;
+    const anim = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, {
+          toValue: 1,
+          duration: 500,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulse, {
+          toValue: 0.35,
+          duration: 500,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    anim.start();
+    return () => anim.stop();
+  }, [pulse, typers.length]);
+
+  if (typers.length === 0) return null;
+
+  return (
+    <Animated.View
+      accessibilityLabel="Typing activity"
+      style={{
+        width: 7,
+        height: 7,
+        borderRadius: 3.5,
+        backgroundColor: colors.accent,
+        opacity: pulse,
+      }}
+    />
+  );
+});

@@ -17,9 +17,10 @@ pub use error::{BridgeError, BridgeResult};
 pub use store::{
     AcquireLock, BridgeStore, ClaimItem, CreateAttachment, CreateItem, CreateThread, CreateToken,
     CreatedToken, DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
-    DEFAULT_MESSAGE_LIMIT, ItemFilter, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_LIMIT, PostMessage,
-    ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter, SubmitReview,
-    ThreadFilter, UpdateItem, UpdateThread, UpsertProject, thread_channel,
+    DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT, DEFAULT_TYPING_TTL_SECS, ItemFilter,
+    MAX_ATTACHMENT_BYTES, MAX_MESSAGE_LIMIT, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS,
+    PostMessage, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter,
+    SetTyping, SubmitReview, ThreadFilter, UpdateItem, UpdateThread, UpsertProject, thread_channel,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
@@ -29,5 +30,5 @@ pub use types::{
     AgentPresence, AgentRole, AttachmentMeta, DEFAULT_THREAD_CATEGORY, FindingSeverity,
     ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent,
     MessageSource, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    StoredAttachment, TokenRecord, WorkItem,
+    StoredAttachment, TokenRecord, TypingIndicator, WorkItem,
 };

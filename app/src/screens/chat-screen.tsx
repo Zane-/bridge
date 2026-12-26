@@ -39,6 +39,7 @@ import {
 } from '@/components/message-actions';
 import { MessageRow } from '@/components/message-row';
 import { RichText } from '@/components/rich-text';
+import { ChannelTypingDot, TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import {
@@ -129,6 +130,7 @@ const IsolatedChannelComposer = React.memo(
     return (
       <MentionComposer
         ref={composerRef}
+        channel={channel}
         value={text}
         onChangeText={setText}
         onSend={handleSend}
@@ -754,6 +756,7 @@ export function ChatScreen() {
                     >
                       {`#${ch}`}
                     </Text>
+                    <ChannelTypingDot channel={ch} />
                     {unread > 0 ? (
                       <View
                         style={{
@@ -876,6 +879,9 @@ export function ChatScreen() {
               </Pressable>
             ) : null}
           </View>
+
+          {/* Live Typing Indicator Bar */}
+          <TypingIndicatorBar channel={activeChannel} agentsById={agentsById} />
 
           {/* Bottom Composer — state isolated so keystrokes never re-render the list */}
           <IsolatedChannelComposer
@@ -1056,7 +1062,11 @@ export function ChatScreen() {
                           </Text>
                         </View>
 
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                          <ChannelTypingDot
+                            channel={`thread:${thread.id}`}
+                            projectSlug={thread.project_slug}
+                          />
                           <Icon name="message" size={13} color={colors.textMuted} />
                           <Text
                             style={[
@@ -1165,6 +1175,12 @@ export function ChatScreen() {
                           />
                         );
                       }}
+                    />
+
+                    <TypingIndicatorBar
+                      channel={`thread:${activeDesktopThread.id}`}
+                      projectSlug={activeDesktopThread.project_slug}
+                      agentsById={agentsById}
                     />
 
                     {!activeDesktopThread.locked ? (

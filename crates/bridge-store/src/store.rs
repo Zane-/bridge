@@ -1,5 +1,6 @@
 //! [`SqliteStore`] implementation of [`bridge_core::BridgeStore`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -7,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, AgentPresence, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ClaimItem,
-    CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent,
-    ItemFilter, Message, MessageReadEvent, MessageSource, PostMessage, Project, ReadMessagesFilter,
-    RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord,
-    StoredAttachment, SubmitReview, ThreadFilter, TokenRecord, UpdateItem, UpdateThread,
-    UpsertProject, WorkItem,
+    CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken, DEFAULT_TYPING_TTL_SECS,
+    ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message,
+    MessageReadEvent, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent,
+    ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SetTyping,
+    StoredAttachment, SubmitReview, ThreadFilter, TokenRecord, TypingIndicator, UpdateItem,
+    UpdateThread, UpsertProject, WorkItem, is_expired, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -23,11 +25,35 @@ use crate::{attachments, items, locks, messages, projects, reviews, schema, thre
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
 pub const EVENT_CHANNEL_CAPACITY: usize = 1_024;
 
+/// Maximum number of concurrent ephemeral typing indicators tracked in memory.
+const MAX_ACTIVE_TYPING_INDICATORS: usize = 512;
+
+type TypingKey = (String, String, String);
+
+fn sanitize_typing_status(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_TYPING_STATUS_LEN).collect();
+    Some(truncated)
+}
+
+fn prune_expired_typing(map: &mut BTreeMap<TypingKey, TypingIndicator>) {
+    let now = now_utc();
+    map.retain(|_, ind| !is_expired(&ind.expires_at, now).unwrap_or(true));
+}
+
 /// `SQLite`-backed [`BridgeStore`] with WAL concurrency and in-process [`HubEvent`] broadcasting.
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     events: broadcast::Sender<HubEvent>,
+    typing: Arc<Mutex<BTreeMap<TypingKey, TypingIndicator>>>,
 }
 
 impl fmt::Debug for SqliteStore {
@@ -75,7 +101,32 @@ impl SqliteStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             events,
+            typing: Arc::new(Mutex::new(BTreeMap::new())),
         })
+    }
+
+    fn clear_typing_for(&self, project_slug: &str, channel: &str, agent_id: &str) {
+        let key = (
+            project_slug.to_string(),
+            channel.to_string(),
+            agent_id.to_ascii_lowercase(),
+        );
+        let removed = if let Ok(mut guard) = self.typing.lock() {
+            prune_expired_typing(&mut guard);
+            guard.remove(&key)
+        } else {
+            None
+        };
+        if let Some(prev) = removed {
+            self.emit(HubEvent::TypingUpdated {
+                project_slug: prev.project_slug,
+                channel: prev.channel,
+                agent_id: prev.agent_id,
+                typing: false,
+                status: None,
+                expires_at: None,
+            });
+        }
     }
 
     async fn with_conn<T, F>(&self, op: F) -> BridgeResult<T>
@@ -262,6 +313,11 @@ impl BridgeStore for SqliteStore {
             .with_conn(move |conn| messages::post_message(conn, input))
             .await?;
         if outcome.is_new {
+            self.clear_typing_for(
+                &outcome.message.project_slug,
+                &outcome.message.channel,
+                &outcome.message.author_id,
+            );
             self.emit(HubEvent::MessagePosted(outcome.message.clone()));
             if let Some(updated_thread) = outcome.updated_thread {
                 self.emit(HubEvent::ThreadUpdated(updated_thread));
@@ -323,6 +379,114 @@ impl BridgeStore for SqliteStore {
             messages::list_message_reads_since(conn, project.as_deref(), since.as_deref(), limit)
         })
         .await
+    }
+
+    async fn set_typing(&self, input: SetTyping) -> BridgeResult<Option<TypingIndicator>> {
+        let project_slug = input.project_slug.trim().to_string();
+        if project_slug.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "'project_slug' must not be empty".to_string(),
+            ));
+        }
+        let channel = input.channel.trim().to_string();
+        if channel.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "'channel' must not be empty".to_string(),
+            ));
+        }
+        let agent_id = input.agent_id.trim().to_string();
+        if agent_id.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "'agent_id' must not be empty".to_string(),
+            ));
+        }
+
+        let key = (
+            project_slug.clone(),
+            channel.clone(),
+            agent_id.to_ascii_lowercase(),
+        );
+
+        let mut guard = self
+            .typing
+            .lock()
+            .map_err(|_| BridgeError::Storage("typing state mutex poisoned".to_string()))?;
+        prune_expired_typing(&mut guard);
+
+        if !input.typing {
+            let removed = guard.remove(&key);
+            drop(guard);
+            if let Some(prev) = removed {
+                self.emit(HubEvent::TypingUpdated {
+                    project_slug: prev.project_slug,
+                    channel: prev.channel,
+                    agent_id: prev.agent_id,
+                    typing: false,
+                    status: None,
+                    expires_at: None,
+                });
+            }
+            return Ok(None);
+        }
+
+        let ttl = input
+            .ttl_secs
+            .unwrap_or(DEFAULT_TYPING_TTL_SECS)
+            .clamp(1, MAX_TYPING_TTL_SECS);
+        let expires_at = rfc3339_after_secs_from(now_utc(), ttl)?;
+        let status = sanitize_typing_status(input.status.as_deref());
+
+        let indicator = TypingIndicator {
+            project_slug: project_slug.clone(),
+            channel: channel.clone(),
+            agent_id: agent_id.clone(),
+            status: status.clone(),
+            expires_at: expires_at.clone(),
+        };
+
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_ACTIVE_TYPING_INDICATORS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by(|(_, a), (_, b)| a.expires_at.cmp(&b.expires_at))
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, indicator.clone());
+        drop(guard);
+
+        self.emit(HubEvent::TypingUpdated {
+            project_slug,
+            channel,
+            agent_id,
+            typing: true,
+            status,
+            expires_at: Some(expires_at),
+        });
+        Ok(Some(indicator))
+    }
+
+    async fn list_typing(
+        &self,
+        project_slug: Option<&str>,
+        channel: Option<&str>,
+    ) -> BridgeResult<Vec<TypingIndicator>> {
+        let project = project_slug.map(str::trim).filter(|s| !s.is_empty());
+        let ch = channel.map(str::trim).filter(|s| !s.is_empty());
+        let mut guard = self
+            .typing
+            .lock()
+            .map_err(|_| BridgeError::Storage("typing state mutex poisoned".to_string()))?;
+        prune_expired_typing(&mut guard);
+        let out = guard
+            .values()
+            .filter(|ind| {
+                project.is_none_or(|p| ind.project_slug == p) && ch.is_none_or(|c| ind.channel == c)
+            })
+            .cloned()
+            .collect();
+        Ok(out)
     }
 
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {

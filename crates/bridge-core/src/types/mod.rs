@@ -9,5 +9,5 @@ pub use enums::{
 pub use models::{
     AgentPresence, AttachmentMeta, DEFAULT_THREAD_CATEGORY, ForumThread, HubEvent, Message,
     MessageRead, MessageReadEvent, Project, ResourceLock, ReviewFinding, ReviewRecord,
-    StoredAttachment, TokenRecord, WorkItem,
+    StoredAttachment, TokenRecord, TypingIndicator, WorkItem,
 };

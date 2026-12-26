@@ -73,6 +73,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/messages/{seq}/ack", post(board::ack_single_message))
         .route("/api/messages/{seq}/pin", patch(board::pin_message))
         .route(
+            "/api/typing",
+            get(board::list_typing).post(board::set_typing),
+        )
+        .route(
             "/api/attachments",
             post(attachments::upload_attachment).layer(DefaultBodyLimit::max(
                 attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES,

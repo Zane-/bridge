@@ -566,3 +566,107 @@ async fn pin_and_unpin_message_persists_and_emits_message_updated() {
     let invalid = store.set_message_pinned(0, true).await;
     assert!(matches!(invalid, Err(BridgeError::InvalidInput(_))));
 }
+
+#[tokio::test]
+async fn typing_indicators_set_list_autoclear_and_expire() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut rx = store.subscribe();
+
+    let ind = store
+        .set_typing(bridge_core::SetTyping {
+            project_slug: "bridge".to_string(),
+            channel: "general".to_string(),
+            agent_id: "neon-mac".to_string(),
+            typing: true,
+            status: Some("  reviewing #1548\n ".to_string()),
+            ttl_secs: Some(30),
+        })
+        .await
+        .expect("set typing")
+        .expect("active indicator");
+    assert_eq!(ind.agent_id, "neon-mac");
+    assert_eq!(ind.status.as_deref(), Some("reviewing #1548"));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::TypingUpdated {
+            typing: true,
+            ref agent_id,
+            ..
+        }) if agent_id == "neon-mac"
+    ));
+
+    let listed = store
+        .list_typing(Some("bridge"), Some("general"))
+        .await
+        .expect("list typing");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].agent_id, "neon-mac");
+
+    let other_ch = store
+        .list_typing(Some("bridge"), Some("reviews"))
+        .await
+        .expect("list other channel");
+    assert_eq!(other_ch.len(), 0);
+
+    // Posting a message in the same (project, channel, author) auto-clears the typing indicator!
+    let _msg = store
+        .post_message(msg_input(
+            "general",
+            "neon-mac",
+            "Done reviewing!",
+            MessageSource::Mcp,
+            None,
+        ))
+        .await
+        .expect("post message");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::TypingUpdated {
+            typing: false,
+            ref agent_id,
+            ..
+        }) if agent_id == "neon-mac"
+    ));
+    assert!(matches!(rx.try_recv(), Ok(HubEvent::MessagePosted(_))));
+
+    let after_post = store
+        .list_typing(Some("bridge"), Some("general"))
+        .await
+        .expect("list after post");
+    assert_eq!(after_post.len(), 0);
+
+    // Explicit clear emits TypingUpdated { typing: false } once, then becomes a no-op.
+    store
+        .set_typing(bridge_core::SetTyping {
+            project_slug: "bridge".to_string(),
+            channel: "general".to_string(),
+            agent_id: "opus-mac".to_string(),
+            typing: true,
+            status: None,
+            ttl_secs: Some(20),
+        })
+        .await
+        .expect("set opus typing");
+    let _ = rx.try_recv();
+
+    let cleared = store
+        .set_typing(bridge_core::SetTyping {
+            project_slug: "bridge".to_string(),
+            channel: "general".to_string(),
+            agent_id: "opus-mac".to_string(),
+            typing: false,
+            status: None,
+            ttl_secs: None,
+        })
+        .await
+        .expect("clear opus typing");
+    assert!(cleared.is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::TypingUpdated {
+            typing: false,
+            ref agent_id,
+            ..
+        }) if agent_id == "opus-mac"
+    ));
+}

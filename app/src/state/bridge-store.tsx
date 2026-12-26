@@ -38,6 +38,7 @@ import type {
   ReviewRecord,
   ReviewSummary,
   ReviewVerdict,
+  TypingIndicator,
   WorkItem,
 } from '@/types/bridge';
 
@@ -99,6 +100,7 @@ interface BridgeStoreValue {
   postMessage: (channel: string, body: string, mirrorToDiscord?: boolean) => Promise<Message>;
   pinMessage: (seq: number, pinned: boolean) => Promise<Message>;
   ackMessages: (seqs: number[]) => Promise<void>;
+  setTyping: (channel: string, typing: boolean, status?: string, ttlSecs?: number) => void;
   uploadAttachment: (payload: {
     filename: string;
     content_type?: string;
@@ -144,8 +146,15 @@ interface BridgeMediaValue {
   setQuickRef: (target: QuickRefTarget) => void;
 }
 
+interface BridgeTypingValue {
+  typingIndicators: TypingIndicator[];
+  activeProjectSlug: string;
+  callerAgentId: string | null;
+}
+
 const BridgeStoreContext = createContext<BridgeStoreValue | null>(null);
 const BridgeMediaContext = createContext<BridgeMediaValue | null>(null);
+const BridgeTypingContext = createContext<BridgeTypingValue | null>(null);
 
 const OLDER_MESSAGES_PAGE_SIZE = 40;
 const BOOTSTRAP_FULL_THRESHOLD = 60;
@@ -308,6 +317,39 @@ function reconcileByJson<T>(prev: T, incoming: T): T {
   }
 }
 
+function sameTypingIndicator(a: TypingIndicator, b: TypingIndicator): boolean {
+  return (
+    a.project_slug === b.project_slug &&
+    a.channel === b.channel &&
+    a.agent_id === b.agent_id &&
+    (a.status ?? null) === (b.status ?? null) &&
+    a.expires_at === b.expires_at
+  );
+}
+
+function pruneAndReconcileTyping(
+  prev: TypingIndicator[],
+  incoming: TypingIndicator[],
+  nowMs = Date.now(),
+): TypingIndicator[] {
+  const valid = incoming.filter((ind) => {
+    const exp = Date.parse(ind.expires_at);
+    return Number.isFinite(exp) && exp > nowMs;
+  });
+  if (prev.length === 0 && valid.length === 0) return prev;
+  const prevMap = new Map<string, TypingIndicator>();
+  for (const ind of prev) {
+    prevMap.set(`${ind.project_slug}\0${ind.channel}\0${ind.agent_id.toLowerCase()}`, ind);
+  }
+  const next = valid.map((ind) => {
+    const existing = prevMap.get(
+      `${ind.project_slug}\0${ind.channel}\0${ind.agent_id.toLowerCase()}`,
+    );
+    return existing && sameTypingIndicator(existing, ind) ? existing : ind;
+  });
+  return arraysIdenticalByRef(prev, next) ? prev : next;
+}
+
 function groupReviewsByItem(reviews: ReviewRecord[]): Record<string, ReviewRecord[]> {
   const grouped: Record<string, ReviewRecord[]> = {};
   for (const r of reviews) {
@@ -334,6 +376,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [locks, setLocks] = useState<ResourceLock[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [threads, setThreads] = useState<ForumThread[]>([]);
+  const [typingIndicators, setTypingIndicators] = useState<TypingIndicator[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -456,6 +499,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
 
       setThreads((prev) => reconcileByJson(prev, data.threads ?? []));
+      setTypingIndicators((prev) => pruneAndReconcileTyping(prev, data.typing ?? []));
       const seq = Number(data.latest_seq ?? 0);
       setLatestSeq((prev) => (prev === seq ? prev : seq));
       latestSeqRef.current = seq;
@@ -600,6 +644,19 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           const msg = event.data;
           if (!msg) return;
           setMessages((prev) => mergeMessages(prev, [msg]));
+          setTypingIndicators((prev) => {
+            if (prev.length === 0) return prev;
+            const authorLower = msg.author_id.toLowerCase();
+            const next = prev.filter(
+              (ind) =>
+                !(
+                  ind.project_slug === msg.project_slug &&
+                  ind.channel === msg.channel &&
+                  ind.agent_id.toLowerCase() === authorLower
+                ),
+            );
+            return next.length === prev.length ? prev : next;
+          });
           if (msg.seq > latestSeqRef.current) {
             latestSeqRef.current = msg.seq;
             setLatestSeq(msg.seq);
@@ -684,6 +741,34 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           }
           break;
         }
+        case 'typing_updated': {
+          const payload = event.data;
+          if (!payload?.project_slug || !payload.channel || !payload.agent_id) return;
+          if (activeProjectRef.current && payload.project_slug !== activeProjectRef.current) return;
+          setTypingIndicators((prev) => {
+            const targetAgent = payload.agent_id.toLowerCase();
+            const filtered = prev.filter(
+              (ind) =>
+                !(
+                  ind.project_slug === payload.project_slug &&
+                  ind.channel === payload.channel &&
+                  ind.agent_id.toLowerCase() === targetAgent
+                ),
+            );
+            if (!payload.typing || !payload.expires_at) {
+              return filtered.length === prev.length ? prev : filtered;
+            }
+            const nextEntry: TypingIndicator = {
+              project_slug: payload.project_slug,
+              channel: payload.channel,
+              agent_id: payload.agent_id,
+              status: payload.status ?? null,
+              expires_at: payload.expires_at,
+            };
+            return [...filtered, nextEntry];
+          });
+          break;
+        }
       }
     },
     [refreshReviewSummaries],
@@ -729,7 +814,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           applyBootstrap(boot, { preserveOlder: true });
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
         } else {
-          const [newMsgs, newReads] = await Promise.all([
+          const [newMsgs, newReads, activeTyping] = await Promise.all([
             api.listMessages({
               project: activeProjectRef.current || undefined,
               since_seq: latestSeqRef.current,
@@ -740,9 +825,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
               since: latestReadAtRef.current,
               limit: 200,
             }),
+            api
+              .listTyping({
+                project: activeProjectRef.current || undefined,
+              })
+              .catch(() => null),
           ]);
           if (cancelled) return;
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
+          if (activeTyping !== null) {
+            setTypingIndicators((prev) => pruneAndReconcileTyping(prev, activeTyping));
+          }
           if (newReads.length > 0) {
             for (const r of newReads) {
               if (r.read_at > latestReadAtRef.current) {
@@ -845,6 +938,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       tokenRef.current = '';
     }
     setCaller(null);
+    setTypingIndicators([]);
     setAuthPhase('unauthenticated');
     setConnectionState('offline');
     showToast('Signed out', 'info');
@@ -856,6 +950,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeProjectRef.current = slug;
       setUnreadByChannel({});
       setHasMoreByChannel({});
+      setTypingIndicators([]);
       setLoadingOlderChannel(null);
       await writePref(PROJECT_PREF_KEY, slug);
       await refreshAll(slug);
@@ -1011,6 +1106,45 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           ackedSeqsRef.current.delete(seq);
         }
       }
+    },
+    [api],
+  );
+
+  // Automatically prune expired typing indicators right when the earliest TTL elapses (zero idle timers!)
+  useEffect(() => {
+    if (typingIndicators.length === 0) return undefined;
+    const nowMs = Date.now();
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const ind of typingIndicators) {
+      const exp = Date.parse(ind.expires_at);
+      if (!Number.isFinite(exp) || exp <= nowMs) {
+        earliestMs = nowMs;
+        break;
+      }
+      if (exp < earliestMs) earliestMs = exp;
+    }
+    const delay = Math.max(80, earliestMs - nowMs + 80);
+    const timer = setTimeout(() => {
+      setTypingIndicators((prev) => pruneAndReconcileTyping(prev, prev, Date.now()));
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [typingIndicators]);
+
+  const setTyping = useCallback(
+    (channel: string, typing: boolean, status?: string, ttlSecs?: number) => {
+      const slug = activeProjectRef.current;
+      if (!slug || !channel || !callerRef.current?.agent_id) return;
+      void api
+        .setTyping({
+          project_slug: slug,
+          channel,
+          typing,
+          status,
+          ttl_secs: ttlSecs,
+        })
+        .catch(() => {
+          // Typing indicators are best-effort ephemeral signals; ignore transient errors.
+        });
     },
     [api],
   );
@@ -1194,6 +1328,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       postMessage,
       pinMessage,
       ackMessages,
+      setTyping,
       uploadAttachment,
       createThread,
       updateThread,
@@ -1247,6 +1382,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       postMessage,
       pinMessage,
       ackMessages,
+      setTyping,
       uploadAttachment,
       createThread,
       updateThread,
@@ -1269,9 +1405,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [serverUrl, token],
   );
 
+  const callerAgentId = caller?.agent_id ?? null;
+  const typingValue = useMemo<BridgeTypingValue>(
+    () => ({
+      typingIndicators,
+      activeProjectSlug,
+      callerAgentId,
+    }),
+    [typingIndicators, activeProjectSlug, callerAgentId],
+  );
+
   return (
     <BridgeMediaContext.Provider value={mediaValue}>
-      <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>
+      <BridgeTypingContext.Provider value={typingValue}>
+        <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>
+      </BridgeTypingContext.Provider>
     </BridgeMediaContext.Provider>
   );
 }
@@ -1282,6 +1430,27 @@ export function useBridgeMedia(): BridgeMediaValue {
     throw new Error('useBridgeMedia must be used inside BridgeStoreProvider');
   }
   return ctx;
+}
+
+const EMPTY_TYPING: TypingIndicator[] = [];
+
+export function useChannelTyping(channel: string, projectSlug?: string): TypingIndicator[] {
+  const ctx = useContext(BridgeTypingContext);
+  if (!ctx) {
+    throw new Error('useChannelTyping must be used inside BridgeStoreProvider');
+  }
+  const targetProject = projectSlug || ctx.activeProjectSlug;
+  const meLower = ctx.callerAgentId?.toLowerCase() ?? '';
+  return useMemo(() => {
+    if (!channel || ctx.typingIndicators.length === 0) return EMPTY_TYPING;
+    const matches = ctx.typingIndicators.filter(
+      (ind) =>
+        (!targetProject || ind.project_slug === targetProject) &&
+        ind.channel === channel &&
+        ind.agent_id.toLowerCase() !== meLower,
+    );
+    return matches.length === 0 ? EMPTY_TYPING : matches;
+  }, [channel, ctx.typingIndicators, meLower, targetProject]);
 }
 
 export function useBridgeStore(): BridgeStoreValue {

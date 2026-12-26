@@ -17,8 +17,8 @@ use crate::state::{McpCaller, McpState};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 
-/// All supported MCP tool names in deterministic order (22 tools).
-pub const TOOL_NAMES: [&str; 22] = [
+/// All supported MCP tool names in deterministic order (23 tools).
+pub const TOOL_NAMES: [&str; 23] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -35,6 +35,7 @@ pub const TOOL_NAMES: [&str; 22] = [
     "bridge_post",
     "bridge_read",
     "bridge_ack",
+    "bridge_typing",
     "bridge_wait",
     "bridge_github_sync",
     "bridge_thread_create",
@@ -58,6 +59,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_lock_release"
             | "bridge_post"
             | "bridge_ack"
+            | "bridge_typing"
             | "bridge_github_sync"
             | "bridge_thread_create"
             | "bridge_thread_update"
@@ -125,6 +127,7 @@ pub(crate) async fn dispatch_tool(
         "bridge_post" => messaging::handle_post(state, caller, raw_args).await,
         "bridge_read" => messaging::handle_read(state, raw_args).await,
         "bridge_ack" => messaging::handle_ack(state, caller, raw_args).await,
+        "bridge_typing" => messaging::handle_typing(state, caller, raw_args).await,
         "bridge_wait" => messaging::handle_wait(state, caller, raw_args).await,
         "bridge_github_sync" => review_lock::handle_github_sync(state, raw_args).await,
         "bridge_thread_create" => forum::handle_thread_create(state, caller, raw_args).await,

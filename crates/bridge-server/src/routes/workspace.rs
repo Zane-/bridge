@@ -105,6 +105,10 @@ pub async fn get_bootstrap(
         })
         .await?;
     let latest_seq = state.store.latest_seq().await?;
+    let typing = state
+        .store
+        .list_typing(active_project.as_deref(), None)
+        .await?;
     let bridges = state
         .bridges
         .snapshot_for_project(active_repo, active_discord);
@@ -123,6 +127,7 @@ pub async fn get_bootstrap(
         "locks": locks,
         "messages": messages,
         "threads": threads,
+        "typing": typing,
         "latest_seq": latest_seq,
         "bridges": bridges,
         "auth": auth,

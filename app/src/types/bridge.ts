@@ -164,6 +164,14 @@ export interface MessageReadEvent {
   read_at: string;
 }
 
+export interface TypingIndicator {
+  project_slug: string;
+  channel: string;
+  agent_id: string;
+  status?: string | null;
+  expires_at: string;
+}
+
 export interface Message {
   seq: number;
   project_slug: string;
@@ -233,6 +241,7 @@ export interface BootstrapResponse {
   locks: ResourceLock[];
   messages: Message[];
   threads: ForumThread[];
+  typing?: TypingIndicator[];
   latest_seq: number;
   bridges: BridgesStatusResponse;
   auth: AuthStatus;
@@ -279,6 +288,17 @@ export type HubEvent =
       };
     }
   | { type: 'agent_updated'; data: AgentPresence }
-  | { type: 'thread_updated'; data: ForumThread };
+  | { type: 'thread_updated'; data: ForumThread }
+  | {
+      type: 'typing_updated';
+      data: {
+        project_slug: string;
+        channel: string;
+        agent_id: string;
+        typing: boolean;
+        status?: string | null;
+        expires_at?: string | null;
+      };
+    };
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

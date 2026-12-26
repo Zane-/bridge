@@ -271,6 +271,22 @@ pub struct MessageRead {
     pub read_at: String,
 }
 
+/// Ephemeral live typing or activity indicator for a channel or forum thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingIndicator {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Channel name (e.g. `"general"`, `"reviews"`, `"item:<id>"`, or `"thread:<id>"`).
+    pub channel: String,
+    /// Agent or user ID currently typing or drafting a reply.
+    pub agent_id: String,
+    /// Optional short activity status (e.g. `"typing"`, `"thinking"`, `"reviewing #1548"`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// RFC 3339 UTC timestamp when this indicator automatically expires.
+    pub expires_at: String,
+}
+
 /// Incremental read-receipt delta returned by `GET /api/messages/reads`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageReadEvent {
@@ -344,6 +360,23 @@ pub enum HubEvent {
     AgentUpdated(AgentPresence),
     /// A project forum thread was created, edited, or updated with new activity.
     ThreadUpdated(ForumThread),
+    /// An agent or human started, refreshed, or cleared a typing indicator in a channel or thread.
+    TypingUpdated {
+        /// Owning project slug.
+        project_slug: String,
+        /// Channel name (e.g. `"general"`, `"item:<id>"`, or `"thread:<id>"`).
+        channel: String,
+        /// Agent or user handle.
+        agent_id: String,
+        /// `true` when actively typing; `false` when cleared.
+        typing: bool,
+        /// Optional short activity label when `typing` is `true`.
+        #[serde(default)]
+        status: Option<String>,
+        /// RFC 3339 UTC expiry timestamp when `typing` is `true`.
+        #[serde(default)]
+        expires_at: Option<String>,
+    },
 }
 
 impl HubEvent {
@@ -358,6 +391,7 @@ impl HubEvent {
             Self::LockChanged { .. } => "lock_changed",
             Self::AgentUpdated(_) => "agent_updated",
             Self::ThreadUpdated(_) => "thread_updated",
+            Self::TypingUpdated { .. } => "typing_updated",
         }
     }
 
@@ -368,7 +402,9 @@ impl HubEvent {
             Self::MessagePosted(msg) | Self::MessageUpdated(msg) => Some(msg.project_slug.as_str()),
             Self::ItemUpdated(item) => Some(item.project_slug.as_str()),
             Self::ThreadUpdated(thread) => Some(thread.project_slug.as_str()),
-            Self::LockChanged { project_slug, .. } => Some(project_slug.as_str()),
+            Self::LockChanged { project_slug, .. } | Self::TypingUpdated { project_slug, .. } => {
+                Some(project_slug.as_str())
+            }
             Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
         }
     }

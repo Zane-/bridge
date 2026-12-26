@@ -3,9 +3,10 @@
 use std::time::Duration;
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MESSAGE_LIMIT, HubEvent,
-    MAX_MESSAGE_LIMIT, MessageSource, PostMessage, ReadMessagesFilter, extract_mentions,
-    resolve_mentions_against_agents, thread_channel,
+    AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
+    DEFAULT_MESSAGE_LIMIT, HubEvent, MAX_MESSAGE_LIMIT, MessageSource, PostMessage,
+    ReadMessagesFilter, SetTyping, extract_mentions, resolve_mentions_against_agents,
+    thread_channel,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -171,6 +172,52 @@ pub(crate) async fn handle_ack(
 }
 
 #[derive(Debug, Deserialize)]
+struct TypingArgs {
+    #[serde(alias = "project")]
+    project_slug: String,
+    channel: String,
+    #[serde(default = "default_true")]
+    typing: bool,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+pub(crate) async fn handle_typing(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: TypingArgs = parse_args(raw)?;
+    let project_slug = require_non_empty("project_slug", &args.project_slug)?;
+    let channel = require_non_empty("channel", &args.channel)?;
+    let agent_id = resolve_actor(args.agent_id, caller, "agent_id")?;
+    if !agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(BridgeError::Forbidden);
+    }
+
+    let indicator = state
+        .store
+        .set_typing(SetTyping {
+            project_slug,
+            channel,
+            agent_id,
+            typing: args.typing,
+            status: args.status,
+            ttl_secs: Some(args.ttl_secs.unwrap_or(DEFAULT_MCP_TYPING_TTL_SECS)),
+        })
+        .await?;
+
+    Ok(json!({
+        "typing": indicator.is_some(),
+        "indicator": indicator,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
 struct WaitArgs {
     #[serde(default, alias = "since")]
     since_seq: Option<i64>,
@@ -260,7 +307,8 @@ impl WaitMatcher {
             }
             HubEvent::MessageUpdated(_)
             | HubEvent::LockChanged { .. }
-            | HubEvent::AgentUpdated(_) => Ok(false),
+            | HubEvent::AgentUpdated(_)
+            | HubEvent::TypingUpdated { .. } => Ok(false),
         }
     }
 

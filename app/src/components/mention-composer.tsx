@@ -43,6 +43,7 @@ export interface MentionComposerHandle {
 }
 
 export interface MentionComposerProps {
+  channel?: string;
   value: string;
   onChangeText: (text: string) => void;
   onSend: (composedBody: string) => void | Promise<void>;
@@ -127,6 +128,7 @@ function blobToBase64(blob: Blob): Promise<string> {
 export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposerProps>(
   function MentionComposer(
     {
+      channel,
       value,
       onChangeText,
       onSend,
@@ -141,9 +143,74 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     ref,
   ) {
     const { colors } = useAppTheme();
-    const { agents, messages, caller, uploadAttachment, showToast, setQuickRef, serverUrl, authToken } =
-      useBridgeStore();
+    const {
+      agents,
+      messages,
+      caller,
+      uploadAttachment,
+      setTyping,
+      showToast,
+      setQuickRef,
+      serverUrl,
+      authToken,
+    } = useBridgeStore();
     const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+    const isTypingSentRef = useRef(false);
+    const lastTypingSentAtRef = useRef(0);
+    const typingIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const typingChannelRef = useRef<string | undefined>(channel);
+    typingChannelRef.current = channel;
+
+    const clearTypingState = useCallback(
+      (notifyServer: boolean, targetChannel?: string) => {
+        if (typingIdleTimerRef.current) {
+          clearTimeout(typingIdleTimerRef.current);
+          typingIdleTimerRef.current = null;
+        }
+        const ch = targetChannel ?? typingChannelRef.current;
+        if (notifyServer && isTypingSentRef.current && ch) {
+          setTyping(ch, false);
+        }
+        isTypingSentRef.current = false;
+        lastTypingSentAtRef.current = 0;
+      },
+      [setTyping],
+    );
+
+    const pulseTyping = useCallback(
+      (hasContent: boolean) => {
+        const ch = typingChannelRef.current;
+        if (!ch) return;
+        if (!hasContent) {
+          clearTypingState(true, ch);
+          return;
+        }
+        const now = Date.now();
+        if (!isTypingSentRef.current || now - lastTypingSentAtRef.current >= 4000) {
+          isTypingSentRef.current = true;
+          lastTypingSentAtRef.current = now;
+          setTyping(ch, true, 'typing', 10);
+        }
+        if (typingIdleTimerRef.current) {
+          clearTimeout(typingIdleTimerRef.current);
+        }
+        typingIdleTimerRef.current = setTimeout(() => {
+          typingIdleTimerRef.current = null;
+          if (isTypingSentRef.current && typingChannelRef.current === ch) {
+            isTypingSentRef.current = false;
+            lastTypingSentAtRef.current = 0;
+            setTyping(ch, false);
+          }
+        }, 4500);
+      },
+      [clearTypingState, setTyping],
+    );
+
+    useEffect(() => {
+      return () => {
+        clearTypingState(true, channel);
+      };
+    }, [channel, clearTypingState]);
     const [selection, setSelection] = useState<{ start: number; end: number }>({
       start: value.length,
       end: value.length,
@@ -300,6 +367,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
         const delta = next.length - value.length;
         onChangeText(next);
+        pulseTyping(Boolean(next.trim()));
         setSelection((prev) => {
           const pos =
             prev.end < value.length
@@ -310,7 +378,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         setHighlightIndex(0);
         setDismissedAt(null);
       },
-      [addMentionChip, onChangeText, optionByHandle, value.length],
+      [addMentionChip, onChangeText, optionByHandle, pulseTyping, value.length],
     );
 
     const selectMentionOption = useCallback(
@@ -625,10 +693,11 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       const finalBody = parts.join('\n\n').trim();
       if (!finalBody) return;
 
+      clearTypingState(false);
       await onSend(finalBody);
       setMentionChips([]);
       setAttachments([]);
-    }, [canSend, mentionChips, onSend, readyAttachments, value]);
+    }, [canSend, clearTypingState, mentionChips, onSend, readyAttachments, value]);
 
     const handleKeyPress = useCallback(
       (e: { nativeEvent: unknown; preventDefault?: () => void }) => {
@@ -1224,6 +1293,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               }}
               onBlur={() => {
                 inputFocusedRef.current = false;
+                clearTypingState(true);
               }}
               onSelectionChange={(e) => {
                 const sel = e.nativeEvent.selection;

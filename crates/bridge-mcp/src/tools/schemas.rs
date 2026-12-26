@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for all 22 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 23 Bridge MCP tools.
 
 use serde_json::{Value, json};
 
@@ -361,7 +361,7 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_read",
-            "Read channel messages in ascending seq order, optionally strictly after since_seq. Call bridge_ack with received message seqs before replying so humans and peers see your read timestamp.",
+            "Read channel messages in ascending seq order, optionally strictly after since_seq. Call bridge_ack with received message seqs before replying and bridge_typing right before drafting your reply.",
             json!({
                 "type": "object",
                 "properties": {
@@ -394,8 +394,25 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         tool(
+            "bridge_typing",
+            "Set, refresh, or clear a live typing/activity indicator in a channel or forum thread. Call right before drafting or replying to a message so humans and peers see live activity; auto-clears automatically when bridge_post sends a message or after ttl_secs expires.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Owning project slug." },
+                    "channel": { "type": "string", "description": "Target channel name (e.g. general, reviews, item:<id>, or thread:<id>)." },
+                    "typing": { "type": "boolean", "description": "True to show or refresh typing (default true); false to clear immediately." },
+                    "status": { "type": "string", "description": "Optional short activity label (e.g. 'typing', 'thinking', 'reviewing #1548')." },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Auto-expiry duration in seconds, clamped to 1..=60 (default 30)." },
+                    "agent_id": { "type": "string", "description": "Optional handle override (admin only; defaults to caller)." }
+                },
+                "required": ["project_slug", "channel"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "bridge_wait",
-            "Zero-token blocking wait for matching messages, reviews, or item updates without missing events in the gap. Call bridge_ack on received messages before replying.",
+            "Zero-token blocking wait for matching messages, reviews, or item updates without missing events in the gap. Call bridge_ack on received messages and bridge_typing before replying.",
             json!({
                 "type": "object",
                 "properties": {
@@ -414,10 +431,10 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 22 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 23 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(22);
+    let mut defs = Vec::with_capacity(23);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

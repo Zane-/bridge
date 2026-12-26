@@ -37,6 +37,7 @@ import {
 import { MessageRow } from '@/components/message-row';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
+import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
@@ -99,6 +100,7 @@ const IsolatedThreadComposer = React.memo(
     return (
       <MentionComposer
         ref={composerRef}
+        channel={`thread:${threadId}`}
         value={replyText}
         onChangeText={setReplyText}
         onSend={handleSend}
@@ -544,6 +546,13 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
               width: '100%',
               alignSelf: 'center',
             }}
+          />
+
+          {/* Live Typing Indicator Bar */}
+          <TypingIndicatorBar
+            channel={`thread:${thread.id}`}
+            projectSlug={thread.project_slug}
+            agentsById={agentsById}
           />
 
           {/* Reply Composer — state isolated so keystrokes never re-render thread replies */}

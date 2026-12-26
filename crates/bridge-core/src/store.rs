@@ -9,7 +9,7 @@ use crate::error::BridgeResult;
 use crate::types::{
     AgentPresence, AgentRole, AttachmentMeta, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
     MessageSource, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    StoredAttachment, TokenRecord, WorkItem,
+    StoredAttachment, TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Default item claim lease duration in seconds (30 minutes).
@@ -17,6 +17,18 @@ pub const DEFAULT_LEASE_SECS: u64 = 1_800;
 
 /// Default resource lock TTL in seconds (15 minutes).
 pub const DEFAULT_LOCK_TTL_SECS: u64 = 900;
+
+/// Default typing indicator TTL in seconds for interactive REST clients.
+pub const DEFAULT_TYPING_TTL_SECS: u64 = 15;
+
+/// Default typing indicator TTL in seconds for MCP agents drafting replies.
+pub const DEFAULT_MCP_TYPING_TTL_SECS: u64 = 30;
+
+/// Maximum allowed typing indicator TTL in seconds.
+pub const MAX_TYPING_TTL_SECS: u64 = 60;
+
+/// Maximum character length for a custom typing indicator status string.
+pub const MAX_TYPING_STATUS_LEN: usize = 64;
 
 /// Default agent online recency window in seconds (5 minutes).
 pub const DEFAULT_AGENT_ONLINE_TTL_SECS: i64 = 300;
@@ -349,6 +361,25 @@ pub struct ReleaseLock {
     pub force: bool,
 }
 
+/// Input for [`BridgeStore::set_typing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTyping {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Channel name (e.g. `"general"`, `"reviews"`, `"item:<id>"`, or `"thread:<id>"`).
+    pub channel: String,
+    /// Agent or human handle whose typing state is being updated.
+    pub agent_id: String,
+    /// `true` to set or refresh the typing indicator; `false` to clear immediately.
+    pub typing: bool,
+    /// Optional short activity label (e.g. `"typing"`, `"thinking"`, `"reviewing #1548"`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Optional TTL in seconds (clamped to `1..=MAX_TYPING_TTL_SECS`, defaults to `DEFAULT_TYPING_TTL_SECS`).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
 /// Input for [`BridgeStore::post_message`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostMessage {
@@ -623,6 +654,26 @@ pub trait BridgeStore: Send + Sync {
         limit: usize,
     ) -> BridgeResult<Vec<crate::MessageReadEvent>> {
         let _ = (project_slug, since_read_at, limit);
+        Ok(Vec::new())
+    }
+
+    // --- Ephemeral typing indicators ---
+
+    /// Sets, refreshes, or clears an ephemeral typing indicator and broadcasts
+    /// [`HubEvent::TypingUpdated`].
+    async fn set_typing(&self, input: SetTyping) -> BridgeResult<Option<TypingIndicator>> {
+        let _ = input;
+        Ok(None)
+    }
+
+    /// Lists currently active (unexpired) typing indicators, optionally scoped to `project_slug`
+    /// and/or `channel`.
+    async fn list_typing(
+        &self,
+        project_slug: Option<&str>,
+        channel: Option<&str>,
+    ) -> BridgeResult<Vec<TypingIndicator>> {
+        let _ = (project_slug, channel);
         Ok(Vec::new())
     }
 

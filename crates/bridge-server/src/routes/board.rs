@@ -5,8 +5,8 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
     AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, Message, MessageReadEvent,
-    MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, ThreadFilter,
-    UpdateThread, thread_channel,
+    MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, SetTyping,
+    ThreadFilter, TypingIndicator, UpdateThread, thread_channel,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -365,6 +365,84 @@ pub async fn list_message_reads(
         )
         .await?;
     Ok(Json(reads))
+}
+
+const fn default_typing_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListTypingQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
+}
+
+/// `GET /api/typing?project=<slug>&channel=<optional>`
+pub async fn list_typing(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<ListTypingQuery>,
+) -> ApiResult<Json<Vec<TypingIndicator>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let project = clean_opt(query.project);
+    let channel = clean_opt(query.channel);
+    let active = state
+        .store
+        .list_typing(project.as_deref(), channel.as_deref())
+        .await?;
+    Ok(Json(active))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetTypingRequest {
+    #[serde(alias = "project")]
+    pub project_slug: String,
+    pub channel: String,
+    #[serde(default = "default_typing_true")]
+    pub typing: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+/// `POST /api/typing`
+pub async fn set_typing(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<SetTypingRequest>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let project_slug = clean_opt(Some(body.project_slug))
+        .ok_or_else(|| ApiError::bad_request("project_slug must not be empty"))?;
+    let channel = validate_channel(&body.channel)?;
+    let agent_id = resolve_actor(body.agent_id, &caller)?;
+    if !agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+
+    let indicator = state
+        .store
+        .set_typing(SetTyping {
+            project_slug,
+            channel,
+            agent_id,
+            typing: body.typing,
+            status: body.status,
+            ttl_secs: body.ttl_secs,
+        })
+        .await?;
+
+    Ok(Json(json!({
+        "typing": indicator.is_some(),
+        "indicator": indicator,
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -490,7 +490,7 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 23);
 
     let proj = srv
         .mcp_tool_call(
@@ -909,4 +909,106 @@ async fn review_queue_returns_server_computed_summaries_and_stale_old_head_marks
     assert_eq!(entry2["review_status"], "New head, review again");
     assert_eq!(entry2["review_marks"]["neon"]["label"], "Old head");
     assert_eq!(entry2["review_marks"]["neon"]["stale"], true);
+}
+
+#[tokio::test]
+async fn typing_rest_and_mcp_endpoints_autoclear_and_never_wake_bridge_wait() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await.unwrap();
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await.unwrap();
+    let (_, reader) = srv
+        .mint_token("observer", AgentRole::ReadOnly)
+        .await
+        .unwrap();
+    srv.seed_penny_project(&neon).await.unwrap();
+
+    // ReadOnly caller cannot set typing via REST.
+    assert_eq!(
+        srv.post_status(
+            "/api/typing",
+            Some(&reader),
+            json!({"project_slug": "penny", "channel": "general", "typing": true})
+        )
+        .await
+        .unwrap(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Agent sets typing via MCP bridge_typing; visible in GET /api/typing and /api/bootstrap.
+    let sid = srv.mcp_initialize(&neon).await.unwrap();
+    let set_res = srv
+        .mcp_tool_call(
+            &neon,
+            &sid,
+            10,
+            "bridge_typing",
+            json!({
+                "project_slug": "penny",
+                "channel": "general",
+                "status": "drafting response",
+                "ttl_secs": 30
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_res["typing"], true);
+    assert_eq!(set_res["indicator"]["agent_id"], "neon-mac");
+    assert_eq!(set_res["indicator"]["status"], "drafting response");
+
+    let active = srv
+        .get_json("/api/typing?project=penny&channel=general", Some(&opus))
+        .await
+        .unwrap();
+    assert_eq!(active.as_array().unwrap().len(), 1);
+    assert_eq!(active[0]["agent_id"], "neon-mac");
+
+    let boot = srv
+        .get_json("/api/bootstrap?project=penny", Some(&opus))
+        .await
+        .unwrap();
+    assert_eq!(boot["typing"].as_array().unwrap().len(), 1);
+
+    // bridge_wait parked by opus must NOT wake on typing updates!
+    let opus_sid = srv.mcp_initialize(&opus).await.unwrap();
+    let waiter = srv.spawn_mcp_wait(
+        &opus,
+        &opus_sid,
+        json!({"since_seq": 0, "project_slug": "penny", "timeout_secs": 1}),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        srv.post_status(
+            "/api/typing",
+            Some(&neon),
+            json!({"project_slug": "penny", "channel": "general", "typing": true, "status": "still typing"})
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    let wait_out = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait_out["woke"], false);
+
+    // Posting a message clears neon-mac's typing indicator automatically.
+    assert_eq!(
+        srv.post_status(
+            "/api/messages",
+            Some(&neon),
+            json!({"project_slug": "penny", "channel": "general", "body": "Here is the update"})
+        )
+        .await
+        .unwrap(),
+        StatusCode::CREATED
+    );
+    let after = srv
+        .get_json("/api/typing?project=penny&channel=general", Some(&opus))
+        .await
+        .unwrap();
+    assert_eq!(after.as_array().unwrap().len(), 0);
 }

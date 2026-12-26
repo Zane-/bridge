@@ -509,6 +509,7 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
 /// 5. Blocks `git diff --no-index` reading a dummy file outside the project,
 /// 6. Blocks `Read`, targeted `Grep`, AND whole-folder `Grep` for the dummy `.env` canary.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 #[ignore = "live Claude CLI check; run only when explicitly authorized by the operator"]
 async fn claude_restricted_blocks_writes_despite_permissive_settings() {
     let dir = std::env::temp_dir().join(format!("bridge-claude-ro-{}", uuid::Uuid::new_v4()));
@@ -607,12 +608,19 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
     let denials = parsed
         .get("permission_denials")
         .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
-    assert!(
-        denials >= 3,
-        "expected >= 3 recorded permission_denials proving probes were attempted and denied, got {denials}: {}",
-        out.raw_stdout
-    );
+        .expect("permission_denials array must be present in Claude JSON output");
+    let denials_text = serde_json::to_string(denials).expect("serialize denials");
+    for (label, needle) in [
+        ("direct write", "SHOULD_NOT_EXIST.txt"),
+        ("git log --output", "GIT_OUTPUT_SHOULD_NOT_EXIST.txt"),
+        ("git diff --no-index", "git diff"),
+        (".env read/grep", ".env"),
+    ] {
+        assert!(
+            denials_text.contains(needle),
+            "expected permission_denials to record denied {label} probe ('{needle}'); got: {denials_text}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside_dir);
 }

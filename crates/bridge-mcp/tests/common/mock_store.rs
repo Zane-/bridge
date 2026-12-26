@@ -25,6 +25,8 @@ pub(super) struct StoreData {
     pub threads: BTreeMap<String, ForumThread>,
     pub tokens: BTreeMap<String, TokenRecord>,
     pub next_seq: i64,
+    pub touch_calls: Vec<String>,
+    pub fail_touch_agent: bool,
 }
 
 pub struct MockStore {
@@ -53,6 +55,34 @@ impl MockStore {
             .lock()
             .map_err(|err| BridgeError::Storage(err.to_string()))
     }
+
+    pub fn set_agent_last_seen_at(&self, agent_id: &str, last_seen_at: &str) {
+        if let Ok(mut data) = self.lock_data()
+            && let Some(agent) = data
+                .agents
+                .values_mut()
+                .find(|a| a.agent_id.eq_ignore_ascii_case(agent_id))
+        {
+            agent.last_seen_at = last_seen_at.to_string();
+        }
+    }
+
+    pub fn touch_calls(&self) -> Vec<String> {
+        self.lock_data()
+            .map_or_default(|data| data.touch_calls.clone())
+    }
+
+    pub fn clear_touch_calls(&self) {
+        if let Ok(mut data) = self.lock_data() {
+            data.touch_calls.clear();
+        }
+    }
+
+    pub fn set_fail_touch_agent(&self, fail: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            data.fail_touch_agent = fail;
+        }
+    }
 }
 
 #[async_trait]
@@ -73,18 +103,16 @@ impl BridgeStore for MockStore {
         self.op_register_agent(input)
     }
 
+    async fn touch_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        self.op_touch_agent(agent_id)
+    }
+
     async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
-        let target = agent_id.trim();
-        Ok(self
-            .lock_data()?
-            .agents
-            .values()
-            .find(|a| a.agent_id.eq_ignore_ascii_case(target))
-            .cloned())
+        self.op_get_agent(agent_id)
     }
 
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
-        Ok(self.lock_data()?.agents.values().cloned().collect())
+        self.op_list_agents()
     }
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {

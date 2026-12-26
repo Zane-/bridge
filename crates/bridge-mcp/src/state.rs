@@ -2,11 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bridge_core::{AgentRole, BridgeStore};
 use uuid::Uuid;
 
 use crate::hooks::{BridgeHooks, NoopBridgeHooks};
+use crate::tools::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 
 /// Authenticated caller identity injected into Axum request extensions by auth middleware.
 ///
@@ -46,6 +48,7 @@ pub struct McpState {
     pub store: Arc<dyn BridgeStore>,
     /// Optional external bridge callbacks (GitHub sync and review posting).
     pub hooks: Arc<dyn BridgeHooks>,
+    wait_presence_heartbeat_interval: Duration,
     sessions: RwLock<BTreeSet<String>>,
 }
 
@@ -62,8 +65,25 @@ impl McpState {
         Self {
             store,
             hooks,
+            wait_presence_heartbeat_interval: WAIT_PRESENCE_HEARTBEAT_INTERVAL,
             sessions: RwLock::new(BTreeSet::new()),
         }
+    }
+
+    /// Overrides the periodic presence heartbeat interval used while `bridge_wait` is parked.
+    ///
+    /// Durations are clamped to `1ms..=24h` so timer creation and deadline arithmetic never panic.
+    #[must_use]
+    pub fn with_wait_presence_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.wait_presence_heartbeat_interval =
+            interval.clamp(Duration::from_millis(1), Duration::from_hours(24));
+        self
+    }
+
+    /// Returns the periodic presence heartbeat interval used while `bridge_wait` is parked.
+    #[must_use]
+    pub const fn wait_presence_heartbeat_interval(&self) -> Duration {
+        self.wait_presence_heartbeat_interval
     }
 
     /// Allocates and registers a new MCP session identifier.

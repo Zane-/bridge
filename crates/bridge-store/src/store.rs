@@ -124,6 +124,20 @@ impl BridgeStore for SqliteStore {
         Ok(agent)
     }
 
+    async fn touch_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        let agent_id = agent_id.to_string();
+        let outcome = self
+            .with_conn(move |conn| projects::touch_agent(conn, &agent_id))
+            .await?;
+        let Some(outcome) = outcome else {
+            return Ok(None);
+        };
+        if outcome.became_online {
+            self.emit(HubEvent::AgentUpdated(outcome.presence.clone()));
+        }
+        Ok(Some(outcome.presence))
+    }
+
     async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
         let agent_id = agent_id.to_string();
         self.with_conn(move |conn| projects::get_agent(conn, &agent_id))

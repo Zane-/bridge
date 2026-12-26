@@ -383,39 +383,99 @@ pub(crate) fn register_agent(
     })
 }
 
+/// Outcome of [`touch_agent`], carrying the refreshed presence and whether the agent
+/// transitioned from offline to online.
+pub(crate) struct TouchAgentOutcome {
+    pub(crate) presence: AgentPresence,
+    pub(crate) became_online: bool,
+}
+
+fn online_cutoff(now: Timestamp) -> BridgeResult<Timestamp> {
+    now.checked_sub(SignedDuration::from_secs(DEFAULT_AGENT_ONLINE_TTL_SECS))
+        .map_err(|err| storage_err("compute agent online cutoff", err))
+}
+
+/// Refreshes `last_seen_at` for an existing agent inside an atomic `IMMEDIATE` transaction.
+///
+/// Returns `Ok(None)` without inserting a row if no matching agent exists.
+pub(crate) fn touch_agent(
+    conn: &mut Connection,
+    agent_id: &str,
+) -> BridgeResult<Option<TouchAgentOutcome>> {
+    let trimmed = agent_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin touch_agent tx", &err))?;
+
+    let now = now_utc();
+    let cutoff = online_cutoff(now)?;
+
+    let sql = format!(
+        "{AGENT_SELECT} WHERE LOWER(agent_id) = LOWER(?1)
+         ORDER BY CASE WHEN agent_id = ?1 THEN 0 ELSE 1 END, agent_id ASC
+         LIMIT 1"
+    );
+    let existing = tx
+        .query_row(&sql, params![trimmed], |row| Ok(row_to_agent(row, cutoff)))
+        .optional()
+        .map_err(|err| map_sqlite_err("query agent for touch", &err))?
+        .transpose()?;
+
+    let Some(mut presence) = existing else {
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit touch_agent noop tx", &err))?;
+        return Ok(None);
+    };
+
+    let became_online = !presence.online;
+    let new_last_seen_at = format_timestamp(now);
+    tx.execute(
+        "UPDATE agents SET last_seen_at = ?1 WHERE agent_id = ?2",
+        params![&new_last_seen_at, &presence.agent_id],
+    )
+    .map_err(|err| map_sqlite_err("update agent last_seen_at", &err))?;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit touch_agent tx", &err))?;
+
+    presence.last_seen_at = new_last_seen_at;
+    presence.online = true;
+
+    Ok(Some(TouchAgentOutcome {
+        presence,
+        became_online,
+    }))
+}
+
 /// Fetches a single agent by `agent_id` (case-insensitive).
 pub(crate) fn get_agent(conn: &Connection, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
     let trimmed = agent_id.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let now = now_utc();
-    let online_cutoff = now
-        .checked_sub(SignedDuration::from_secs(DEFAULT_AGENT_ONLINE_TTL_SECS))
-        .map_err(|err| storage_err("compute agent online cutoff", err))?;
+    let cutoff = online_cutoff(now_utc())?;
 
     let sql = format!("{AGENT_SELECT} WHERE LOWER(agent_id) = LOWER(?1) LIMIT 1");
-    conn.query_row(&sql, params![trimmed], |row| {
-        Ok(row_to_agent(row, online_cutoff))
-    })
-    .optional()
-    .map_err(|err| map_sqlite_err("query agent by id", &err))?
-    .transpose()
+    conn.query_row(&sql, params![trimmed], |row| Ok(row_to_agent(row, cutoff)))
+        .optional()
+        .map_err(|err| map_sqlite_err("query agent by id", &err))?
+        .transpose()
 }
 
 /// Lists all known agents ordered deterministically by `agent_id`, with computed `online` flag.
 pub(crate) fn list_agents(conn: &Connection) -> BridgeResult<Vec<AgentPresence>> {
-    let now = now_utc();
-    let online_cutoff = now
-        .checked_sub(SignedDuration::from_secs(DEFAULT_AGENT_ONLINE_TTL_SECS))
-        .map_err(|err| storage_err("compute agent online cutoff", err))?;
+    let cutoff = online_cutoff(now_utc())?;
 
     let sql = format!("{AGENT_SELECT} ORDER BY agent_id ASC");
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| map_sqlite_err("prepare list_agents", &err))?;
     let rows = stmt
-        .query_map([], |row| Ok(row_to_agent(row, online_cutoff)))
+        .query_map([], |row| Ok(row_to_agent(row, cutoff)))
         .map_err(|err| map_sqlite_err("query list_agents", &err))?;
 
     let mut agents = Vec::new();

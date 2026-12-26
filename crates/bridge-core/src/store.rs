@@ -495,6 +495,11 @@ pub trait BridgeStore: Send + Sync {
     /// Registers or refreshes an agent's presence and broadcasts [`HubEvent::AgentUpdated`].
     async fn register_agent(&self, input: RegisterAgent) -> BridgeResult<AgentPresence>;
 
+    /// Refreshes `last_seen_at` for an already-registered agent without creating a row if absent.
+    ///
+    /// Broadcasts [`HubEvent::AgentUpdated`] only when the agent transitions from offline to online.
+    async fn touch_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>>;
+
     /// Fetches an agent's presence record by `agent_id` (case-insensitive), returning `Ok(None)` when absent.
     async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>>;
 

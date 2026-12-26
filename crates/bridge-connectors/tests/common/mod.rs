@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem, CreateItem,
-    CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter, ItemStatus,
-    Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, ReviewVerdict, SubmitReview,
-    ThreadFilter, TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem, extract_mentions,
-    now_rfc3339, resolve_mentions_against_agents,
+    CreateThread, CreateToken, CreatedToken, DEFAULT_AGENT_ONLINE_TTL_SECS, ForumThread, HubEvent,
+    ItemFilter, ItemStatus, Message, MessageSource, PostMessage, Project, ReadMessagesFilter,
+    RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord,
+    ReviewVerdict, SubmitReview, ThreadFilter, TokenRecord, UpdateItem, UpdateThread,
+    UpsertProject, WorkItem, extract_mentions, format_timestamp, now_rfc3339, now_utc,
+    parse_timestamp, resolve_mentions_against_agents,
 };
 use tokio::sync::broadcast;
 
@@ -116,6 +117,33 @@ impl BridgeStore for InMemoryStore {
         drop(g);
         let _ = self.tx.send(HubEvent::AgentUpdated(presence.clone()));
         Ok(presence)
+    }
+
+    async fn touch_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        let target = agent_id.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let now = now_utc();
+        let ttl_nanos = i128::from(DEFAULT_AGENT_ONLINE_TTL_SECS) * 1_000_000_000;
+        let mut g = self.lock();
+        let Some(agent) = g
+            .agents
+            .values_mut()
+            .find(|a| a.agent_id.eq_ignore_ascii_case(target))
+        else {
+            return Ok(None);
+        };
+        let became_online = !parse_timestamp(&agent.last_seen_at)
+            .is_ok_and(|ts| now.as_nanosecond() - ts.as_nanosecond() <= ttl_nanos);
+        agent.last_seen_at = format_timestamp(now);
+        agent.online = true;
+        let presence = agent.clone();
+        drop(g);
+        if became_online {
+            let _ = self.tx.send(HubEvent::AgentUpdated(presence.clone()));
+        }
+        Ok(Some(presence))
     }
 
     async fn get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {

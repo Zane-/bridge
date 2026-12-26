@@ -2,17 +2,23 @@
 
 use bridge_core::{
     AcquireLock, AgentPresence, BridgeError, BridgeResult, ClaimItem, CreateItem, CreateThread,
-    DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS, DEFAULT_MESSAGE_LIMIT, DEFAULT_THREAD_CATEGORY,
-    ForumThread, HubEvent, ItemFilter, ItemKind, ItemStatus, Message, PostMessage, Project,
-    ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter,
-    ReviewRecord, ReviewVerdict, SubmitReview, ThreadFilter, UpdateItem, UpdateThread,
-    UpsertProject, WorkItem, extract_mentions, is_expired, now_rfc3339, now_utc,
+    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
+    DEFAULT_MESSAGE_LIMIT, DEFAULT_THREAD_CATEGORY, ForumThread, HubEvent, ItemFilter, ItemKind,
+    ItemStatus, Message, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
+    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, ReviewVerdict, SubmitReview,
+    ThreadFilter, UpdateItem, UpdateThread, UpsertProject, WorkItem, extract_mentions,
+    format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp,
     resolve_mentions_against_agents, rfc3339_after_secs, validate_discord_webhook_url,
     validate_http_url,
 };
 use uuid::Uuid;
 
 use super::mock_store::MockStore;
+
+fn is_online_at(last_seen_at: &str, now_nanos: i128) -> bool {
+    let ttl_nanos = i128::from(DEFAULT_AGENT_ONLINE_TTL_SECS) * 1_000_000_000;
+    parse_timestamp(last_seen_at).is_ok_and(|ts| now_nanos - ts.as_nanosecond() <= ttl_nanos)
+}
 
 impl MockStore {
     pub(super) fn op_upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {
@@ -95,6 +101,70 @@ impl MockStore {
         drop(data);
         let _ = self.tx.send(HubEvent::AgentUpdated(presence.clone()));
         Ok(presence)
+    }
+
+    pub(super) fn op_touch_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        let mut data = self.lock_data()?;
+        data.touch_calls.push(agent_id.to_string());
+        if data.fail_touch_agent {
+            return Err(BridgeError::Storage(
+                "injected touch_agent failure".to_string(),
+            ));
+        }
+        let target = agent_id.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let now = now_utc();
+        let now_nanos = now.as_nanosecond();
+        let Some(agent) = data
+            .agents
+            .values_mut()
+            .find(|a| a.agent_id.eq_ignore_ascii_case(target))
+        else {
+            return Ok(None);
+        };
+        let became_online = !is_online_at(&agent.last_seen_at, now_nanos);
+        agent.last_seen_at = format_timestamp(now);
+        agent.online = true;
+        let presence = agent.clone();
+        drop(data);
+        if became_online {
+            let _ = self.tx.send(HubEvent::AgentUpdated(presence.clone()));
+        }
+        Ok(Some(presence))
+    }
+
+    pub(super) fn op_get_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+        let target = agent_id.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let now_nanos = now_utc().as_nanosecond();
+        Ok(self
+            .lock_data()?
+            .agents
+            .values()
+            .find(|a| a.agent_id.eq_ignore_ascii_case(target))
+            .cloned()
+            .map(|mut a| {
+                a.online = is_online_at(&a.last_seen_at, now_nanos);
+                a
+            }))
+    }
+
+    pub(super) fn op_list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        let now_nanos = now_utc().as_nanosecond();
+        Ok(self
+            .lock_data()?
+            .agents
+            .values()
+            .cloned()
+            .map(|mut a| {
+                a.online = is_online_at(&a.last_seen_at, now_nanos);
+                a
+            })
+            .collect())
     }
 
     pub(super) fn op_create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {

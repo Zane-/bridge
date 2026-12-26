@@ -9,10 +9,12 @@ mod work;
 use bridge_core::BridgeError;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tracing::debug;
 
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
+pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 
 /// All supported MCP tool names in deterministic order (21 tools).
@@ -90,6 +92,17 @@ pub(crate) async fn dispatch_tool(
             ),
             None,
         ));
+    }
+
+    if name != "bridge_register"
+        && let Err(err) = state.store.touch_agent(&caller.agent_id).await
+    {
+        debug!(
+            agent_id = %caller.agent_id,
+            tool = name,
+            error = %err,
+            "failed to refresh agent presence on MCP tool call"
+        );
     }
 
     let raw_args = arguments.unwrap_or_else(|| Value::Object(serde_json::Map::new()));

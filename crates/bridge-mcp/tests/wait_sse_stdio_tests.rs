@@ -11,14 +11,15 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use bridge_core::{
-    AgentRole, BridgeStore, CreateItem, CreateThread, ItemKind, MessageSource, PostMessage,
-    Priority, ReviewVerdict, SubmitReview,
+    AgentRole, BridgeStore, CreateItem, CreateThread, HubEvent, ItemKind, MessageSource,
+    PostMessage, Priority, RegisterAgent, ReviewVerdict, SubmitReview,
 };
 use bridge_mcp::{MCP_PROTOCOL_VERSION, McpCaller, McpState, mcp_router, run_stdio_bridge_with_io};
 use common::{MockStore, call_tool, make_caller, spawn_mcp_server};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
+use tokio::sync::broadcast::error::TryRecvError;
 
 #[tokio::test]
 async fn bridge_wait_instant_backlog_instant_wakeup_and_timeout() {
@@ -452,4 +453,255 @@ async fn stdio_bridge_tracks_session_bearer_token_and_skips_202() {
     let err_line: Value = serde_json::from_slice(&unauth_out).unwrap();
     assert_eq!(err_line["id"], 9);
     assert_eq!(err_line["error"]["code"], -32001);
+}
+
+#[tokio::test]
+async fn mcp_tools_refresh_offline_agent_presence_without_event_spam() {
+    let store = Arc::new(MockStore::new());
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "opus-mac".to_string(),
+            display_name: "Tuppence".to_string(),
+            model: "claude-opus-4-6".to_string(),
+            environment: "claude-code".to_string(),
+            capabilities: vec!["rust".to_string()],
+            avatar_url: None,
+        })
+        .await
+        .unwrap();
+
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("opus-mac", AgentRole::Agent)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let mut rx = store.subscribe();
+
+    // 1. Offline agent calling bridge_read flips back online and emits one AgentUpdated.
+    store.set_agent_last_seen_at("opus-mac", "2020-01-01T00:00:00.000Z");
+    assert!(!store.get_agent("opus-mac").await.unwrap().unwrap().online);
+
+    let (is_err, _) = call_tool(&client, &base, "bridge_read", json!({}))
+        .await
+        .unwrap();
+    assert!(!is_err);
+    assert!(store.get_agent("opus-mac").await.unwrap().unwrap().online);
+    assert!(
+        matches!(rx.try_recv(), Ok(HubEvent::AgentUpdated(a)) if a.agent_id == "opus-mac" && a.online)
+    );
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // Calling bridge_read again while already online does NOT spam AgentUpdated.
+    let (is_err, _) = call_tool(&client, &base, "bridge_read", json!({}))
+        .await
+        .unwrap();
+    assert!(!is_err);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // 2. Offline agent calling bridge_post flips back online and emits AgentUpdated + MessagePosted.
+    store.set_agent_last_seen_at("opus-mac", "2020-01-01T00:00:00.000Z");
+    let (is_err, _) = call_tool(
+        &client,
+        &base,
+        "bridge_post",
+        json!({ "project_slug": "penny", "channel": "general", "body": "status update" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert!(store.get_agent("opus-mac").await.unwrap().unwrap().online);
+    assert!(
+        matches!(rx.try_recv(), Ok(HubEvent::AgentUpdated(a)) if a.agent_id == "opus-mac" && a.online)
+    );
+    assert!(matches!(rx.try_recv(), Ok(HubEvent::MessagePosted(_))));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // 3. Offline agent calling bridge_wait (immediate backlog hit) flips back online.
+    store.set_agent_last_seen_at("opus-mac", "2020-01-01T00:00:00.000Z");
+    let (is_err, wait_res) = call_tool(
+        &client,
+        &base,
+        "bridge_wait",
+        json!({ "since_seq": 0, "timeout_secs": 2 }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(wait_res["woke"], true);
+    assert!(store.get_agent("opus-mac").await.unwrap().unwrap().online);
+    assert!(
+        matches!(rx.try_recv(), Ok(HubEvent::AgentUpdated(a)) if a.agent_id == "opus-mac" && a.online)
+    );
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn mcp_presence_touch_skips_unregistered_register_forbidden_and_tolerates_errors() {
+    let store = Arc::new(MockStore::new());
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "opus-mac".to_string(),
+            display_name: "Tuppence".to_string(),
+            model: "claude-opus-4-6".to_string(),
+            environment: "claude-code".to_string(),
+            capabilities: vec![],
+            avatar_url: None,
+        })
+        .await
+        .unwrap();
+
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("opus-mac", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let (admin_addr, _admin_handle) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("zane-admin", AgentRole::Admin)),
+    )
+    .await
+    .unwrap();
+    let (ro_addr, _ro_handle) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("opus-mac", AgentRole::ReadOnly)),
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let admin_base = format!("http://{admin_addr}");
+    let ro_base = format!("http://{ro_addr}");
+    let mut rx = store.subscribe();
+
+    // 1. Unregistered admin calling bridge_read succeeds without inserting a phantom agent row.
+    let (is_err, _) = call_tool(&client, &admin_base, "bridge_read", json!({}))
+        .await
+        .unwrap();
+    assert!(!is_err);
+    assert!(store.get_agent("zane-admin").await.unwrap().is_none());
+    assert_eq!(store.list_agents().await.unwrap().len(), 1);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // 2. bridge_register, forbidden calls, and unknown tools skip touch_agent.
+    store.clear_touch_calls();
+    let (is_err, _) = call_tool(
+        &client,
+        &base,
+        "bridge_register",
+        json!({ "display_name": "Tuppence", "model": "claude-opus-4-6" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(store.touch_calls(), Vec::<String>::new());
+    assert!(matches!(rx.try_recv(), Ok(HubEvent::AgentUpdated(_))));
+
+    let (is_err, forbidden) = call_tool(
+        &client,
+        &ro_base,
+        "bridge_post",
+        json!({ "project_slug": "penny", "channel": "general", "body": "denied" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(forbidden["code"], "forbidden");
+    assert_eq!(store.touch_calls(), Vec::<String>::new());
+
+    let unknown_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "bridge_nonexistent", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown_resp["error"]["code"], -32602);
+    assert_eq!(store.touch_calls(), Vec::<String>::new());
+
+    // 3. Store error during touch_agent never fails the user's tool call.
+    store.set_fail_touch_agent(true);
+    let (is_err, read_ok) = call_tool(&client, &base, "bridge_read", json!({}))
+        .await
+        .unwrap();
+    assert!(!is_err, "touch_agent failure must not fail bridge_read");
+    assert_eq!(read_ok["count"], 0);
+}
+
+#[tokio::test]
+async fn bridge_wait_periodic_heartbeat_refreshes_presence_while_parked_over_http() {
+    let store = Arc::new(MockStore::new());
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "opus-mac".to_string(),
+            display_name: "Tuppence".to_string(),
+            model: "claude-opus-4-6".to_string(),
+            environment: "claude-code".to_string(),
+            capabilities: vec![],
+            avatar_url: None,
+        })
+        .await
+        .unwrap();
+
+    let state = Arc::new(
+        McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>)
+            .with_wait_presence_heartbeat_interval(Duration::from_millis(200)),
+    );
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("opus-mac", AgentRole::Agent)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let mut rx = store.subscribe();
+    store.clear_touch_calls();
+
+    // While bridge_wait is parked for 1s, backdate opus-mac offline at 100ms.
+    // The 200ms periodic heartbeat must flip it back online before bridge_wait exits.
+    let store_bg = Arc::clone(&store);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store_bg.set_agent_last_seen_at("opus-mac", "2020-01-01T00:00:00.000Z");
+    });
+
+    let (is_err, timed_out) =
+        call_tool(&client, &base, "bridge_wait", json!({ "timeout_secs": 1 }))
+            .await
+            .unwrap();
+    assert!(!is_err);
+    assert_eq!(timed_out["woke"], false);
+
+    // At least entry touch + multiple 200ms periodic ticks during the 1s wait.
+    let touches = store.touch_calls();
+    assert!(
+        touches.len() >= 4,
+        "expected >= 4 presence touches (entry + periodic ticks), got {}: {touches:?}",
+        touches.len()
+    );
+    assert!(
+        store.get_agent("opus-mac").await.unwrap().unwrap().online,
+        "periodic heartbeat must have restored opus-mac to online: true"
+    );
+
+    // Exactly one offline->online AgentUpdated event should have been emitted.
+    let mut agent_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, HubEvent::AgentUpdated(_)) {
+            agent_events.push(ev);
+        }
+    }
+    assert_eq!(
+        agent_events.len(),
+        1,
+        "heartbeat should emit exactly one AgentUpdated for the offline->online flip"
+    );
 }

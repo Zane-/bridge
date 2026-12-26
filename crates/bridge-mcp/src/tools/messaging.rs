@@ -9,8 +9,10 @@ use bridge_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
+use tracing::debug;
 
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty, resolve_actor};
@@ -21,6 +23,8 @@ pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 60;
 pub const MIN_WAIT_TIMEOUT_SECS: u64 = 1;
 /// Maximum allowed `bridge_wait` timeout in seconds.
 pub const MAX_WAIT_TIMEOUT_SECS: u64 = 300;
+/// Periodic presence refresh interval while a caller is parked inside `bridge_wait`.
+pub const WAIT_PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(120);
 
 const MAX_DRAIN_EVENTS: usize = 50;
 
@@ -274,6 +278,35 @@ async fn read_missed_messages(
     Ok(msgs.into_iter().map(HubEvent::MessagePosted).collect())
 }
 
+fn wait_response(woke: bool, latest_seq: i64, events: &[HubEvent]) -> Value {
+    json!({
+        "woke": woke,
+        "latest_seq": latest_seq,
+        "events": events,
+    })
+}
+
+async fn drain_matching_events(
+    store: &dyn BridgeStore,
+    matcher: &WaitMatcher,
+    rx: &mut broadcast::Receiver<HubEvent>,
+    first: HubEvent,
+) -> BridgeResult<Vec<HubEvent>> {
+    let mut events = vec![first];
+    while events.len() < MAX_DRAIN_EVENTS {
+        match rx.try_recv() {
+            Ok(extra) => {
+                if matcher.matches(store, &extra).await? {
+                    events.push(extra);
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            Err(TryRecvError::Lagged(_)) => {}
+        }
+    }
+    Ok(events)
+}
+
 pub(crate) async fn handle_wait(
     state: &McpState,
     caller: &McpCaller,
@@ -308,64 +341,431 @@ pub(crate) async fn handle_wait(
         if !existing.is_empty() {
             let store_latest = state.store.latest_seq().await?;
             let latest_seq = max_event_seq(&existing, store_latest.max(since_seq));
-            return Ok(json!({
-                "woke": true,
-                "latest_seq": latest_seq,
-                "events": existing,
-            }));
+            return Ok(wait_response(true, latest_seq, &existing));
         }
         since_seq
     } else {
         state.store.latest_seq().await?
     };
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(timeout_secs);
+    let sleep = sleep_until(deadline);
+    tokio::pin!(sleep);
+
+    let heartbeat_interval = state
+        .wait_presence_heartbeat_interval()
+        .clamp(Duration::from_millis(1), Duration::from_hours(24));
+    let mut heartbeat = interval_at(now + heartbeat_interval, heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
     loop {
-        match timeout_at(deadline, rx.recv()).await {
-            Ok(Ok(event)) => {
-                if matcher.matches(state.store.as_ref(), &event).await? {
-                    let mut events = vec![event];
-                    while events.len() < MAX_DRAIN_EVENTS {
-                        match rx.try_recv() {
-                            Ok(extra) => {
-                                if matcher.matches(state.store.as_ref(), &extra).await? {
-                                    events.push(extra);
-                                }
-                            }
-                            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-                            Err(TryRecvError::Lagged(_)) => {}
+        tokio::select! {
+            biased;
+            () = &mut sleep => {
+                let latest_seq = state.store.latest_seq().await?;
+                return Ok(wait_response(false, latest_seq, &[]));
+            }
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(event) => {
+                        if matcher.matches(state.store.as_ref(), &event).await? {
+                            let events = drain_matching_events(
+                                state.store.as_ref(),
+                                &matcher,
+                                &mut rx,
+                                event,
+                            )
+                            .await?;
+                            let store_latest = state.store.latest_seq().await?;
+                            let latest_seq = max_event_seq(&events, store_latest);
+                            return Ok(wait_response(true, latest_seq, &events));
                         }
                     }
-                    let store_latest = state.store.latest_seq().await?;
-                    let latest_seq = max_event_seq(&events, store_latest);
-                    return Ok(json!({
-                        "woke": true,
-                        "latest_seq": latest_seq,
-                        "events": events,
-                    }));
+                    Err(RecvError::Lagged(_)) => {
+                        let missed =
+                            read_missed_messages(state.store.as_ref(), &matcher, lag_fallback_seq)
+                                .await?;
+                        if !missed.is_empty() {
+                            let store_latest = state.store.latest_seq().await?;
+                            let latest_seq = max_event_seq(&missed, store_latest);
+                            return Ok(wait_response(true, latest_seq, &missed));
+                        }
+                    }
+                    Err(RecvError::Closed) => {
+                        let latest_seq = state.store.latest_seq().await?;
+                        return Ok(wait_response(false, latest_seq, &[]));
+                    }
                 }
             }
-            Ok(Err(RecvError::Lagged(_))) => {
-                let missed =
-                    read_missed_messages(state.store.as_ref(), &matcher, lag_fallback_seq).await?;
-                if !missed.is_empty() {
-                    let store_latest = state.store.latest_seq().await?;
-                    let latest_seq = max_event_seq(&missed, store_latest);
-                    return Ok(json!({
-                        "woke": true,
-                        "latest_seq": latest_seq,
-                        "events": missed,
-                    }));
+            _ = heartbeat.tick() => {
+                if let Err(err) = state.store.touch_agent(&caller.agent_id).await {
+                    debug!(
+                        agent_id = %caller.agent_id,
+                        error = %err,
+                        "failed to refresh agent presence during bridge_wait"
+                    );
                 }
-            }
-            Err(_) | Ok(Err(RecvError::Closed)) => {
-                let latest_seq = state.store.latest_seq().await?;
-                return Ok(json!({
-                    "woke": false,
-                    "latest_seq": latest_seq,
-                    "events": Vec::<HubEvent>::new(),
-                }));
+                heartbeat.reset();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bridge_core::{
+        AcquireLock, AgentPresence, AgentRole, BridgeError, BridgeResult, BridgeStore, ClaimItem,
+        CreateItem, CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter,
+        Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent,
+        ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SubmitReview,
+        ThreadFilter, TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem,
+    };
+    use serde_json::json;
+    use tokio::sync::broadcast;
+    use tokio::time::Instant;
+
+    use super::{WAIT_PRESENCE_HEARTBEAT_INTERVAL, handle_wait};
+    use crate::state::{McpCaller, McpState};
+    use crate::tools::dispatch_tool;
+
+    struct WaitTestStore {
+        start: Instant,
+        touches: Mutex<Vec<(Duration, String)>>,
+        messages: Mutex<Vec<Message>>,
+        fail_touch: AtomicBool,
+        touch_delay: Mutex<Duration>,
+        tx: broadcast::Sender<HubEvent>,
+    }
+
+    impl WaitTestStore {
+        fn new(capacity: usize) -> Arc<Self> {
+            let (tx, _rx) = broadcast::channel(capacity);
+            Arc::new(Self {
+                start: Instant::now(),
+                touches: Mutex::new(Vec::new()),
+                messages: Mutex::new(Vec::new()),
+                fail_touch: AtomicBool::new(false),
+                touch_delay: Mutex::new(Duration::ZERO),
+                tx,
+            })
+        }
+
+        fn push_message(&self, seq: i64, body: &str) -> Message {
+            let msg = Message {
+                seq,
+                project_slug: "penny".to_string(),
+                channel: "general".to_string(),
+                author_id: "zane".to_string(),
+                author_display: None,
+                author_role: None,
+                body: body.to_string(),
+                mentions: vec!["opus-mac".to_string()],
+                source: MessageSource::Web,
+                external_ref: None,
+                created_at: "2026-12-26T10:00:00.000Z".to_string(),
+            };
+            self.messages.lock().unwrap().push(msg.clone());
+            let _ = self.tx.send(HubEvent::MessagePosted(msg.clone()));
+            msg
+        }
+
+        fn touch_records(&self) -> Vec<(Duration, String)> {
+            self.touches.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl BridgeStore for WaitTestStore {
+        async fn upsert_project(&self, _: UpsertProject) -> BridgeResult<Project> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn list_projects(&self) -> BridgeResult<Vec<Project>> {
+            Ok(Vec::new())
+        }
+        async fn get_project(&self, _: &str) -> BridgeResult<Option<Project>> {
+            Ok(None)
+        }
+        async fn register_agent(&self, _: RegisterAgent) -> BridgeResult<AgentPresence> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn touch_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
+            self.touches
+                .lock()
+                .unwrap()
+                .push((self.start.elapsed(), agent_id.to_string()));
+            let delay = *self.touch_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if self.fail_touch.load(Ordering::SeqCst) {
+                return Err(BridgeError::Storage("touch failed".to_string()));
+            }
+            Ok(None)
+        }
+        async fn get_agent(&self, _: &str) -> BridgeResult<Option<AgentPresence>> {
+            Ok(None)
+        }
+        async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+            Ok(Vec::new())
+        }
+        async fn create_item(&self, _: CreateItem) -> BridgeResult<WorkItem> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn update_item(&self, _: &str, _: UpdateItem) -> BridgeResult<WorkItem> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn get_item(&self, _: &str) -> BridgeResult<Option<WorkItem>> {
+            Ok(None)
+        }
+        async fn find_item_by_pr(&self, _: &str, _: u64) -> BridgeResult<Option<WorkItem>> {
+            Ok(None)
+        }
+        async fn list_items(&self, _: ItemFilter) -> BridgeResult<Vec<WorkItem>> {
+            Ok(Vec::new())
+        }
+        async fn claim_item(&self, _: ClaimItem) -> BridgeResult<WorkItem> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn release_item(&self, _: ReleaseItem) -> BridgeResult<WorkItem> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn submit_review(&self, _: SubmitReview) -> BridgeResult<ReviewRecord> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn list_reviews(&self, _: &str) -> BridgeResult<Vec<ReviewRecord>> {
+            Ok(Vec::new())
+        }
+        async fn review_queue(&self, _: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>> {
+            Ok(Vec::new())
+        }
+        async fn acquire_lock(&self, _: AcquireLock) -> BridgeResult<ResourceLock> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn release_lock(&self, _: ReleaseLock) -> BridgeResult<bool> {
+            Ok(false)
+        }
+        async fn list_locks(&self, _: Option<&str>) -> BridgeResult<Vec<ResourceLock>> {
+            Ok(Vec::new())
+        }
+        async fn post_message(&self, _: PostMessage) -> BridgeResult<Message> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn read_messages(&self, filter: ReadMessagesFilter) -> BridgeResult<Vec<Message>> {
+            let msgs = self.messages.lock().unwrap();
+            Ok(msgs
+                .iter()
+                .filter(|m| filter.since.is_none_or(|s| m.seq > s))
+                .cloned()
+                .collect())
+        }
+        async fn latest_seq(&self) -> BridgeResult<i64> {
+            Ok(self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|m| m.seq)
+                .max()
+                .unwrap_or(0))
+        }
+        async fn message_exists_by_external_ref(
+            &self,
+            _: MessageSource,
+            _: &str,
+        ) -> BridgeResult<bool> {
+            Ok(false)
+        }
+        async fn create_thread(&self, _: CreateThread) -> BridgeResult<ForumThread> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn get_thread(&self, id: &str) -> BridgeResult<ForumThread> {
+            Err(BridgeError::NotFound(id.to_string()))
+        }
+        async fn list_threads(&self, _: ThreadFilter) -> BridgeResult<Vec<ForumThread>> {
+            Ok(Vec::new())
+        }
+        async fn update_thread(&self, id: &str, _: UpdateThread) -> BridgeResult<ForumThread> {
+            Err(BridgeError::NotFound(id.to_string()))
+        }
+        async fn create_token(&self, _: CreateToken) -> BridgeResult<CreatedToken> {
+            Err(BridgeError::Storage("unused".to_string()))
+        }
+        async fn authenticate_token(&self, _: &str) -> BridgeResult<Option<TokenRecord>> {
+            Ok(None)
+        }
+        async fn list_tokens(&self) -> BridgeResult<Vec<TokenRecord>> {
+            Ok(Vec::new())
+        }
+        async fn revoke_token(&self, id: &str) -> BridgeResult<TokenRecord> {
+            Err(BridgeError::NotFound(id.to_string()))
+        }
+        fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
+            self.tx.subscribe()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_wait_heartbeats_every_120s_during_300s_wait() {
+        assert_eq!(WAIT_PRESENCE_HEARTBEAT_INTERVAL, Duration::from_secs(120));
+        let store = WaitTestStore::new(16);
+        let state = McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>);
+        let caller = McpCaller::new("opus-mac", AgentRole::Agent);
+
+        let result = dispatch_tool(
+            &state,
+            &caller,
+            "bridge_wait",
+            Some(json!({ "timeout_secs": 300 })),
+        )
+        .await
+        .expect("dispatch succeeded");
+        assert!(!result.is_error);
+
+        let payload: serde_json::Value =
+            serde_json::from_str(&result.content[0].text).expect("valid json payload");
+        assert_eq!(payload["woke"], false);
+        assert_eq!(store.start.elapsed(), Duration::from_secs(300));
+        assert_eq!(
+            store.touch_records(),
+            vec![
+                (Duration::ZERO, "opus-mac".to_string()),
+                (Duration::from_secs(120), "opus-mac".to_string()),
+                (Duration::from_secs(240), "opus-mac".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_wait_at_120s_deadline_exits_without_trailing_heartbeat() {
+        let store = WaitTestStore::new(16);
+        let state = McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>);
+        let caller = McpCaller::new("opus-mac", AgentRole::Agent);
+
+        let payload = handle_wait(&state, &caller, json!({ "timeout_secs": 120 }))
+            .await
+            .expect("wait succeeded");
+        assert_eq!(payload["woke"], false);
+        assert_eq!(store.start.elapsed(), Duration::from_secs(120));
+        assert_eq!(store.touch_records(), Vec::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_wait_ignores_heartbeat_errors_and_wakes_on_event() {
+        let store = WaitTestStore::new(16);
+        store.fail_touch.store(true, Ordering::SeqCst);
+        let state = McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>);
+        let caller = McpCaller::new("opus-mac", AgentRole::Agent);
+
+        let store_bg = Arc::clone(&store);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(150)).await;
+            store_bg.push_message(1, "@opus-mac ping");
+        });
+
+        let payload = handle_wait(
+            &state,
+            &caller,
+            json!({ "since_seq": 0, "timeout_secs": 300 }),
+        )
+        .await
+        .expect("wait must not fail on touch error");
+        assert_eq!(payload["woke"], true);
+        assert_eq!(payload["latest_seq"], 1);
+        assert_eq!(store.start.elapsed(), Duration::from_secs(150));
+        assert_eq!(
+            store.touch_records(),
+            vec![(Duration::from_secs(120), "opus-mac".to_string())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_wait_preserves_lag_recovery_after_heartbeat() {
+        // Capacity 2 so pushing 4 events forces RecvError::Lagged.
+        let store = WaitTestStore::new(2);
+        let state = McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>);
+        let caller = McpCaller::new("opus-mac", AgentRole::Agent);
+
+        let store_bg = Arc::clone(&store);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(130)).await;
+            for seq in 1..=4 {
+                store_bg.push_message(seq, &format!("@opus-mac burst {seq}"));
+            }
+        });
+
+        let payload = handle_wait(
+            &state,
+            &caller,
+            json!({ "since_seq": 0, "timeout_secs": 300 }),
+        )
+        .await
+        .expect("wait lag recovery succeeded");
+        assert_eq!(payload["woke"], true);
+        assert_eq!(payload["latest_seq"], 4);
+        assert_eq!(payload["events"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            store.touch_records(),
+            vec![(Duration::from_secs(120), "opus-mac".to_string())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_wait_slow_heartbeat_never_starves_incoming_events() {
+        let store = WaitTestStore::new(16);
+        *store.touch_delay.lock().unwrap() = Duration::from_millis(5);
+        let state = McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>)
+            .with_wait_presence_heartbeat_interval(Duration::ZERO);
+        let caller = McpCaller::new("opus-mac", AgentRole::Agent);
+
+        let store_bg = Arc::clone(&store);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            store_bg.push_message(1, "@opus-mac prompt wake");
+        });
+
+        let payload = handle_wait(
+            &state,
+            &caller,
+            json!({ "since_seq": 0, "timeout_secs": 5 }),
+        )
+        .await
+        .expect("wait must wake promptly even when touch_agent exceeds heartbeat interval");
+        assert_eq!(payload["woke"], true);
+        assert_eq!(payload["latest_seq"], 1);
+        assert!(
+            store.start.elapsed() < Duration::from_millis(100),
+            "expected prompt wake, elapsed={:?}",
+            store.start.elapsed()
+        );
+        // Heartbeat at 1ms (takes 5ms -> ends at 6ms), reset waits 1ms -> next at 7ms (takes 5ms -> ends at 12ms);
+        // at 12ms the message pushed at 10ms is immediately preferred over any further tick.
+        assert_eq!(
+            store.touch_records(),
+            vec![
+                (Duration::from_millis(1), "opus-mac".to_string()),
+                (Duration::from_millis(7), "opus-mac".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_wait_clamps_huge_heartbeat_interval_without_panicking() {
+        let store = WaitTestStore::new(16);
+        let state = McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>)
+            .with_wait_presence_heartbeat_interval(Duration::MAX);
+        let caller = McpCaller::new("opus-mac", AgentRole::Agent);
+
+        let payload = handle_wait(&state, &caller, json!({ "timeout_secs": 1 }))
+            .await
+            .expect("wait must clamp huge heartbeat interval without overflow");
+        assert_eq!(payload["woke"], false);
+        assert_eq!(store.start.elapsed(), Duration::from_secs(1));
+        assert_eq!(store.touch_records(), Vec::new());
     }
 }

@@ -5,11 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bridge_core::{
-    BridgeError, BridgeStore, ClaimItem, CreateItem, ItemFilter, ItemKind, ItemStatus, Priority,
-    RegisterAgent, ReleaseItem, UpdateItem, UpsertProject, WorkItem,
+    BridgeError, BridgeStore, ClaimItem, CreateItem, DEFAULT_AGENT_ONLINE_TTL_SECS, HubEvent,
+    ItemFilter, ItemKind, ItemStatus, Priority, RegisterAgent, ReleaseItem, UpdateItem,
+    UpsertProject, WorkItem, format_timestamp, now_utc,
 };
 use bridge_store::SqliteStore;
+use jiff::SignedDuration;
+use rusqlite::{Connection, params};
 use tokio::sync::Barrier;
+use tokio::sync::broadcast::error::TryRecvError;
 use uuid::Uuid;
 
 struct TempDbGuard(PathBuf);
@@ -168,6 +172,186 @@ async fn agents_register_list_and_case_insensitive_get() {
         fetched_neon.avatar_url.as_deref(),
         Some("https://example.com/neon.png")
     );
+}
+
+#[tokio::test]
+async fn touch_agent_unregistered_returns_none_and_inserts_nothing() {
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
+    let mut rx = store.subscribe();
+
+    assert!(
+        store
+            .touch_agent("zane-admin")
+            .await
+            .expect("touch unregistered")
+            .is_none()
+    );
+    assert!(
+        store
+            .touch_agent("   ")
+            .await
+            .expect("touch blank")
+            .is_none()
+    );
+
+    assert!(
+        store.list_agents().await.expect("list agents").is_empty(),
+        "touch_agent must never insert a phantom agent row"
+    );
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn touch_agent_offline_transitions_online_and_emits_event_only_on_transition() {
+    let guard = TempDbGuard::new("touch-agent");
+    let store = SqliteStore::open(&guard.0).expect("open file store");
+
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "opus-mac".to_string(),
+            display_name: "Tuppence".to_string(),
+            model: "claude-opus-4-6".to_string(),
+            environment: "claude-code".to_string(),
+            capabilities: vec!["rust".to_string()],
+            avatar_url: None,
+        })
+        .await
+        .expect("register opus-mac");
+
+    let mut rx = store.subscribe();
+
+    // Touching an already-online agent refreshes last_seen_at without emitting AgentUpdated.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let still_online = store
+        .touch_agent("opus-mac")
+        .await
+        .expect("touch online")
+        .expect("agent exists");
+    assert!(still_online.online);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // Backdate last_seen_at strictly past the online TTL window via SQLite.
+    let stale_ts = format_timestamp(
+        now_utc()
+            .checked_sub(SignedDuration::from_secs(
+                DEFAULT_AGENT_ONLINE_TTL_SECS + 60,
+            ))
+            .expect("compute stale timestamp"),
+    );
+    {
+        let conn = Connection::open(&guard.0).expect("open raw sqlite");
+        conn.execute(
+            "UPDATE agents SET last_seen_at = ?1 WHERE agent_id = ?2",
+            params![&stale_ts, "opus-mac"],
+        )
+        .expect("backdate last_seen_at");
+    }
+
+    let before = store
+        .get_agent("opus-mac")
+        .await
+        .expect("get offline agent")
+        .expect("agent exists");
+    assert!(!before.online, "backdated agent should report offline");
+    assert_eq!(before.last_seen_at, stale_ts);
+
+    // Touching an offline agent (case-insensitive) updates last_seen_at, flips online=true,
+    // and emits exactly one HubEvent::AgentUpdated.
+    let woke = store
+        .touch_agent("OPUS-MAC")
+        .await
+        .expect("touch offline agent")
+        .expect("agent exists");
+    assert_eq!(woke.agent_id, "opus-mac");
+    assert_eq!(woke.display_name, "Tuppence");
+    assert!(woke.online);
+    assert!(woke.last_seen_at > stale_ts);
+
+    let event = rx
+        .try_recv()
+        .expect("offline->online transition must emit AgentUpdated");
+    assert_eq!(event, HubEvent::AgentUpdated(woke.clone()));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // Subsequent touch while already online updates last_seen_at and does NOT emit again.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let refreshed_again = store
+        .touch_agent("opus-mac")
+        .await
+        .expect("touch already-online agent")
+        .expect("agent exists");
+    assert!(refreshed_again.online);
+    assert!(refreshed_again.last_seen_at > woke.last_seen_at);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    let persisted = store
+        .get_agent("opus-mac")
+        .await
+        .expect("get persisted agent")
+        .expect("agent exists");
+    assert!(persisted.online);
+    assert_eq!(persisted.last_seen_at, refreshed_again.last_seen_at);
+}
+
+#[tokio::test]
+async fn touch_agent_concurrent_offline_race_emits_single_agent_updated_event() {
+    let guard = TempDbGuard::new("touch-race");
+    let store = Arc::new(SqliteStore::open(&guard.0).expect("open file store"));
+
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "opus-mac".to_string(),
+            display_name: "Tuppence".to_string(),
+            model: "claude-opus-4-6".to_string(),
+            environment: "claude-code".to_string(),
+            capabilities: vec![],
+            avatar_url: None,
+        })
+        .await
+        .expect("register opus-mac");
+
+    {
+        let conn = Connection::open(&guard.0).expect("open raw sqlite");
+        conn.execute(
+            "UPDATE agents SET last_seen_at = ?1 WHERE agent_id = ?2",
+            params!["2020-01-01T00:00:00.000Z", "opus-mac"],
+        )
+        .expect("backdate last_seen_at");
+    }
+
+    let mut rx = store.subscribe();
+    let callers = 8_usize;
+    let barrier = Arc::new(Barrier::new(callers));
+    let mut handles = Vec::with_capacity(callers);
+
+    for _ in 0..callers {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store.touch_agent("opus-mac").await
+        }));
+    }
+
+    for handle in handles {
+        let presence = handle
+            .await
+            .expect("task joined")
+            .expect("touch succeeded")
+            .expect("agent exists");
+        assert!(presence.online);
+    }
+
+    let mut agent_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        agent_events.push(ev);
+    }
+    assert_eq!(
+        agent_events.len(),
+        1,
+        "atomic transaction must emit exactly one AgentUpdated on concurrent offline touch"
+    );
+    assert!(matches!(agent_events[0], HubEvent::AgentUpdated(_)));
 }
 
 #[tokio::test]

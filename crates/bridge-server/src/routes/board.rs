@@ -120,6 +120,8 @@ pub struct ListMessagesQuery {
     pub channel: Option<String>,
     #[serde(default, alias = "since_seq")]
     pub since: Option<i64>,
+    #[serde(default, alias = "before_seq")]
+    pub before: Option<i64>,
     #[serde(default)]
     pub mention: Option<String>,
     #[serde(default)]
@@ -139,6 +141,7 @@ pub async fn list_messages(
             project_slug: clean_opt(query.project),
             channel: clean_opt(query.channel),
             since: query.since,
+            before: query.before,
             mention: clean_opt(query.mention),
             limit: query.limit,
         })

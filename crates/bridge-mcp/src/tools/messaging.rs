@@ -117,6 +117,7 @@ pub(crate) async fn handle_read(state: &McpState, raw: Value) -> BridgeResult<Va
             project_slug: args.project_slug,
             channel: args.channel,
             since: args.since_seq,
+            before: None,
             mention,
             limit,
         })
@@ -273,6 +274,7 @@ async fn read_missed_messages(
             project_slug: matcher.project_slug.clone(),
             channel: matcher.channel.clone(),
             since: Some(since_seq),
+            before: None,
             mention: matcher.mention.clone(),
             limit: Some(DEFAULT_MESSAGE_LIMIT),
         })

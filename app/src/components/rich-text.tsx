@@ -12,7 +12,7 @@ import {
   shortSha,
   shouldFoldBlocks,
 } from '@/lib/format';
-import { useBridgeStore } from '@/state/bridge-store';
+import { useBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 
 export interface RichTextProps {
@@ -21,9 +21,13 @@ export interface RichTextProps {
   selectable?: boolean;
 }
 
-export function RichText({ content, foldLong = false, selectable = true }: RichTextProps) {
+export const RichText = React.memo(function RichText({
+  content,
+  foldLong = false,
+  selectable = true,
+}: RichTextProps) {
   const { colors } = useAppTheme();
-  const { setQuickRef, serverUrl, authToken } = useBridgeStore();
+  const { setQuickRef, serverUrl, authToken } = useBridgeMedia();
   const [expanded, setExpanded] = useState(false);
   const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
 
@@ -43,16 +47,20 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
     return [first];
   }, [blocks, content, expanded, foldable]);
 
+  const trimmedServerUrl = useMemo(() => serverUrl.trim().replace(/\/+$/, ''), [serverUrl]);
+
   const resolveMediaUrl = (url: string): string => {
     if (url.startsWith('/')) {
-      const base = serverUrl.trim().replace(/\/+$/, '');
-      return base ? `${base}${url}` : url;
+      return trimmedServerUrl ? `${trimmedServerUrl}${url}` : url;
     }
     return url;
   };
 
-  const mediaHeaders =
-    Platform.OS !== 'web' && authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
+  const mediaHeaders = useMemo(
+    () =>
+      Platform.OS !== 'web' && authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+    [authToken],
+  );
 
   const renderRuns = (runs: InlineRun[], baseStyle: object, keyPrefix: string) => (
     <Text selectable={selectable} style={[typography.body, { color: colors.text }, baseStyle]}>
@@ -432,24 +440,24 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
         </Pressable>
       ) : null}
 
-      {/* Fullscreen Image Lightbox */}
-      <Modal
-        visible={zoomImage !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setZoomImage(null)}
-      >
-        <Pressable
-          onPress={() => setZoomImage(null)}
-          style={{
-            flex: 1,
-            backgroundColor: 'rgba(6, 10, 18, 0.92)',
-            justifyContent: 'center',
-            alignItems: 'center',
-            padding: spacing.lg,
-          }}
+      {/* Fullscreen Image Lightbox — mounted strictly on demand so list cells never allocate hidden native Modals */}
+      {zoomImage ? (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          onRequestClose={() => setZoomImage(null)}
         >
-          {zoomImage ? (
+          <Pressable
+            onPress={() => setZoomImage(null)}
+            style={{
+              flex: 1,
+              backgroundColor: 'rgba(6, 10, 18, 0.92)',
+              justifyContent: 'center',
+              alignItems: 'center',
+              padding: spacing.lg,
+            }}
+          >
             <View style={{ width: '100%', maxWidth: 960, alignItems: 'center', gap: spacing.md }}>
               <Image
                 source={
@@ -477,9 +485,9 @@ export function RichText({ content, foldLong = false, selectable = true }: RichT
                 </Pressable>
               </View>
             </View>
-          ) : null}
-        </Pressable>
-      </Modal>
+          </Pressable>
+        </Modal>
+      ) : null}
     </View>
   );
-}
+});

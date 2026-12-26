@@ -398,6 +398,7 @@ impl BridgeStore for InMemoryStore {
                     .is_none_or(|slug| m.project_slug == slug)
                     && filter.channel.as_deref().is_none_or(|ch| m.channel == ch)
                     && filter.since.is_none_or(|since| m.seq > since)
+                    && filter.before.is_none_or(|before| m.seq < before)
             })
             .cloned()
             .collect();

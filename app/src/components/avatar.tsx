@@ -1,5 +1,5 @@
 import { Image } from 'expo-image';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Text, View } from 'react-native';
 
 import { getInitials, sanitizeHttpUrl } from '@/lib/format';
@@ -28,7 +28,7 @@ function getLocalFallbackAsset(name: string, agentId?: string | null): number | 
   return null;
 }
 
-export function Avatar({
+export const Avatar = React.memo(function Avatar({
   name,
   agentId,
   avatarUrl,
@@ -44,7 +44,10 @@ export function Avatar({
   const initials = getInitials(name || agentId || '?');
   const dotSize = Math.max(8, Math.round(size * 0.28));
 
-  const source = remoteUrl ? { uri: remoteUrl } : localAsset;
+  const source = useMemo(
+    () => (remoteUrl ? { uri: remoteUrl } : localAsset),
+    [remoteUrl, localAsset],
+  );
 
   return (
     <View
@@ -102,4 +105,4 @@ export function Avatar({
       ) : null}
     </View>
   );
-}
+});

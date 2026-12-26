@@ -157,6 +157,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       project?: string;
       channel?: string;
       since_seq?: number;
+      before_seq?: number;
       limit?: number;
     }) => request<Message[]>('GET', `/api/messages${buildQuery(params)}`),
 

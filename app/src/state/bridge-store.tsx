@@ -85,6 +85,9 @@ interface BridgeStoreValue {
   viewingChatTab: boolean;
   quickRef: QuickRefTarget;
   toasts: ToastItem[];
+  loadingOlderChannel: string | null;
+  hasMoreMessages: (channel: string) => boolean;
+  loadOlderMessages: (channel: string) => Promise<number>;
   setQuickRef: (target: QuickRefTarget) => void;
   setViewingChatTab: (viewing: boolean) => void;
   setActiveChannel: (channel: string) => void;
@@ -133,7 +136,17 @@ const EMPTY_BRIDGES: BridgesStatusResponse = {
   discord: { enabled: false, connected: false, channel_id: null, last_sync_at: null, error: null },
 };
 
+interface BridgeMediaValue {
+  serverUrl: string;
+  authToken: string;
+  setQuickRef: (target: QuickRefTarget) => void;
+}
+
 const BridgeStoreContext = createContext<BridgeStoreValue | null>(null);
+const BridgeMediaContext = createContext<BridgeMediaValue | null>(null);
+
+const OLDER_MESSAGES_PAGE_SIZE = 40;
+const BOOTSTRAP_FULL_THRESHOLD = 60;
 
 function upsertByKey<T>(list: T[], item: T, keyOf: (v: T) => string): T[] {
   const key = keyOf(item);
@@ -144,11 +157,106 @@ function upsertByKey<T>(list: T[], item: T, keyOf: (v: T) => string): T[] {
   return next;
 }
 
+function sameMessage(a: Message, b: Message): boolean {
+  return (
+    a.seq === b.seq &&
+    a.project_slug === b.project_slug &&
+    a.channel === b.channel &&
+    a.author_id === b.author_id &&
+    (a.author_display ?? null) === (b.author_display ?? null) &&
+    (a.author_role ?? null) === (b.author_role ?? null) &&
+    a.body === b.body &&
+    Boolean(a.pinned) === Boolean(b.pinned) &&
+    a.source === b.source &&
+    a.created_at === b.created_at
+  );
+}
+
+function arraysIdenticalByRef<T>(a: T[], b: T[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
+  if (incoming.length === 0) return existing;
   const bySeq = new Map<number, Message>();
   for (const m of existing) bySeq.set(m.seq, m);
-  for (const m of incoming) bySeq.set(m.seq, m);
-  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  for (const m of incoming) {
+    const prev = bySeq.get(m.seq);
+    bySeq.set(m.seq, prev && sameMessage(prev, m) ? prev : m);
+  }
+  const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return arraysIdenticalByRef(existing, merged) ? existing : merged;
+}
+
+function reconcileBootstrapMessages(
+  existing: Message[],
+  incoming: Message[],
+  preserveOlderForProject: string | null,
+): Message[] {
+  const existingBySeq = new Map<number, Message>();
+  for (const m of existing) existingBySeq.set(m.seq, m);
+
+  const bySeq = new Map<number, Message>();
+  let minIncomingSeq = Number.POSITIVE_INFINITY;
+  for (const m of incoming) {
+    if (m.seq < minIncomingSeq) minIncomingSeq = m.seq;
+    const prev = existingBySeq.get(m.seq);
+    bySeq.set(m.seq, prev && sameMessage(prev, m) ? prev : m);
+  }
+
+  if (preserveOlderForProject !== null) {
+    for (const m of existing) {
+      if (
+        m.project_slug === preserveOlderForProject &&
+        (incoming.length === 0 || m.seq < minIncomingSeq) &&
+        !bySeq.has(m.seq)
+      ) {
+        bySeq.set(m.seq, m);
+      }
+    }
+  }
+
+  const next = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return arraysIdenticalByRef(existing, next) ? existing : next;
+}
+
+function sameAgent(a: AgentPresence, b: AgentPresence): boolean {
+  return (
+    a.agent_id === b.agent_id &&
+    a.display_name === b.display_name &&
+    a.model === b.model &&
+    a.environment === b.environment &&
+    (a.avatar_url ?? null) === (b.avatar_url ?? null) &&
+    a.online === b.online &&
+    a.capabilities.length === b.capabilities.length
+  );
+}
+
+function reconcileListByKey<T>(
+  prev: T[],
+  incoming: T[],
+  keyOf: (v: T) => string,
+  equals: (a: T, b: T) => boolean,
+): T[] {
+  const prevMap = new Map<string, T>();
+  for (const item of prev) prevMap.set(keyOf(item), item);
+  const next = incoming.map((item) => {
+    const existing = prevMap.get(keyOf(item));
+    return existing && equals(existing, item) ? existing : item;
+  });
+  return arraysIdenticalByRef(prev, next) ? prev : next;
+}
+
+function reconcileByJson<T>(prev: T, incoming: T): T {
+  try {
+    return JSON.stringify(prev) === JSON.stringify(incoming) ? prev : incoming;
+  } catch {
+    return incoming;
+  }
 }
 
 function groupReviewsByItem(reviews: ReviewRecord[]): Record<string, ReviewRecord[]> {
@@ -190,6 +298,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [viewingChatTab, setViewingChatTabState] = useState(false);
   const [quickRef, setQuickRef] = useState<QuickRefTarget>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [hasMoreByChannel, setHasMoreByChannel] = useState<Record<string, boolean>>({});
+  const [loadingOlderChannel, setLoadingOlderChannel] = useState<string | null>(null);
+  const [projectHistoryExhausted, setProjectHistoryExhausted] = useState<Record<string, boolean>>({});
 
   // Refs for synchronous access in SSE/API closures
   const serverUrlRef = useRef(serverUrl);
@@ -198,6 +309,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const activeProjectRef = useRef(activeProjectSlug);
   const activeChannelRef = useRef(activeChannel);
   const viewingChatRef = useRef(viewingChatTab);
+  const connectionStateRef = useRef<ConnectionState>(connectionState);
+  const lastRenderedSyncRef = useRef<number | null>(null);
+  const messagesRef = useRef<Message[]>(messages);
+  const loadingOlderRef = useRef<Set<string>>(new Set());
   const toastIdRef = useRef(1);
   const summaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -207,6 +322,23 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   activeProjectRef.current = activeProjectSlug;
   activeChannelRef.current = activeChannel;
   viewingChatRef.current = viewingChatTab;
+  connectionStateRef.current = connectionState;
+  messagesRef.current = messages;
+
+  const markSynced = useCallback((force = false) => {
+    const now = Date.now();
+    // Avoid broadcasting a context-wide re-render every 2.5s while live & idle;
+    // `lastSyncedAt` is only rendered at minute granularity when degraded/reconnecting.
+    if (
+      force ||
+      lastRenderedSyncRef.current === null ||
+      connectionStateRef.current !== 'live' ||
+      now - lastRenderedSyncRef.current >= 60_000
+    ) {
+      lastRenderedSyncRef.current = now;
+      setLastSyncedAt(now);
+    }
+  }, []);
 
   const showToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
     const id = toastIdRef.current++;
@@ -231,26 +363,52 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [handleUnauthorized],
   );
 
-  const applyBootstrap = useCallback((data: BootstrapResponse) => {
-    setProjects(data.projects ?? []);
-    const resolvedProject = data.active_project ?? data.projects?.[0]?.slug ?? '';
-    setActiveProjectSlug(resolvedProject);
-    activeProjectRef.current = resolvedProject;
-    setAgents(data.agents ?? []);
-    setItems(data.items ?? []);
-    setReviewsByItem(groupReviewsByItem(data.reviews ?? []));
-    setReviewSummaries(data.review_summaries ?? {});
-    setLocks(data.locks ?? []);
-    setMessages((data.messages ?? []).slice().sort((a, b) => a.seq - b.seq));
-    setThreads(data.threads ?? []);
-    const seq = Number(data.latest_seq ?? 0);
-    setLatestSeq(seq);
-    latestSeqRef.current = seq;
-    setBridges(data.bridges ?? EMPTY_BRIDGES);
-    setDevNoAuth(Boolean(data.auth?.dev_no_auth));
-    setCaller(data.caller ?? null);
-    setLastSyncedAt(Date.now());
-  }, []);
+  const applyBootstrap = useCallback(
+    (data: BootstrapResponse, opts?: { preserveOlder?: boolean }) => {
+      const incomingProjects = data.projects ?? [];
+      setProjects((prev) => reconcileByJson(prev, incomingProjects));
+      const resolvedProject = data.active_project ?? incomingProjects[0]?.slug ?? '';
+      const sameProject =
+        Boolean(opts?.preserveOlder) &&
+        Boolean(activeProjectRef.current) &&
+        resolvedProject === activeProjectRef.current;
+
+      setActiveProjectSlug((prev) => (prev === resolvedProject ? prev : resolvedProject));
+      activeProjectRef.current = resolvedProject;
+
+      setAgents((prev) =>
+        reconcileListByKey(prev, data.agents ?? [], (a) => a.agent_id, sameAgent),
+      );
+      setItems((prev) => reconcileByJson(prev, data.items ?? []));
+      setReviewsByItem((prev) => reconcileByJson(prev, groupReviewsByItem(data.reviews ?? [])));
+      setReviewSummaries((prev) => reconcileByJson(prev, data.review_summaries ?? {}));
+      setLocks((prev) => reconcileByJson(prev, data.locks ?? []));
+
+      const incomingMessages = data.messages ?? [];
+      setMessages((prev) =>
+        reconcileBootstrapMessages(prev, incomingMessages, sameProject ? resolvedProject : null),
+      );
+
+      if (resolvedProject && incomingMessages.length < BOOTSTRAP_FULL_THRESHOLD) {
+        setProjectHistoryExhausted((prev) =>
+          prev[resolvedProject] ? prev : { ...prev, [resolvedProject]: true },
+        );
+      }
+
+      setThreads((prev) => reconcileByJson(prev, data.threads ?? []));
+      const seq = Number(data.latest_seq ?? 0);
+      setLatestSeq((prev) => (prev === seq ? prev : seq));
+      latestSeqRef.current = seq;
+      setBridges((prev) => reconcileByJson(prev, data.bridges ?? EMPTY_BRIDGES));
+      setDevNoAuth((prev) => {
+        const next = Boolean(data.auth?.dev_no_auth);
+        return prev === next ? prev : next;
+      });
+      setCaller((prev) => reconcileByJson(prev, data.caller ?? null));
+      markSynced(!opts?.preserveOlder);
+    },
+    [markSynced],
+  );
 
   /**
    * Re-fetches authoritative server-computed `review_summaries` via `/api/bootstrap` and
@@ -376,7 +534,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   // Apply one live HubEvent
   const applyHubEvent = useCallback(
     (event: HubEvent) => {
-      setLastSyncedAt(Date.now());
+      markSynced(false);
       switch (event.type) {
         case 'message_posted': {
           const msg = event.data;
@@ -505,11 +663,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       if (cancelled || appState !== 'active') return;
       tickCount += 1;
       try {
-        if (forceFull || tickCount % 4 === 0) {
+        if (forceFull || tickCount % 12 === 0) {
           const boot = await api.getBootstrap(activeProjectRef.current || undefined);
           if (cancelled) return;
-          applyBootstrap(boot);
-          setConnectionState('live');
+          applyBootstrap(boot, { preserveOlder: true });
+          setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
         } else {
           const newMsgs = await api.listMessages({
             project: activeProjectRef.current || undefined,
@@ -517,10 +675,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             limit: 100,
           });
           if (cancelled) return;
-          setConnectionState('live');
-          setLastSyncedAt(Date.now());
-          for (const m of newMsgs) {
-            applyHubEvent({ type: 'message_posted', data: m });
+          setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
+          if (newMsgs.length > 0) {
+            markSynced(false);
+            for (const m of newMsgs) {
+              applyHubEvent({ type: 'message_posted', data: m });
+            }
           }
         }
       } catch (err) {
@@ -620,10 +780,73 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setActiveProjectSlug(slug);
       activeProjectRef.current = slug;
       setUnreadByChannel({});
-      void writePref(PROJECT_PREF_KEY, slug);
+      setHasMoreByChannel({});
+      setLoadingOlderChannel(null);
+      await writePref(PROJECT_PREF_KEY, slug);
       await refreshAll(slug);
     },
     [refreshAll],
+  );
+
+  const hasMoreMessages = useCallback(
+    (channel: string): boolean => {
+      const slug = activeProjectRef.current;
+      if (slug && projectHistoryExhausted[slug]) return false;
+      const key = `${slug}:${channel}`;
+      if (key in hasMoreByChannel) return Boolean(hasMoreByChannel[key]);
+      return true;
+    },
+    [hasMoreByChannel, projectHistoryExhausted],
+  );
+
+  const loadOlderMessages = useCallback(
+    async (channel: string): Promise<number> => {
+      const slug = activeProjectRef.current || projects[0]?.slug || '';
+      if (!slug || !channel) return 0;
+      if (projectHistoryExhausted[slug]) return 0;
+
+      const key = `${slug}:${channel}`;
+      if (hasMoreByChannel[key] === false) return 0;
+      if (loadingOlderRef.current.has(key)) return 0;
+
+      let oldestSeq: number | undefined;
+      for (const m of messagesRef.current) {
+        if (m.project_slug === slug && m.channel === channel) {
+          if (oldestSeq === undefined || m.seq < oldestSeq) {
+            oldestSeq = m.seq;
+          }
+        }
+      }
+      if (oldestSeq !== undefined && oldestSeq <= 1) {
+        setHasMoreByChannel((prev) => (prev[key] === false ? prev : { ...prev, [key]: false }));
+        return 0;
+      }
+
+      loadingOlderRef.current.add(key);
+      setLoadingOlderChannel(key);
+      try {
+        const older = await api.listMessages({
+          project: slug,
+          channel,
+          before_seq: oldestSeq,
+          limit: OLDER_MESSAGES_PAGE_SIZE,
+        });
+        if (older.length > 0) {
+          setMessages((prev) => mergeMessages(prev, older));
+        }
+        const maybeMore = older.length >= OLDER_MESSAGES_PAGE_SIZE;
+        setHasMoreByChannel((prev) =>
+          prev[key] === maybeMore ? prev : { ...prev, [key]: maybeMore },
+        );
+        return older.length;
+      } catch {
+        return 0;
+      } finally {
+        loadingOlderRef.current.delete(key);
+        setLoadingOlderChannel((prev) => (prev === key ? null : prev));
+      }
+    },
+    [api, hasMoreByChannel, projectHistoryExhausted, projects],
   );
 
   const setActiveChannel = useCallback((channel: string) => {
@@ -842,6 +1065,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       viewingChatTab,
       quickRef,
       toasts,
+      loadingOlderChannel,
+      hasMoreMessages,
+      loadOlderMessages,
       setQuickRef,
       setViewingChatTab,
       setActiveChannel,
@@ -892,6 +1118,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       viewingChatTab,
       quickRef,
       toasts,
+      loadingOlderChannel,
+      hasMoreMessages,
+      loadOlderMessages,
       setViewingChatTab,
       setActiveChannel,
       signIn,
@@ -913,7 +1142,28 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     ],
   );
 
-  return <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>;
+  const mediaValue = useMemo<BridgeMediaValue>(
+    () => ({
+      serverUrl,
+      authToken: token,
+      setQuickRef,
+    }),
+    [serverUrl, token],
+  );
+
+  return (
+    <BridgeMediaContext.Provider value={mediaValue}>
+      <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>
+    </BridgeMediaContext.Provider>
+  );
+}
+
+export function useBridgeMedia(): BridgeMediaValue {
+  const ctx = useContext(BridgeMediaContext);
+  if (!ctx) {
+    throw new Error('useBridgeMedia must be used inside BridgeStoreProvider');
+  }
+  return ctx;
 }
 
 export function useBridgeStore(): BridgeStoreValue {

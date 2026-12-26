@@ -1,0 +1,188 @@
+import React, { useCallback } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
+
+import { Avatar } from '@/components/avatar';
+import { Badge } from '@/components/badge';
+import { MessageActions } from '@/components/message-actions';
+import { RichText } from '@/components/rich-text';
+import { formatRelativeTime, formatSourceLabel } from '@/lib/format';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
+import type { Message } from '@/types/bridge';
+
+export interface MessageRowProps {
+  item: Message;
+  displayName: string;
+  avatarUrl?: string | null;
+  online?: boolean;
+  pinBusy: boolean;
+  variant?: 'stream' | 'card';
+  foldLong?: boolean;
+  onQuote: (msg: Message) => void;
+  onReply: (msg: Message) => void;
+  onTogglePin: (msg: Message) => void;
+}
+
+const styles = StyleSheet.create({
+  streamRow: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.md,
+  },
+  streamBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: spacing.xs,
+  },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  cardRow: {
+    borderRadius: radius.md,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  cardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    flexWrap: 'wrap',
+  },
+});
+
+function MessageRowInner({
+  item,
+  displayName,
+  avatarUrl,
+  online,
+  pinBusy,
+  variant = 'stream',
+  foldLong = true,
+  onQuote,
+  onReply,
+  onTogglePin,
+}: MessageRowProps) {
+  const { colors } = useAppTheme();
+  const isVerifiedAdmin = item.author_role === 'admin';
+  const isVerifiedAgent = item.author_role === 'agent';
+
+  const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
+  const handleReply = useCallback(() => onReply(item), [onReply, item]);
+  const handleTogglePin = useCallback(() => onTogglePin(item), [onTogglePin, item]);
+
+  if (variant === 'card') {
+    return (
+      <View
+        style={[
+          styles.cardRow,
+          {
+            backgroundColor: isVerifiedAdmin ? colors.humanSoft : colors.surface,
+            borderColor: isVerifiedAdmin ? colors.humanBorder : colors.border,
+          },
+        ]}
+      >
+        <View style={styles.cardHeader}>
+          <Avatar
+            name={displayName}
+            agentId={item.author_id}
+            avatarUrl={avatarUrl}
+            size={28}
+            isAdmin={isVerifiedAdmin}
+          />
+          <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
+          {isVerifiedAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+          {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {`${formatSourceLabel(item.source)} · ${formatRelativeTime(item.created_at)}`}
+          </Text>
+        </View>
+        <RichText content={item.body} foldLong={foldLong} />
+        <MessageActions
+          pinned={Boolean(item.pinned)}
+          pinBusy={pinBusy}
+          onQuote={handleQuote}
+          onReply={handleReply}
+          onTogglePin={handleTogglePin}
+        />
+      </View>
+    );
+  }
+
+  return (
+    <View
+      style={[
+        styles.streamRow,
+        {
+          backgroundColor: isVerifiedAdmin ? colors.humanSoft : 'transparent',
+          borderLeftWidth: isVerifiedAdmin ? 3 : 0,
+          borderLeftColor: isVerifiedAdmin ? colors.accent : 'transparent',
+          borderBottomColor: colors.borderSubtle,
+        },
+      ]}
+    >
+      <Avatar
+        name={displayName}
+        agentId={item.author_id}
+        avatarUrl={avatarUrl}
+        size={36}
+        online={online}
+        isAdmin={isVerifiedAdmin}
+      />
+      <View style={styles.streamBody}>
+        <View style={styles.metaRow}>
+          <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
+          {isVerifiedAdmin ? (
+            <Badge label="Human" tone="accent" icon="shield" />
+          ) : isVerifiedAgent ? (
+            <Badge label="Agent" tone="muted" />
+          ) : null}
+          {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {formatSourceLabel(item.source)}
+          </Text>
+          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+            {`· ${formatRelativeTime(item.created_at)}`}
+          </Text>
+        </View>
+
+        <RichText content={item.body} foldLong={foldLong} />
+
+        <MessageActions
+          pinned={Boolean(item.pinned)}
+          pinBusy={pinBusy}
+          onQuote={handleQuote}
+          onReply={handleReply}
+          onTogglePin={handleTogglePin}
+        />
+      </View>
+    </View>
+  );
+}
+
+export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
+  return (
+    prev.item.seq === next.item.seq &&
+    prev.item.body === next.item.body &&
+    Boolean(prev.item.pinned) === Boolean(next.item.pinned) &&
+    prev.item.author_display === next.item.author_display &&
+    prev.item.author_role === next.item.author_role &&
+    prev.item.source === next.item.source &&
+    prev.item.created_at === next.item.created_at &&
+    prev.displayName === next.displayName &&
+    prev.avatarUrl === next.avatarUrl &&
+    prev.online === next.online &&
+    prev.pinBusy === next.pinBusy &&
+    prev.variant === next.variant &&
+    prev.foldLong === next.foldLong &&
+    prev.onQuote === next.onQuote &&
+    prev.onReply === next.onReply &&
+    prev.onTogglePin === next.onTogglePin
+  );
+});

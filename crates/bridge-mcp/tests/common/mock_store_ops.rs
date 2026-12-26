@@ -554,6 +554,7 @@ impl MockStore {
                     .is_none_or(|p| m.project_slug == p)
                     && f.channel.as_deref().is_none_or(|c| m.channel == c)
                     && f.since.is_none_or(|s| m.seq > s)
+                    && f.before.is_none_or(|b| m.seq < b)
                     && f.mention.as_deref().is_none_or(|t| {
                         m.mentions
                             .iter()

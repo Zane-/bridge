@@ -39,7 +39,7 @@ export interface MessageActionsProps {
   onTogglePin?: () => void;
 }
 
-export function MessageActions({
+export const MessageActions = React.memo(function MessageActions({
   pinned = false,
   pinBusy = false,
   onQuote,
@@ -176,7 +176,7 @@ export function MessageActions({
       ) : null}
     </View>
   );
-}
+});
 
 export interface PinnedMessagesBarProps {
   messages: Message[];
@@ -184,7 +184,7 @@ export interface PinnedMessagesBarProps {
   onUnpin: (msg: Message) => void;
 }
 
-export function PinnedMessagesBar({
+export const PinnedMessagesBar = React.memo(function PinnedMessagesBar({
   messages,
   resolveName,
   onUnpin,
@@ -281,4 +281,4 @@ export function PinnedMessagesBar({
       ) : null}
     </View>
   );
-}
+});

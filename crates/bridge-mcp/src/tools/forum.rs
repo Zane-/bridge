@@ -247,6 +247,7 @@ pub(crate) async fn handle_thread_get(state: &McpState, raw: Value) -> BridgeRes
             project_slug: Some(thread.project_slug.clone()),
             channel: Some(channel.clone()),
             since: None,
+            before: None,
             mention: None,
             limit: Some(limit),
         })

@@ -342,6 +342,7 @@ pub(crate) async fn handle_item_get(state: &McpState, raw: Value) -> BridgeResul
             project_slug: Some(item.project_slug.clone()),
             channel: Some(format!("item:{item_id}")),
             since: None,
+            before: None,
             mention: None,
             limit: Some(limit),
         })

@@ -302,7 +302,8 @@ pub(crate) fn set_message_pinned(
 /// Reads messages matching `filter` in strictly ascending `seq` order.
 ///
 /// When `filter.since` is `Some(seq)`, returns the oldest messages strictly after `seq`.
-/// When `filter.since` is `None`, returns the most recent `limit` messages in ascending `seq` order.
+/// When `filter.since` is `None`, returns the most recent `limit` messages (optionally strictly
+/// before `filter.before`) in ascending `seq` order.
 pub(crate) fn read_messages(
     conn: &Connection,
     filter: &ReadMessagesFilter,
@@ -329,6 +330,10 @@ pub(crate) fn read_messages(
     if let Some(since) = filter.since {
         sql.push_str(" AND seq > ?");
         values.push(Value::Integer(since));
+    }
+    if let Some(before) = filter.before {
+        sql.push_str(" AND seq < ?");
+        values.push(Value::Integer(before));
     }
     if let Some(mention) = filter
         .mention

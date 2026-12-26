@@ -238,7 +238,13 @@ function looksLikeCommitSha(token: string): boolean {
   return (hasDigit && hasHexAlpha) || token.length === 40;
 }
 
+const INLINE_CACHE_MAX = 600;
+const inlineRunCache = new Map<string, InlineRun[]>();
+
 export function parseInlineRuns(text: string): InlineRun[] {
+  const cached = inlineRunCache.get(text);
+  if (cached) return cached;
+
   const runs: InlineRun[] = [];
   let cursor = 0;
   let match: RegExpExecArray | null;
@@ -315,6 +321,11 @@ export function parseInlineRuns(text: string): InlineRun[] {
   if (cursor < text.length) {
     runs.push({ kind: 'text', text: text.slice(cursor) });
   }
+  if (inlineRunCache.size >= INLINE_CACHE_MAX) {
+    const oldestKey = inlineRunCache.keys().next().value;
+    if (oldestKey !== undefined) inlineRunCache.delete(oldestKey);
+  }
+  inlineRunCache.set(text, runs);
   return runs;
 }
 
@@ -329,8 +340,13 @@ function splitTableRow(line: string): string[] {
   return trimmed.split('|').map((cell) => cell.trim());
 }
 
+const MARKDOWN_CACHE_MAX = 400;
+const markdownBlockCache = new Map<string, MarkdownBlock[]>();
+
 export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
   if (!raw) return [];
+  const cached = markdownBlockCache.get(raw);
+  if (cached) return cached;
   const normalized = raw.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
   const blocks: MarkdownBlock[] = [];
@@ -440,6 +456,11 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
     blocks.push({ kind: 'paragraph', runs: parseInlineRuns(paraLines.join('\n')) });
   }
 
+  if (markdownBlockCache.size >= MARKDOWN_CACHE_MAX) {
+    const oldestKey = markdownBlockCache.keys().next().value;
+    if (oldestKey !== undefined) markdownBlockCache.delete(oldestKey);
+  }
+  markdownBlockCache.set(raw, blocks);
   return blocks;
 }
 

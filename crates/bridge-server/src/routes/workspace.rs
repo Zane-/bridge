@@ -30,7 +30,7 @@ fn redact_project(mut project: Project) -> Project {
     project
 }
 
-const BOOTSTRAP_MESSAGE_LIMIT: usize = 200;
+const BOOTSTRAP_MESSAGE_LIMIT: usize = 60;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProjectQuery {

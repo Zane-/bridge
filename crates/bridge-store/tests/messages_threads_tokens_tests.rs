@@ -135,6 +135,50 @@ async fn messages_seq_ordering_and_external_ref_dedup() {
 }
 
 #[tokio::test]
+async fn messages_before_cursor_pagination() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    for body in ["m1", "m2", "m3", "m4", "m5"] {
+        store
+            .post_message(msg_input("general", "neon", body, MessageSource::Mcp, None))
+            .await
+            .expect("post message");
+    }
+
+    // Backward cursor pagination via `before` returns the newest N messages strictly below cursor
+    // in ascending seq order.
+    let page_one: Vec<i64> = store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some("general".to_string()),
+            before: Some(5),
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .expect("before 5")
+        .into_iter()
+        .map(|m| m.seq)
+        .collect();
+    assert_eq!(page_one, vec![3, 4]);
+
+    let page_two: Vec<i64> = store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some("general".to_string()),
+            before: Some(3),
+            limit: Some(5),
+            ..Default::default()
+        })
+        .await
+        .expect("before 3")
+        .into_iter()
+        .map(|m| m.seq)
+        .collect();
+    assert_eq!(page_two, vec![1, 2]);
+}
+
+#[tokio::test]
 async fn messages_mention_extraction_and_filtering() {
     let store = SqliteStore::open_in_memory().expect("open store");
 

@@ -389,6 +389,9 @@ pub struct ReadMessagesFilter {
     /// Return messages strictly after this global sequence number (`seq > since`).
     #[serde(default)]
     pub since: Option<i64>,
+    /// Return messages strictly before this global sequence number (`seq < before`).
+    #[serde(default)]
+    pub before: Option<i64>,
     /// Restrict to messages mentioning this handle (or `"all"`).
     #[serde(default)]
     pub mention: Option<String>,

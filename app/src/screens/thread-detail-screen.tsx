@@ -1,12 +1,20 @@
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
+  FlatList,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
-  ScrollView,
   Text,
   View,
 } from 'react-native';
@@ -26,29 +34,101 @@ import {
   MessageActions,
   PinnedMessagesBar,
 } from '@/components/message-actions';
+import { MessageRow } from '@/components/message-row';
 import { RichText } from '@/components/rich-text';
-import { formatRelativeTime, formatSourceLabel } from '@/lib/format';
+import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { ForumThread, Message } from '@/types/bridge';
+import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
+
+interface ThreadComposerHandle {
+  insertQuote: (markdown: string) => void;
+  startReply: (context: ReplyContext) => void;
+}
+
+const IsolatedThreadComposer = React.memo(
+  forwardRef<
+    ThreadComposerHandle,
+    {
+      threadId: string;
+      bottomInset: number;
+      onPosted: (msg: Message) => void;
+    }
+  >(function IsolatedThreadComposer({ threadId, bottomInset, onPosted }, ref) {
+    const { postMessage, showToast } = useBridgeStore();
+    const [replyText, setReplyText] = useState('');
+    const [sending, setSending] = useState(false);
+    const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
+    const composerRef = useRef<MentionComposerHandle>(null);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        insertQuote: (markdown: string) => {
+          setReplyText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${markdown}` : markdown));
+          requestAnimationFrame(() => composerRef.current?.focus());
+        },
+        startReply: (context: ReplyContext) => {
+          setReplyContext(context);
+          composerRef.current?.addMention(context.authorId);
+          requestAnimationFrame(() => composerRef.current?.focus());
+        },
+      }),
+      [],
+    );
+
+    const handleSend = useCallback(
+      async (composedBody: string) => {
+        const body = composedBody.trim();
+        if (!body || sending) return;
+        setSending(true);
+        try {
+          const created = await postMessage(`thread:${threadId}`, body, false);
+          onPosted(created);
+          setReplyText('');
+          setReplyContext(null);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Failed to send reply', 'danger');
+        } finally {
+          setSending(false);
+        }
+      },
+      [onPosted, postMessage, sending, showToast, threadId],
+    );
+
+    return (
+      <MentionComposer
+        ref={composerRef}
+        value={replyText}
+        onChangeText={setReplyText}
+        onSend={handleSend}
+        sending={sending}
+        placeholder="Write a reply… (@all, @neon, @tuppence)"
+        sendLabel="Post reply"
+        sendVariant="icon"
+        bottomInset={bottomInset}
+        replyContext={replyContext}
+        onClearReply={() => setReplyContext(null)}
+      />
+    );
+  }),
+);
 
 export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { api, agents, threads, messages, postMessage, pinMessage, updateThread, showToast } =
-    useBridgeStore();
+  const { api, agents, threads, messages, pinMessage, updateThread, showToast } = useBridgeStore();
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [replyText, setReplyText] = useState('');
-  const [sending, setSending] = useState(false);
-  const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
-  const composerRef = useRef<MentionComposerHandle>(null);
+  const composerRef = useRef<ThreadComposerHandle>(null);
+  const pinningSeqRef = useRef<number | null>(null);
+  pinningSeqRef.current = pinningSeq;
 
   useEffect(() => {
     const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -94,9 +174,17 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }, [fetchedReplies, messages, threadId]);
 
+  const agentsById = useMemo(() => {
+    const map = new Map<string, AgentPresence>();
+    for (const a of agents) {
+      map.set(a.agent_id.toLowerCase(), a);
+    }
+    return map;
+  }, [agents]);
+
   const findAgent = useCallback(
-    (id: string) => agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()),
-    [agents],
+    (id: string) => agentsById.get(id.toLowerCase()),
+    [agentsById],
   );
 
   const resolveReplyName = useCallback(
@@ -104,14 +192,11 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     [findAgent],
   );
 
-  const pinnedReplies = useMemo(
-    () => replies.filter((r) => Boolean(r.pinned)),
-    [replies],
-  );
+  const pinnedReplies = useMemo(() => replies.filter((r) => Boolean(r.pinned)), [replies]);
 
   const handleTogglePinReply = useCallback(
     async (msg: Message) => {
-      if (pinningSeq !== null) return;
+      if (pinningSeqRef.current !== null) return;
       setPinningSeq(msg.seq);
       try {
         const updated = await pinMessage(msg.seq, !msg.pinned);
@@ -122,15 +207,13 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
         setPinningSeq(null);
       }
     },
-    [pinMessage, pinningSeq, showToast],
+    [pinMessage, showToast],
   );
 
   const handleQuoteReply = useCallback(
     (msg: Message) => {
       const name = resolveReplyName(msg);
-      const quote = buildQuoteMarkdown(name, msg.body);
-      setReplyText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
-      requestAnimationFrame(() => composerRef.current?.focus());
+      composerRef.current?.insertQuote(buildQuoteMarkdown(name, msg.body));
     },
     [resolveReplyName],
   );
@@ -138,35 +221,21 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const handleReplyToMessage = useCallback(
     (msg: Message) => {
       const name = resolveReplyName(msg);
-      setReplyContext({
+      composerRef.current?.startReply({
         seq: msg.seq,
         authorId: msg.author_id,
         displayName: name,
         excerpt: buildMessageExcerpt(msg.body, 110),
       });
-      composerRef.current?.addMention(msg.author_id);
-      requestAnimationFrame(() => composerRef.current?.focus());
     },
     [resolveReplyName],
   );
 
-  const handleSendReply = async (composedBody: string) => {
-    const body = composedBody.trim();
-    if (!body || sending || !thread || thread.locked) return;
-    setSending(true);
-    try {
-      const created = await postMessage(`thread:${thread.id}`, body, false);
-      setFetchedReplies((prev) => [...prev, created]);
-      setReplyText('');
-      setReplyContext(null);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to send reply', 'danger');
-    } finally {
-      setSending(false);
-    }
-  };
+  const handleReplyPosted = useCallback((created: Message) => {
+    setFetchedReplies((prev) => [...prev, created]);
+  }, []);
 
-  const handleTogglePin = async () => {
+  const handleTogglePin = useCallback(async () => {
     if (!thread) return;
     try {
       const updated = await updateThread(thread.id, { pinned: !thread.pinned });
@@ -175,9 +244,9 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
     }
-  };
+  }, [showToast, thread, updateThread]);
 
-  const handleToggleLock = async () => {
+  const handleToggleLock = useCallback(async () => {
     if (!thread) return;
     try {
       const updated = await updateThread(thread.id, { locked: !thread.locked });
@@ -186,7 +255,101 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
     }
-  };
+  }, [showToast, thread, updateThread]);
+
+  const keyExtractor = useCallback((item: Message) => String(item.seq), []);
+
+  const renderReply = useCallback(
+    ({ item: reply }: { item: Message }) => {
+      const agent = findAgent(reply.author_id);
+      const displayName = reply.author_display || agent?.display_name || reply.author_id;
+      return (
+        <MessageRow
+          item={reply}
+          displayName={displayName}
+          avatarUrl={agent?.avatar_url}
+          pinBusy={pinningSeq === reply.seq}
+          variant="card"
+          foldLong
+          onQuote={handleQuoteReply}
+          onReply={handleReplyToMessage}
+          onTogglePin={handleTogglePinReply}
+        />
+      );
+    },
+    [findAgent, handleQuoteReply, handleReplyToMessage, handleTogglePinReply, pinningSeq],
+  );
+
+  const threadHeader = useMemo(() => {
+    if (!thread) return undefined;
+    const threadAuthor = findAgent(thread.author_id);
+    const authorName = threadAuthor?.display_name || thread.author_id;
+    return (
+      <View style={{ gap: spacing.lg, marginBottom: spacing.sm }}>
+        {/* Opening Post */}
+        <View style={{ gap: spacing.sm }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+            {thread.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
+            {thread.locked ? <Badge label="Locked" tone="warning" icon="lock" /> : null}
+            <Badge label={thread.category} tone="neutral" />
+            {thread.tags.map((tag) => (
+              <Badge key={tag} label={`#${tag}`} tone="muted" />
+            ))}
+          </View>
+          <Text selectable style={[typography.title, { color: colors.text }]}>
+            {thread.title}
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+            <Avatar
+              name={authorName}
+              agentId={thread.author_id}
+              avatarUrl={threadAuthor?.avatar_url}
+              size={24}
+            />
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {`${authorName} · ${formatRelativeTime(thread.created_at)}`}
+            </Text>
+          </View>
+        </View>
+
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: radius.md,
+            borderCurve: 'continuous',
+            borderWidth: 1,
+            borderColor: colors.border,
+            padding: spacing.lg,
+            gap: spacing.sm,
+          }}
+        >
+          <RichText content={thread.body || 'No description provided.'} />
+          <MessageActions
+            pinned={thread.pinned}
+            onQuote={() => {
+              composerRef.current?.insertQuote(
+                buildQuoteMarkdown(authorName, thread.body || thread.title),
+              );
+            }}
+            onReply={() => {
+              composerRef.current?.startReply({
+                seq: 0,
+                authorId: thread.author_id,
+                displayName: authorName,
+                excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
+              });
+            }}
+            onTogglePin={() => void handleTogglePin()}
+          />
+        </View>
+
+        {/* Replies Heading */}
+        <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+          {`Replies (${replies.length})`}
+        </Text>
+      </View>
+    );
+  }, [colors.border, colors.surface, colors.text, colors.textMuted, findAgent, handleTogglePin, replies.length, thread]);
 
   return (
     <KeyboardAvoidingView
@@ -301,7 +464,15 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
           <ActivityIndicator color={colors.accent} />
         </View>
       ) : error && !thread ? (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl, gap: spacing.md }}>
+        <View
+          style={{
+            flex: 1,
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: spacing.xl,
+            gap: spacing.md,
+          }}
+        >
           <Text style={[typography.headline, { color: colors.danger }]}>{error}</Text>
           <Pressable
             onPress={() => void loadDetail()}
@@ -322,152 +493,40 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             resolveName={resolveReplyName}
             onUnpin={(msg) => void handleTogglePinReply(msg)}
           />
-          <ScrollView
+          <FlatList
+            data={replies}
+            keyExtractor={keyExtractor}
+            renderItem={renderReply}
+            ListHeaderComponent={threadHeader}
+            ListEmptyComponent={
+              <Text style={[typography.subhead, { color: colors.textMuted }]}>
+                No replies yet. Start the discussion below.
+              </Text>
+            }
             keyboardShouldPersistTaps="handled"
+            keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+            initialNumToRender={12}
+            maxToRenderPerBatch={8}
+            windowSize={7}
+            updateCellsBatchingPeriod={50}
+            removeClippedSubviews={Platform.OS !== 'web'}
             contentContainerStyle={{
               padding: spacing.lg,
               paddingBottom: spacing.xxl,
-              gap: spacing.lg,
+              gap: spacing.sm,
               maxWidth: 820,
               width: '100%',
               alignSelf: 'center',
             }}
-          >
-            {/* Opening Post */}
-            <View style={{ gap: spacing.sm }}>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                {thread.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
-                {thread.locked ? <Badge label="Locked" tone="warning" icon="lock" /> : null}
-                <Badge label={thread.category} tone="neutral" />
-                {thread.tags.map((tag) => (
-                  <Badge key={tag} label={`#${tag}`} tone="muted" />
-                ))}
-              </View>
-              <Text selectable style={[typography.title, { color: colors.text }]}>
-                {thread.title}
-              </Text>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                <Avatar
-                  name={findAgent(thread.author_id)?.display_name || thread.author_id}
-                  agentId={thread.author_id}
-                  avatarUrl={findAgent(thread.author_id)?.avatar_url}
-                  size={24}
-                />
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {`${findAgent(thread.author_id)?.display_name || thread.author_id} · ${formatRelativeTime(thread.created_at)}`}
-                </Text>
-              </View>
-            </View>
+          />
 
-            <View
-              style={{
-                backgroundColor: colors.surface,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                borderWidth: 1,
-                borderColor: colors.border,
-                padding: spacing.lg,
-                gap: spacing.sm,
-              }}
-            >
-              <RichText content={thread.body || 'No description provided.'} />
-              <MessageActions
-                pinned={thread.pinned}
-                onQuote={() => {
-                  const name = findAgent(thread.author_id)?.display_name || thread.author_id;
-                  const quote = buildQuoteMarkdown(name, thread.body || thread.title);
-                  setReplyText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
-                  requestAnimationFrame(() => composerRef.current?.focus());
-                }}
-                onReply={() => {
-                  const name = findAgent(thread.author_id)?.display_name || thread.author_id;
-                  setReplyContext({
-                    seq: 0,
-                    authorId: thread.author_id,
-                    displayName: name,
-                    excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
-                  });
-                  composerRef.current?.addMention(thread.author_id);
-                  requestAnimationFrame(() => composerRef.current?.focus());
-                }}
-                onTogglePin={() => void handleTogglePin()}
-              />
-            </View>
-
-            {/* Replies */}
-            <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-              {`Replies (${replies.length})`}
-            </Text>
-
-            {replies.length === 0 ? (
-              <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                No replies yet. Start the discussion below.
-              </Text>
-            ) : (
-              <View style={{ gap: spacing.sm }}>
-                {replies.map((reply) => {
-                  const agent = findAgent(reply.author_id);
-                  const displayName = reply.author_display || agent?.display_name || reply.author_id;
-                  const isAdmin = reply.author_role === 'admin';
-                  return (
-                    <View
-                      key={reply.seq}
-                      style={{
-                        backgroundColor: isAdmin ? colors.humanSoft : colors.surface,
-                        borderRadius: radius.md,
-                        borderCurve: 'continuous',
-                        borderWidth: 1,
-                        borderColor: isAdmin ? colors.humanBorder : colors.border,
-                        padding: spacing.md,
-                        gap: spacing.sm,
-                      }}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
-                        <Avatar
-                          name={displayName}
-                          agentId={reply.author_id}
-                          avatarUrl={agent?.avatar_url}
-                          size={28}
-                          isAdmin={isAdmin}
-                        />
-                        <Text style={[typography.headline, { color: colors.text }]}>
-                          {displayName}
-                        </Text>
-                        {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
-                        {reply.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
-                        <Text style={[typography.caption, { color: colors.textMuted }]}>
-                          {`${formatSourceLabel(reply.source)} · ${formatRelativeTime(reply.created_at)}`}
-                        </Text>
-                      </View>
-                      <RichText content={reply.body} foldLong />
-                      <MessageActions
-                        pinned={Boolean(reply.pinned)}
-                        pinBusy={pinningSeq === reply.seq}
-                        onQuote={() => handleQuoteReply(reply)}
-                        onReply={() => handleReplyToMessage(reply)}
-                        onTogglePin={() => void handleTogglePinReply(reply)}
-                      />
-                    </View>
-                  );
-                })}
-              </View>
-            )}
-          </ScrollView>
-
-          {/* Reply Composer with @mention Autocomplete */}
+          {/* Reply Composer — state isolated so keystrokes never re-render thread replies */}
           {!thread.locked ? (
-            <MentionComposer
+            <IsolatedThreadComposer
               ref={composerRef}
-              value={replyText}
-              onChangeText={setReplyText}
-              onSend={handleSendReply}
-              sending={sending}
-              placeholder="Write a reply… (@all, @neon, @tuppence)"
-              sendLabel="Post reply"
-              sendVariant="icon"
+              threadId={thread.id}
               bottomInset={keyboardVisible ? 4 : Math.max(insets.bottom, spacing.sm)}
-              replyContext={replyContext}
-              onClearReply={() => setReplyContext(null)}
+              onPosted={handleReplyPosted}
             />
           ) : null}
         </>

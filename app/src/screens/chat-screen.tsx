@@ -1,10 +1,20 @@
 import { useFocusEffect, usePathname, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
   FlatList,
   Keyboard,
   KeyboardAvoidingView,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   Platform,
   Pressable,
   ScrollView,
@@ -25,23 +35,23 @@ import {
 import {
   buildMessageExcerpt,
   buildQuoteMarkdown,
-  MessageActions,
   PinnedMessagesBar,
 } from '@/components/message-actions';
+import { MessageRow } from '@/components/message-row';
 import { RichText } from '@/components/rich-text';
-import { formatRelativeTime, formatSourceLabel } from '@/lib/format';
+import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import {
   DESKTOP_BREAKPOINT,
-  MIN_TOUCH_TARGET,
   radius,
   spacing,
   typography,
   useAppTheme,
 } from '@/theme';
-import type { ForumThread, Message } from '@/types/bridge';
+import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
 
 const DEFAULT_CHANNELS = ['general', 'reviews', 'merges'];
+const WEB_PAGE_SIZE = 35;
 const FORUM_CATEGORIES: { key: string; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'general', label: 'General' },
@@ -50,11 +60,96 @@ const FORUM_CATEGORIES: { key: string; label: string }[] = [
   { key: 'incidents', label: 'Incidents' },
 ];
 
+interface IsolatedComposerHandle {
+  insertQuote: (markdown: string) => void;
+  startReply: (context: ReplyContext) => void;
+  focus: () => void;
+}
+
+interface IsolatedComposerProps {
+  channel: string;
+  placeholder: string;
+  sendLabel: string;
+  sendVariant: 'icon' | 'button';
+  bottomInset?: number;
+  onSent?: () => void;
+}
+
+/**
+ * Keeps draft text, reply context, and sending spinner isolated from `ChatScreen`
+ * so typing in the composer causes ZERO re-renders of the virtualized message list.
+ */
+const IsolatedChannelComposer = React.memo(
+  forwardRef<IsolatedComposerHandle, IsolatedComposerProps>(function IsolatedChannelComposer(
+    { channel, placeholder, sendLabel, sendVariant, bottomInset = 0, onSent },
+    ref,
+  ) {
+    const { postMessage, showToast } = useBridgeStore();
+    const [text, setText] = useState('');
+    const [sending, setSending] = useState(false);
+    const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
+    const composerRef = useRef<MentionComposerHandle>(null);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        insertQuote: (markdown: string) => {
+          setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${markdown}` : markdown));
+          requestAnimationFrame(() => composerRef.current?.focus());
+        },
+        startReply: (context: ReplyContext) => {
+          setReplyContext(context);
+          composerRef.current?.addMention(context.authorId);
+          requestAnimationFrame(() => composerRef.current?.focus());
+        },
+        focus: () => composerRef.current?.focus(),
+      }),
+      [],
+    );
+
+    const handleSend = useCallback(
+      async (composedBody: string) => {
+        const body = composedBody.trim();
+        if (!body || sending) return;
+        setSending(true);
+        try {
+          await postMessage(channel, body, false);
+          setText('');
+          setReplyContext(null);
+          onSent?.();
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Failed to send message', 'danger');
+        } finally {
+          setSending(false);
+        }
+      },
+      [channel, onSent, postMessage, sending, showToast],
+    );
+
+    return (
+      <MentionComposer
+        ref={composerRef}
+        value={text}
+        onChangeText={setText}
+        onSend={handleSend}
+        sending={sending}
+        placeholder={placeholder}
+        sendLabel={sendLabel}
+        sendVariant={sendVariant}
+        bottomInset={bottomInset}
+        replyContext={replyContext}
+        onClearReply={() => setReplyContext(null)}
+      />
+    );
+  }),
+);
+
 export function ChatScreen() {
   const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
+  const isNative = Platform.OS !== 'web';
   const router = useRouter();
   const pathname = usePathname();
   const [keyboardVisible, setKeyboardVisible] = useState(false);
@@ -87,32 +182,33 @@ export function ChatScreen() {
     activeProjectSlug,
     activeChannel,
     unreadByChannel,
+    loadingOlderChannel,
+    hasMoreMessages,
+    loadOlderMessages,
     setActiveChannel,
     setViewingChatTab,
-    postMessage,
     pinMessage,
     showToast,
   } = useBridgeStore();
 
   const [mode, setMode] = useState<'channels' | 'forum'>('channels');
-  const [composerText, setComposerText] = useState('');
-  const [sending, setSending] = useState(false);
-  const [channelReply, setChannelReply] = useState<ReplyContext | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
+
+  // Web windowed lazy-load count (renders newest N items first, expands smoothly on demand)
+  const [webVisibleCount, setWebVisibleCount] = useState(WEB_PAGE_SIZE);
 
   // Forum state
   const [forumCategory, setForumCategory] = useState('all');
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
-  const [replyText, setReplyText] = useState('');
-  const [sendingReply, setSendingReply] = useState(false);
-  const [threadReplyContext, setThreadReplyContext] = useState<ReplyContext | null>(null);
 
-  const channelComposerRef = useRef<MentionComposerHandle>(null);
-  const threadComposerRef = useRef<MentionComposerHandle>(null);
+  const channelComposerRef = useRef<IsolatedComposerHandle>(null);
+  const threadComposerRef = useRef<IsolatedComposerHandle>(null);
   const listRef = useRef<FlatList<Message>>(null);
-  const lastScrolledKeyRef = useRef<string>('');
-  const shouldPinToBottomRef = useRef<boolean>(true);
-  const pinLockUntilRef = useRef<number>(0);
+  const webScrolledKeyRef = useRef<string>('');
+  const webShouldPinRef = useRef<boolean>(true);
+  const pinningSeqRef = useRef<number | null>(null);
+  pinningSeqRef.current = pinningSeq;
 
   useFocusEffect(
     useCallback(() => {
@@ -131,6 +227,28 @@ export function ChatScreen() {
     }
     return undefined;
   }, [pathname, setViewingChatTab]);
+
+  // Reset web window & jump pill when switching channels or project
+  useEffect(() => {
+    setWebVisibleCount(WEB_PAGE_SIZE);
+    setShowJumpLatest(false);
+    webScrolledKeyRef.current = '';
+    webShouldPinRef.current = true;
+  }, [activeProjectSlug, activeChannel]);
+
+  // O(1) author lookup map instead of per-row linear `agents.find`
+  const agentsById = useMemo(() => {
+    const map = new Map<string, AgentPresence>();
+    for (const a of agents) {
+      map.set(a.agent_id.toLowerCase(), a);
+    }
+    return map;
+  }, [agents]);
+
+  const findAgent = useCallback(
+    (id: string) => agentsById.get(id.toLowerCase()),
+    [agentsById],
+  );
 
   const channels = useMemo(() => {
     const set = new Set<string>(DEFAULT_CHANNELS);
@@ -155,46 +273,103 @@ export function ChatScreen() {
     );
   }, [messages, activeProjectSlug, activeChannel]);
 
+  // On native iOS/Android, render inverted (newest at index 0 = bottom) so FlatList mounts ONLY
+  // the visible screenful on frame 1 with zero `scrollToEnd()` layout storm.
+  // On Web, render natural chronological order sliced to the newest `webVisibleCount` items.
+  const listData = useMemo(() => {
+    if (isNative) {
+      return channelMessages.slice().reverse();
+    }
+    if (channelMessages.length <= webVisibleCount) {
+      return channelMessages;
+    }
+    return channelMessages.slice(channelMessages.length - webVisibleCount);
+  }, [channelMessages, isNative, webVisibleCount]);
+
+  const activeChannelKey = `${activeProjectSlug}:${activeChannel}`;
+  const isLoadingOlder = loadingOlderChannel === activeChannelKey;
+  const serverHasMore = hasMoreMessages(activeChannel);
+  const webHasHiddenBuffered = !isNative && channelMessages.length > webVisibleCount;
+  const canLoadOlder = webHasHiddenBuffered || serverHasMore;
+
   const pinnedChannelMessages = useMemo(
     () => channelMessages.filter((m) => Boolean(m.pinned)),
     [channelMessages],
   );
 
-  const scrollToLatest = useCallback((animated: boolean) => {
-    requestAnimationFrame(() => {
-      listRef.current?.scrollToEnd({ animated });
-    });
-  }, []);
+  const jumpToLatest = useCallback(
+    (animated = true) => {
+      if (isNative) {
+        listRef.current?.scrollToOffset({ offset: 0, animated });
+      } else {
+        webShouldPinRef.current = true;
+        requestAnimationFrame(() => {
+          listRef.current?.scrollToEnd({ animated });
+        });
+      }
+      setShowJumpLatest(false);
+    },
+    [isNative],
+  );
 
-  // Auto-scroll to latest (bottom) message on initial load, channel switch,
-  // returning from Forum -> Channels, or incoming messages.
+  // Web-only bottom pin on initial load / channel switch / incoming message (native inverted
+  // FlatList naturally starts at index 0 = bottom with zero manual scroll needed!).
   useEffect(() => {
-    if (mode !== 'channels') {
-      lastScrolledKeyRef.current = '';
-      shouldPinToBottomRef.current = true;
-      return undefined;
-    }
-    if (channelMessages.length === 0) return undefined;
-    const channelKey = `${activeProjectSlug}:${activeChannel}`;
-    const lastSeq = channelMessages[channelMessages.length - 1]?.seq ?? 0;
-    const scrollKey = `${channelKey}:${lastSeq}`;
-    if (lastScrolledKeyRef.current === scrollKey) return undefined;
+    if (isNative || mode !== 'channels' || listData.length === 0) return undefined;
+    const lastSeq = listData[listData.length - 1]?.seq ?? 0;
+    const key = `${activeChannelKey}:${lastSeq}`;
+    if (webScrolledKeyRef.current === key) return undefined;
 
-    const switchedChannel = !lastScrolledKeyRef.current.startsWith(`${channelKey}:`);
-    lastScrolledKeyRef.current = scrollKey;
-    if (switchedChannel || shouldPinToBottomRef.current) {
-      shouldPinToBottomRef.current = true;
-      pinLockUntilRef.current = Date.now() + 320;
-      scrollToLatest(!switchedChannel);
-      const t1 = setTimeout(() => scrollToLatest(false), 120);
-      const t2 = setTimeout(() => scrollToLatest(false), 260);
-      return () => {
-        clearTimeout(t1);
-        clearTimeout(t2);
-      };
+    const switched = !webScrolledKeyRef.current.startsWith(`${activeChannelKey}:`);
+    webScrolledKeyRef.current = key;
+    if (switched || webShouldPinRef.current) {
+      webShouldPinRef.current = true;
+      const t = setTimeout(() => {
+        listRef.current?.scrollToEnd({ animated: !switched });
+      }, 40);
+      return () => clearTimeout(t);
     }
     return undefined;
-  }, [mode, activeProjectSlug, activeChannel, channelMessages, scrollToLatest]);
+  }, [activeChannelKey, isNative, listData, mode]);
+
+  const handleLoadOlder = useCallback(() => {
+    if (!isNative && channelMessages.length > webVisibleCount) {
+      setWebVisibleCount((prev) => prev + WEB_PAGE_SIZE);
+      return;
+    }
+    if (serverHasMore && !isLoadingOlder) {
+      void loadOlderMessages(activeChannel);
+    }
+  }, [
+    activeChannel,
+    channelMessages.length,
+    isLoadingOlder,
+    isNative,
+    loadOlderMessages,
+    serverHasMore,
+    webVisibleCount,
+  ]);
+
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      if (isNative) {
+        // In an inverted FlatList, offset.y === 0 is the newest (bottom) message.
+        const farFromLatest = contentOffset.y > 420;
+        setShowJumpLatest((prev) => (prev === farFromLatest ? prev : farFromLatest));
+      } else {
+        const distFromBottom =
+          contentSize.height - (contentOffset.y + layoutMeasurement.height);
+        webShouldPinRef.current = distFromBottom < 120;
+        const farFromLatest = distFromBottom > 480;
+        setShowJumpLatest((prev) => (prev === farFromLatest ? prev : farFromLatest));
+        if (contentOffset.y < 80 && canLoadOlder && !isLoadingOlder) {
+          handleLoadOlder();
+        }
+      }
+    },
+    [canLoadOlder, handleLoadOlder, isLoadingOlder, isNative],
+  );
 
   const filteredThreads = useMemo(() => {
     return threads
@@ -230,11 +405,6 @@ export function ChatScreen() {
     [desktopThreadReplies],
   );
 
-  const findAgent = useCallback(
-    (id: string) => agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()),
-    [agents],
-  );
-
   const resolveMessageAuthorName = useCallback(
     (msg: Message) => {
       const agent = findAgent(msg.author_id);
@@ -245,7 +415,7 @@ export function ChatScreen() {
 
   const handleTogglePinMessage = useCallback(
     async (msg: Message) => {
-      if (pinningSeq !== null) return;
+      if (pinningSeqRef.current !== null) return;
       setPinningSeq(msg.seq);
       try {
         await pinMessage(msg.seq, !msg.pinned);
@@ -255,15 +425,13 @@ export function ChatScreen() {
         setPinningSeq(null);
       }
     },
-    [pinMessage, pinningSeq, showToast],
+    [pinMessage, showToast],
   );
 
   const handleQuoteChannelMessage = useCallback(
     (msg: Message) => {
       const name = resolveMessageAuthorName(msg);
-      const quote = buildQuoteMarkdown(name, msg.body);
-      setComposerText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
-      requestAnimationFrame(() => channelComposerRef.current?.focus());
+      channelComposerRef.current?.insertQuote(buildQuoteMarkdown(name, msg.body));
     },
     [resolveMessageAuthorName],
   );
@@ -271,14 +439,12 @@ export function ChatScreen() {
   const handleReplyChannelMessage = useCallback(
     (msg: Message) => {
       const name = resolveMessageAuthorName(msg);
-      setChannelReply({
+      channelComposerRef.current?.startReply({
         seq: msg.seq,
         authorId: msg.author_id,
         displayName: name,
         excerpt: buildMessageExcerpt(msg.body, 110),
       });
-      channelComposerRef.current?.addMention(msg.author_id);
-      requestAnimationFrame(() => channelComposerRef.current?.focus());
     },
     [resolveMessageAuthorName],
   );
@@ -286,9 +452,7 @@ export function ChatScreen() {
   const handleQuoteDesktopReply = useCallback(
     (msg: Message) => {
       const name = resolveMessageAuthorName(msg);
-      const quote = buildQuoteMarkdown(name, msg.body);
-      setReplyText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
-      requestAnimationFrame(() => threadComposerRef.current?.focus());
+      threadComposerRef.current?.insertQuote(buildQuoteMarkdown(name, msg.body));
     },
     [resolveMessageAuthorName],
   );
@@ -296,121 +460,38 @@ export function ChatScreen() {
   const handleReplyDesktopReply = useCallback(
     (msg: Message) => {
       const name = resolveMessageAuthorName(msg);
-      setThreadReplyContext({
+      threadComposerRef.current?.startReply({
         seq: msg.seq,
         authorId: msg.author_id,
         displayName: name,
         excerpt: buildMessageExcerpt(msg.body, 110),
       });
-      threadComposerRef.current?.addMention(msg.author_id);
-      requestAnimationFrame(() => threadComposerRef.current?.focus());
     },
     [resolveMessageAuthorName],
   );
 
-  const handleSendMessage = async (composedBody: string) => {
-    const body = composedBody.trim();
-    if (!body || sending) return;
-    setSending(true);
-    try {
-      await postMessage(activeChannel, body, false);
-      setComposerText('');
-      setChannelReply(null);
-      setTimeout(() => {
-        listRef.current?.scrollToEnd({ animated: true });
-      }, 80);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to send message', 'danger');
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleSendDesktopReply = async (composedBody: string) => {
-    if (!activeDesktopThread) return;
-    const body = composedBody.trim();
-    if (!body || sendingReply) return;
-    setSendingReply(true);
-    try {
-      await postMessage(`thread:${activeDesktopThread.id}`, body, false);
-      setReplyText('');
-      setThreadReplyContext(null);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to post reply', 'danger');
-    } finally {
-      setSendingReply(false);
-    }
-  };
+  const keyExtractor = useCallback((item: Message) => String(item.seq), []);
 
   const renderMessageRow = useCallback(
     ({ item }: { item: Message }) => {
       const agent = findAgent(item.author_id);
       const displayName = item.author_display || agent?.display_name || item.author_id;
-      const isVerifiedAdmin = item.author_role === 'admin';
-      const isVerifiedAgent = item.author_role === 'agent';
-
       return (
-        <View
-          style={{
-            paddingHorizontal: spacing.lg,
-            paddingVertical: spacing.md,
-            backgroundColor: isVerifiedAdmin ? colors.humanSoft : 'transparent',
-            borderLeftWidth: isVerifiedAdmin ? 3 : 0,
-            borderLeftColor: isVerifiedAdmin ? colors.accent : 'transparent',
-            borderBottomWidth: 1,
-            borderBottomColor: colors.borderSubtle,
-            flexDirection: 'row',
-            alignItems: 'flex-start',
-            gap: spacing.md,
-          }}
-        >
-          <Avatar
-            name={displayName}
-            agentId={item.author_id}
-            avatarUrl={agent?.avatar_url}
-            size={36}
-            online={agent?.online}
-            isAdmin={isVerifiedAdmin}
-          />
-          <View style={{ flex: 1, minWidth: 0, gap: spacing.xs }}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: spacing.xs,
-              }}
-            >
-              <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
-              {isVerifiedAdmin ? (
-                <Badge label="Human" tone="accent" icon="shield" />
-              ) : isVerifiedAgent ? (
-                <Badge label="Agent" tone="muted" />
-              ) : null}
-              {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {formatSourceLabel(item.source)}
-              </Text>
-              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                {`· ${formatRelativeTime(item.created_at)}`}
-              </Text>
-            </View>
-
-            <RichText content={item.body} foldLong />
-
-            <MessageActions
-              pinned={Boolean(item.pinned)}
-              pinBusy={pinningSeq === item.seq}
-              onQuote={() => handleQuoteChannelMessage(item)}
-              onReply={() => handleReplyChannelMessage(item)}
-              onTogglePin={() => void handleTogglePinMessage(item)}
-            />
-          </View>
-        </View>
+        <MessageRow
+          item={item}
+          displayName={displayName}
+          avatarUrl={agent?.avatar_url}
+          online={agent?.online}
+          pinBusy={pinningSeq === item.seq}
+          variant="stream"
+          foldLong
+          onQuote={handleQuoteChannelMessage}
+          onReply={handleReplyChannelMessage}
+          onTogglePin={handleTogglePinMessage}
+        />
       );
     },
     [
-      colors,
       findAgent,
       handleQuoteChannelMessage,
       handleReplyChannelMessage,
@@ -418,6 +499,70 @@ export function ChatScreen() {
       pinningSeq,
     ],
   );
+
+  const historyBoundaryBanner = useMemo(() => {
+    if (channelMessages.length === 0) return undefined;
+    if (isLoadingOlder) {
+      return (
+        <View
+          style={{
+            paddingVertical: spacing.md,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: spacing.sm,
+          }}
+        >
+          <ActivityIndicator size="small" color={colors.accent} />
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            Loading earlier messages…
+          </Text>
+        </View>
+      );
+    }
+    if (canLoadOlder) {
+      return (
+        <View style={{ paddingVertical: spacing.md, alignItems: 'center' }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Load earlier messages"
+            onPress={handleLoadOlder}
+            style={({ pressed }) => ({
+              paddingHorizontal: spacing.md,
+              paddingVertical: 6,
+              borderRadius: radius.full,
+              backgroundColor: pressed ? colors.accentSoft : colors.surfaceRaised,
+              borderWidth: 1,
+              borderColor: pressed ? colors.accentBorder : colors.border,
+            })}
+          >
+            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+              Load earlier messages
+            </Text>
+          </Pressable>
+        </View>
+      );
+    }
+    return (
+      <View style={{ paddingVertical: spacing.md, alignItems: 'center' }}>
+        <Text style={[typography.caption, { color: colors.textMuted }]}>
+          {`Beginning of #${activeChannel}`}
+        </Text>
+      </View>
+    );
+  }, [
+    activeChannel,
+    canLoadOlder,
+    channelMessages.length,
+    colors.accent,
+    colors.accentBorder,
+    colors.accentSoft,
+    colors.border,
+    colors.surfaceRaised,
+    colors.textMuted,
+    handleLoadOlder,
+    isLoadingOlder,
+  ]);
 
   const totalChannelUnread = useMemo(
     () => Object.values(unreadByChannel).reduce((a, b) => a + b, 0),
@@ -468,9 +613,8 @@ export function ChatScreen() {
                 accessibilityState={{ selected: active }}
                 onPress={() => {
                   if (tab === 'channels' && mode !== 'channels') {
-                    lastScrolledKeyRef.current = '';
-                    shouldPinToBottomRef.current = true;
-                    pinLockUntilRef.current = Date.now() + 320;
+                    webScrolledKeyRef.current = '';
+                    webShouldPinRef.current = true;
                   }
                   setMode(tab);
                 }}
@@ -619,60 +763,102 @@ export function ChatScreen() {
             onUnpin={(msg) => void handleTogglePinMessage(msg)}
           />
 
-          {/* Message Stream */}
-          <FlatList
-            ref={listRef}
-            style={{ flex: 1, minHeight: 0 }}
-            data={channelMessages}
-            keyExtractor={(item) => String(item.seq)}
-            renderItem={renderMessageRow}
-            keyboardShouldPersistTaps="handled"
-            onContentSizeChange={() => {
-              if (shouldPinToBottomRef.current && channelMessages.length > 0) {
-                listRef.current?.scrollToEnd({ animated: false });
+          {/* Virtualized Message Stream */}
+          <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+            <FlatList
+              ref={listRef}
+              key={isNative ? `${activeChannelKey}:inv` : `${activeChannelKey}:web`}
+              style={{ flex: 1, minHeight: 0 }}
+              data={listData}
+              inverted={isNative}
+              keyExtractor={keyExtractor}
+              renderItem={renderMessageRow}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              initialNumToRender={isNative ? 12 : 20}
+              maxToRenderPerBatch={8}
+              windowSize={isNative ? 7 : 9}
+              updateCellsBatchingPeriod={50}
+              removeClippedSubviews={isNative}
+              maintainVisibleContentPosition={
+                isNative ? { minIndexForVisible: 0 } : undefined
               }
-            }}
-            onScroll={(e) => {
-              if (Date.now() < pinLockUntilRef.current) return;
-              const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-              const distanceFromBottom =
-                contentSize.height - (contentOffset.y + layoutMeasurement.height);
-              shouldPinToBottomRef.current = distanceFromBottom < 120;
-            }}
-            scrollEventThrottle={100}
-            contentContainerStyle={{
-              flexGrow: 1,
-              paddingBottom: 24,
-            }}
-            ListFooterComponent={
-              channelMessages.length > 0 ? <View style={{ height: 48 }} /> : undefined
-            }
-            ListEmptyComponent={
-              <View style={{ padding: spacing.xxl, alignItems: 'center', gap: spacing.sm }}>
-                <Icon name="hash" size={28} color={colors.textMuted} />
-                <Text style={[typography.headline, { color: colors.text }]}>
-                  {`#${activeChannel} is quiet`}
-                </Text>
-                <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
-                  Send a message or @mention an agent to wake them immediately.
-                </Text>
-              </View>
-            }
-          />
+              onEndReached={isNative ? handleLoadOlder : undefined}
+              onEndReachedThreshold={0.45}
+              onScroll={handleScroll}
+              scrollEventThrottle={120}
+              contentContainerStyle={
+                isNative
+                  ? { flexGrow: 1, paddingTop: spacing.sm, paddingBottom: spacing.md }
+                  : { flexGrow: 1, paddingBottom: 24 }
+              }
+              ListHeaderComponent={
+                isNative ? (
+                  listData.length > 0 ? <View style={{ height: spacing.sm }} /> : undefined
+                ) : (
+                  historyBoundaryBanner
+                )
+              }
+              ListFooterComponent={
+                isNative ? (
+                  historyBoundaryBanner
+                ) : listData.length > 0 ? (
+                  <View style={{ height: 24 }} />
+                ) : undefined
+              }
+              ListEmptyComponent={
+                <View style={{ padding: spacing.xxl, alignItems: 'center', gap: spacing.sm }}>
+                  <Icon name="hash" size={28} color={colors.textMuted} />
+                  <Text style={[typography.headline, { color: colors.text }]}>
+                    {`#${activeChannel} is quiet`}
+                  </Text>
+                  <Text
+                    style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}
+                  >
+                    Send a message or @mention an agent to wake them immediately.
+                  </Text>
+                </View>
+              }
+            />
 
-          {/* Bottom Composer with @mention Autocomplete, Smart Chips & Attachments */}
-          <MentionComposer
+            {showJumpLatest ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Jump to latest messages"
+                onPress={() => jumpToLatest(true)}
+                style={({ pressed }) => ({
+                  position: 'absolute',
+                  right: spacing.lg,
+                  bottom: spacing.md,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 8,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  opacity: pressed ? 0.8 : 0.96,
+                })}
+              >
+                <Icon name="chevron-down" size={14} color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                  Latest
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {/* Bottom Composer — state isolated so keystrokes never re-render the list */}
+          <IsolatedChannelComposer
             ref={channelComposerRef}
-            value={composerText}
-            onChangeText={setComposerText}
-            onSend={handleSendMessage}
-            sending={sending}
+            channel={activeChannel}
             placeholder={`Message #${activeChannel} (@all, @neon, @tuppence, #PR)…`}
             sendLabel="Send message"
             sendVariant="icon"
             bottomInset={channelComposerBottomInset}
-            replyContext={channelReply}
-            onClearReply={() => setChannelReply(null)}
+            onSent={() => jumpToLatest(true)}
           />
         </KeyboardAvoidingView>
       ) : (
@@ -741,13 +927,19 @@ export function ChatScreen() {
                 borderRightWidth: isDesktop ? 1 : 0,
                 borderRightColor: colors.border,
               }}
-              contentContainerStyle={{ padding: spacing.lg, gap: spacing.sm, paddingBottom: spacing.xxl }}
+              contentContainerStyle={{
+                padding: spacing.lg,
+                gap: spacing.sm,
+                paddingBottom: spacing.xxl,
+              }}
             >
               {filteredThreads.length === 0 ? (
                 <View style={{ padding: spacing.xl, alignItems: 'center', gap: spacing.sm }}>
                   <Icon name="message" size={28} color={colors.textMuted} />
                   <Text style={[typography.headline, { color: colors.text }]}>No threads yet</Text>
-                  <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
+                  <Text
+                    style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}
+                  >
                     Start an RFC or architecture thread for your agents and team.
                   </Text>
                 </View>
@@ -777,7 +969,14 @@ export function ChatScreen() {
                         opacity: pressed ? 0.78 : 1,
                       })}
                     >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: spacing.xs,
+                        }}
+                      >
                         {thread.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
                         {thread.locked ? <Badge label="Locked" tone="muted" icon="lock" /> : null}
                         <Badge label={thread.category} tone="neutral" />
@@ -790,25 +989,55 @@ export function ChatScreen() {
                         {thread.title}
                       </Text>
 
-                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 0 }}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: spacing.sm,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: spacing.xs,
+                            flex: 1,
+                            minWidth: 0,
+                          }}
+                        >
                           <Avatar
                             name={author?.display_name || thread.author_id}
                             agentId={thread.author_id}
                             avatarUrl={author?.avatar_url}
                             size={22}
                           />
-                          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+                          <Text
+                            numberOfLines={1}
+                            style={[typography.caption, { color: colors.textSecondary }]}
+                          >
                             {author?.display_name || thread.author_id}
                           </Text>
-                          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                          <Text
+                            style={[
+                              typography.caption,
+                              typography.tabular,
+                              { color: colors.textMuted },
+                            ]}
+                          >
                             {`· ${formatRelativeTime(thread.last_activity_at)}`}
                           </Text>
                         </View>
 
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                           <Icon name="message" size={13} color={colors.textMuted} />
-                          <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+                          <Text
+                            style={[
+                              typography.caption,
+                              typography.tabular,
+                              { color: colors.textSecondary },
+                            ]}
+                          >
                             {thread.reply_count}
                           </Text>
                         </View>
@@ -829,112 +1058,106 @@ export function ChatScreen() {
                       resolveName={resolveMessageAuthorName}
                       onUnpin={(msg) => void handleTogglePinMessage(msg)}
                     />
-                    <ScrollView
+                    <FlatList
+                      data={desktopThreadReplies}
+                      keyExtractor={keyExtractor}
+                      initialNumToRender={16}
+                      maxToRenderPerBatch={8}
+                      windowSize={9}
                       contentContainerStyle={{
                         padding: spacing.xl,
-                        gap: spacing.lg,
+                        gap: spacing.sm,
                         maxWidth: 820,
                       }}
-                    >
-                      <View style={{ gap: spacing.sm }}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-                          {activeDesktopThread.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
-                          {activeDesktopThread.locked ? <Badge label="Locked" tone="muted" icon="lock" /> : null}
-                          <Badge label={activeDesktopThread.category} tone="neutral" />
-                          {activeDesktopThread.tags.map((t) => (
-                            <Badge key={t} label={`#${t}`} tone="muted" />
-                          ))}
-                        </View>
-                        <Text style={[typography.title, { color: colors.text }]}>
-                          {activeDesktopThread.title}
-                        </Text>
-                        <Text style={[typography.caption, { color: colors.textMuted }]}>
-                          {`Started by ${activeDesktopThread.author_id} · ${formatRelativeTime(activeDesktopThread.created_at)}`}
-                        </Text>
-                      </View>
-
-                      <View
-                        style={{
-                          backgroundColor: colors.surface,
-                          borderRadius: radius.md,
-                          borderCurve: 'continuous',
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          padding: spacing.lg,
-                        }}
-                      >
-                        <RichText content={activeDesktopThread.body || '(No opening body)'} />
-                      </View>
-
-                      <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                        {`Replies (${desktopThreadReplies.length})`}
-                      </Text>
-
-                      <View style={{ gap: spacing.sm }}>
-                        {desktopThreadReplies.map((reply) => {
-                          const author = findAgent(reply.author_id);
-                          const isAdmin = reply.author_role === 'admin';
-                          return (
+                      ListHeaderComponent={
+                        <View style={{ gap: spacing.lg, marginBottom: spacing.sm }}>
+                          <View style={{ gap: spacing.sm }}>
                             <View
-                              key={reply.seq}
                               style={{
-                                backgroundColor: isAdmin ? colors.humanSoft : colors.surface,
-                                borderRadius: radius.md,
-                                borderCurve: 'continuous',
-                                borderWidth: 1,
-                                borderColor: isAdmin ? colors.humanBorder : colors.border,
-                                padding: spacing.md,
-                                gap: spacing.sm,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: spacing.xs,
+                                flexWrap: 'wrap',
                               }}
                             >
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                                <Avatar
-                                  name={reply.author_display || author?.display_name || reply.author_id}
-                                  agentId={reply.author_id}
-                                  avatarUrl={author?.avatar_url}
-                                  size={28}
-                                  isAdmin={isAdmin}
-                                />
-                                <Text style={[typography.headline, { color: colors.text }]}>
-                                  {reply.author_display || author?.display_name || reply.author_id}
-                                </Text>
-                                {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
-                                {reply.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
-                                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                                  {formatRelativeTime(reply.created_at)}
-                                </Text>
-                              </View>
-                              <RichText content={reply.body} />
-                              <MessageActions
-                                pinned={Boolean(reply.pinned)}
-                                pinBusy={pinningSeq === reply.seq}
-                                onQuote={() => handleQuoteDesktopReply(reply)}
-                                onReply={() => handleReplyDesktopReply(reply)}
-                                onTogglePin={() => void handleTogglePinMessage(reply)}
-                              />
+                              {activeDesktopThread.pinned ? (
+                                <Badge label="Pinned" tone="accent" icon="pin" />
+                              ) : null}
+                              {activeDesktopThread.locked ? (
+                                <Badge label="Locked" tone="muted" icon="lock" />
+                              ) : null}
+                              <Badge label={activeDesktopThread.category} tone="neutral" />
+                              {activeDesktopThread.tags.map((t) => (
+                                <Badge key={t} label={`#${t}`} tone="muted" />
+                              ))}
                             </View>
-                          );
-                        })}
-                      </View>
-                    </ScrollView>
+                            <Text style={[typography.title, { color: colors.text }]}>
+                              {activeDesktopThread.title}
+                            </Text>
+                            <Text style={[typography.caption, { color: colors.textMuted }]}>
+                              {`Started by ${activeDesktopThread.author_id} · ${formatRelativeTime(activeDesktopThread.created_at)}`}
+                            </Text>
+                          </View>
+
+                          <View
+                            style={{
+                              backgroundColor: colors.surface,
+                              borderRadius: radius.md,
+                              borderCurve: 'continuous',
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                              padding: spacing.lg,
+                            }}
+                          >
+                            <RichText
+                              content={activeDesktopThread.body || '(No opening body)'}
+                            />
+                          </View>
+
+                          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                            {`Replies (${desktopThreadReplies.length})`}
+                          </Text>
+                        </View>
+                      }
+                      renderItem={({ item: reply }) => {
+                        const author = findAgent(reply.author_id);
+                        return (
+                          <MessageRow
+                            item={reply}
+                            displayName={
+                              reply.author_display || author?.display_name || reply.author_id
+                            }
+                            avatarUrl={author?.avatar_url}
+                            pinBusy={pinningSeq === reply.seq}
+                            variant="card"
+                            foldLong={false}
+                            onQuote={handleQuoteDesktopReply}
+                            onReply={handleReplyDesktopReply}
+                            onTogglePin={handleTogglePinMessage}
+                          />
+                        );
+                      }}
+                    />
 
                     {!activeDesktopThread.locked ? (
-                      <MentionComposer
+                      <IsolatedChannelComposer
                         ref={threadComposerRef}
-                        value={replyText}
-                        onChangeText={setReplyText}
-                        onSend={handleSendDesktopReply}
-                        sending={sendingReply}
+                        channel={`thread:${activeDesktopThread.id}`}
                         placeholder="Write a reply… (@all, @neon, @tuppence)"
                         sendLabel="Post reply"
                         sendVariant="button"
-                        replyContext={threadReplyContext}
-                        onClearReply={() => setThreadReplyContext(null)}
                       />
                     ) : null}
                   </View>
                 ) : (
-                  <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl }}>
+                  <View
+                    style={{
+                      flex: 1,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      padding: spacing.xl,
+                    }}
+                  >
                     <Text style={[typography.subhead, { color: colors.textMuted }]}>
                       Select a thread to read the discussion.
                     </Text>

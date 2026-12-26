@@ -152,12 +152,13 @@ export function ReviewsScreen() {
         <View
           style={{
             flexDirection: 'row',
-            backgroundColor: colors.surfaceMuted,
+            backgroundColor: colors.canvas,
             borderRadius: radius.md,
             borderCurve: 'continuous',
             padding: 3,
+            gap: 3,
             borderWidth: 1,
-            borderColor: colors.borderSubtle,
+            borderColor: colors.border,
           }}
         >
           {(['open', 'all'] as const).map((mode) => {
@@ -173,7 +174,9 @@ export function ReviewsScreen() {
                   paddingHorizontal: spacing.md,
                   borderRadius: radius.sm,
                   borderCurve: 'continuous',
-                  backgroundColor: active ? colors.surface : 'transparent',
+                  backgroundColor: active ? colors.accentSoft : 'transparent',
+                  borderWidth: 1,
+                  borderColor: active ? colors.accentBorder : 'transparent',
                   justifyContent: 'center',
                 }}
               >
@@ -181,8 +184,8 @@ export function ReviewsScreen() {
                   style={[
                     typography.subhead,
                     {
-                      color: active ? colors.text : colors.textMuted,
-                      fontWeight: active ? '600' : '500',
+                      color: active ? colors.accent : colors.textSecondary,
+                      fontWeight: active ? '700' : '500',
                     },
                   ]}
                 >

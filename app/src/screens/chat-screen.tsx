@@ -612,12 +612,13 @@ export function ChatScreen() {
         <View
           style={{
             flexDirection: 'row',
-            backgroundColor: colors.surfaceMuted,
+            backgroundColor: colors.canvas,
             borderRadius: radius.md,
             borderCurve: 'continuous',
             padding: 3,
+            gap: 3,
             borderWidth: 1,
-            borderColor: colors.borderSubtle,
+            borderColor: colors.border,
             flex: isDesktop ? undefined : 1,
             minWidth: isDesktop ? 260 : undefined,
           }}
@@ -647,7 +648,9 @@ export function ChatScreen() {
                   minHeight: 36,
                   borderRadius: radius.sm,
                   borderCurve: 'continuous',
-                  backgroundColor: active ? colors.surface : 'transparent',
+                  backgroundColor: active ? colors.accentSoft : 'transparent',
+                  borderWidth: 1,
+                  borderColor: active ? colors.accentBorder : 'transparent',
                   alignItems: 'center',
                   justifyContent: 'center',
                   paddingHorizontal: spacing.md,
@@ -657,8 +660,8 @@ export function ChatScreen() {
                   style={[
                     typography.subhead,
                     {
-                      color: active ? colors.text : colors.textMuted,
-                      fontWeight: active ? '600' : '500',
+                      color: active ? colors.accent : colors.textSecondary,
+                      fontWeight: active ? '700' : '500',
                     },
                   ]}
                 >

@@ -337,35 +337,36 @@ impl GitHubBridge {
         let merged_by_num = self.fetch_recently_merged_prs(repo).await?;
 
         for (pr_num, item) in missing_open {
-            let (next_status, new_sha) = if let Some(merged) = merged_by_num.get(&pr_num) {
-                (
-                    Some(ItemStatus::Merged),
-                    non_empty(&merged.head_ref_oid).map(str::to_string),
-                )
-            } else {
-                match self.fetch_pr_lifecycle(repo, pr_num).await {
-                    Ok(info) => {
-                        let status = if info.is_merged() {
-                            Some(ItemStatus::Merged)
-                        } else if info.is_closed_unmerged() {
-                            Some(ItemStatus::Closed)
-                        } else {
-                            None
-                        };
-                        (status, non_empty(&info.head_ref_oid).map(str::to_string))
+            let (next_status, new_sha) =
+                if let Some(merged) = merged_by_num.get(&pr_num).filter(|m| m.is_merged()) {
+                    (
+                        Some(ItemStatus::Merged),
+                        non_empty(&merged.head_ref_oid).map(str::to_string),
+                    )
+                } else {
+                    match self.fetch_pr_lifecycle(repo, pr_num).await {
+                        Ok(info) => {
+                            let status = if info.is_merged() {
+                                Some(ItemStatus::Merged)
+                            } else if info.is_closed_unmerged() {
+                                Some(ItemStatus::Closed)
+                            } else {
+                                None
+                            };
+                            (status, non_empty(&info.head_ref_oid).map(str::to_string))
+                        }
+                        Err(err) => {
+                            warn!(
+                                project_slug,
+                                repo,
+                                pr_number = pr_num,
+                                error = %err,
+                                "failed to check lifecycle state for PR absent from open list"
+                            );
+                            (None, None)
+                        }
                     }
-                    Err(err) => {
-                        warn!(
-                            project_slug,
-                            repo,
-                            pr_number = pr_num,
-                            error = %err,
-                            "failed to check lifecycle state for PR absent from open list"
-                        );
-                        (None, None)
-                    }
-                }
-            };
+                };
 
             let Some(status) = next_status else {
                 continue;
@@ -463,23 +464,21 @@ impl GitHubBridge {
         }
 
         let mut reviews = self.store.list_reviews(&item.id).await?;
+        let initial_reviews_len = reviews.len();
+        let mut next_pos_by_reviewer: BTreeMap<String, usize> = BTreeMap::new();
         let mut imported = 0usize;
         let is_terminal = matches!(item.status, ItemStatus::Merged | ItemStatus::Closed);
         let mut desired_status = item.status;
         let mut observed_status = item.status;
 
         for candidate in candidates {
-            let already_recorded = reviews.iter().any(|rev| {
-                let same_url = candidate.url.as_deref().is_some_and(|url| {
-                    !url.is_empty() && rev.github_comment_url.as_deref() == Some(url)
-                });
-                let same_tuple = rev.item_id == item.id
-                    && rev.reviewer_id.eq_ignore_ascii_case(&candidate.reviewer_id)
-                    && sha_matches(&rev.head_sha, &candidate.resolved_head_sha)
-                    && rev.verdict == candidate.verdict;
-                same_url || same_tuple
-            });
-            if already_recorded {
+            if is_review_already_recorded(
+                &item.id,
+                &reviews,
+                initial_reviews_len,
+                &mut next_pos_by_reviewer,
+                &candidate,
+            ) {
                 continue;
             }
 
@@ -506,6 +505,7 @@ impl GitHubBridge {
                     summary: candidate.summary,
                     findings: Vec::new(),
                     github_comment_url: candidate.url,
+                    from_github_sync: true,
                 })
                 .await
             {
@@ -569,6 +569,65 @@ struct ReviewCandidate {
     verdict: ReviewVerdict,
     summary: String,
     url: Option<String>,
+}
+
+/// Checks whether `candidate` is already represented in `reviews` while preserving legitimate
+/// verdict reversals (`CR -> Approved -> CR` or `Approved -> CR -> Approved`) on the same SHA.
+///
+/// - When both `candidate.url` and an existing review's `github_comment_url` are non-empty,
+///   deduplication is decided strictly by exact URL equality.
+/// - When either side lacks a URL (e.g. `gh pr list --json reviews` or a review originally
+///   submitted via Bridge MCP/UI), we match chronologically against pre-existing reviews and
+///   deduplicate consecutive identical verdicts against the latest review for
+///   `(item_id, reviewer_id, head_sha)`.
+fn is_review_already_recorded(
+    item_id: &str,
+    reviews: &[ReviewRecord],
+    initial_reviews_len: usize,
+    next_pos_by_reviewer: &mut BTreeMap<String, usize>,
+    candidate: &ReviewCandidate,
+) -> bool {
+    let reviewer_key = candidate.reviewer_id.to_ascii_lowercase();
+    let cand_url = candidate.url.as_deref().and_then(non_empty);
+
+    if let Some(url) = cand_url
+        && let Some(pos) = reviews
+            .iter()
+            .position(|rev| rev.github_comment_url.as_deref().and_then(non_empty) == Some(url))
+    {
+        let entry = next_pos_by_reviewer.entry(reviewer_key).or_insert(0);
+        *entry = (*entry).max(pos + 1);
+        return true;
+    }
+
+    let start = *next_pos_by_reviewer.get(&reviewer_key).unwrap_or(&0);
+    if start < initial_reviews_len
+        && let Some(rel_pos) = reviews[start..initial_reviews_len].iter().position(|rev| {
+            let existing_url = rev.github_comment_url.as_deref().and_then(non_empty);
+            let url_fallback_allowed = cand_url.is_none() || existing_url.is_none();
+            url_fallback_allowed
+                && rev.item_id == item_id
+                && rev.reviewer_id.eq_ignore_ascii_case(&candidate.reviewer_id)
+                && sha_matches(&rev.head_sha, &candidate.resolved_head_sha)
+                && rev.verdict == candidate.verdict
+        })
+    {
+        next_pos_by_reviewer.insert(reviewer_key, start + rel_pos + 1);
+        return true;
+    }
+
+    if cand_url.is_none()
+        && let Some(latest) = reviews.iter().rev().find(|rev| {
+            rev.item_id == item_id
+                && rev.reviewer_id.eq_ignore_ascii_case(&candidate.reviewer_id)
+                && sha_matches(&rev.head_sha, &candidate.resolved_head_sha)
+        })
+        && latest.verdict == candidate.verdict
+    {
+        return true;
+    }
+
+    false
 }
 
 fn collect_cross_review_candidates(pr: &GhPullRequest) -> Vec<ReviewCandidate> {

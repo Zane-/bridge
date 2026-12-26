@@ -203,6 +203,7 @@ async fn subscribe_broadcasts_all_write_events_in_order() {
             summary: "Ship it".to_string(),
             findings: vec![],
             github_comment_url: None,
+            from_github_sync: false,
         })
         .await
         .expect("submit review");

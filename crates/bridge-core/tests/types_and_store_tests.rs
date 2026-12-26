@@ -166,6 +166,7 @@ fn sample_review() -> ReviewRecord {
         github_comment_url: Some(
             "https://github.com/org/bridge/pull/42#issuecomment-1".to_string(),
         ),
+        from_github_sync: false,
         created_at: "2026-12-26T04:55:00.000Z".to_string(),
     }
 }
@@ -423,6 +424,7 @@ fn store_review_lock_message_and_token_dtos_round_trip() {
         summary: "LGTM".to_string(),
         findings: vec![],
         github_comment_url: None,
+        from_github_sync: false,
     };
     assert_eq!(
         serde_json::from_str::<SubmitReview>(&serde_json::to_string(&submit_review).unwrap())

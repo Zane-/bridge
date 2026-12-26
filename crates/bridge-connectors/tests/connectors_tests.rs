@@ -501,6 +501,224 @@ async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconcil
 }
 
 #[tokio::test]
+async fn github_sync_preserves_verdict_reversals_on_same_head_sha() {
+    let store = InMemoryStore::new();
+    let pr_json = serde_json::json!([{
+        "number": 1540,
+        "title": "P10.4: verdict reversal test",
+        "url": "https://github.com/Zane-/penny/pull/1540",
+        "headRefName": "claude/reversal",
+        "headRefOid": "abcd1234ef567890",
+        "isDraft": false,
+        "body": "Author: Claude Opus",
+        "statusCheckRollup": [],
+        "comments": [
+            {
+                "author": {"login": "Zane-"},
+                "body": "CROSS-REVIEW: CHANGES REQUESTED @ abcd123 by Antigravity (Gemini Neon)\n\nInitial issue.",
+                "createdAt": "2026-12-25T10:00:00Z",
+                "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-1"
+            },
+            {
+                "author": {"login": "Zane-"},
+                "body": "CROSS-REVIEW: APPROVED @ abcd123 by Antigravity (Gemini Neon)\n\nAuthor explained.",
+                "createdAt": "2026-12-25T10:10:00Z",
+                "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-2"
+            },
+            {
+                "author": {"login": "Zane-"},
+                "body": "CROSS-REVIEW: CHANGES REQUESTED @ abcd123 by Antigravity (Gemini Neon)\n\nSpotted second bug.",
+                "createdAt": "2026-12-25T10:20:00Z",
+                "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-3"
+            }
+        ],
+        "reviews": []
+    }])
+    .to_string();
+
+    let runner = FakeCommandRunner::new(vec![Ok(ok_out(pr_json.clone())), Ok(ok_out(pr_json))]);
+    let bridge = GitHubBridge::new(store.clone(), runner);
+
+    let r1 = bridge
+        .sync_open_prs("penny", "Zane-/penny", None)
+        .await
+        .unwrap();
+    assert_eq!(r1.reviews_imported, 3);
+
+    let item = store.find_item_by_pr("penny", 1540).await.unwrap().unwrap();
+    assert_eq!(item.status, ItemStatus::ChangesRequested);
+    let reviews = store.list_reviews(&item.id).await.unwrap();
+    assert_eq!(reviews.len(), 3);
+    assert_eq!(reviews[0].verdict, ReviewVerdict::ChangesRequested);
+    assert_eq!(reviews[1].verdict, ReviewVerdict::Approved);
+    assert_eq!(reviews[2].verdict, ReviewVerdict::ChangesRequested);
+
+    // Re-sync is completely idempotent (0 new reviews).
+    let r2 = bridge
+        .sync_open_prs("penny", "Zane-/penny", None)
+        .await
+        .unwrap();
+    assert_eq!(r2.reviews_imported, 0);
+    assert_eq!(store.list_reviews(&item.id).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn github_sync_reconcile_leaves_open_prs_untouched_on_open_view_or_gh_error() {
+    let store = InMemoryStore::new();
+    let initial = serde_json::json!([
+        {
+            "number": 1601,
+            "title": "PR #1601 truncated beyond limit 50",
+            "url": "https://github.com/Zane-/penny/pull/1601",
+            "headRefName": "claude/p1601",
+            "headRefOid": "1111aaaa",
+            "isDraft": false,
+            "body": "Author: Claude Opus",
+            "statusCheckRollup": [],
+            "comments": [],
+            "reviews": []
+        },
+        {
+            "number": 1602,
+            "title": "PR #1602 transient gh view error",
+            "url": "https://github.com/Zane-/penny/pull/1602",
+            "headRefName": "claude/p1602",
+            "headRefOid": "2222bbbb",
+            "isDraft": false,
+            "body": "Author: Claude Opus",
+            "statusCheckRollup": [],
+            "comments": [],
+            "reviews": []
+        }
+    ])
+    .to_string();
+
+    let view_open = serde_json::json!({
+        "number": 1601,
+        "state": "OPEN",
+        "mergedAt": null,
+        "headRefOid": "1111aaaa"
+    })
+    .to_string();
+
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(initial)),
+        Ok(ok_out("[]".to_string())), // neither PR in truncated open list
+        Ok(ok_out("[]".to_string())), // neither PR in recent merged list
+        Ok(ok_out(view_open)),        // #1601 is still OPEN
+        Ok(CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "API rate limit".to_string(),
+        }), // #1602 view fails transiently
+    ]);
+    let bridge = GitHubBridge::new(store.clone(), runner);
+
+    let _ = bridge
+        .sync_open_prs("penny", "Zane-/penny", None)
+        .await
+        .unwrap();
+    let r2 = bridge
+        .sync_open_prs("penny", "Zane-/penny", None)
+        .await
+        .unwrap();
+    assert_eq!((r2.merged, r2.closed), (0, 0));
+    assert_eq!(
+        store
+            .find_item_by_pr("penny", 1601)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ItemStatus::InReview
+    );
+    assert_eq!(
+        store
+            .find_item_by_pr("penny", 1602)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ItemStatus::InReview
+    );
+}
+
+#[tokio::test]
+async fn discord_outbound_skips_github_imported_reviews_while_mirroring_bridge_reviews() {
+    let mock = MockDiscordServer::spawn().await.unwrap();
+    let store = InMemoryStore::new();
+    store.upsert_project(penny_project()).await.unwrap();
+
+    let discord = Arc::new(DiscordBridge::new(
+        store.clone(),
+        "chan-reviews".to_string(),
+        "secret-bot-token".to_string(),
+        Some(mock.base_url()),
+        15,
+    ));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task_discord = Arc::clone(&discord);
+    let outbound = tokio::spawn(async move { task_discord.run_outbound_until(shutdown_rx).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Import BOTH a comment (with URL) and a review (without URL) via GitHubBridge:
+    // neither may spam Discord.
+    let gh_json = serde_json::json!([{
+        "number": 1700,
+        "title": "PR with historical GitHub reviews",
+        "url": "https://github.com/org/penny/pull/1700",
+        "headRefName": "claude/p1700",
+        "headRefOid": "9999aaaa8888bbbb",
+        "isDraft": false,
+        "body": "Author: Claude Opus",
+        "statusCheckRollup": [],
+        "comments": [{
+            "author": {"login": "Zane-"},
+            "body": "CROSS-REVIEW: APPROVED @ 9999aaa by Antigravity (Gemini Neon)\n\nFrom comment.",
+            "createdAt": "2026-12-25T10:00:00Z",
+            "url": "https://github.com/org/penny/pull/1700#issuecomment-5"
+        }],
+        "reviews": [{
+            "author": {"login": "Zane-"},
+            "body": "CROSS-REVIEW: COMMENTED (reviewer: external-bot, head: 1111000)\n\nOlder URL-less review.",
+            "state": "COMMENTED",
+            "submittedAt": "2026-12-25T09:00:00Z"
+        }]
+    }])
+    .to_string();
+
+    let gh = GitHubBridge::new(
+        store.clone(),
+        FakeCommandRunner::new(vec![Ok(ok_out(gh_json))]),
+    );
+    let report = gh.sync_open_prs("penny", "org/penny", None).await.unwrap();
+    assert_eq!(report.reviews_imported, 2);
+
+    // Wait briefly and verify zero Discord posts were emitted for GitHub backfill reviews.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(mock.recorded_posts().len(), 0);
+
+    // Now submit a live Bridge-authored review -> MUST mirror to Discord.
+    let item = store.find_item_by_pr("penny", 1700).await.unwrap().unwrap();
+    store
+        .submit_review(changes_requested_submit(&item.id, "9999aaaa8888bbbb"))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mock.recorded_posts().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    outbound.await.unwrap().unwrap();
+
+    let posts = mock.recorded_posts();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].content.contains("CROSS-REVIEW: CHANGES REQUESTED"));
+}
+
+#[tokio::test]
 async fn github_format_parse_and_post_cross_review_via_stdin() {
     let review = sample_review(ReviewVerdict::ChangesRequested, sample_findings());
 

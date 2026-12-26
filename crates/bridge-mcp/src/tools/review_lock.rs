@@ -58,6 +58,7 @@ pub(crate) async fn handle_review_submit(
             summary,
             findings: args.findings,
             github_comment_url: None,
+            from_github_sync: false,
         })
         .await?;
 

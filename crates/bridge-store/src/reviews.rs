@@ -52,6 +52,7 @@ fn row_to_review(row: &Row<'_>) -> BridgeResult<ReviewRecord> {
         github_comment_url: row
             .get(8)
             .map_err(|err| map_sqlite_err("read reviews.github_comment_url", &err))?,
+        from_github_sync: false,
         created_at: row
             .get(9)
             .map_err(|err| map_sqlite_err("read reviews.created_at", &err))?,
@@ -124,6 +125,7 @@ pub(crate) fn submit_review(
         summary: input.summary,
         findings: input.findings,
         github_comment_url: input.github_comment_url,
+        from_github_sync: input.from_github_sync,
         created_at,
     };
 

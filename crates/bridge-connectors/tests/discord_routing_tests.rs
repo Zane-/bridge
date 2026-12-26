@@ -115,6 +115,7 @@ async fn discord_per_project_channels_route_outbound_events() {
             summary: "Beta looks great".to_string(),
             findings: vec![],
             github_comment_url: None,
+            from_github_sync: false,
         })
         .await
         .unwrap();

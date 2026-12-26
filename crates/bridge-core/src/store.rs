@@ -244,6 +244,11 @@ pub struct ReleaseItem {
     pub force: bool,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // Required by serde `skip_serializing_if`.
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Input for [`BridgeStore::submit_review`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitReview {
@@ -266,6 +271,10 @@ pub struct SubmitReview {
     /// Optional mirrored GitHub comment URL.
     #[serde(default)]
     pub github_comment_url: Option<String>,
+    /// `true` when imported from GitHub sync rather than authored in Bridge
+    /// (suppresses outbound Discord backfill notifications; omitted when `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_github_sync: bool,
 }
 
 /// Query filter for [`BridgeStore::review_queue`].

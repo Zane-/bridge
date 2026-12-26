@@ -260,6 +260,7 @@ impl MockStore {
             summary: input.summary,
             findings: input.findings,
             github_comment_url: input.github_comment_url,
+            from_github_sync: input.from_github_sync,
             created_at: now_rfc3339(),
         };
         data.reviews.push(review.clone());

@@ -207,6 +207,11 @@ pub struct ReviewFinding {
     pub fix: Option<String>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // Required by serde `skip_serializing_if`.
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Peer or cross-model review attached to a [`WorkItem`] at a specific commit SHA.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRecord {
@@ -231,6 +236,10 @@ pub struct ReviewRecord {
     /// Optional URL of a mirrored GitHub review/comment.
     #[serde(default)]
     pub github_comment_url: Option<String>,
+    /// `true` when emitted from a GitHub sync import rather than authored in Bridge
+    /// (used to suppress Discord backfill spam; omitted when `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_github_sync: bool,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }

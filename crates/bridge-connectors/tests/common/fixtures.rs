@@ -48,6 +48,7 @@ pub fn changes_requested_submit(item_id: &str, head_sha: &str) -> SubmitReview {
         summary: "Fix edge case".to_string(),
         findings: Vec::new(),
         github_comment_url: None,
+        from_github_sync: false,
     }
 }
 
@@ -100,6 +101,7 @@ pub fn sample_review(verdict: ReviewVerdict, findings: Vec<ReviewFinding>) -> Re
         summary: "Verified locking semantics and error handling.".to_string(),
         findings,
         github_comment_url: None,
+        from_github_sync: false,
         created_at: now_rfc3339(),
     }
 }

@@ -153,6 +153,11 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     );
     let router = build_router(state);
 
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+    let local_addr = listener.local_addr()?;
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut bridge_handles = Vec::new();
     if let Some(bridge) = discord_bridge {
@@ -196,10 +201,6 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         info!("Periodic background GitHub PR sync disabled (--github-sync-secs 0)");
     }
 
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .with_context(|| format!("failed to bind {bind_addr}"))?;
-    let local_addr = listener.local_addr()?;
     info!(
         addr = %local_addr,
         db = %cfg.db_path.display(),
@@ -207,15 +208,16 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         "Bridge hub listening"
     );
 
-    axum::serve(listener, router)
+    let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .context("HTTP server failed")?;
+        .context("HTTP server failed");
 
     let _ = shutdown_tx.send(true);
     for handle in bridge_handles {
         let _ = handle.await;
     }
+    serve_result?;
     info!("Bridge hub shut down cleanly");
     Ok(())
 }
@@ -295,7 +297,7 @@ async fn run_github_sync_loop(
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut ticker = tokio::time::interval(interval);
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(1)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
@@ -303,8 +305,8 @@ async fn run_github_sync_loop(
             break;
         }
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
@@ -614,6 +616,35 @@ mod tests {
         assert_eq!(snap.github.repo.as_deref(), Some("Zane-/penny"));
         assert!(snap.github.last_sync_at.is_some());
         assert_eq!(snap.github.error, None);
+    }
+
+    #[tokio::test]
+    async fn periodic_github_sync_exits_promptly_when_shutdown_sender_is_dropped() {
+        let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let runner = QueuedGhRunner::new(Vec::new());
+        let bridge = Arc::new(GitHubBridge::new(
+            Arc::clone(&store),
+            runner as Arc<dyn CommandRunner>,
+        ));
+        let status = BridgeRuntimeStatus::default();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        // Also verifies `Duration::ZERO` is clamped safely rather than panicking `tokio::time::interval`.
+        let handle = tokio::spawn(run_github_sync_loop(
+            store,
+            bridge,
+            status,
+            Duration::ZERO,
+            shutdown_rx,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(shutdown_tx);
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("sync loop must exit promptly when shutdown_tx is dropped")
+            .unwrap();
     }
 
     #[test]

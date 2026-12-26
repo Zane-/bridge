@@ -297,6 +297,7 @@ pub async fn submit_review(
             summary: body.summary,
             findings: body.findings,
             github_comment_url: None,
+            from_github_sync: false,
         })
         .await?;
 

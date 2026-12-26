@@ -173,6 +173,7 @@ async fn bridge_wait_wakes_on_review_item_and_thread_events() {
                 summary: "LGTM".to_string(),
                 findings: vec![],
                 github_comment_url: None,
+                from_github_sync: false,
             })
             .await;
     });

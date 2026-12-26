@@ -158,6 +158,7 @@ async fn reviews_verdict_transitions_and_findings_roundtrip() {
             summary: "Looks mostly good".to_string(),
             findings: vec![],
             github_comment_url: None,
+            from_github_sync: false,
         })
         .await
         .expect("comment review");
@@ -189,6 +190,7 @@ async fn reviews_verdict_transitions_and_findings_roundtrip() {
             summary: "Fix lock ordering".to_string(),
             findings: vec![finding.clone()],
             github_comment_url: Some("https://github.com/org/penny/pull/10#comment-1".to_string()),
+            from_github_sync: false,
         })
         .await
         .expect("changes requested review");
@@ -213,6 +215,7 @@ async fn reviews_verdict_transitions_and_findings_roundtrip() {
             summary: "LGTM".to_string(),
             findings: vec![],
             github_comment_url: None,
+            from_github_sync: false,
         })
         .await
         .expect("approved review");
@@ -249,6 +252,7 @@ fn review_input(
         summary: format!("{verdict:?}"),
         findings: vec![],
         github_comment_url: None,
+        from_github_sync: false,
     }
 }
 

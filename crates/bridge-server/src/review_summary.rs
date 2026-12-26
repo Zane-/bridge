@@ -410,6 +410,7 @@ mod tests {
             summary: "Summary".to_string(),
             findings: vec![],
             github_comment_url: None,
+            from_github_sync: false,
             created_at: created_at.to_string(),
         }
     }

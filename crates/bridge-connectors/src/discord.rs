@@ -178,8 +178,9 @@ impl DiscordBridge {
     ///
     /// Routes to the event project's `discord_channel_id` when configured, falling back to
     /// the global `channel_id` (or skipping cleanly with `Ok(None)` when neither is set).
-    /// Mirrors non-Discord `MessagePosted`, `ReviewSubmitted`, and newly created
-    /// `ThreadUpdated` (`reply_count == 0`, mirrored at most once per thread ID).
+    /// Mirrors non-Discord `MessagePosted`, Bridge-authored `ReviewSubmitted` (skipping
+    /// GitHub-imported backfill reviews), and newly created `ThreadUpdated` (`reply_count == 0`,
+    /// mirrored at most once per thread ID).
     ///
     /// # Errors
     /// Returns [`BridgeError::Connector`] if posting to Discord fails after retries, or any
@@ -215,6 +216,16 @@ impl DiscordBridge {
                 Ok(Some(id))
             }
             HubEvent::ReviewSubmitted(rev) => {
+                // Skip GitHub-imported reviews (backfill/sync) so syncing existing PR comments
+                // and reviews never spams Discord channels.
+                if rev.from_github_sync
+                    || rev
+                        .github_comment_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
+                {
+                    return Ok(None);
+                }
                 let project_slug = self
                     .store
                     .get_item(&rev.item_id)

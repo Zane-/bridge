@@ -11,6 +11,7 @@ use bridge_core::{HubEvent, MAX_MESSAGE_LIMIT, ReadMessagesFilter};
 use bridge_mcp::McpCaller;
 use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
+use tokio::sync::watch;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::warn;
@@ -97,7 +98,9 @@ pub async fn stream_events(
         }
     });
 
-    let combined = replay_stream.chain(live_stream);
+    let combined = replay_stream
+        .chain(live_stream)
+        .take_until(wait_for_shutdown(state.shutdown_rx.clone()));
     let sse = Sse::new(combined).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(KEEP_ALIVE_SECS))
@@ -112,6 +115,18 @@ pub async fn stream_events(
         HeaderValue::from_static("no"),
     );
     Ok(resp)
+}
+
+async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            // Standalone `AppState::new` tests drop the sender immediately; keep SSE open there.
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 fn hub_event_to_sse(event: &HubEvent) -> Event {

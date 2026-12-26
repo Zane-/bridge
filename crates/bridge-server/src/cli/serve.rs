@@ -147,13 +147,15 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     } else {
         AuthConfig::fail_closed()
     };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = AppState::new(
         Arc::clone(&store_dyn),
         hooks,
         auth,
         bridges.clone(),
         hub_public_url,
-    );
+    )
+    .with_shutdown(shutdown_rx.clone());
     let router = build_router(state);
 
     let listener = TcpListener::bind(&bind_addr)
@@ -161,7 +163,6 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         .with_context(|| format!("failed to bind {bind_addr}"))?;
     let local_addr = listener.local_addr()?;
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut bridge_handles = Vec::new();
     if let Some(bridge) = discord_bridge {
         let outbound_bridge = Arc::clone(&bridge);
@@ -217,8 +218,14 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         "Bridge hub listening"
     );
 
+    let shutdown_tx_for_signal = shutdown_tx.clone();
     let serve_result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // Cancel open SSE streams and background loops immediately so graceful shutdown
+            // completes promptly instead of hanging on long-lived EventSource connections.
+            let _ = shutdown_tx_for_signal.send(true);
+        })
         .await
         .context("HTTP server failed");
 

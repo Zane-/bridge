@@ -693,9 +693,45 @@ async fn terminate_process_group(child: &mut tokio::process::Child, pgid: Option
     let _ = child.wait().await;
 }
 
+/// Minimal non-secret environment variables forwarded to spawned CLI driver processes.
+///
+/// Using an explicit allow-list (`env_clear()` + allow-list) ensures secrets present in the
+/// parent Hub process (such as `DISCORD_BOT_TOKEN`, `BRIDGE_TOKEN`, broker keys, or database
+/// passwords sourced from `.env`) are NEVER inherited by routed agent turns or their MCP plugins.
+const ALLOWED_CHILD_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "COLORTERM",
+    "NO_COLOR",
+];
+
+fn configure_sanitized_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for (key, val) in std::env::vars_os() {
+        let Some(k) = key.to_str() else {
+            continue;
+        };
+        if ALLOWED_CHILD_ENV_KEYS.contains(&k) || k.starts_with("LC_") {
+            cmd.env(k, val);
+        }
+    }
+}
+
 /// Spawns `spec` without a shell in its own process group, feeds `stdin_prompt` over stdin,
-/// enforces a single wall-clock timeout covering stdin write, child execution, and stdout/stderr
-/// draining, and terminates the entire process group on timeout or error.
+/// clears parent secrets from the child environment, enforces a single wall-clock timeout
+/// covering stdin write, child execution, and stdout/stderr draining, and terminates the entire
+/// process group on timeout or error.
 ///
 /// # Errors
 /// Returns [`DriverError::Io`], [`DriverError::TimedOut`], or [`DriverError::NonZeroExit`].
@@ -704,6 +740,7 @@ pub async fn execute_command_spec(
     timeout_secs: u64,
 ) -> Result<String, DriverError> {
     let mut cmd = Command::new(&spec.program);
+    configure_sanitized_env(&mut cmd);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())

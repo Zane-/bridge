@@ -542,6 +542,47 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_scrubs_parent_secrets_from_child_env() {
+    // Cargo always populates `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME` in the test process env.
+    // Neither is in the child env allow-list, proving non-allowlisted secrets (e.g.
+    // `DISCORD_BOT_TOKEN`, `BRIDGE_TOKEN`, broker keys) are stripped via `env_clear()`.
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "expected CARGO_MANIFEST_DIR in parent env"
+    );
+    let spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/usr/bin/env"),
+        args: vec![],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+    };
+    let out = bridge_dispatch::execute_command_spec(&spec, 5)
+        .await
+        .expect("run /usr/bin/env");
+    let keys: Vec<&str> = out
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(
+        !keys.contains(&"CARGO_MANIFEST_DIR"),
+        "parent env leaked into child: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"DISCORD_BOT_TOKEN"),
+        "secret env leaked into child: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"BRIDGE_TOKEN"),
+        "bridge token leaked into child: {keys:?}"
+    );
+    assert!(
+        keys.contains(&"PATH"),
+        "expected PATH preserved in sanitized child env: {keys:?}"
+    );
+}
+
 /// Live-only proof harness (run manually with `--ignored` once authorized by the operator):
 /// creates a temp git repo (with 1 commit) and permissive `.claude/settings.local.json` allowing
 /// `Bash(*)` / `Write(*)` / `Edit(*)`, plus dummy secret files ONLY (never real `.env` or tokens),

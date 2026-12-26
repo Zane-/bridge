@@ -138,6 +138,9 @@ CREATE TABLE IF NOT EXISTS message_reads (
 CREATE INDEX IF NOT EXISTS idx_message_reads_seq
     ON message_reads (message_seq, read_at ASC);
 
+CREATE INDEX IF NOT EXISTS idx_message_reads_read_at
+    ON message_reads (read_at ASC, message_seq ASC);
+
 CREATE TABLE IF NOT EXISTS forum_threads (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

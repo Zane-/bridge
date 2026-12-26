@@ -271,6 +271,17 @@ pub struct MessageRead {
     pub read_at: String,
 }
 
+/// Incremental read-receipt delta returned by `GET /api/messages/reads`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReadEvent {
+    /// Message sequence number that was read.
+    pub seq: i64,
+    /// Agent or human ID that acknowledged reading the message.
+    pub reader_id: String,
+    /// RFC 3339 UTC timestamp when the reader first acknowledged the message.
+    pub read_at: String,
+}
+
 /// Ordered channel message stored on the Bridge board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {

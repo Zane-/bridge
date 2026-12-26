@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT,
-    Message, MessageRead, MessageSource, PostMessage, ReadMessagesFilter, extract_mentions,
-    now_rfc3339, resolve_mentions_against_agents,
+    Message, MessageRead, MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter,
+    extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -438,6 +438,52 @@ pub(crate) fn ack_messages(
         .map_err(|err| map_sqlite_err("commit ack_messages tx", &err))?;
 
     Ok(updated)
+}
+
+/// Lists incremental read-receipt events recorded at or after `since_read_at`.
+pub(crate) fn list_message_reads_since(
+    conn: &Connection,
+    project_slug: Option<&str>,
+    since_read_at: Option<&str>,
+    limit: usize,
+) -> BridgeResult<Vec<MessageReadEvent>> {
+    let clamped = limit.clamp(1, MAX_MESSAGE_LIMIT);
+    let mut sql = String::from(
+        "SELECT r.message_seq, r.reader_id, r.read_at
+         FROM message_reads r
+         INNER JOIN messages m ON m.seq = r.message_seq
+         WHERE 1 = 1",
+    );
+    let mut values: Vec<Value> = Vec::new();
+    if let Some(project) = project_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND m.project_slug = ?");
+        values.push(Value::Text(project.to_string()));
+    }
+    if let Some(since) = since_read_at.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND r.read_at >= ?");
+        values.push(Value::Text(since.to_string()));
+    }
+    sql.push_str(" ORDER BY r.read_at ASC, r.message_seq ASC LIMIT ?");
+    values.push(Value::Integer(usize_to_i64("limit", clamped)?));
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare list_message_reads_since", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| {
+            Ok(MessageReadEvent {
+                seq: row.get(0)?,
+                reader_id: row.get(1)?,
+                read_at: row.get(2)?,
+            })
+        })
+        .map_err(|err| map_sqlite_err("query list_message_reads_since", &err))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("decode message_read_event", &err))?);
+    }
+    Ok(out)
 }
 
 /// Reads messages matching `filter` in strictly ascending `seq` order.

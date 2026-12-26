@@ -7,6 +7,7 @@ import type {
   ForumThread,
   ItemStatus,
   Message,
+  MessageReadEvent,
   ReviewFinding,
   ReviewQueueEntry,
   ReviewRecord,
@@ -180,6 +181,9 @@ export function createBridgeApi(config: ApiClientConfig) {
         '/api/messages/ack',
         { seqs },
       ),
+
+    listMessageReads: (params?: { project?: string; since?: string; limit?: number }) =>
+      request<MessageReadEvent[]>('GET', `/api/messages/reads${buildQuery(params)}`),
 
     uploadAttachment: (payload: {
       project_slug?: string;

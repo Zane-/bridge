@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, AgentPresence, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ClaimItem,
     CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent,
-    ItemFilter, Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent,
-    ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, StoredAttachment,
-    SubmitReview, ThreadFilter, TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem,
+    ItemFilter, Message, MessageReadEvent, MessageSource, PostMessage, Project, ReadMessagesFilter,
+    RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord,
+    StoredAttachment, SubmitReview, ThreadFilter, TokenRecord, UpdateItem, UpdateThread,
+    UpsertProject, WorkItem,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -308,6 +309,20 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::MessageUpdated(msg.clone()));
         }
         Ok(updated)
+    }
+
+    async fn list_message_reads_since(
+        &self,
+        project_slug: Option<&str>,
+        since_read_at: Option<&str>,
+        limit: usize,
+    ) -> BridgeResult<Vec<MessageReadEvent>> {
+        let project = project_slug.map(ToString::to_string);
+        let since = since_read_at.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            messages::list_message_reads_since(conn, project.as_deref(), since.as_deref(), limit)
+        })
+        .await
     }
 
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {

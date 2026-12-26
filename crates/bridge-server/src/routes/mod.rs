@@ -69,6 +69,7 @@ pub fn api_router() -> Router<AppState> {
             get(board::list_messages).post(board::post_message),
         )
         .route("/api/messages/ack", post(board::ack_messages))
+        .route("/api/messages/reads", get(board::list_message_reads))
         .route("/api/messages/{seq}/ack", post(board::ack_single_message))
         .route("/api/messages/{seq}/pin", patch(board::pin_message))
         .route(

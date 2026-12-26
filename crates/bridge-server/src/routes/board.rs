@@ -4,9 +4,9 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
-    AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, Message, MessageSource,
-    PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, ThreadFilter, UpdateThread,
-    thread_channel,
+    AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, Message, MessageReadEvent,
+    MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, ThreadFilter,
+    UpdateThread, thread_channel,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -335,6 +335,36 @@ pub async fn ack_single_message(
         "acked": updated.len(),
         "messages": updated,
     })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListReadsQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+    #[serde(default, alias = "since_ts")]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/messages/reads`
+pub async fn list_message_reads(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<ListReadsQuery>,
+) -> ApiResult<Json<Vec<MessageReadEvent>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let project = clean_opt(query.project);
+    let since = clean_opt(query.since);
+    let reads = state
+        .store
+        .list_message_reads_since(
+            project.as_deref(),
+            since.as_deref(),
+            query.limit.unwrap_or(200),
+        )
+        .await?;
+    Ok(Json(reads))
 }
 
 #[derive(Debug, Default, Deserialize)]

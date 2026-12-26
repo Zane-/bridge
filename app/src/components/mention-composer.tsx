@@ -25,6 +25,7 @@ import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import { classifyModel, formatBytes } from '@/lib/format';
+import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AttachmentMeta } from '@/types/bridge';
@@ -515,6 +516,25 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       };
       win.addEventListener?.('paste', onPaste);
       return () => win.removeEventListener?.('paste', onPaste);
+    }, [queueAndUpload]);
+
+    const inputFocusedRef = useRef(false);
+
+    // Native iOS cursor-tap "Paste" image capture via BridgeImagePaste local Expo module
+    useEffect(() => {
+      if (Platform.OS !== 'ios') return undefined;
+      return subscribeNativeImagePaste((ev) => {
+        if (!inputFocusedRef.current) return;
+        if (!ev?.dataBase64) return;
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        void queueAndUpload({
+          filename: ev.filename || `pasted-${Date.now()}.png`,
+          contentType: ev.mimeType || 'image/png',
+          dataBase64: ev.dataBase64,
+          previewUri: ev.dataBase64,
+          isImage: true,
+        });
+      });
     }, [queueAndUpload]);
 
     const applyMarkdownFormat = useCallback(
@@ -1199,6 +1219,12 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               ref={inputRef}
               value={value}
               onChangeText={handleChangeText}
+              onFocus={() => {
+                inputFocusedRef.current = true;
+              }}
+              onBlur={() => {
+                inputFocusedRef.current = false;
+              }}
               onSelectionChange={(e) => {
                 const sel = e.nativeEvent.selection;
                 if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {

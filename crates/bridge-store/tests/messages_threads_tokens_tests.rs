@@ -244,6 +244,15 @@ async fn messages_read_receipts_ack_is_idempotent_and_skips_self() {
     assert_eq!(loaded[0].reads[0].reader_id, "neon-mac");
     assert_eq!(loaded[0].reads[0].read_at, first_ts);
     assert_eq!(loaded[0].reads[1].reader_id, "opus-mac");
+
+    let delta = store
+        .list_message_reads_since(Some("bridge"), Some(&first_ts), 50)
+        .await
+        .expect("list reads since");
+    assert_eq!(delta.len(), 2);
+    assert_eq!(delta[0].seq, m1.seq);
+    assert_eq!(delta[0].reader_id, "neon-mac");
+    assert_eq!(delta[1].reader_id, "opus-mac");
 }
 
 #[tokio::test]

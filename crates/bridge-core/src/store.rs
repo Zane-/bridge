@@ -615,6 +615,17 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Lists read receipts recorded at or after `since_read_at` (optional) for incremental sync.
+    async fn list_message_reads_since(
+        &self,
+        project_slug: Option<&str>,
+        since_read_at: Option<&str>,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::MessageReadEvent>> {
+        let _ = (project_slug, since_read_at, limit);
+        Ok(Vec::new())
+    }
+
     // --- Attachments ---
 
     /// Persists an uploaded attachment and returns its public metadata.

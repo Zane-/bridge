@@ -158,6 +158,12 @@ export interface MessageRead {
   read_at: string;
 }
 
+export interface MessageReadEvent {
+  seq: number;
+  reader_id: string;
+  read_at: string;
+}
+
 export interface Message {
   seq: number;
   project_slug: string;

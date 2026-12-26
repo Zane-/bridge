@@ -31,6 +31,7 @@ import type {
   HubEvent,
   ItemStatus,
   Message,
+  MessageReadEvent,
   Project,
   ResourceLock,
   ReviewFinding,
@@ -197,6 +198,37 @@ function arraysIdenticalByRef<T>(a: T[], b: T[]): boolean {
   return true;
 }
 
+function mergeReadEvents(existing: Message[], events: MessageReadEvent[]): Message[] {
+  if (events.length === 0 || existing.length === 0) return existing;
+  const bySeq = new Map<number, MessageReadEvent[]>();
+  for (const ev of events) {
+    const list = bySeq.get(ev.seq);
+    if (list) list.push(ev);
+    else bySeq.set(ev.seq, [ev]);
+  }
+  let changed = false;
+  const next = existing.map((msg) => {
+    const incoming = bySeq.get(msg.seq);
+    if (!incoming) return msg;
+    const currentReads = msg.reads ?? [];
+    const existingReaders = new Set(currentReads.map((r) => r.reader_id.toLowerCase()));
+    const additions: { reader_id: string; read_at: string }[] = [];
+    for (const ev of incoming) {
+      const lower = ev.reader_id.toLowerCase();
+      if (lower === msg.author_id.toLowerCase() || existingReaders.has(lower)) continue;
+      existingReaders.add(lower);
+      additions.push({ reader_id: ev.reader_id, read_at: ev.read_at });
+    }
+    if (additions.length === 0) return msg;
+    changed = true;
+    const mergedReads = [...currentReads, ...additions].sort((a, b) =>
+      a.read_at.localeCompare(b.read_at),
+    );
+    return { ...msg, reads: mergedReads };
+  });
+  return changed ? next : existing;
+}
+
 function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
   if (incoming.length === 0) return existing;
   const bySeq = new Map<number, Message>();
@@ -323,6 +355,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const serverUrlRef = useRef(serverUrl);
   const tokenRef = useRef(token);
   const latestSeqRef = useRef(latestSeq);
+  const latestReadAtRef = useRef<string>(new Date(Date.now() - 60_000).toISOString());
   const activeProjectRef = useRef(activeProjectSlug);
   const activeChannelRef = useRef(activeChannel);
   const viewingChatRef = useRef(viewingChatTab);
@@ -405,6 +438,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setLocks((prev) => reconcileByJson(prev, data.locks ?? []));
 
       const incomingMessages = data.messages ?? [];
+      for (const m of incomingMessages) {
+        for (const r of m.reads ?? []) {
+          if (r.read_at > latestReadAtRef.current) {
+            latestReadAtRef.current = r.read_at;
+          }
+        }
+      }
       setMessages((prev) =>
         reconcileBootstrapMessages(prev, incomingMessages, sameProject ? resolvedProject : null),
       );
@@ -689,13 +729,28 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           applyBootstrap(boot, { preserveOlder: true });
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
         } else {
-          const newMsgs = await api.listMessages({
-            project: activeProjectRef.current || undefined,
-            since_seq: latestSeqRef.current,
-            limit: 100,
-          });
+          const [newMsgs, newReads] = await Promise.all([
+            api.listMessages({
+              project: activeProjectRef.current || undefined,
+              since_seq: latestSeqRef.current,
+              limit: 100,
+            }),
+            api.listMessageReads({
+              project: activeProjectRef.current || undefined,
+              since: latestReadAtRef.current,
+              limit: 200,
+            }),
+          ]);
           if (cancelled) return;
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
+          if (newReads.length > 0) {
+            for (const r of newReads) {
+              if (r.read_at > latestReadAtRef.current) {
+                latestReadAtRef.current = r.read_at;
+              }
+            }
+            setMessages((prev) => mergeReadEvents(prev, newReads));
+          }
           if (newMsgs.length > 0) {
             markSynced(false);
             for (const m of newMsgs) {

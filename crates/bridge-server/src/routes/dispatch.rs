@@ -232,6 +232,8 @@ pub struct CompleteRunRequest {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub clear_session_id: bool,
+    #[serde(default)]
     pub last_dispatched_seq: Option<i64>,
     #[serde(default)]
     pub human_triggered: bool,
@@ -262,6 +264,7 @@ pub async fn complete_run(
             run_state: body.run_state,
             session_state: body.session_state,
             session_id: body.session_id,
+            clear_session_id: body.clear_session_id,
             last_dispatched_seq: body.last_dispatched_seq,
             human_triggered: body.human_triggered,
             summary: body.summary,

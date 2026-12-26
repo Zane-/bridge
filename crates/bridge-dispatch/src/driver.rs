@@ -17,8 +17,32 @@ use uuid::Uuid;
 
 use crate::config::AgentDispatchConfig;
 
-/// Hard-denied write tools passed via `--disallowedTools` in `ReadReviewReply` mode.
-const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit";
+/// Explicit minimal built-in tools enabled under `claude --restricted --tools`.
+pub const CLAUDE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob,Bash";
+
+/// Hard-denied write, code-execution, git `--output`, and secret-read rules passed via
+/// `--disallowedTools` in `ReadReviewReply` mode.
+pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "WebFetch",
+    "Agent",
+    "Bash(git diff *--output*)",
+    "Bash(git log *--output*)",
+    "Bash(git show *--output*)",
+    "Bash(git diff *--ext-diff*)",
+    "Bash(git * -o *)",
+    "Read(.env)",
+    "Read(.env.*)",
+    "Read(**/.env)",
+    "Read(**/.env.*)",
+    "Read(*.token)",
+    "Read(**/*.token)",
+    "Grep(.env)",
+    "Grep(.env.*)",
+];
 
 /// Maximum stdout/stderr bytes retained per turn in memory (2 MiB).
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
@@ -225,6 +249,11 @@ impl ClaudeDriver {
             "-p".to_string(),
             "--output-format".to_string(),
             "json".to_string(),
+            "--restricted".to_string(),
+            "--tools".to_string(),
+            CLAUDE_READ_ONLY_TOOLS.to_string(),
+            "--permission-mode".to_string(),
+            "dontAsk".to_string(),
             "--permission-prompts".to_string(),
             "none".to_string(),
         ];
@@ -253,7 +282,7 @@ impl ClaudeDriver {
             args.push(allowed);
         }
         args.push("--disallowedTools".to_string());
-        args.push(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string());
+        args.push(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.join(","));
 
         if let Some(model) = req
             .model
@@ -283,7 +312,9 @@ impl AgentDriver for ClaudeDriver {
             runtime: "claude".to_string(),
             supports_resume: true,
             supports_preassigned_session_id: true,
-            enforces_read_only: true,
+            // Passes `--restricted --tools Read,Grep,Glob,Bash --permission-mode dontAsk` +
+            // explicit deny rules; remains `false` until live-verified against permissive settings.
+            enforces_read_only: false,
             enforces_strict_mcp_isolation: true,
             supports_stdin_prompt: true,
             max_supported_profile: PermissionProfile::ReadReviewReply,
@@ -382,7 +413,8 @@ impl AgentDriver for AgyDriver {
             runtime: "agy".to_string(),
             supports_resume: true,
             supports_preassigned_session_id: false,
-            enforces_read_only: true,
+            // Passes `--sandbox --mode plan --disable-slash-commands`; remains `false` until live-verified.
+            enforces_read_only: false,
             enforces_strict_mcp_isolation: false,
             supports_stdin_prompt: true,
             max_supported_profile: PermissionProfile::ReadReviewReply,
@@ -586,71 +618,105 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Spawns `spec` without a shell, feeds `stdin_prompt` over stdin, enforces `timeout_secs`,
-/// and guarantees child termination on timeout.
-async fn execute_command_spec(
+async fn terminate_process_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Spawns `spec` without a shell in its own process group, feeds `stdin_prompt` over stdin,
+/// enforces a single wall-clock timeout covering stdin write, child execution, and stdout/stderr
+/// draining, and terminates the entire process group on timeout or error.
+///
+/// # Errors
+/// Returns [`DriverError::Io`], [`DriverError::TimedOut`], or [`DriverError::NonZeroExit`].
+pub async fn execute_command_spec(
     spec: &CommandSpec,
     timeout_secs: u64,
 ) -> Result<String, DriverError> {
-    let mut child = Command::new(&spec.program)
-        .args(&spec.args)
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|source| DriverError::Io {
-            context: format!("spawn '{}'", spec.program.display()),
-            source,
-        })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(spec.stdin_prompt.as_bytes())
-            .await
-            .map_err(|source| DriverError::Io {
-                context: "write prompt to child stdin".to_string(),
-                source,
-            })?;
-        let _ = stdin.shutdown().await;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
     }
 
+    let mut child = cmd.spawn().map_err(|source| DriverError::Io {
+        context: format!("spawn '{}'", spec.program.display()),
+        source,
+    })?;
+    let pgid = child.id();
+
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
+
+    let mut stdout_task = tokio::spawn(async move {
         match stdout_pipe {
             Some(r) => read_bounded(r).await,
             None => String::new(),
         }
     });
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         match stderr_pipe {
             Some(r) => read_bounded(r).await,
             None => String::new(),
         }
     });
 
-    let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
-    let status = match wait_res {
-        Ok(Ok(status)) => status,
-        Ok(Err(source)) => {
-            return Err(DriverError::Io {
-                context: "wait for driver process".to_string(),
-                source,
-            });
+    let prompt_bytes = spec.stdin_prompt.as_bytes();
+    let full_turn = async {
+        if let Some(mut stdin) = stdin_pipe {
+            stdin
+                .write_all(prompt_bytes)
+                .await
+                .map_err(|source| DriverError::Io {
+                    context: "write prompt to child stdin".to_string(),
+                    source,
+                })?;
+            let _ = stdin.shutdown().await;
+        }
+        let status = child.wait().await.map_err(|source| DriverError::Io {
+            context: "wait for driver process".to_string(),
+            source,
+        })?;
+        let stdout = (&mut stdout_task).await.unwrap_or_default();
+        let stderr = (&mut stderr_task).await.unwrap_or_default();
+        Ok::<_, DriverError>((status, stdout, stderr))
+    };
+
+    let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), full_turn).await;
+    let (status, stdout, stderr) = match outcome {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            terminate_process_group(&mut child, pgid).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(err);
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_process_group(&mut child, pgid).await;
             stdout_task.abort();
             stderr_task.abort();
             return Err(DriverError::TimedOut { timeout_secs });
         }
     };
-
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
 
     if !status.success() {
         let excerpt: String = stderr.trim().chars().take(600).collect();

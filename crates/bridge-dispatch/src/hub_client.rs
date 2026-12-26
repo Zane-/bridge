@@ -225,6 +225,7 @@ impl HubClient {
             "run_state": input.run_state,
             "session_state": input.session_state,
             "session_id": input.session_id,
+            "clear_session_id": input.clear_session_id,
             "last_dispatched_seq": input.last_dispatched_seq,
             "human_triggered": input.human_triggered,
             "summary": input.summary,

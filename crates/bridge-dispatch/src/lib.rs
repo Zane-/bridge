@@ -16,18 +16,19 @@ pub use config::{
     DEFAULT_DISPATCH_HUB_URL, DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES,
     DEFAULT_MAX_CONCURRENT, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS,
     DEFAULT_ROTATE_AFTER_TURNS, DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime,
-    ProjectDispatchConfig, starter_config_toml,
+    PERMITTED_READ_REVIEW_TOOLS, ProjectDispatchConfig, starter_config_toml,
 };
 pub use driver::{
-    AgentDriver, AgyDriver, ClaudeDriver, CommandSpec, DriverError, DriverTurnOutput,
-    DriverTurnRequest, MockDriver, ParsedCliOutput, build_bridge_only_mcp_json, driver_for_agent,
+    AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
+    ClaudeDriver, CommandSpec, DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver,
+    ParsedCliOutput, build_bridge_only_mcp_json, driver_for_agent, execute_command_spec,
     parse_cli_json_output,
 };
 pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
 pub use router::{
-    ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, evaluate_route_policy,
-    evaluate_trigger, extract_pr_numbers, has_active_waiter, is_trusted_role, is_trusted_source,
-    message_targets_agent, resolve_scope,
+    ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
+    evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown, extract_pr_numbers,
+    has_active_waiter, is_trusted_role, is_trusted_source, message_targets_agent, resolve_scope,
 };
 pub use runner::{DispatchStats, DispatcherRunner, RunOptions};

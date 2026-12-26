@@ -32,12 +32,16 @@ pub const DEFAULT_MAX_AGENT_BOUNCES: i64 = 4;
 
 /// Default minimal tool allow-list for `ClaudeDriver` in `read_review_reply` mode.
 ///
-/// Explicitly excludes `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and blanket `Bash`.
+/// Explicitly excludes `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, blanket `Bash`,
+/// and wildcard `mcp__bridge__*` (granting only read/post/ack/typing MCP tools).
 pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
     "Read",
     "Grep",
     "Glob",
-    "mcp__bridge__*",
+    "mcp__bridge__bridge_read",
+    "mcp__bridge__bridge_post",
+    "mcp__bridge__bridge_ack",
+    "mcp__bridge__bridge_typing",
     "Bash(git status:*)",
     "Bash(git diff:*)",
     "Bash(git log:*)",
@@ -46,6 +50,33 @@ pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
     "Bash(gh pr diff:*)",
     "Bash(gh pr checks:*)",
 ];
+
+/// Strict allow-list of tool entries permitted in `allowed_tools` during `read_review_reply`.
+pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "mcp__bridge__bridge_read",
+    "mcp__bridge__bridge_post",
+    "mcp__bridge__bridge_ack",
+    "mcp__bridge__bridge_typing",
+    "mcp__bridge__bridge_who",
+    "mcp__bridge__bridge_project_get",
+    "mcp__bridge__bridge_thread_get",
+    "mcp__bridge__bridge_thread_list",
+    "mcp__bridge__bridge_item_get",
+    "mcp__bridge__bridge_item_list",
+    "mcp__bridge__bridge_review_queue",
+    "Bash(git status:*)",
+    "Bash(git diff:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(gh pr view:*)",
+    "Bash(gh pr diff:*)",
+    "Bash(gh pr checks:*)",
+];
+
+const PERMITTED_EFFORT_VALUES: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 /// Supported underlying CLI runtimes for routed turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,14 +334,8 @@ impl DispatchConfig {
                     "agent '{trimmed}' max_agent_bounces must be > 0"
                 )));
             }
-            for raw_flag in &agent.extra_args {
-                let lowered = raw_flag.to_ascii_lowercase();
-                if lowered.contains("skip-permissions") || lowered.contains("bypass") {
-                    return Err(ConfigError::Validation(format!(
-                        "agent '{trimmed}' extra_args forbids permission-bypass flag '{raw_flag}'"
-                    )));
-                }
-            }
+            validate_allowed_tools(trimmed, &agent.allowed_tools)?;
+            validate_extra_args(trimmed, &agent.extra_args)?;
         }
         Ok(())
     }
@@ -437,4 +462,80 @@ const fn default_rotate_after_idle_secs() -> u64 {
 
 const fn default_max_agent_bounces() -> i64 {
     DEFAULT_MAX_AGENT_BOUNCES
+}
+
+fn validate_allowed_tools(agent_id: &str, tools: &[String]) -> Result<(), ConfigError> {
+    for raw in tools {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "agent '{agent_id}' allowed_tools contains an empty entry"
+            )));
+        }
+        if !PERMITTED_READ_REVIEW_TOOLS.contains(&trimmed) {
+            return Err(ConfigError::Validation(format!(
+                "agent '{agent_id}' allowed_tools entry '{trimmed}' is not in the read_review_reply allow-list"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `extra_args` against a strict short allow-list so config cannot override
+/// permission mode, MCP isolation, settings, directories, or allowed tools.
+fn validate_extra_args(agent_id: &str, args: &[String]) -> Result<(), ConfigError> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].trim();
+        match arg {
+            "--verbose" => {
+                i += 1;
+            }
+            "--effort" => {
+                let Some(val) = args.get(i + 1).map(|s| s.trim()) else {
+                    return Err(ConfigError::Validation(format!(
+                        "agent '{agent_id}' extra_args '--effort' requires a value"
+                    )));
+                };
+                if !PERMITTED_EFFORT_VALUES.contains(&val) {
+                    return Err(ConfigError::Validation(format!(
+                        "agent '{agent_id}' extra_args '--effort' value '{val}' is not allowed"
+                    )));
+                }
+                i += 2;
+            }
+            "--fallback-model" => {
+                let Some(val) = args.get(i + 1).map(|s| s.trim()) else {
+                    return Err(ConfigError::Validation(format!(
+                        "agent '{agent_id}' extra_args '--fallback-model' requires a value"
+                    )));
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return Err(ConfigError::Validation(format!(
+                        "agent '{agent_id}' extra_args '--fallback-model' must be a model name"
+                    )));
+                }
+                i += 2;
+            }
+            "--max-turns" => {
+                let Some(val) = args.get(i + 1).map(|s| s.trim()) else {
+                    return Err(ConfigError::Validation(format!(
+                        "agent '{agent_id}' extra_args '--max-turns' requires an integer value"
+                    )));
+                };
+                if !matches!(val.parse::<u32>(), Ok(n) if n > 0) {
+                    return Err(ConfigError::Validation(format!(
+                        "agent '{agent_id}' extra_args '--max-turns' must be a positive integer"
+                    )));
+                }
+                i += 2;
+            }
+            other => {
+                return Err(ConfigError::Validation(format!(
+                    "agent '{agent_id}' extra_args flag '{other}' is not permitted (allowed: --verbose, --effort, --fallback-model, --max-turns)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }

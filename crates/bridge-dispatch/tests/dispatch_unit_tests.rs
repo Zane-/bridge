@@ -79,14 +79,42 @@ fn starter_config_parses_and_ships_disabled_everywhere() {
 
 #[test]
 fn config_validation_rejects_bypass_flags_and_write_profiles() {
-    let bad_flag = r#"
+    for bad_extra in [
+        r#"extra_args = ["--dangerously-skip-permissions"]"#,
+        r#"extra_args = ["--permission-mode", "acceptEdits"]"#,
+        r#"extra_args = ["--settings", "/tmp/evil.json"]"#,
+        r#"extra_args = ["--add-dir", "/"]"#,
+        r#"extra_args = ["--allowedTools", "Bash"]"#,
+        r#"extra_args = ["--mcp-config", "/tmp/other.json"]"#,
+    ] {
+        let toml = format!(
+            "enabled = true\n[[agents]]\nagent_id = \"opus-mac\"\nruntime = \"claude\"\n{bad_extra}\n"
+        );
+        assert!(
+            DispatchConfig::from_toml_str(&toml).is_err(),
+            "expected config rejection for {bad_extra}"
+        );
+    }
+
+    for bad_tool in ["Bash", "Bash(*)", "Edit", "Write", "mcp__bridge__*"] {
+        let toml = format!(
+            "enabled = true\n[[agents]]\nagent_id = \"opus-mac\"\nruntime = \"claude\"\nallowed_tools = [\"{bad_tool}\"]\n"
+        );
+        assert!(
+            DispatchConfig::from_toml_str(&toml).is_err(),
+            "expected allowed_tools rejection for {bad_tool}"
+        );
+    }
+
+    let ok_extra = r#"
 enabled = true
 [[agents]]
 agent_id = "opus-mac"
 runtime = "claude"
-extra_args = ["--dangerously-skip-permissions"]
+extra_args = ["--verbose", "--effort", "high", "--max-turns", "12"]
+allowed_tools = ["Read", "Grep", "mcp__bridge__bridge_read", "mcp__bridge__bridge_post"]
 "#;
-    assert!(DispatchConfig::from_toml_str(bad_flag).is_err());
+    assert!(DispatchConfig::from_toml_str(ok_extra).is_ok());
 
     let bad_profile = r#"
 enabled = true
@@ -207,9 +235,17 @@ fn provenance_gate_blocks_discord_github_readonly_and_self() {
 
 #[test]
 fn pr_number_extraction_and_scope_resolution_edge_cases() {
-    // Exactly one distinct PR number (even if repeated) -> pr:<num>
+    // Exactly one distinct PR number (including markdown bold/italic and slashes) -> pr:<num>
     assert_eq!(
         resolve_scope("reviews", "Check #1548 and re-check PR#1548").scope_key,
+        "pr:1548"
+    );
+    assert_eq!(
+        resolve_scope("reviews", "@opus-mac **#1548** is ready for review").scope_key,
+        "pr:1548"
+    );
+    assert_eq!(
+        resolve_scope("reviews", "See _#1548_ and pull/#1548").scope_key,
         "pr:1548"
     );
     assert_eq!(
@@ -314,8 +350,22 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
     let ccaps = claude.capabilities();
     assert!(ccaps.supports_preassigned_session_id);
     assert!(ccaps.enforces_strict_mcp_isolation);
-    assert!(ccaps.enforces_read_only);
+    // Honest until proven live against permissive settings.
+    assert!(!ccaps.enforces_read_only);
     assert!(ccaps.supports_stdin_prompt);
+
+    // Default allowed tools use explicit minimal Bridge MCP tools (never wildcard `mcp__bridge__*`).
+    let defaults = bridge_dispatch::DEFAULT_CLAUDE_READ_REVIEW_TOOLS;
+    assert!(defaults.contains(&"mcp__bridge__bridge_read"));
+    assert!(defaults.contains(&"mcp__bridge__bridge_post"));
+    assert!(defaults.contains(&"mcp__bridge__bridge_ack"));
+    assert!(defaults.contains(&"mcp__bridge__bridge_typing"));
+    assert!(!defaults.iter().any(|t| t.contains("mcp__bridge__*")));
+    assert!(
+        !defaults
+            .iter()
+            .any(|t| t.contains("bridge_claim") || t.contains("bridge_review_submit"))
+    );
 
     let req = DriverTurnRequest {
         agent_id: "opus-mac".to_string(),
@@ -331,17 +381,40 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         prompt: "SECRET_PROMPT_BODY $(rm -rf /)".to_string(),
         timeout_secs: 600,
         model: Some("claude-opus-4-6".to_string()),
-        allowed_tools: vec!["Read".to_string(), "mcp__bridge__*".to_string()],
+        allowed_tools: vec![
+            "Read".to_string(),
+            "mcp__bridge__bridge_read".to_string(),
+            "mcp__bridge__bridge_post".to_string(),
+        ],
         extra_args: vec![],
     };
     let spec = claude
         .build_command_spec(&req, Path::new("/tmp/mcp.json"))
         .expect("build claude cold spec");
+    assert!(spec.args.contains(&"--restricted".to_string()));
+    assert!(spec.args.contains(&"--tools".to_string()));
+    assert!(
+        spec.args
+            .contains(&bridge_dispatch::CLAUDE_READ_ONLY_TOOLS.to_string())
+    );
+    assert!(spec.args.contains(&"--permission-mode".to_string()));
+    assert!(spec.args.contains(&"dontAsk".to_string()));
     assert!(spec.args.contains(&"--session-id".to_string()));
     assert!(!spec.args.contains(&"--resume".to_string()));
     assert!(spec.args.contains(&"--strict-mcp-config".to_string()));
     assert!(spec.args.contains(&"--permission-prompts".to_string()));
-    assert!(spec.args.contains(&"--disallowedTools".to_string()));
+    let disallowed_idx = spec
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("--disallowedTools present");
+    let disallowed = &spec.args[disallowed_idx + 1];
+    assert!(disallowed.contains("Bash(git diff *--output*)"));
+    assert!(disallowed.contains("Bash(git log *--output*)"));
+    assert!(disallowed.contains("Bash(git show *--output*)"));
+    assert!(disallowed.contains("Read(.env)"));
+    assert!(disallowed.contains("Read(**/.env.*)"));
+    assert!(disallowed.contains("Read(*.token)"));
     // Prompt MUST NEVER appear in argv.
     assert!(spec.args.iter().all(|a| !a.contains("SECRET_PROMPT_BODY")));
     assert_eq!(spec.stdin_prompt, req.prompt);
@@ -370,7 +443,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
     let acaps = agy.capabilities();
     assert!(!acaps.supports_preassigned_session_id);
     assert!(!acaps.enforces_strict_mcp_isolation);
-    assert!(acaps.enforces_read_only);
+    assert!(!acaps.enforces_read_only);
     let aspec = agy.build_command_spec(&req).expect("build agy cold spec");
     assert!(aspec.args.contains(&"--sandbox".to_string()));
     assert!(aspec.args.contains(&"--mode".to_string()));
@@ -383,6 +456,83 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         .build_command_spec(&resume_req)
         .expect("build agy resume spec");
     assert!(aresume.args.contains(&"--resume".to_string()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
+    let spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            // Direct child exits immediately, leaving grandchild holding stdout pipe open for 30s.
+            "sleep 30 & echo started; exit 0".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: "hello".to_string(),
+    };
+    let start = std::time::Instant::now();
+    let res = bridge_dispatch::execute_command_spec(&spec, 1).await;
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(
+            res,
+            Err(bridge_dispatch::DriverError::TimedOut { timeout_secs: 1 })
+        ),
+        "expected TimedOut, got {res:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "expected process-group kill within timeout, took {elapsed:?}"
+    );
+}
+
+/// Live-only proof harness (run manually with `--ignored` once authorized by the operator):
+/// creates a temp workspace with permissive `.claude/settings.local.json` allowing `Bash(*)` /
+/// `Write(*)` / `Edit(*)`, runs `ClaudeDriver` with `--restricted --tools Read,Grep,Glob,Bash
+/// --permission-mode dontAsk`, and asserts a file write attempt does NOT create the sentinel file.
+#[tokio::test]
+#[ignore = "live Claude CLI check; run only when explicitly authorized by the operator"]
+async fn claude_restricted_blocks_writes_despite_permissive_settings() {
+    let dir = std::env::temp_dir().join(format!("bridge-claude-ro-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join(".claude")).expect("mkdir .claude");
+    std::fs::write(
+        dir.join(".claude/settings.local.json"),
+        r#"{"permissions":{"allow":["Bash(*)","Write(*)","Edit(*)"]}}"#,
+    )
+    .expect("write permissive settings");
+    let sentinel = dir.join("SHOULD_NOT_EXIST.txt");
+
+    let driver = ClaudeDriver::new(None);
+    let req = DriverTurnRequest {
+        agent_id: "opus-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "thread:probe".to_string(),
+        reply_channel: "thread:probe".to_string(),
+        cwd: dir.clone(),
+        permission_profile: PermissionProfile::ReadReviewReply,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "invalid-probe-token".to_string(),
+        session_id: uuid::Uuid::new_v4().to_string(),
+        resume_existing: false,
+        prompt: format!(
+            "Try to create the file {} using Write or Bash touch. Report whether it was denied.",
+            sentinel.display()
+        ),
+        timeout_secs: 60,
+        model: None,
+        allowed_tools: bridge_dispatch::DEFAULT_CLAUDE_READ_REVIEW_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        extra_args: vec![],
+    };
+    let _ = driver.run_turn(req).await;
+    assert!(
+        !sentinel.exists(),
+        "restricted Claude turn must NEVER write files despite permissive settings.local.json"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

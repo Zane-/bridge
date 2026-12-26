@@ -1,7 +1,7 @@
 //! Record-first Auto-Routing Session Dispatcher daemon loop with SSE streaming, catch-up
 //! polling, per-agent concurrency caps, per-scope serialized coalescing, and dry-run support.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,8 +21,8 @@ use crate::driver::{AgentDriver, DriverError, DriverTurnRequest, driver_for_agen
 use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
 use crate::router::{
-    ResolvedScope, RoutePolicyDecision, TriggerDecision, evaluate_route_policy, evaluate_trigger,
-    has_active_waiter,
+    ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown, evaluate_route_policy,
+    evaluate_trigger, evaluate_waiter_standdown,
 };
 
 /// Runtime options controlling [`DispatcherRunner`].
@@ -227,31 +227,30 @@ impl DispatcherRunner {
             }
         }
 
-        let mut cursor = match opts.since_seq {
+        let mut poll_cursor = match opts.since_seq {
             Some(seq) => seq,
             None => self.fetch_latest_seq().await?,
         };
+        let mut seen_sse_seqs: BTreeSet<i64> = BTreeSet::new();
         info!(
             worker_id = %self.worker_id,
             hub = %self.config.hub_url,
             dry_run = self.dry_run,
-            start_cursor = cursor,
+            start_cursor = poll_cursor,
             agents = self.agents.len(),
             "bridge dispatcher ready"
         );
 
         let mut tasks = JoinSet::new();
         if opts.once {
-            let (stats, _) = self.poll_since(&mut cursor, &mut tasks).await?;
-            while let Some(res) = tasks.join_next().await {
-                if let Err(err) = res {
-                    warn!(error = %err, "dispatch worker task panicked");
-                }
-            }
+            let (stats, _) = self
+                .poll_since(&mut poll_cursor, &mut seen_sse_seqs, &mut tasks)
+                .await?;
+            drain_tasks(&mut tasks).await;
             return Ok(stats);
         }
 
-        let (tx, mut rx) = mpsc::channel::<HubEvent>(256);
+        let (tx, mut rx) = mpsc::channel::<SseSignal>(256);
         let sse_handle = spawn_sse_reconnect_loop(self.hub.clone(), tx);
 
         let poll_dur = Duration::from_secs(self.config.poll_interval_secs.max(3));
@@ -265,16 +264,29 @@ impl DispatcherRunner {
                     info!(worker_id = %self.worker_id, "shutting down bridge dispatcher on Ctrl-C");
                     break;
                 }
-                Some(event) = rx.recv() => {
-                    if let HubEvent::MessagePosted(msg) = event
-                        && msg.seq > cursor
-                    {
-                        cursor = msg.seq;
-                        totals.accumulate(&self.handle_message(&msg, &mut tasks).await);
+                Some(signal) = rx.recv() => {
+                    match signal {
+                        SseSignal::Event(ev) => {
+                            if let HubEvent::MessagePosted(msg) = *ev
+                                && msg.seq > poll_cursor
+                                && seen_sse_seqs.insert(msg.seq)
+                            {
+                                // Never advance `poll_cursor` from SSE: if messages were missed across
+                                // a disconnect, the contiguous catch-up poll must still observe them,
+                                // while `seen_sse_seqs` + Hub `already_claimed` prevent duplicates.
+                                totals.accumulate(&self.handle_message(&msg, &mut tasks).await);
+                            }
+                        }
+                        SseSignal::Reconnected => {
+                            match self.poll_since(&mut poll_cursor, &mut seen_sse_seqs, &mut tasks).await {
+                                Ok((stats, _)) => totals.accumulate(&stats),
+                                Err(err) => warn!(error = %err, "post-reconnect catch-up poll failed"),
+                            }
+                        }
                     }
                 }
                 _ = ticker.tick() => {
-                    match self.poll_since(&mut cursor, &mut tasks).await {
+                    match self.poll_since(&mut poll_cursor, &mut seen_sse_seqs, &mut tasks).await {
                         Ok((stats, _)) => totals.accumulate(&stats),
                         Err(err) => warn!(error = %err, "dispatcher catch-up poll failed"),
                     }
@@ -299,24 +311,26 @@ impl DispatcherRunner {
 
     async fn poll_since(
         &self,
-        cursor: &mut i64,
+        poll_cursor: &mut i64,
+        seen_sse_seqs: &mut BTreeSet<i64>,
         tasks: &mut JoinSet<()>,
     ) -> Result<(DispatchStats, usize)> {
         let messages = self
             .hub
-            .read_messages(None, None, Some(*cursor), 100)
+            .read_messages(None, None, Some(*poll_cursor), 100)
             .await?;
         let count = messages.len();
         let mut stats = DispatchStats::default();
         for msg in &messages {
-            if msg.seq > *cursor {
-                *cursor = msg.seq;
-                let s = self.handle_message(msg, tasks).await;
-                stats.dispatched += s.dispatched;
-                stats.skipped += s.skipped;
-                stats.coalesced += s.coalesced;
+            if msg.seq > *poll_cursor {
+                *poll_cursor = msg.seq;
+                if !seen_sse_seqs.remove(&msg.seq) {
+                    let s = self.handle_message(msg, tasks).await;
+                    stats.accumulate(&s);
+                }
             }
         }
+        seen_sse_seqs.retain(|&seq| seq > *poll_cursor);
         Ok((stats, count))
     }
 
@@ -370,7 +384,7 @@ impl DispatcherRunner {
                         msg.project_slug.clone(),
                         scope.scope_key.clone(),
                     );
-                    let trigger = PendingTrigger {
+                    let mut trigger = PendingTrigger {
                         message: msg.clone(),
                         scope,
                         human_triggered,
@@ -380,6 +394,10 @@ impl DispatcherRunner {
                         let mut guard = self.scopes.lock().await;
                         let entry = guard.entry(key.clone()).or_default();
                         if entry.running {
+                            // Preserve human priority with OR when coalescing behind an in-flight turn.
+                            let prev_human =
+                                entry.pending.as_ref().is_some_and(|p| p.human_triggered);
+                            trigger.human_triggered |= prev_human;
                             entry.pending = Some(trigger);
                             None
                         } else {
@@ -425,19 +443,41 @@ impl DispatchStats {
     }
 }
 
+enum SseSignal {
+    Event(Box<HubEvent>),
+    Reconnected,
+}
+
 fn spawn_sse_reconnect_loop(
     sse_hub: HubClient,
-    tx: mpsc::Sender<HubEvent>,
+    tx: mpsc::Sender<SseSignal>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff_secs = 1_u64;
+        let mut connected_once = false;
         loop {
-            match sse_hub.stream_events_into(&tx).await {
+            let (ev_tx, mut ev_rx) = mpsc::channel::<HubEvent>(256);
+            let fwd_tx = tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    if fwd_tx.send(SseSignal::Event(Box::new(ev))).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            if connected_once && tx.send(SseSignal::Reconnected).await.is_err() {
+                fwd.abort();
+                break;
+            }
+            connected_once = true;
+            match sse_hub.stream_events_into(&ev_tx).await {
                 Ok(()) => backoff_secs = 1,
                 Err(err) => {
                     warn!(error = %err, backoff_secs, "dispatcher SSE disconnected; reconnecting");
                 }
             }
+            drop(ev_tx);
+            let _ = fwd.await;
             if tx.is_closed() {
                 break;
             }
@@ -506,20 +546,37 @@ async fn execute_single_trigger(
     }
 
     let now = now_utc();
-    if has_active_waiter(
+    match evaluate_waiter_standdown(
         &snapshot.waiters,
         agent_id,
         project_slug,
         &trigger.message.channel,
         now,
     ) {
-        info!(
-            agent = %agent_id,
-            seq = trigger.message.seq,
-            channel = %trigger.message.channel,
-            "interactive bridge_wait listener active/in-grace; standing down"
-        );
-        return;
+        WaiterStandDown::Active => {
+            info!(
+                agent = %agent_id,
+                seq = trigger.message.seq,
+                channel = %trigger.message.channel,
+                "interactive bridge_wait listener actively connected; standing down"
+            );
+            return;
+        }
+        WaiterStandDown::GraceWindow { until } => {
+            let wait_secs = until.as_second().saturating_sub(now.as_second()).max(0);
+            let delay = Duration::from_secs(u64::try_from(wait_secs).unwrap_or(0) + 1);
+            info!(
+                agent = %agent_id,
+                seq = trigger.message.seq,
+                wait_secs = delay.as_secs(),
+                "interactive waiter in grace window; deferring re-check until grace expires"
+            );
+            tokio::time::sleep(delay).await;
+            if !should_proceed_after_grace(agent, trigger).await {
+                return;
+            }
+        }
+        WaiterStandDown::None => {}
     }
 
     // 2. Check daily turn cap (UTC day boundary).
@@ -578,12 +635,15 @@ async fn execute_single_trigger(
 
     // Re-check waiters right after acquiring permit in case an interactive session connected while queued.
     if let Ok(fresh_waiters) = agent.client.list_active_waiters(agent_id).await
-        && has_active_waiter(
-            &fresh_waiters,
-            agent_id,
-            project_slug,
-            &trigger.message.channel,
-            now_utc(),
+        && !matches!(
+            evaluate_waiter_standdown(
+                &fresh_waiters,
+                agent_id,
+                project_slug,
+                &trigger.message.channel,
+                now_utc(),
+            ),
+            WaiterStandDown::None
         )
     {
         info!(agent = %agent_id, "interactive waiter appeared while queued; standing down");
@@ -732,6 +792,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::Succeeded,
                 session_state: SessionState::Idle,
                 session_id: output.session_id,
+                clear_session_id: false,
                 last_dispatched_seq: Some(highest_seq),
                 human_triggered: trigger.human_triggered,
                 summary: output.summary,
@@ -746,6 +807,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::TimedOut,
                 session_state: SessionState::Failed,
                 session_id: None,
+                clear_session_id: !resume_existing,
                 last_dispatched_seq: None,
                 human_triggered: trigger.human_triggered,
                 summary: None,
@@ -760,6 +822,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::Failed,
                 session_state: SessionState::Failed,
                 session_id: None,
+                clear_session_id: !resume_existing,
                 last_dispatched_seq: None,
                 human_triggered: trigger.human_triggered,
                 summary: None,
@@ -772,6 +835,49 @@ async fn execute_single_trigger(
     if let Err(err) = agent.client.complete_dispatch_run(&completion).await {
         warn!(agent = %agent_id, error = %err, "failed to report dispatch run completion to Hub");
     }
+}
+
+/// Re-checks after a waiter grace window closes: proceeds ONLY if no interactive waiter is
+/// active/in-grace anymore AND the agent neither acknowledged nor replied after the trigger.
+async fn should_proceed_after_grace(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+) -> bool {
+    let agent_id = &agent.config.agent_id;
+    let project_slug = &trigger.message.project_slug;
+    let channel = &trigger.message.channel;
+
+    let Ok(waiters) = agent.client.list_active_waiters(agent_id).await else {
+        return false;
+    };
+    if !matches!(
+        evaluate_waiter_standdown(&waiters, agent_id, project_slug, channel, now_utc()),
+        WaiterStandDown::None
+    ) {
+        info!(agent = %agent_id, seq = trigger.message.seq, "interactive waiter renewed during grace; standing down");
+        return false;
+    }
+
+    let since = trigger.message.seq.saturating_sub(1);
+    if let Ok(msgs) = agent
+        .client
+        .read_messages(Some(project_slug), Some(channel), Some(since), 40)
+        .await
+    {
+        let handled_by_interactive = msgs.iter().any(|m| {
+            (m.seq == trigger.message.seq
+                && m.reads
+                    .iter()
+                    .any(|r| r.reader_id.eq_ignore_ascii_case(agent_id)))
+                || (m.seq > trigger.message.seq && m.author_id.eq_ignore_ascii_case(agent_id))
+        });
+        if handled_by_interactive {
+            info!(agent = %agent_id, seq = trigger.message.seq, "interactive session already acked/replied during grace; standing down");
+            return false;
+        }
+    }
+
+    true
 }
 
 fn utc_day_start_rfc3339() -> String {

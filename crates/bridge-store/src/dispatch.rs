@@ -641,12 +641,16 @@ pub(crate) fn complete_dispatch_run(
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
 
-    let next_session_id = input
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| route.session_id.clone(), ToString::to_string);
+    let next_session_id = if input.clear_session_id {
+        String::new()
+    } else {
+        input
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| route.session_id.clone(), ToString::to_string)
+    };
     let next_turn_count = if input.run_state == DispatchRunState::Succeeded {
         route.turn_count.saturating_add(1)
     } else {

@@ -319,3 +319,222 @@ async fn runner_end_to_end_provenance_resume_dedup_waiter_pause_and_bounce_cap()
 
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn failed_first_turn_clears_session_id_and_grace_window_rechecks_unhandled_message()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        make_test_config(&server.base_url, 2),
+        &admin_tok,
+        &agent_tokens,
+        &drivers,
+        false,
+    )?;
+
+    // 1. Cold-start failure clears the pre-assigned session_id so the next turn cold-starts instead of failing `--resume`.
+    mock.fail_next("simulated cli crash on first start");
+    let m1 = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "reviews".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac review **#1600**".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(0),
+        })
+        .await?;
+
+    let routes = server
+        .store
+        .list_session_routes(DispatchRouteFilter::default())
+        .await?;
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].scope_key, "pr:1600");
+    assert_eq!(routes[0].state, SessionState::Failed);
+    assert_eq!(routes[0].session_id, "");
+
+    // Next turn cold-starts cleanly with a fresh session ID (resume_existing = false).
+    let m2 = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "reviews".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac retry **#1600**".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(m1.seq),
+        })
+        .await?;
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[1].resume_existing);
+    assert_ne!(calls[1].session_id, "");
+    assert_ne!(calls[1].session_id, calls[0].session_id);
+
+    // 2. Message arriving during a 1s waiter grace window is re-checked after grace expires and dispatched if unhandled.
+    let wid = server
+        .store
+        .register_waiter("opus-mac", Some("penny"), None)
+        .expect("register waiter");
+    server.store.release_waiter(&wid, 1);
+
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "reviews".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac follow up **#1600** after waiter left".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(m2.seq),
+        })
+        .await?;
+
+    assert_eq!(
+        mock.recorded_calls().len(),
+        3,
+        "unhandled message during grace window must dispatch once grace closes"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn coalesced_agent_message_behind_human_preserves_human_priority() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    let mock = Arc::new(MockDriver::new(true));
+    // Delay turns briefly so messages posted during the same batch coalesce behind the running turn.
+    mock.set_delay(Some(std::time::Duration::from_millis(80)));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+
+    // max_agent_bounces = 1
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        make_test_config(&server.base_url, 1),
+        &admin_tok,
+        &agent_tokens,
+        &drivers,
+        false,
+    )?;
+
+    // Turn 1: agent-triggered -> sets consecutive_agent_turns = 1 (at bounce cap!).
+    // Messages 2 (human) + 3 (agent) arrive in the same poll sweep while turn 1 is still running:
+    // message 2 sets pending.human_triggered = true, message 3 coalesces behind it and MUST preserve
+    // human_triggered = true (OR) so the coalesced turn runs instead of hitting BounceCapReached.
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "general".to_string(),
+            author_id: "neon-mac".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "@opus-mac first agent msg".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Mcp,
+            external_ref: None,
+        })
+        .await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "general".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac human instruction".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "general".to_string(),
+            author_id: "neon-mac".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "@opus-mac extra context from agent".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Mcp,
+            external_ref: None,
+        })
+        .await?;
+
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(0),
+        })
+        .await?;
+
+    assert_eq!(
+        mock.recorded_calls().len(),
+        2,
+        "coalesced turn must retain human priority and bypass bounce cap"
+    );
+    let routes = server
+        .store
+        .list_session_routes(DispatchRouteFilter::default())
+        .await?;
+    assert_eq!(routes[0].state, SessionState::Idle);
+    assert_eq!(routes[0].consecutive_agent_turns, 0);
+    Ok(())
+}

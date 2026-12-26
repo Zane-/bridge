@@ -448,6 +448,10 @@ pub struct CompleteDispatchRun {
     /// Optional updated CLI session/conversation ID returned by the runtime on cold start.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// When `true`, clears the route's persisted `session_id` to `""` (e.g. when a cold-start
+    /// first turn fails before the CLI created the session, preventing broken `--resume` loops).
+    #[serde(default)]
+    pub clear_session_id: bool,
     /// Optional highest message sequence number consumed during this turn.
     #[serde(default)]
     pub last_dispatched_seq: Option<i64>,

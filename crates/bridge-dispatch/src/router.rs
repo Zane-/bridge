@@ -163,8 +163,9 @@ pub fn resolve_scope(channel: &str, body: &str) -> ResolvedScope {
 /// Extracts distinct positive GitHub PR numbers written as `#<digits>` in `body`.
 ///
 /// Ignores tokens embedded inside words/URLs/hex colors (requires `#` to start at index 0 or
-/// follow whitespace, `(`, `[`, `,`, `:`, `/`, or `PR`/`pr`, and requires all trailing characters
-/// until a non-alphanumeric delimiter to be ASCII digits, 1..=7 digits, non-zero).
+/// follow whitespace, `(`, `[`, `,`, `:`, `/`, `{`, `"`, `'`, `` ` ``, `*`, `_`, or `PR`/`pr`,
+/// and requires all trailing characters until a non-alphanumeric delimiter to be ASCII digits,
+/// 1..=7 digits, non-zero).
 #[must_use]
 pub fn extract_pr_numbers(body: &str) -> BTreeSet<u64> {
     let bytes = body.as_bytes();
@@ -175,7 +176,10 @@ pub fn extract_pr_numbers(body: &str) -> BTreeSet<u64> {
             let valid_prefix = i == 0 || {
                 let prev = bytes[i - 1];
                 prev.is_ascii_whitespace()
-                    || matches!(prev, b'(' | b'[' | b',' | b':' | b'{' | b'"' | b'\'' | b'`')
+                    || matches!(
+                        prev,
+                        b'(' | b'[' | b',' | b':' | b'/' | b'{' | b'"' | b'\'' | b'`' | b'*' | b'_'
+                    )
                     || (i >= 2
                         && bytes[i - 2].eq_ignore_ascii_case(&b'p')
                         && bytes[i - 1].eq_ignore_ascii_case(&b'r')
@@ -205,6 +209,61 @@ pub fn extract_pr_numbers(body: &str) -> BTreeSet<u64> {
     found
 }
 
+/// Result of evaluating interactive `bridge_wait` listeners for a target scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaiterStandDown {
+    /// No active or in-grace interactive listener covers this scope — dispatcher may proceed.
+    None,
+    /// An interactive `bridge_wait` is actively blocked and receiving events live — stand down and drop.
+    Active,
+    /// A recently-ended interactive waiter is inside its grace window until `until` — defer and re-check.
+    GraceWindow {
+        /// Latest grace expiry timestamp among covering waiters.
+        until: Timestamp,
+    },
+}
+
+/// Evaluates whether an interactive `bridge_wait` listener is active or in its grace window for
+/// `(agent_id, project_slug, channel)` at `now`.
+#[must_use]
+pub fn evaluate_waiter_standdown(
+    waiters: &[ActiveWaiter],
+    agent_id: &str,
+    project_slug: &str,
+    channel: &str,
+    now: Timestamp,
+) -> WaiterStandDown {
+    let mut latest_grace: Option<Timestamp> = None;
+    for w in waiters {
+        if !w.agent_id.eq_ignore_ascii_case(agent_id) {
+            continue;
+        }
+        let project_matches = w
+            .project_slug
+            .as_deref()
+            .is_none_or(|p| p.eq_ignore_ascii_case(project_slug));
+        let channel_matches = w
+            .channel
+            .as_deref()
+            .is_none_or(|c| c.eq_ignore_ascii_case(channel));
+        if !(project_matches && channel_matches) {
+            continue;
+        }
+        if w.active {
+            return WaiterStandDown::Active;
+        }
+        if !is_expired(&w.grace_until, now).unwrap_or(true)
+            && let Ok(ts) = w.grace_until.parse::<Timestamp>()
+        {
+            latest_grace = Some(latest_grace.map_or(ts, |prev| prev.max(ts)));
+        }
+    }
+    match latest_grace {
+        Some(until) => WaiterStandDown::GraceWindow { until },
+        None => WaiterStandDown::None,
+    }
+}
+
 /// Returns `true` if any active or grace-window interactive `bridge_wait` listener covers
 /// `(agent_id, project_slug, channel)` at `now`, instructing the dispatcher to stand down.
 #[must_use]
@@ -215,24 +274,10 @@ pub fn has_active_waiter(
     channel: &str,
     now: Timestamp,
 ) -> bool {
-    waiters.iter().any(|w| {
-        if !w.agent_id.eq_ignore_ascii_case(agent_id) {
-            return false;
-        }
-        let still_standing_down = w.active || !is_expired(&w.grace_until, now).unwrap_or(true);
-        if !still_standing_down {
-            return false;
-        }
-        let project_matches = w
-            .project_slug
-            .as_deref()
-            .is_none_or(|p| p.eq_ignore_ascii_case(project_slug));
-        let channel_matches = w
-            .channel
-            .as_deref()
-            .is_none_or(|c| c.eq_ignore_ascii_case(channel));
-        project_matches && channel_matches
-    })
+    !matches!(
+        evaluate_waiter_standdown(waiters, agent_id, project_slug, channel, now),
+        WaiterStandDown::None
+    )
 }
 
 /// Evaluates bounce cap and turn/idle rotation policy for an existing (or absent) route.

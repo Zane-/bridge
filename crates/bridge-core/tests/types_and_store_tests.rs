@@ -194,6 +194,7 @@ fn sample_message() -> Message {
         mentions: vec!["coordinator".to_string()],
         source: MessageSource::Mcp,
         external_ref: Some("ext-7".to_string()),
+        pinned: false,
         created_at: "2026-12-26T04:52:00.000Z".to_string(),
     }
 }

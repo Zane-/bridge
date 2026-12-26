@@ -164,6 +164,7 @@ export interface Message {
   mentions: string[];
   source: MessageSource;
   external_ref?: string | null;
+  pinned?: boolean;
   created_at: string;
 }
 
@@ -242,6 +243,7 @@ export interface SessionResponse {
 
 export type HubEvent =
   | { type: 'message_posted'; data: Message }
+  | { type: 'message_updated'; data: Message }
   | { type: 'item_updated'; data: WorkItem }
   | { type: 'review_submitted'; data: ReviewRecord }
   | {

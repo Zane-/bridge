@@ -7,7 +7,7 @@ mod workspace;
 
 use axum::Router;
 use axum::extract::Extension;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use bridge_core::BridgeError;
 use bridge_mcp::McpCaller;
 
@@ -67,6 +67,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/messages",
             get(board::list_messages).post(board::post_message),
         )
+        .route("/api/messages/{seq}/pin", patch(board::pin_message))
         .route(
             "/api/threads",
             get(board::list_threads).post(board::create_thread),

@@ -257,6 +257,25 @@ pub async fn post_message(
     Ok((StatusCode::CREATED, Json(msg)))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PinMessageRequest {
+    pub pinned: bool,
+}
+
+/// `PATCH /api/messages/{seq}/pin`
+pub async fn pin_message(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(seq): Path<i64>,
+    Json(body): Json<PinMessageRequest>,
+) -> ApiResult<Json<Message>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let updated = state.store.set_message_pinned(seq, body.pinned).await?;
+    Ok(Json(updated))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct ListThreadsQuery {
     #[serde(default, alias = "project_slug")]

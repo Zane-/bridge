@@ -290,6 +290,14 @@ impl BridgeStore for SqliteStore {
         .await
     }
 
+    async fn set_message_pinned(&self, seq: i64, pinned: bool) -> BridgeResult<Message> {
+        let msg = self
+            .with_conn(move |conn| messages::set_message_pinned(conn, seq, pinned))
+            .await?;
+        self.emit(HubEvent::MessageUpdated(msg.clone()));
+        Ok(msg)
+    }
+
     async fn create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {
         let thread = self
             .with_conn(move |conn| threads::create_thread(conn, req))

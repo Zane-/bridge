@@ -120,7 +120,12 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
     case 'plus':
       return <path d="M12 5v14M5 12h14" />;
     case 'pin':
-      return <path d="M9 4h6l-1 5 3 3v1.5H7V12l3-3-1-5ZM12 13.5V20" />;
+      return (
+        <path
+          d="M9 4h6l-1 5 3 3v1.5H7V12l3-3-1-5ZM12 13.5V20"
+          fill={filled ? 'currentColor' : 'none'}
+        />
+      );
     case 'lock':
       return (
         <>
@@ -182,6 +187,20 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
         <>
           <path d="M10 4.5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h4" />
           <path d="M14.5 8l4 4-4 4M18.5 12H9" />
+        </>
+      );
+    case 'quote':
+      return (
+        <>
+          <path d="M4.5 7h15M4.5 12h10.5M4.5 17h12.5" />
+          <path d="M17.5 12v5" strokeWidth={2.2} />
+        </>
+      );
+    case 'reply':
+      return (
+        <>
+          <path d="M9 8L4 12.5 9 17" />
+          <path d="M4.5 12.5H14a6 6 0 0 1 6 6v.5" />
         </>
       );
   }

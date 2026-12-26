@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -7,7 +7,6 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -15,6 +14,17 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
+import {
+  MentionComposer,
+  type MentionComposerHandle,
+  type ReplyContext,
+} from '@/components/mention-composer';
+import {
+  buildMessageExcerpt,
+  buildQuoteMarkdown,
+  MessageActions,
+  PinnedMessagesBar,
+} from '@/components/message-actions';
 import { RichText } from '@/components/rich-text';
 import { formatRelativeTime, formatSourceLabel } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -25,7 +35,8 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { api, agents, threads, messages, postMessage, updateThread, showToast } = useBridgeStore();
+  const { api, agents, threads, messages, postMessage, pinMessage, updateThread, showToast } =
+    useBridgeStore();
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
@@ -33,6 +44,9 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
+  const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
+  const [pinningSeq, setPinningSeq] = useState<number | null>(null);
+  const composerRef = useRef<MentionComposerHandle>(null);
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
@@ -67,8 +81,65 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }, [fetchedReplies, messages, threadId]);
 
-  const findAgent = (id: string) =>
-    agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase());
+  const findAgent = useCallback(
+    (id: string) => agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()),
+    [agents],
+  );
+
+  const resolveReplyName = useCallback(
+    (msg: Message) => msg.author_display || findAgent(msg.author_id)?.display_name || msg.author_id,
+    [findAgent],
+  );
+
+  const pinnedReplies = useMemo(
+    () => replies.filter((r) => Boolean(r.pinned)),
+    [replies],
+  );
+
+  const handleTogglePinReply = useCallback(
+    async (msg: Message) => {
+      if (pinningSeq !== null) return;
+      setPinningSeq(msg.seq);
+      try {
+        const updated = await pinMessage(msg.seq, !msg.pinned);
+        setFetchedReplies((prev) => prev.map((m) => (m.seq === updated.seq ? updated : m)));
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update pin', 'danger');
+      } finally {
+        setPinningSeq(null);
+      }
+    },
+    [pinMessage, pinningSeq, showToast],
+  );
+
+  const handleQuoteReply = useCallback(
+    (msg: Message) => {
+      const name = resolveReplyName(msg);
+      const quote = buildQuoteMarkdown(name, msg.body);
+      setReplyText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
+      requestAnimationFrame(() => composerRef.current?.focus());
+    },
+    [resolveReplyName],
+  );
+
+  const handleReplyToMessage = useCallback(
+    (msg: Message) => {
+      const name = resolveReplyName(msg);
+      setReplyContext({
+        seq: msg.seq,
+        authorId: msg.author_id,
+        displayName: name,
+        excerpt: buildMessageExcerpt(msg.body, 110),
+      });
+      const mentionPrefix = `@${msg.author_id} `;
+      setReplyText((prev) => {
+        if (prev.toLowerCase().includes(`@${msg.author_id.toLowerCase()}`)) return prev;
+        return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
+      });
+      requestAnimationFrame(() => composerRef.current?.focus());
+    },
+    [resolveReplyName],
+  );
 
   const handleSendReply = async () => {
     const body = replyText.trim();
@@ -78,6 +149,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
       const created = await postMessage(`thread:${thread.id}`, body, false);
       setFetchedReplies((prev) => [...prev, created]);
       setReplyText('');
+      setReplyContext(null);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to send reply', 'danger');
     } finally {
@@ -236,6 +308,11 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
         </View>
       ) : thread ? (
         <>
+          <PinnedMessagesBar
+            messages={pinnedReplies}
+            resolveName={resolveReplyName}
+            onUnpin={(msg) => void handleTogglePinReply(msg)}
+          />
           <ScrollView
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={{
@@ -281,9 +358,37 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
                 borderWidth: 1,
                 borderColor: colors.border,
                 padding: spacing.lg,
+                gap: spacing.sm,
               }}
             >
               <RichText content={thread.body || 'No description provided.'} />
+              <MessageActions
+                pinned={thread.pinned}
+                onQuote={() => {
+                  const name = findAgent(thread.author_id)?.display_name || thread.author_id;
+                  const quote = buildQuoteMarkdown(name, thread.body || thread.title);
+                  setReplyText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
+                  requestAnimationFrame(() => composerRef.current?.focus());
+                }}
+                onReply={() => {
+                  const name = findAgent(thread.author_id)?.display_name || thread.author_id;
+                  setReplyContext({
+                    seq: 0,
+                    authorId: thread.author_id,
+                    displayName: name,
+                    excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
+                  });
+                  const mentionPrefix = `@${thread.author_id} `;
+                  setReplyText((prev) => {
+                    if (prev.toLowerCase().includes(`@${thread.author_id.toLowerCase()}`)) {
+                      return prev;
+                    }
+                    return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
+                  });
+                  requestAnimationFrame(() => composerRef.current?.focus());
+                }}
+                onTogglePin={() => void handleTogglePin()}
+              />
             </View>
 
             {/* Replies */}
@@ -326,11 +431,19 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
                           {displayName}
                         </Text>
                         {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+                        {reply.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
                         <Text style={[typography.caption, { color: colors.textMuted }]}>
                           {`${formatSourceLabel(reply.source)} · ${formatRelativeTime(reply.created_at)}`}
                         </Text>
                       </View>
                       <RichText content={reply.body} foldLong />
+                      <MessageActions
+                        pinned={Boolean(reply.pinned)}
+                        pinBusy={pinningSeq === reply.seq}
+                        onQuote={() => handleQuoteReply(reply)}
+                        onReply={() => handleReplyToMessage(reply)}
+                        onTogglePin={() => void handleTogglePinReply(reply)}
+                      />
                     </View>
                   );
                 })}
@@ -338,63 +451,21 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             )}
           </ScrollView>
 
-          {/* Reply Composer */}
+          {/* Reply Composer with @mention Autocomplete */}
           {!thread.locked ? (
-            <View
-              style={{
-                paddingHorizontal: spacing.md,
-                paddingTop: spacing.sm,
-                paddingBottom: Math.max(insets.bottom, spacing.sm),
-                backgroundColor: colors.surface,
-                borderTopWidth: 1,
-                borderTopColor: colors.border,
-                flexDirection: 'row',
-                alignItems: 'flex-end',
-                gap: spacing.sm,
-              }}
-            >
-              <TextInput
-                value={replyText}
-                onChangeText={setReplyText}
-                placeholder="Write a reply…"
-                placeholderTextColor={colors.textMuted}
-                multiline
-                style={[
-                  typography.body,
-                  {
-                    flex: 1,
-                    minHeight: MIN_TOUCH_TARGET,
-                    maxHeight: 120,
-                    backgroundColor: colors.canvas,
-                    color: colors.text,
-                    borderRadius: radius.md,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: 10,
-                  },
-                ]}
-              />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Post reply"
-                disabled={sending || !replyText.trim()}
-                onPress={() => void handleSendReply()}
-                style={({ pressed }) => ({
-                  width: MIN_TOUCH_TARGET,
-                  height: MIN_TOUCH_TARGET,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  opacity: !replyText.trim() || sending ? 0.35 : pressed ? 0.75 : 1,
-                })}
-              >
-                {sending ? (
-                  <ActivityIndicator color={colors.accent} />
-                ) : (
-                  <Icon name="send" size={32} color={colors.accent} />
-                )}
-              </Pressable>
-            </View>
+            <MentionComposer
+              ref={composerRef}
+              value={replyText}
+              onChangeText={setReplyText}
+              onSend={handleSendReply}
+              sending={sending}
+              placeholder="Write a reply… (@all, @neon, @tuppence)"
+              sendLabel="Post reply"
+              sendVariant="icon"
+              bottomInset={Math.max(insets.bottom, spacing.xs)}
+              replyContext={replyContext}
+              onClearReply={() => setReplyContext(null)}
+            />
           ) : null}
         </>
       ) : null}

@@ -32,7 +32,9 @@ export type IconName =
   | 'hash'
   | 'message'
   | 'user'
-  | 'logout';
+  | 'logout'
+  | 'quote'
+  | 'reply';
 
 export interface IconProps {
   name: IconName;
@@ -58,7 +60,7 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   'external-link': { default: 'arrow.up.right.square' },
   send: { default: 'arrow.up.circle.fill' },
   plus: { default: 'plus' },
-  pin: { default: 'pin.fill' },
+  pin: { default: 'pin', filled: 'pin.fill' },
   lock: { default: 'lock.fill' },
   refresh: { default: 'arrow.clockwise' },
   sun: { default: 'sun.max.fill' },
@@ -73,6 +75,8 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   message: { default: 'text.bubble' },
   user: { default: 'person.circle' },
   logout: { default: 'rectangle.portrait.and.arrow.right' },
+  quote: { default: 'text.quote' },
+  reply: { default: 'arrowshape.turn.up.left' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

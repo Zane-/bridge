@@ -276,9 +276,10 @@ impl DiscordBridge {
                 self.record_mirrored_thread(&thread.id);
                 Ok(Some(id))
             }
-            HubEvent::ItemUpdated(_) | HubEvent::LockChanged { .. } | HubEvent::AgentUpdated(_) => {
-                Ok(None)
-            }
+            HubEvent::MessageUpdated(_)
+            | HubEvent::ItemUpdated(_)
+            | HubEvent::LockChanged { .. }
+            | HubEvent::AgentUpdated(_) => Ok(None),
         }
     }
 

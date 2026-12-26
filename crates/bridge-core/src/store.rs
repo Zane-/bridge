@@ -576,6 +576,14 @@ pub trait BridgeStore: Send + Sync {
         external_ref: &str,
     ) -> BridgeResult<bool>;
 
+    /// Updates a message's pinned state by `seq` and broadcasts [`HubEvent::MessageUpdated`].
+    async fn set_message_pinned(&self, seq: i64, pinned: bool) -> BridgeResult<Message> {
+        let _ = (seq, pinned);
+        Err(crate::BridgeError::Storage(
+            "set_message_pinned is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- Forum threads ---
 
     /// Creates a new project forum thread and broadcasts [`HubEvent::ThreadUpdated`].

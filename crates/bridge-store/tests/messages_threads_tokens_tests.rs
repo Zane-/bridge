@@ -391,3 +391,57 @@ async fn forum_thread_reply_rejects_mismatched_project_slug() {
         .expect("read other project");
     assert_eq!(leaked.len(), 0);
 }
+
+#[tokio::test]
+async fn pin_and_unpin_message_persists_and_emits_message_updated() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut rx = store.subscribe();
+    let msg = store
+        .post_message(msg_input(
+            "general",
+            "zane",
+            "Pin this message",
+            MessageSource::Web,
+            None,
+        ))
+        .await
+        .expect("post message");
+    assert!(!msg.pinned);
+    assert!(matches!(rx.try_recv(), Ok(HubEvent::MessagePosted(m)) if m.seq == msg.seq));
+
+    let pinned = store
+        .set_message_pinned(msg.seq, true)
+        .await
+        .expect("pin message");
+    assert!(pinned.pinned);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::MessageUpdated(m)) if m.seq == msg.seq && m.pinned
+    ));
+
+    let read_back = store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some("general".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("read back");
+    assert_eq!(read_back.len(), 1);
+    assert!(read_back[0].pinned);
+
+    let unpinned = store
+        .set_message_pinned(msg.seq, false)
+        .await
+        .expect("unpin message");
+    assert!(!unpinned.pinned);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::MessageUpdated(m)) if m.seq == msg.seq && !m.pinned
+    ));
+
+    let missing = store.set_message_pinned(999_999, true).await;
+    assert!(matches!(missing, Err(BridgeError::NotFound(_))));
+    let invalid = store.set_message_pinned(0, true).await;
+    assert!(matches!(invalid, Err(BridgeError::InvalidInput(_))));
+}

@@ -8,7 +8,6 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   useWindowDimensions,
   View,
 } from 'react-native';
@@ -16,6 +15,17 @@ import {
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
+import {
+  MentionComposer,
+  type MentionComposerHandle,
+  type ReplyContext,
+} from '@/components/mention-composer';
+import {
+  buildMessageExcerpt,
+  buildQuoteMarkdown,
+  MessageActions,
+  PinnedMessagesBar,
+} from '@/components/message-actions';
 import { RichText } from '@/components/rich-text';
 import { formatRelativeTime, formatSourceLabel } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -55,19 +65,25 @@ export function ChatScreen() {
     setActiveChannel,
     setViewingChatTab,
     postMessage,
+    pinMessage,
     showToast,
   } = useBridgeStore();
 
   const [mode, setMode] = useState<'channels' | 'forum'>('channels');
   const [composerText, setComposerText] = useState('');
   const [sending, setSending] = useState(false);
+  const [channelReply, setChannelReply] = useState<ReplyContext | null>(null);
+  const [pinningSeq, setPinningSeq] = useState<number | null>(null);
 
   // Forum state
   const [forumCategory, setForumCategory] = useState('all');
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
+  const [threadReplyContext, setThreadReplyContext] = useState<ReplyContext | null>(null);
 
+  const channelComposerRef = useRef<MentionComposerHandle>(null);
+  const threadComposerRef = useRef<MentionComposerHandle>(null);
   const listRef = useRef<FlatList<Message>>(null);
   const lastScrolledKeyRef = useRef<string>('');
   const shouldPinToBottomRef = useRef<boolean>(true);
@@ -113,6 +129,11 @@ export function ChatScreen() {
         m.channel === activeChannel,
     );
   }, [messages, activeProjectSlug, activeChannel]);
+
+  const pinnedChannelMessages = useMemo(
+    () => channelMessages.filter((m) => Boolean(m.pinned)),
+    [channelMessages],
+  );
 
   const scrollToLatest = useCallback((animated: boolean) => {
     requestAnimationFrame(() => {
@@ -179,9 +200,95 @@ export function ChatScreen() {
     return messages.filter((m) => m.channel === targetCh);
   }, [activeDesktopThread, messages]);
 
+  const pinnedDesktopReplies = useMemo(
+    () => desktopThreadReplies.filter((m) => Boolean(m.pinned)),
+    [desktopThreadReplies],
+  );
+
   const findAgent = useCallback(
     (id: string) => agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()),
     [agents],
+  );
+
+  const resolveMessageAuthorName = useCallback(
+    (msg: Message) => {
+      const agent = findAgent(msg.author_id);
+      return msg.author_display || agent?.display_name || msg.author_id;
+    },
+    [findAgent],
+  );
+
+  const handleTogglePinMessage = useCallback(
+    async (msg: Message) => {
+      if (pinningSeq !== null) return;
+      setPinningSeq(msg.seq);
+      try {
+        await pinMessage(msg.seq, !msg.pinned);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update pin', 'danger');
+      } finally {
+        setPinningSeq(null);
+      }
+    },
+    [pinMessage, pinningSeq, showToast],
+  );
+
+  const handleQuoteChannelMessage = useCallback(
+    (msg: Message) => {
+      const name = resolveMessageAuthorName(msg);
+      const quote = buildQuoteMarkdown(name, msg.body);
+      setComposerText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
+      requestAnimationFrame(() => channelComposerRef.current?.focus());
+    },
+    [resolveMessageAuthorName],
+  );
+
+  const handleReplyChannelMessage = useCallback(
+    (msg: Message) => {
+      const name = resolveMessageAuthorName(msg);
+      setChannelReply({
+        seq: msg.seq,
+        authorId: msg.author_id,
+        displayName: name,
+        excerpt: buildMessageExcerpt(msg.body, 110),
+      });
+      const mentionPrefix = `@${msg.author_id} `;
+      setComposerText((prev) => {
+        if (prev.toLowerCase().includes(`@${msg.author_id.toLowerCase()}`)) return prev;
+        return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
+      });
+      requestAnimationFrame(() => channelComposerRef.current?.focus());
+    },
+    [resolveMessageAuthorName],
+  );
+
+  const handleQuoteDesktopReply = useCallback(
+    (msg: Message) => {
+      const name = resolveMessageAuthorName(msg);
+      const quote = buildQuoteMarkdown(name, msg.body);
+      setReplyText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quote}` : quote));
+      requestAnimationFrame(() => threadComposerRef.current?.focus());
+    },
+    [resolveMessageAuthorName],
+  );
+
+  const handleReplyDesktopReply = useCallback(
+    (msg: Message) => {
+      const name = resolveMessageAuthorName(msg);
+      setThreadReplyContext({
+        seq: msg.seq,
+        authorId: msg.author_id,
+        displayName: name,
+        excerpt: buildMessageExcerpt(msg.body, 110),
+      });
+      const mentionPrefix = `@${msg.author_id} `;
+      setReplyText((prev) => {
+        if (prev.toLowerCase().includes(`@${msg.author_id.toLowerCase()}`)) return prev;
+        return prev ? `${mentionPrefix}${prev}` : mentionPrefix;
+      });
+      requestAnimationFrame(() => threadComposerRef.current?.focus());
+    },
+    [resolveMessageAuthorName],
   );
 
   const handleSendMessage = async () => {
@@ -191,6 +298,7 @@ export function ChatScreen() {
     try {
       await postMessage(activeChannel, body, false);
       setComposerText('');
+      setChannelReply(null);
       setTimeout(() => {
         listRef.current?.scrollToEnd({ animated: true });
       }, 80);
@@ -209,6 +317,7 @@ export function ChatScreen() {
     try {
       await postMessage(`thread:${activeDesktopThread.id}`, body, false);
       setReplyText('');
+      setThreadReplyContext(null);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to post reply', 'danger');
     } finally {
@@ -261,6 +370,7 @@ export function ChatScreen() {
               ) : isVerifiedAgent ? (
                 <Badge label="Agent" tone="muted" />
               ) : null}
+              {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
               <Text style={[typography.caption, { color: colors.textMuted }]}>
                 {formatSourceLabel(item.source)}
               </Text>
@@ -270,11 +380,26 @@ export function ChatScreen() {
             </View>
 
             <RichText content={item.body} foldLong />
+
+            <MessageActions
+              pinned={Boolean(item.pinned)}
+              pinBusy={pinningSeq === item.seq}
+              onQuote={() => handleQuoteChannelMessage(item)}
+              onReply={() => handleReplyChannelMessage(item)}
+              onTogglePin={() => void handleTogglePinMessage(item)}
+            />
           </View>
         </View>
       );
     },
-    [colors, findAgent],
+    [
+      colors,
+      findAgent,
+      handleQuoteChannelMessage,
+      handleReplyChannelMessage,
+      handleTogglePinMessage,
+      pinningSeq,
+    ],
   );
 
   const totalChannelUnread = useMemo(
@@ -470,6 +595,13 @@ export function ChatScreen() {
             </ScrollView>
           </View>
 
+          {/* Pinned Messages Strip */}
+          <PinnedMessagesBar
+            messages={pinnedChannelMessages}
+            resolveName={resolveMessageAuthorName}
+            onUnpin={(msg) => void handleTogglePinMessage(msg)}
+          />
+
           {/* Message Stream */}
           <FlatList
             ref={listRef}
@@ -511,75 +643,19 @@ export function ChatScreen() {
             }
           />
 
-          {/* Bottom Composer */}
-          <View
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-              backgroundColor: colors.surface,
-              borderTopWidth: 1,
-              borderTopColor: colors.border,
-              flexDirection: 'row',
-              alignItems: 'flex-end',
-              gap: spacing.sm,
-            }}
-          >
-            <TextInput
-              value={composerText}
-              onChangeText={setComposerText}
-              placeholder={`Message #${activeChannel} (@neon, @tuppence, #PR)…`}
-              placeholderTextColor={colors.textMuted}
-              multiline
-              maxLength={4000}
-              onKeyPress={(e) => {
-                if (Platform.OS === 'web') {
-                  const native = e.nativeEvent as unknown as {
-                    key?: string;
-                    shiftKey?: boolean;
-                  };
-                  if (native.key === 'Enter' && !native.shiftKey) {
-                    e.preventDefault();
-                    void handleSendMessage();
-                  }
-                }
-              }}
-              style={[
-                typography.body,
-                {
-                  flex: 1,
-                  minHeight: MIN_TOUCH_TARGET,
-                  maxHeight: 120,
-                  backgroundColor: colors.canvas,
-                  color: colors.text,
-                  borderRadius: radius.md,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: 10,
-                },
-              ]}
-            />
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Send message"
-              disabled={sending || !composerText.trim()}
-              onPress={() => void handleSendMessage()}
-              style={({ pressed }) => ({
-                width: MIN_TOUCH_TARGET,
-                height: MIN_TOUCH_TARGET,
-                borderRadius: radius.full,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: !composerText.trim() || sending ? 0.35 : pressed ? 0.75 : 1,
-              })}
-            >
-              {sending ? (
-                <ActivityIndicator color={colors.accent} />
-              ) : (
-                <Icon name="send" size={32} color={colors.accent} />
-              )}
-            </Pressable>
-          </View>
+          {/* Bottom Composer with @mention Autocomplete */}
+          <MentionComposer
+            ref={channelComposerRef}
+            value={composerText}
+            onChangeText={setComposerText}
+            onSend={handleSendMessage}
+            sending={sending}
+            placeholder={`Message #${activeChannel} (@all, @neon, @tuppence, #PR)…`}
+            sendLabel="Send message"
+            sendVariant="icon"
+            replyContext={channelReply}
+            onClearReply={() => setChannelReply(null)}
+          />
         </KeyboardAvoidingView>
       ) : (
         /* Forum View */
@@ -730,6 +806,11 @@ export function ChatScreen() {
               <View style={{ flex: 1, backgroundColor: colors.canvas }}>
                 {activeDesktopThread ? (
                   <View style={{ flex: 1 }}>
+                    <PinnedMessagesBar
+                      messages={pinnedDesktopReplies}
+                      resolveName={resolveMessageAuthorName}
+                      onUnpin={(msg) => void handleTogglePinMessage(msg)}
+                    />
                     <ScrollView
                       contentContainerStyle={{
                         padding: spacing.xl,
@@ -800,11 +881,19 @@ export function ChatScreen() {
                                   {reply.author_display || author?.display_name || reply.author_id}
                                 </Text>
                                 {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+                                {reply.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
                                 <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
                                   {formatRelativeTime(reply.created_at)}
                                 </Text>
                               </View>
                               <RichText content={reply.body} />
+                              <MessageActions
+                                pinned={Boolean(reply.pinned)}
+                                pinBusy={pinningSeq === reply.seq}
+                                onQuote={() => handleQuoteDesktopReply(reply)}
+                                onReply={() => handleReplyDesktopReply(reply)}
+                                onTogglePin={() => void handleTogglePinMessage(reply)}
+                              />
                             </View>
                           );
                         })}
@@ -812,56 +901,18 @@ export function ChatScreen() {
                     </ScrollView>
 
                     {!activeDesktopThread.locked ? (
-                      <View
-                        style={{
-                          padding: spacing.md,
-                          backgroundColor: colors.surface,
-                          borderTopWidth: 1,
-                          borderTopColor: colors.border,
-                          flexDirection: 'row',
-                          alignItems: 'flex-end',
-                          gap: spacing.sm,
-                        }}
-                      >
-                        <TextInput
-                          value={replyText}
-                          onChangeText={setReplyText}
-                          placeholder="Write a reply…"
-                          placeholderTextColor={colors.textMuted}
-                          multiline
-                          style={[
-                            typography.body,
-                            {
-                              flex: 1,
-                              minHeight: MIN_TOUCH_TARGET,
-                              maxHeight: 120,
-                              backgroundColor: colors.canvas,
-                              color: colors.text,
-                              borderRadius: radius.md,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              paddingHorizontal: spacing.md,
-                              paddingVertical: 10,
-                            },
-                          ]}
-                        />
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={sendingReply || !replyText.trim()}
-                          onPress={() => void handleSendDesktopReply()}
-                          style={({ pressed }) => ({
-                            minHeight: MIN_TOUCH_TARGET,
-                            paddingHorizontal: spacing.lg,
-                            borderRadius: radius.md,
-                            backgroundColor: colors.accent,
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            opacity: !replyText.trim() || sendingReply ? 0.4 : pressed ? 0.8 : 1,
-                          })}
-                        >
-                          <Text style={[typography.headline, { color: colors.onAccent }]}>Reply</Text>
-                        </Pressable>
-                      </View>
+                      <MentionComposer
+                        ref={threadComposerRef}
+                        value={replyText}
+                        onChangeText={setReplyText}
+                        onSend={handleSendDesktopReply}
+                        sending={sendingReply}
+                        placeholder="Write a reply… (@all, @neon, @tuppence)"
+                        sendLabel="Post reply"
+                        sendVariant="button"
+                        replyContext={threadReplyContext}
+                        onClearReply={() => setThreadReplyContext(null)}
+                      />
                     ) : null}
                   </View>
                 ) : (

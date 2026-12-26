@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS messages (
     mentions_json TEXT NOT NULL DEFAULT '[]',
     source TEXT NOT NULL,
     external_ref TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -240,12 +241,19 @@ fn ensure_agent_profile_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures legacy `messages` tables gain verified `author_role` column idempotently.
+/// Ensures legacy `messages` tables gain verified `author_role` and `pinned` columns idempotently.
 fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "messages")?;
     if !columns.contains("author_role") {
         conn.execute("ALTER TABLE messages ADD COLUMN author_role TEXT", [])
             .map_err(|err| map_sqlite_err("migrate messages.author_role", &err))?;
+    }
+    if !columns.contains("pinned") {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate messages.pinned", &err))?;
     }
     Ok(())
 }

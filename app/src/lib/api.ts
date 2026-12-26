@@ -169,6 +169,9 @@ export function createBridgeApi(config: ApiClientConfig) {
       mirror_to_discord?: boolean;
     }) => request<Message>('POST', '/api/messages', payload),
 
+    pinMessage: (seq: number, pinned: boolean) =>
+      request<Message>('PATCH', `/api/messages/${encodeURIComponent(String(seq))}/pin`, { pinned }),
+
     listThreads: (params?: { project?: string; category?: string }) =>
       request<ForumThread[]>('GET', `/api/threads${buildQuery(params)}`),
 

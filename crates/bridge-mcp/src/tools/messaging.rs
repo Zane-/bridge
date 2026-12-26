@@ -218,7 +218,9 @@ impl WaitMatcher {
                 }
                 Ok(self.include_item_events)
             }
-            HubEvent::LockChanged { .. } | HubEvent::AgentUpdated(_) => Ok(false),
+            HubEvent::MessageUpdated(_)
+            | HubEvent::LockChanged { .. }
+            | HubEvent::AgentUpdated(_) => Ok(false),
         }
     }
 
@@ -468,6 +470,7 @@ mod tests {
                 mentions: vec!["opus-mac".to_string()],
                 source: MessageSource::Web,
                 external_ref: None,
+                pinned: false,
                 created_at: "2026-12-26T10:00:00.000Z".to_string(),
             };
             self.messages.lock().unwrap().push(msg.clone());

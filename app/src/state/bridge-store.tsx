@@ -91,6 +91,7 @@ interface BridgeStoreValue {
   selectProject: (slug: string) => Promise<void>;
   refreshAll: (projectOverride?: string) => Promise<void>;
   postMessage: (channel: string, body: string, mirrorToDiscord?: boolean) => Promise<Message>;
+  pinMessage: (seq: number, pinned: boolean) => Promise<Message>;
   createThread: (payload: {
     title: string;
     body: string;
@@ -409,6 +410,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           }
           break;
         }
+        case 'message_updated': {
+          const msg = event.data;
+          if (!msg) return;
+          setMessages((prev) => mergeMessages(prev, [msg]));
+          break;
+        }
         case 'item_updated': {
           const item = event.data;
           if (!item?.id) return;
@@ -649,6 +656,19 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, applyHubEvent, projects],
   );
 
+  const pinMessage = useCallback(
+    async (seq: number, pinned: boolean) => {
+      const updated = await api.pinMessage(seq, pinned);
+      applyHubEvent({ type: 'message_updated', data: updated });
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      showToast(updated.pinned ? 'Message pinned' : 'Message unpinned', 'info');
+      return updated;
+    },
+    [api, applyHubEvent, showToast],
+  );
+
   const createThread = useCallback(
     async (payload: {
       title: string;
@@ -811,6 +831,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       selectProject,
       refreshAll,
       postMessage,
+      pinMessage,
       createThread,
       updateThread,
       syncGitHub,
@@ -857,6 +878,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       selectProject,
       refreshAll,
       postMessage,
+      pinMessage,
       createThread,
       updateThread,
       syncGitHub,

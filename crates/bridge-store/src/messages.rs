@@ -26,7 +26,7 @@ const MESSAGE_COLUMNS: &str = "
          ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'agent' THEN 1 ELSE 2 END ASC
          LIMIT 1)
     ) AS resolved_author_role,
-    body, mentions_json, source, external_ref, created_at
+    body, mentions_json, source, external_ref, created_at, pinned
 ";
 
 /// Result of [`post_message`], including whether a new row was inserted and any updated thread.
@@ -76,6 +76,10 @@ fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
         external_ref: row
             .get(9)
             .map_err(|err| map_sqlite_err("read messages.external_ref", &err))?,
+        pinned: row
+            .get::<_, i64>(11)
+            .map_err(|err| map_sqlite_err("read messages.pinned", &err))?
+            != 0,
         created_at: row
             .get(10)
             .map_err(|err| map_sqlite_err("read messages.created_at", &err))?,
@@ -246,6 +250,7 @@ pub(crate) fn post_message(
         mentions,
         source: input.source,
         external_ref,
+        pinned: false,
         created_at,
     };
 
@@ -254,6 +259,44 @@ pub(crate) fn post_message(
         is_new: true,
         updated_thread,
     })
+}
+
+/// Updates the `pinned` flag for an existing message `seq` and returns the updated record.
+pub(crate) fn set_message_pinned(
+    conn: &mut Connection,
+    seq: i64,
+    pinned: bool,
+) -> BridgeResult<Message> {
+    if seq <= 0 {
+        return Err(BridgeError::InvalidInput(
+            "message seq must be positive".to_string(),
+        ));
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_message_pinned tx", &err))?;
+
+    let updated_rows = tx
+        .execute(
+            "UPDATE messages SET pinned = ?1 WHERE seq = ?2",
+            params![i64::from(pinned), seq],
+        )
+        .map_err(|err| map_sqlite_err("update messages.pinned", &err))?;
+
+    if updated_rows == 0 {
+        return Err(BridgeError::NotFound(format!("message {seq}")));
+    }
+
+    let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE seq = ?1");
+    let message = tx
+        .query_row(&sql, params![seq], |row| Ok(row_to_message(row)))
+        .map_err(|err| map_sqlite_err("read updated message", &err))??;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_message_pinned tx", &err))?;
+
+    Ok(message)
 }
 
 /// Reads messages matching `filter` in strictly ascending `seq` order.

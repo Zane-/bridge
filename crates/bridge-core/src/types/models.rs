@@ -289,6 +289,9 @@ pub struct Message {
     /// Optional external message/comment ID for bridge idempotency.
     #[serde(default)]
     pub external_ref: Option<String>,
+    /// Whether this message is pinned in its channel or thread.
+    #[serde(default)]
+    pub pinned: bool,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }
@@ -299,6 +302,8 @@ pub struct Message {
 pub enum HubEvent {
     /// A new message was appended to a channel.
     MessagePosted(Message),
+    /// An existing message was updated (e.g. pinned or unpinned).
+    MessageUpdated(Message),
     /// A work item was created, edited, claimed, or released.
     ItemUpdated(WorkItem),
     /// A review was submitted for a work item.
@@ -324,6 +329,7 @@ impl HubEvent {
     pub const fn event_name(&self) -> &'static str {
         match self {
             Self::MessagePosted(_) => "message_posted",
+            Self::MessageUpdated(_) => "message_updated",
             Self::ItemUpdated(_) => "item_updated",
             Self::ReviewSubmitted(_) => "review_submitted",
             Self::LockChanged { .. } => "lock_changed",
@@ -336,7 +342,7 @@ impl HubEvent {
     #[must_use]
     pub fn project_slug(&self) -> Option<&str> {
         match self {
-            Self::MessagePosted(msg) => Some(msg.project_slug.as_str()),
+            Self::MessagePosted(msg) | Self::MessageUpdated(msg) => Some(msg.project_slug.as_str()),
             Self::ItemUpdated(item) => Some(item.project_slug.as_str()),
             Self::ThreadUpdated(thread) => Some(thread.project_slug.as_str()),
             Self::LockChanged { project_slug, .. } => Some(project_slug.as_str()),

@@ -532,52 +532,13 @@ async fn execute_single_trigger(
     let project_slug = &trigger.message.project_slug;
     let scope = &trigger.scope;
 
-    // 1. Check Hub pause switch, interactive waiters, and existing route.
-    let snapshot = match agent.client.get_dispatch_status(Some(agent_id)).await {
-        Ok(s) => s,
-        Err(err) => {
-            warn!(agent = %agent_id, error = %err, "failed to query dispatch status");
-            return;
-        }
-    };
-    if snapshot.control.paused {
-        info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; skipping");
+    // 1. Check Hub pause switch and acquire per-agent concurrency permit while looping cleanly
+    //    across any interactive waiter grace windows (releasing the permit before sleeping so
+    //    queued turns never drop messages when a waiter ends mid-queue or renews grace).
+    let Some((snapshot, _permit)) = acquire_permit_after_waiters(agent, trigger).await else {
         return;
-    }
-
+    };
     let now = now_utc();
-    match evaluate_waiter_standdown(
-        &snapshot.waiters,
-        agent_id,
-        project_slug,
-        &trigger.message.channel,
-        now,
-    ) {
-        WaiterStandDown::Active => {
-            info!(
-                agent = %agent_id,
-                seq = trigger.message.seq,
-                channel = %trigger.message.channel,
-                "interactive bridge_wait listener actively connected; standing down"
-            );
-            return;
-        }
-        WaiterStandDown::GraceWindow { until } => {
-            let wait_secs = until.as_second().saturating_sub(now.as_second()).max(0);
-            let delay = Duration::from_secs(u64::try_from(wait_secs).unwrap_or(0) + 1);
-            info!(
-                agent = %agent_id,
-                seq = trigger.message.seq,
-                wait_secs = delay.as_secs(),
-                "interactive waiter in grace window; deferring re-check until grace expires"
-            );
-            tokio::time::sleep(delay).await;
-            if !should_proceed_after_grace(agent, trigger).await {
-                return;
-            }
-        }
-        WaiterStandDown::None => {}
-    }
 
     // 2. Check daily turn cap (UTC day boundary).
     let day_start = utc_day_start_rfc3339();
@@ -628,29 +589,7 @@ async fn execute_single_trigger(
             RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
         };
 
-    // 4. Acquire per-agent concurrency permit before claiming so we don't lock a route while queued.
-    let Ok(_permit) = agent.semaphore.clone().acquire_owned().await else {
-        return;
-    };
-
-    // Re-check waiters right after acquiring permit in case an interactive session connected while queued.
-    if let Ok(fresh_waiters) = agent.client.list_active_waiters(agent_id).await
-        && !matches!(
-            evaluate_waiter_standdown(
-                &fresh_waiters,
-                agent_id,
-                project_slug,
-                &trigger.message.channel,
-                now_utc(),
-            ),
-            WaiterStandDown::None
-        )
-    {
-        info!(agent = %agent_id, "interactive waiter appeared while queued; standing down");
-        return;
-    }
-
-    // 5. Record-first atomic dispatch claim ("record first, act second").
+    // 4. Record-first atomic dispatch claim ("record first, act second").
     let caps = agent.driver.capabilities();
     let needs_fresh_session =
         force_rotate || existing_route.is_none_or(|r| r.session_id.trim().is_empty());
@@ -837,47 +776,154 @@ async fn execute_single_trigger(
     }
 }
 
-/// Re-checks after a waiter grace window closes: proceeds ONLY if no interactive waiter is
-/// active/in-grace anymore AND the agent neither acknowledged nor replied after the trigger.
-async fn should_proceed_after_grace(
+const MAX_GRACE_WINDOW_RETRIES: usize = 6;
+
+/// Loops across interactive waiter grace windows (releasing any concurrency permit before
+/// sleeping), standing down ONLY when a live `Active` waiter is connected, the global pause
+/// switch is set, or the agent has already acknowledged/replied to the triggering message.
+async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
-) -> bool {
+) -> Option<(
+    crate::hub_client::DispatchSnapshot,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let channel = &trigger.message.channel;
 
-    let Ok(waiters) = agent.client.list_active_waiters(agent_id).await else {
-        return false;
-    };
-    if !matches!(
-        evaluate_waiter_standdown(&waiters, agent_id, project_slug, channel, now_utc()),
-        WaiterStandDown::None
-    ) {
-        info!(agent = %agent_id, seq = trigger.message.seq, "interactive waiter renewed during grace; standing down");
-        return false;
-    }
+    for attempt in 0..=MAX_GRACE_WINDOW_RETRIES {
+        let snapshot = match agent.client.get_dispatch_status(Some(agent_id)).await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(agent = %agent_id, error = %err, "failed to query dispatch status");
+                return None;
+            }
+        };
+        if snapshot.control.paused {
+            info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; skipping");
+            return None;
+        }
 
+        let now = now_utc();
+        match evaluate_waiter_standdown(&snapshot.waiters, agent_id, project_slug, channel, now) {
+            WaiterStandDown::Active => {
+                info!(
+                    agent = %agent_id,
+                    seq = trigger.message.seq,
+                    channel = %channel,
+                    "interactive bridge_wait listener actively connected; standing down"
+                );
+                return None;
+            }
+            WaiterStandDown::GraceWindow { until } => {
+                if attempt == MAX_GRACE_WINDOW_RETRIES {
+                    warn!(agent = %agent_id, seq = trigger.message.seq, "waiter grace retry cap reached; standing down");
+                    return None;
+                }
+                sleep_through_grace(agent_id, trigger.message.seq, now, until).await;
+                if message_already_handled_by_agent(agent, trigger).await {
+                    return None;
+                }
+                continue;
+            }
+            WaiterStandDown::None => {}
+        }
+
+        let permit = agent.semaphore.clone().acquire_owned().await.ok()?;
+
+        // Re-check waiters & pause right after acquiring the concurrency permit.
+        let fresh = match agent.client.get_dispatch_status(Some(agent_id)).await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(agent = %agent_id, error = %err, "post-permit dispatch status check failed");
+                return None;
+            }
+        };
+        if fresh.control.paused {
+            info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused while queued; skipping");
+            return None;
+        }
+
+        let post_now = now_utc();
+        match evaluate_waiter_standdown(&fresh.waiters, agent_id, project_slug, channel, post_now) {
+            WaiterStandDown::None => {
+                if attempt > 0 && message_already_handled_by_agent(agent, trigger).await {
+                    return None;
+                }
+                return Some((fresh, permit));
+            }
+            WaiterStandDown::Active => {
+                info!(agent = %agent_id, seq = trigger.message.seq, "active interactive waiter appeared while queued; standing down");
+                return None;
+            }
+            WaiterStandDown::GraceWindow { until } => {
+                // Release the concurrency permit BEFORE sleeping so other scopes are never blocked.
+                drop(permit);
+                if attempt == MAX_GRACE_WINDOW_RETRIES {
+                    warn!(agent = %agent_id, seq = trigger.message.seq, "post-permit waiter grace retry cap reached; standing down");
+                    return None;
+                }
+                sleep_through_grace(agent_id, trigger.message.seq, post_now, until).await;
+                if message_already_handled_by_agent(agent, trigger).await {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn sleep_through_grace(
+    agent_id: &str,
+    trigger_seq: i64,
+    now: jiff::Timestamp,
+    until: jiff::Timestamp,
+) {
+    let wait_secs = until.as_second().saturating_sub(now.as_second()).max(0);
+    let delay = Duration::from_secs(u64::try_from(wait_secs).unwrap_or(0) + 1);
+    info!(
+        agent = %agent_id,
+        seq = trigger_seq,
+        wait_secs = delay.as_secs(),
+        "interactive waiter in grace window; deferring re-check until grace expires"
+    );
+    tokio::time::sleep(delay).await;
+}
+
+async fn message_already_handled_by_agent(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+) -> bool {
+    let agent_id = &agent.config.agent_id;
     let since = trigger.message.seq.saturating_sub(1);
     if let Ok(msgs) = agent
         .client
-        .read_messages(Some(project_slug), Some(channel), Some(since), 40)
+        .read_messages(
+            Some(&trigger.message.project_slug),
+            Some(&trigger.message.channel),
+            Some(since),
+            40,
+        )
         .await
     {
-        let handled_by_interactive = msgs.iter().any(|m| {
+        let handled = msgs.iter().any(|m| {
             (m.seq == trigger.message.seq
                 && m.reads
                     .iter()
                     .any(|r| r.reader_id.eq_ignore_ascii_case(agent_id)))
                 || (m.seq > trigger.message.seq && m.author_id.eq_ignore_ascii_case(agent_id))
         });
-        if handled_by_interactive {
-            info!(agent = %agent_id, seq = trigger.message.seq, "interactive session already acked/replied during grace; standing down");
-            return false;
+        if handled {
+            info!(
+                agent = %agent_id,
+                seq = trigger.message.seq,
+                "interactive session already acked/replied during grace; standing down"
+            );
+            return true;
         }
     }
-
-    true
+    false
 }
 
 fn utc_day_start_rfc3339() -> String {

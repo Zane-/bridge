@@ -33,6 +33,7 @@ pub const DEFAULT_MAX_AGENT_BOUNCES: i64 = 4;
 /// Default minimal tool allow-list for `ClaudeDriver` in `read_review_reply` mode.
 ///
 /// Explicitly excludes `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, blanket `Bash`,
+/// raw `git diff` (which can read arbitrary paths via implicit `--no-index`),
 /// and wildcard `mcp__bridge__*` (granting only read/post/ack/typing MCP tools).
 pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
     "Read",
@@ -43,7 +44,6 @@ pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_ack",
     "mcp__bridge__bridge_typing",
     "Bash(git status:*)",
-    "Bash(git diff:*)",
     "Bash(git log:*)",
     "Bash(git show:*)",
     "Bash(gh pr view:*)",
@@ -68,7 +68,6 @@ pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_item_list",
     "mcp__bridge__bridge_review_queue",
     "Bash(git status:*)",
-    "Bash(git diff:*)",
     "Bash(git log:*)",
     "Bash(git show:*)",
     "Bash(gh pr view:*)",
@@ -76,7 +75,7 @@ pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = &[
     "Bash(gh pr checks:*)",
 ];
 
-const PERMITTED_EFFORT_VALUES: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+const PERMITTED_EFFORT_VALUES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Supported underlying CLI runtimes for routed turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,22 +516,9 @@ fn validate_extra_args(agent_id: &str, args: &[String]) -> Result<(), ConfigErro
                 }
                 i += 2;
             }
-            "--max-turns" => {
-                let Some(val) = args.get(i + 1).map(|s| s.trim()) else {
-                    return Err(ConfigError::Validation(format!(
-                        "agent '{agent_id}' extra_args '--max-turns' requires an integer value"
-                    )));
-                };
-                if !matches!(val.parse::<u32>(), Ok(n) if n > 0) {
-                    return Err(ConfigError::Validation(format!(
-                        "agent '{agent_id}' extra_args '--max-turns' must be a positive integer"
-                    )));
-                }
-                i += 2;
-            }
             other => {
                 return Err(ConfigError::Validation(format!(
-                    "agent '{agent_id}' extra_args flag '{other}' is not permitted (allowed: --verbose, --effort, --fallback-model, --max-turns)"
+                    "agent '{agent_id}' extra_args flag '{other}' is not permitted (allowed: --verbose, --effort, --fallback-model)"
                 )));
             }
         }

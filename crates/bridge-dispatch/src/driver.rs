@@ -29,6 +29,7 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "NotebookEdit",
     "WebFetch",
     "Agent",
+    "Bash(git diff:*)",
     "Bash(git diff *--output*)",
     "Bash(git log *--output*)",
     "Bash(git show *--output*)",

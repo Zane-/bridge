@@ -129,6 +129,7 @@ export interface WorkItem {
   author_id: string;
   author_model?: string | null;
   assignee_id?: string | null;
+  claimed_at?: string | null;
   lease_expires_at?: string | null;
   lease_note?: string | null;
   pr_number?: number | null;
@@ -392,6 +393,7 @@ export interface BootstrapResponse {
   threads: ForumThread[];
   typing?: TypingIndicator[];
   approvals?: ApprovalRequest[];
+  pending_approvals?: ApprovalRequest[];
   pending_approvals_total?: number;
   followed_thread_ids?: string[];
   dispatch?: DispatchBootstrapSnapshot;

@@ -77,7 +77,11 @@ pub async fn stream_events(
                     {
                         return None;
                     }
-                    if let Some(ref target_project) = project_filter
+                    // Approval cards are human-in-the-loop decisions that must reach the UI even
+                    // when the user is currently viewing another project (the client filters its
+                    // active-project list itself and tracks global pending approvals).
+                    if !matches!(event, HubEvent::ApprovalUpdated(_))
+                        && let Some(ref target_project) = project_filter
                         && let Some(event_project) = event.project_slug()
                         && event_project != target_project
                     {

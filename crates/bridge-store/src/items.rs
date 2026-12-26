@@ -26,7 +26,7 @@ pub(crate) const ITEM_COLUMNS: &str = "
     author_id, author_model, assignee_id, lease_expires_at, lease_note,
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-    created_at, updated_at
+    created_at, updated_at, claimed_at
 ";
 
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
@@ -83,6 +83,9 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
         assignee_id: row
             .get(10)
             .map_err(|err| map_sqlite_err("read work_items.assignee_id", &err))?,
+        claimed_at: row
+            .get(24)
+            .map_err(|err| map_sqlite_err("read work_items.claimed_at", &err))?,
         lease_expires_at: row
             .get(11)
             .map_err(|err| map_sqlite_err("read work_items.lease_expires_at", &err))?,
@@ -396,6 +399,7 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
         author_id,
         author_model: input.author_model,
         assignee_id: None,
+        claimed_at: None,
         lease_expires_at: None,
         lease_note: None,
         pr_number: input.pr_number,
@@ -659,17 +663,19 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
         item.status = ItemStatus::InProgress;
     }
     item.assignee_id = Some(agent_id);
+    item.claimed_at = Some(now_str.clone());
     item.lease_expires_at = Some(lease_expires_at);
     item.lease_note = input.note;
     item.updated_at = now_str;
 
     tx.execute(
         "UPDATE work_items
-         SET status = ?1, assignee_id = ?2, lease_expires_at = ?3, lease_note = ?4, updated_at = ?5
-         WHERE id = ?6",
+         SET status = ?1, assignee_id = ?2, claimed_at = ?3, lease_expires_at = ?4, lease_note = ?5, updated_at = ?6
+         WHERE id = ?7",
         params![
             item.status.as_str(),
             item.assignee_id,
+            item.claimed_at,
             item.lease_expires_at,
             item.lease_note,
             item.updated_at,
@@ -717,6 +723,7 @@ pub(crate) fn release_item(conn: &mut Connection, input: &ReleaseItem) -> Bridge
     }
 
     item.assignee_id = None;
+    item.claimed_at = None;
     item.lease_expires_at = None;
     item.lease_note = None;
     if let Some(next_status) = input.next_status {
@@ -726,7 +733,7 @@ pub(crate) fn release_item(conn: &mut Connection, input: &ReleaseItem) -> Bridge
 
     tx.execute(
         "UPDATE work_items
-         SET status = ?1, assignee_id = NULL, lease_expires_at = NULL, lease_note = NULL, updated_at = ?2
+         SET status = ?1, assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL, lease_note = NULL, updated_at = ?2
          WHERE id = ?3",
         params![item.status.as_str(), item.updated_at, item.id],
     )

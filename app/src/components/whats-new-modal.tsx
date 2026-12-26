@@ -123,11 +123,28 @@ export function WhatsNewModal() {
   const {
     releases,
     latestRelease,
+    pendingApprovals,
     pendingApprovalsTotal,
+    projects,
+    activeProjectSlug,
     whatsNewOpen,
     whatsNewInitialVersion,
     closeWhatsNew,
   } = useBridgeStore();
+
+  const approvalBannerLabel = useMemo(() => {
+    const noun = pendingApprovalsTotal === 1 ? 'approval' : 'approvals';
+    const waitingSlugs = Array.from(new Set(pendingApprovals.map((a) => a.project_slug)));
+    const otherSlugs = waitingSlugs.filter((s) => s !== activeProjectSlug);
+    if (otherSlugs.length === 1 && waitingSlugs.length === 1) {
+      const name = projects.find((p) => p.slug === otherSlugs[0])?.name || otherSlugs[0];
+      return `${pendingApprovalsTotal} ${noun} waiting in ${name} — jump to Now`;
+    }
+    if (otherSlugs.length > 0) {
+      return `${pendingApprovalsTotal} ${noun} waiting across projects — jump to Now`;
+    }
+    return `${pendingApprovalsTotal} ${noun} waiting — jump to Now`;
+  }, [activeProjectSlug, pendingApprovals, pendingApprovalsTotal, projects]);
 
   const [selectedVersion, setSelectedVersion] = useState<string>('');
   const [slideIndex, setSlideIndex] = useState(0);
@@ -509,9 +526,7 @@ export function WhatsNewModal() {
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
                   <Icon name="alert" size={14} color={colors.warning} />
                   <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
-                    {pendingApprovalsTotal === 1
-                      ? '1 approval waiting — jump to Now'
-                      : `${pendingApprovalsTotal} approvals waiting — jump to Now`}
+                    {approvalBannerLabel}
                   </Text>
                 </View>
                 <Icon name="chevron-right" size={14} color={colors.warning} />

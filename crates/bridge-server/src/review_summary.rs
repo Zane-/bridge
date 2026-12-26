@@ -384,6 +384,7 @@ mod tests {
             author_id: author_id.to_string(),
             author_model: Some(author_model.to_string()),
             assignee_id: None,
+            claimed_at: None,
             lease_expires_at: None,
             lease_note: None,
             pr_number: Some(1524),

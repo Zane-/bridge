@@ -135,6 +135,7 @@ fn sample_item() -> WorkItem {
         author_id: "coordinator".to_string(),
         author_model: Some("claude-opus-4-6".to_string()),
         assignee_id: Some("bridge-init".to_string()),
+        claimed_at: Some("2026-12-26T04:50:44.000Z".to_string()),
         lease_expires_at: Some("2026-12-26T05:20:44.000Z".to_string()),
         lease_note: Some("scaffolding".to_string()),
         pr_number: Some(42),

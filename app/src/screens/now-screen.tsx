@@ -121,6 +121,9 @@ export function NowScreen() {
   const {
     agents,
     approvals,
+    pendingApprovals: allPendingApprovals,
+    projects,
+    selectProject,
     caller,
     items,
     locks,
@@ -229,10 +232,24 @@ export function NowScreen() {
 
   const pendingApprovals = useMemo(() => {
     const slug = activeProject?.slug;
+    const fromGlobal = allPendingApprovals.filter(
+      (a) => a.state === 'pending' && (!slug || a.project_slug === slug),
+    );
+    if (fromGlobal.length > 0 || allPendingApprovals.length > 0) {
+      return fromGlobal;
+    }
     return approvals.filter(
       (a) => a.state === 'pending' && (!slug || a.project_slug === slug),
     );
-  }, [activeProject?.slug, approvals]);
+  }, [activeProject?.slug, allPendingApprovals, approvals]);
+
+  const otherProjectPendingApprovals = useMemo(() => {
+    const slug = activeProject?.slug;
+    if (!slug) return [];
+    return allPendingApprovals.filter((a) => a.state === 'pending' && a.project_slug !== slug);
+  }, [activeProject?.slug, allPendingApprovals]);
+
+  const totalPendingApprovals = pendingApprovals.length + otherProjectPendingApprovals.length;
 
   const needsInputRoutes = useMemo(() => {
     const slug = activeProject?.slug;
@@ -242,7 +259,7 @@ export function NowScreen() {
   }, [activeProject?.slug, sessionRoutes]);
 
   const totalNeedsYou =
-    pendingApprovals.length + needsYouItems.length + needsInputRoutes.length;
+    totalPendingApprovals + needsYouItems.length + needsInputRoutes.length;
 
   const heroTitle =
     totalNeedsYou === 0
@@ -254,10 +271,12 @@ export function NowScreen() {
   const heroSubtitle =
     totalNeedsYou === 0
       ? `${activeAgentCount} active${staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · ${runningItems.length} in flight${activeProject ? ` in ${activeProject.name}` : ''}`
-      : pendingApprovals.length > 0 && needsYouItems.length > 0
-        ? `${pendingApprovals.length} pending ${pendingApprovals.length === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} review/blocker ${needsYouItems.length === 1 ? 'item' : 'items'}.`
-        : pendingApprovals.length > 0
-          ? 'Pending approval cards awaiting your decision.'
+      : totalPendingApprovals > 0 && needsYouItems.length > 0
+        ? `${totalPendingApprovals} pending ${totalPendingApprovals === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} review/blocker ${needsYouItems.length === 1 ? 'item' : 'items'}.`
+        : totalPendingApprovals > 0
+          ? otherProjectPendingApprovals.length > 0 && pendingApprovals.length === 0
+            ? 'Pending approval cards awaiting your decision in another project.'
+            : 'Pending approval cards awaiting your decision.'
           : 'Blocked items or changes requested need attention.';
 
   const findAgent = (id?: string | null) =>
@@ -372,6 +391,50 @@ export function NowScreen() {
             {pendingApprovals.map((apr) => (
               <ApprovalCard key={apr.id} approval={apr} />
             ))}
+          </View>
+        ) : null}
+
+        {otherProjectPendingApprovals.length > 0 ? (
+          <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+            <Text style={[typography.sectionTitle, { color: colors.warning }]}>
+              Waiting in other projects
+            </Text>
+            {otherProjectPendingApprovals.map((apr) => {
+              const projName =
+                projects.find((p) => p.slug === apr.project_slug)?.name || apr.project_slug;
+              return (
+                <View key={apr.id} style={{ gap: 6 }}>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <Badge label={projName} tone="warning" icon="code-branch" />
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => void selectProject(apr.project_slug)}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 3,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        opacity: pressed ? 0.75 : 1,
+                      })}
+                    >
+                      <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                        {`Switch to ${projName}`}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <ApprovalCard approval={apr} />
+                </View>
+              );
+            })}
           </View>
         ) : null}
 

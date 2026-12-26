@@ -1,14 +1,14 @@
 //! REST handlers for bootstrap, projects, agents, bridges, config snippets, GitHub sync, and tokens.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use bridge_core::{
-    AgentPresence, AgentRole, ApprovalFilter, BridgeError, CreateToken, CreatedToken,
-    DispatchRouteFilter, ItemFilter, Project, ReadMessagesFilter, RegisterAgent, ThreadFilter,
-    TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
+    AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
+    CreatedToken, DispatchRouteFilter, ItemFilter, Project, ReadMessagesFilter, RegisterAgent,
+    ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
     validate_http_url,
 };
 use bridge_mcp::McpCaller;
@@ -18,8 +18,10 @@ use serde_json::{Value, json};
 use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
-use crate::review_summary::{ReviewSummary, compute_review_summary};
-use crate::routes::telemetry::load_agent_telemetry;
+use crate::review_summary::ReviewSummary;
+use crate::routes::telemetry::{
+    LoadedTelemetryContext, compute_agent_telemetry_with_loaded, compute_review_summaries_map,
+};
 use crate::routes::{clean_opt, extract_caller, resolve_actor};
 use crate::snippets::{ConfigSnippetsResponse, build_config_snippets};
 use crate::state::AppState;
@@ -46,44 +48,42 @@ struct AuthStatus {
     dev_no_auth: bool,
 }
 
-async fn load_bootstrap_dispatch(
+const PENDING_APPROVALS_BOOTSTRAP_LIMIT: usize = 200;
+
+async fn load_bootstrap_approvals(
     state: &AppState,
     active_project: Option<&str>,
-) -> ApiResult<Value> {
-    let control = state.store.get_dispatch_control().await?;
-    let routes = state
+) -> ApiResult<(
+    Vec<bridge_core::ApprovalRequest>,
+    Vec<bridge_core::ApprovalRequest>,
+    usize,
+)> {
+    let approvals = state
         .store
-        .list_session_routes(DispatchRouteFilter {
+        .list_approvals(ApprovalFilter {
             project_slug: active_project.map(ToString::to_string),
-            ..Default::default()
+            state: None,
+            limit: Some(50),
         })
         .await?;
-    let waiters = state.store.list_active_waiters(None).await?;
-    Ok(json!({
-        "control": control,
-        "routes": routes,
-        "waiters": waiters,
-    }))
-}
-
-async fn load_bootstrap_reviews(
-    state: &AppState,
-    items: &[bridge_core::WorkItem],
-) -> ApiResult<(
-    Vec<bridge_core::ReviewRecord>,
-    BTreeMap<String, ReviewSummary>,
-)> {
-    let mut reviews = Vec::new();
-    let mut review_summaries: BTreeMap<String, ReviewSummary> = BTreeMap::new();
-    for item in items {
-        let item_reviews = state.store.list_reviews(&item.id).await?;
-        review_summaries.insert(item.id.clone(), compute_review_summary(item, &item_reviews));
-        reviews.extend(item_reviews);
-    }
-    Ok((reviews, review_summaries))
+    let pending_approvals = state
+        .store
+        .list_approvals(ApprovalFilter {
+            project_slug: None,
+            state: Some(ApprovalState::Pending),
+            limit: Some(PENDING_APPROVALS_BOOTSTRAP_LIMIT),
+        })
+        .await?;
+    let pending_approvals_total = if pending_approvals.len() < PENDING_APPROVALS_BOOTSTRAP_LIMIT {
+        pending_approvals.len()
+    } else {
+        state.store.count_pending_approvals().await?
+    };
+    Ok((approvals, pending_approvals, pending_approvals_total))
 }
 
 /// `GET /api/bootstrap?project=<slug>`
+#[allow(clippy::too_many_lines)]
 pub async fn get_bootstrap(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
@@ -110,18 +110,82 @@ pub async fn get_bootstrap(
         .as_ref()
         .and_then(|p| p.discord_channel_id.as_deref());
 
+    // Fetch global snapshots once (single batch review query) and reuse for both bootstrap and telemetry.
     let agents = state.store.list_agents().await?;
-    let items = state
+    let all_items = state.store.list_items(ItemFilter::default()).await?;
+    let all_reviews = state.store.list_all_reviews().await?;
+    let all_review_summaries = compute_review_summaries_map(&all_items, &all_reviews);
+    let all_locks = state.store.list_locks(None).await?;
+    let all_typing = state.store.list_typing(None, None).await?;
+    let control = state.store.get_dispatch_control().await?;
+    let all_routes = state
         .store
-        .list_items(ItemFilter {
-            project_slug: active_project.clone(),
-            ..Default::default()
-        })
+        .list_session_routes(DispatchRouteFilter::default())
         .await?;
+    let waiters = state.store.list_active_waiters(None).await?;
 
-    let (reviews, review_summaries) = load_bootstrap_reviews(&state, &items).await?;
+    let agent_telemetry = compute_agent_telemetry_with_loaded(
+        &state,
+        &LoadedTelemetryContext {
+            agents: &agents,
+            items: &all_items,
+            reviews: &all_reviews,
+            review_summaries: &all_review_summaries,
+            locks: &all_locks,
+            typing: &all_typing,
+            routes: &all_routes,
+            waiters: &waiters,
+        },
+    )
+    .await?;
 
-    let locks = state.store.list_locks(active_project.as_deref()).await?;
+    let items: Vec<bridge_core::WorkItem> = all_items
+        .into_iter()
+        .filter(|i| {
+            active_project
+                .as_deref()
+                .is_none_or(|p| i.project_slug == p)
+        })
+        .collect();
+    let active_item_ids: BTreeSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    let reviews: Vec<bridge_core::ReviewRecord> = all_reviews
+        .into_iter()
+        .filter(|r| active_item_ids.contains(r.item_id.as_str()))
+        .collect();
+    let review_summaries: BTreeMap<String, ReviewSummary> = all_review_summaries
+        .into_iter()
+        .filter(|(id, _)| active_item_ids.contains(id.as_str()))
+        .collect();
+    let locks: Vec<bridge_core::ResourceLock> = all_locks
+        .into_iter()
+        .filter(|l| {
+            active_project
+                .as_deref()
+                .is_none_or(|p| l.project_slug == p)
+        })
+        .collect();
+    let typing: Vec<bridge_core::TypingIndicator> = all_typing
+        .into_iter()
+        .filter(|t| {
+            active_project
+                .as_deref()
+                .is_none_or(|p| t.project_slug == p)
+        })
+        .collect();
+    let routes: Vec<bridge_core::SessionRoute> = all_routes
+        .into_iter()
+        .filter(|r| {
+            active_project
+                .as_deref()
+                .is_none_or(|p| r.project_slug == p)
+        })
+        .collect();
+    let dispatch = json!({
+        "control": control,
+        "routes": routes,
+        "waiters": waiters,
+    });
+
     let messages = state
         .store
         .read_messages(ReadMessagesFilter {
@@ -138,21 +202,8 @@ pub async fn get_bootstrap(
         })
         .await?;
     let latest_seq = state.store.latest_seq().await?;
-    let typing = state
-        .store
-        .list_typing(active_project.as_deref(), None)
-        .await?;
-    let dispatch = load_bootstrap_dispatch(&state, active_project.as_deref()).await?;
-    let agent_telemetry = load_agent_telemetry(&state).await?;
-    let approvals = state
-        .store
-        .list_approvals(ApprovalFilter {
-            project_slug: active_project.clone(),
-            state: None,
-            limit: Some(50),
-        })
-        .await?;
-    let pending_approvals_total = state.store.count_pending_approvals().await?;
+    let (approvals, pending_approvals, pending_approvals_total) =
+        load_bootstrap_approvals(&state, active_project.as_deref()).await?;
     let followed_thread_ids = state
         .store
         .list_followed_threads(&caller.agent_id, active_project.as_deref())
@@ -177,6 +228,7 @@ pub async fn get_bootstrap(
         "threads": threads,
         "typing": typing,
         "approvals": approvals,
+        "pending_approvals": pending_approvals,
         "pending_approvals_total": pending_approvals_total,
         "followed_thread_ids": followed_thread_ids,
         "dispatch": dispatch,

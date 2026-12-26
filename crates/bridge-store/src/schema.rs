@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     author_id TEXT NOT NULL,
     author_model TEXT,
     assignee_id TEXT,
+    claimed_at TEXT,
     lease_expires_at TEXT,
     lease_note TEXT,
     pr_number INTEGER,
@@ -446,6 +447,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "external_readonly",
             "ALTER TABLE work_items ADD COLUMN external_readonly INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "claimed_at",
+            "ALTER TABLE work_items ADD COLUMN claimed_at TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -527,6 +532,7 @@ mod tests {
         assert!(item_cols.contains("blocked_by_json"));
         assert!(item_cols.contains("acceptance_criteria_json"));
         assert!(item_cols.contains("external_readonly"));
+        assert!(item_cols.contains("claimed_at"));
 
         let apr_cols = table_columns(&conn, "approvals").unwrap();
         assert!(apr_cols.contains("option_specs_json"));

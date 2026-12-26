@@ -287,6 +287,10 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn list_all_reviews(&self) -> BridgeResult<Vec<ReviewRecord>> {
+        self.with_conn(|conn| reviews::list_all_reviews(conn)).await
+    }
+
     async fn review_queue(&self, filter: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>> {
         self.with_conn(move |conn| reviews::review_queue(conn, &filter))
             .await

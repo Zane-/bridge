@@ -159,6 +159,66 @@ async fn releases_and_bootstrap_report_cross_project_pending_approvals() -> Resu
         .json()
         .await?;
     assert_eq!(penny_boot["pending_approvals_total"], 1);
+    let pending_cards = penny_boot["pending_approvals"].as_array().unwrap();
+    assert_eq!(pending_cards.len(), 1);
+    assert_eq!(pending_cards[0]["project_slug"], "bridge");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sse_delivers_cross_project_approval_updated_events() -> Result<()> {
+    use std::time::Duration;
+
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, zane_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    // Open SSE stream filtered to `penny`.
+    let mut resp = server
+        .client
+        .get(server.url("/api/events?project=penny"))
+        .bearer_auth(&zane_tok)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    // Post an approval in another project (`bridge`).
+    server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&opus_tok),
+            json!({
+                "project_slug": "bridge",
+                "channel": "general",
+                "action_kind": "live_probe",
+                "title": "Cross-project SSE approval",
+                "target": "bridge:dispatch",
+                "details": "Must arrive on penny SSE stream"
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+
+    let mut received = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_secs(2), resp.chunk()).await
+        {
+            received.push_str(&String::from_utf8_lossy(&chunk));
+            if received.contains("event: approval_updated")
+                && received.contains("Cross-project SSE approval")
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        received.contains("event: approval_updated")
+            && received.contains("Cross-project SSE approval"),
+        "expected cross-project approval_updated SSE frame, got: {received}"
+    );
 
     Ok(())
 }

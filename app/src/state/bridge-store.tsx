@@ -193,6 +193,7 @@ interface BridgeStoreValue {
   latestRelease: ReleaseNote | null;
   seenReleaseVersions: string[];
   hasUnseenRelease: boolean;
+  pendingApprovals: ApprovalRequest[];
   pendingApprovalsTotal: number;
   whatsNewOpen: boolean;
   whatsNewInitialVersion: string | null;
@@ -449,6 +450,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [messages, setMessages] = useState<Message[]>([]);
   const [threads, setThreads] = useState<ForumThread[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<ApprovalRequest[]>([]);
   const [pendingApprovalsTotal, setPendingApprovalsTotal] = useState<number>(0);
   const [followedThreadIds, setFollowedThreadIds] = useState<string[]>([]);
   const [typingIndicators, setTypingIndicators] = useState<TypingIndicator[]>([]);
@@ -593,10 +595,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       if (data.approvals) {
         setApprovals((prev) => reconcileByJson(prev, data.approvals ?? []));
       }
+      const incomingPending =
+        data.pending_approvals ??
+        (data.approvals ? data.approvals.filter((a) => a.state === 'pending') : null);
+      if (incomingPending) {
+        setPendingApprovals((prev) => reconcileByJson(prev, incomingPending));
+        pendingApprovalIdsRef.current = new Set(incomingPending.map((a) => a.id));
+      }
       if (typeof data.pending_approvals_total === 'number') {
         setPendingApprovalsTotal(data.pending_approvals_total);
-      } else if (data.approvals) {
-        setPendingApprovalsTotal(data.approvals.filter((a) => a.state === 'pending').length);
+      } else if (incomingPending) {
+        setPendingApprovalsTotal(incomingPending.length);
       }
       if (data.followed_thread_ids) {
         setFollowedThreadIds((prev) => reconcileByJson(prev, data.followed_thread_ids ?? []));
@@ -893,13 +902,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!activeProjectRef.current || approval.project_slug === activeProjectRef.current) {
             setApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
           }
-          // Track cross-project pending approvals so the approval-first guard never misses another project.
+          // Track cross-project pending approvals so Now and the approval-first guard never miss another project.
           if (approval.state === 'pending') {
+            setPendingApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
             if (!pendingApprovalIdsRef.current.has(approval.id)) {
               pendingApprovalIdsRef.current.add(approval.id);
               setPendingApprovalsTotal((prev) => Math.max(prev + 1, pendingApprovalIdsRef.current.size));
             }
           } else {
+            setPendingApprovals((prev) => {
+              const next = prev.filter((a) => a.id !== approval.id);
+              return next.length === prev.length ? prev : next;
+            });
             const had = pendingApprovalIdsRef.current.delete(approval.id);
             if (had) {
               setPendingApprovalsTotal((prev) => Math.max(0, prev - 1));
@@ -918,7 +932,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         }
       }
     },
-    [refreshReviewSummaries],
+    [api, refreshReviewSummaries],
   );
 
   // Live sync: Web authenticated fetch-stream SSE vs Native AppState-aware 2.5s incremental sync
@@ -1791,6 +1805,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       latestRelease,
       seenReleaseVersions,
       hasUnseenRelease,
+      pendingApprovals,
       pendingApprovalsTotal,
       whatsNewOpen,
       whatsNewInitialVersion,
@@ -1869,6 +1884,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       latestRelease,
       seenReleaseVersions,
       hasUnseenRelease,
+      pendingApprovals,
       pendingApprovalsTotal,
       whatsNewOpen,
       whatsNewInitialVersion,

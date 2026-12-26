@@ -176,6 +176,7 @@ impl BridgeStore for InMemoryStore {
             author_id: input.author_id,
             author_model: input.author_model,
             assignee_id: None,
+            claimed_at: None,
             lease_expires_at: None,
             lease_note: None,
             pr_number: input.pr_number,

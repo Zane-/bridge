@@ -150,6 +150,24 @@ pub(crate) fn list_reviews(conn: &Connection, item_id: &str) -> BridgeResult<Vec
     Ok(reviews)
 }
 
+/// Lists all reviews across every work item in chronological order in a single query.
+pub(crate) fn list_all_reviews(conn: &Connection) -> BridgeResult<Vec<ReviewRecord>> {
+    let sql = format!("{REVIEW_SELECT} ORDER BY created_at ASC, rowid ASC");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare list_all_reviews", &err))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_review(row)))
+        .map_err(|err| map_sqlite_err("query list_all_reviews", &err))?;
+
+    let mut reviews = Vec::new();
+    for row in rows {
+        let parsed = row.map_err(|err| map_sqlite_err("read all reviews row", &err))?;
+        reviews.push(parsed?);
+    }
+    Ok(reviews)
+}
+
 /// Returns work items awaiting review according to `filter`.
 ///
 /// Eligible items are:

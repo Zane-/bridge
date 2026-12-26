@@ -203,6 +203,9 @@ pub struct WorkItem {
     /// Agent currently holding the lease, if claimed.
     #[serde(default)]
     pub assignee_id: Option<String>,
+    /// RFC 3339 UTC timestamp when the current claim lease was acquired or renewed.
+    #[serde(default)]
+    pub claimed_at: Option<String>,
     /// RFC 3339 UTC timestamp when the current claim lease expires.
     #[serde(default)]
     pub lease_expires_at: Option<String>,

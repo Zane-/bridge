@@ -803,6 +803,11 @@ pub trait BridgeStore: Send + Sync {
     /// Lists all reviews recorded for `item_id` in chronological order.
     async fn list_reviews(&self, item_id: &str) -> BridgeResult<Vec<ReviewRecord>>;
 
+    /// Lists all reviews across every work item in chronological order in a single query.
+    async fn list_all_reviews(&self) -> BridgeResult<Vec<ReviewRecord>> {
+        Ok(Vec::new())
+    }
+
     /// Returns work items awaiting review according to `filter`.
     async fn review_queue(&self, filter: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>>;
 

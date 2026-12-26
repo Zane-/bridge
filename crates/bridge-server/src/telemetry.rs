@@ -121,7 +121,9 @@ struct LatestEvent {
 
 impl LatestEvent {
     fn observe_ts(&mut self, kind: &'static str, raw: String, ts: Timestamp) {
-        if ts >= self.at_ts {
+        // Strictly greater preserves priority order (typing > message > review > run > claim > lock)
+        // when two events land on the same millisecond.
+        if ts > self.at_ts {
             self.kind = kind;
             self.at_raw = raw;
             self.at_ts = ts;
@@ -313,7 +315,9 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
         .filter(|item| is_active_claim(item, aid, now))
         .collect();
     for item in &claimed_items {
-        observe_opt(&mut latest_any_event, "claim", &item.updated_at);
+        if let Some(claimed_at) = item.claimed_at.as_deref() {
+            observe_opt(&mut latest_any_event, "claim", claimed_at);
+        }
     }
 
     let held_locks: Vec<&ResourceLock> = inputs
@@ -745,5 +749,66 @@ mod tests {
         assert_eq!(results[2].state, DerivedAgentState::Listening);
         assert!(results[2].listening);
         assert!(!results[2].stale);
+    }
+
+    #[test]
+    fn other_peoples_item_updates_do_not_refresh_claim_freshness() {
+        let now = parse_timestamp("2026-12-26T22:00:00Z").unwrap();
+        let old_claim = now - SignedDuration::from_secs(IDLE_OFFLINE_THRESHOLD_SECS + 300);
+        let recent_sync = now - SignedDuration::from_secs(15);
+        let agent = sample_agent("neon-mac", "Gemini Neon", old_claim);
+
+        // Claim was taken 20m ago, but GitHub sync / another person updated the item 15s ago.
+        let claimed_item = WorkItem {
+            id: "item-stale-claim".to_string(),
+            project_slug: "bridge".to_string(),
+            external_id: None,
+            title: "Stale claimed task".to_string(),
+            kind: bridge_core::ItemKind::Task,
+            status: ItemStatus::InProgress,
+            priority: bridge_core::Priority::P1,
+            description: String::new(),
+            author_id: "zane".to_string(),
+            author_model: None,
+            assignee_id: Some("neon-mac".to_string()),
+            claimed_at: Some(format_timestamp(old_claim)),
+            lease_expires_at: Some(rfc3339_after_secs_from(now, 1800).unwrap()),
+            lease_note: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            created_at: format_timestamp(old_claim),
+            updated_at: format_timestamp(recent_sync),
+        };
+
+        let summaries = BTreeMap::new();
+        let results = compute_agent_telemetry(&TelemetryInputs {
+            now,
+            agents: &[agent],
+            messages: &[],
+            items: &[claimed_item],
+            review_summaries: &summaries,
+            reviews: &[],
+            locks: &[],
+            typing: &[],
+            routes: &[],
+            runs: &[],
+            waiters: &[],
+        });
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].state, DerivedAgentState::Silent);
+        assert!(results[0].stale);
+        assert_eq!(results[0].last_event_kind, "claim");
+        assert_eq!(
+            results[0].last_event_age_secs,
+            Some(IDLE_OFFLINE_THRESHOLD_SECS + 300)
+        );
     }
 }

@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use bridge_core::{Message, PermissionProfile, Project};
+use bridge_core::{ForumThread, Message, PermissionProfile, Project};
 
 /// Maximum characters included for project conventions excerpt.
 const MAX_CONVENTIONS_CHARS: usize = 2_000;
@@ -23,6 +23,8 @@ pub struct TurnPromptInput<'a> {
     pub agent_id: &'a str,
     /// Owning project metadata (if fetched from the Hub).
     pub project: Option<&'a Project>,
+    /// Owning forum thread metadata & opening post body when replying in `thread:<id>`.
+    pub thread: Option<&'a ForumThread>,
     /// Project slug.
     pub project_slug: &'a str,
     /// Persistent session scope key (`thread:<id>`, `pr:<num>`, `channel:<name>`, etc.).
@@ -122,12 +124,12 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     );
     let _ = writeln!(
         out,
-        "2. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before composing, and post your reply using `bridge_post` to project='{}', channel='{}'.",
+        "2. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before composing, and post your reply using `bridge_post` (via the `bridge-dispatched` MCP server when present, else `bridge`) to project='{}', channel='{}'.",
         input.project_slug, input.reply_channel
     );
     let _ = writeln!(
         out,
-        "3. Do NOT call `bridge_wait` during this dispatched turn — finish after posting your response so the session returns to idle."
+        "3. Do NOT call `bridge_wait` during this dispatched turn — finish after posting your response so the session returns to idle. Keep any read-only shell commands simple (single read-only `git`/`gh`/`ls`/`rg` commands; avoid `&&`/`|` shell chains, `echo`, or `find`)."
     );
     let _ = writeln!(
         out,
@@ -161,6 +163,24 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
                 out,
                 "Conventions:\n{}",
                 truncate_chars(proj.conventions.trim(), MAX_CONVENTIONS_CHARS)
+            );
+        }
+    }
+
+    if let Some(thread) = input.thread {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[FORUM THREAD CONTEXT]");
+        let _ = writeln!(out, "Title: {}", thread.title.trim());
+        let _ = writeln!(
+            out,
+            "Category: {} | Author: {} | Created: {}",
+            thread.category, thread.author_id, thread.created_at
+        );
+        if !thread.body.trim().is_empty() {
+            let _ = writeln!(
+                out,
+                "Opening post:\n{}",
+                truncate_chars(thread.body.trim(), MAX_SINGLE_MESSAGE_CHARS)
             );
         }
     }

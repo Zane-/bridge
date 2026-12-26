@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl,
-    DispatchRun, HubEvent, Message, Project, SessionRoute, SessionState,
+    DispatchRun, ForumThread, HubEvent, Message, Project, SessionRoute, SessionState,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -19,6 +19,11 @@ pub struct HubClient {
     base_url: String,
     token: String,
     http: Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadDetailResponse {
+    thread: ForumThread,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +111,31 @@ impl HubClient {
             .json()
             .await
             .context("decode /api/projects")
+    }
+
+    /// Fetches a forum thread's metadata and opening post body (`GET /api/threads/{id}`).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn get_thread(&self, thread_id: &str) -> Result<ForumThread> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/threads/{}",
+                self.base_url,
+                thread_id.trim()
+            ))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/threads/{id}")?;
+        let detail: ThreadDetailResponse = ensure_ok(resp, "GET /api/threads/{id}")
+            .await?
+            .json()
+            .await
+            .context("decode /api/threads/{id}")?;
+        Ok(detail.thread)
     }
 
     /// Reads messages matching optional project, channel, `since` seq, and limit.

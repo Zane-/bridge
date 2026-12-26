@@ -328,22 +328,42 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
         "permissions": {
             "allow": [
                 format!("read_file({cwd_str})"),
-                "mcp(bridge/*)",
+                "mcp(bridge-dispatched/*)",
                 "command(git status)",
                 "command(git show)",
                 "command(git log)",
                 "command(git diff)",
                 "command(git rev-parse)",
                 "command(git merge-base)",
+                "command(git branch -a)",
+                "command(git branch -r)",
+                "command(git branch -l)",
+                "command(git branch --list)",
+                "command(git branch --show-current)",
+                "command(git grep)",
+                "command(git ls-files)",
+                "command(git describe)",
                 "command(gh pr view)",
                 "command(gh pr diff)",
-                "command(gh pr checks)"
+                "command(gh pr checks)",
+                "command(gh pr list)",
+                "command(ls)",
+                "command(rg)",
+                "command(wc)",
+                "command(head)",
+                "command(tail)",
+                "command(stat)"
             ],
             "deny": [
                 "write_file(*)",
+                "mcp(bridge/*)",
                 format!("read_file({})", env_path.to_string_lossy()),
                 format!("read_file({})", env_local_path.to_string_lossy()),
                 format!("read_file({})", env_prod_path.to_string_lossy()),
+                "read_file(*.token)",
+                "read_file(**/*.token)",
+                "read_file(*.local.toml)",
+                "read_file(**/*.local.toml)",
                 "command(git log --output)",
                 "command(git diff --no-index)",
                 "read_url(*)",
@@ -490,7 +510,62 @@ impl AgentDriver for AgyDriver {
         let parsed = parse_cli_json_output(&raw);
         let confirmed_sid = parsed
             .session_id
+            .clone()
             .or_else(|| (!req.session_id.trim().is_empty()).then(|| req.session_id.clone()));
+
+        // In headless `request-review` mode, any unlisted tool/command hits `Ask`, which causes
+        // `agy` to exit 0 immediately with `denied_actions` and an empty `response` before the
+        // agent can post its reply. Automatically run one resume recovery turn so the agent
+        // finishes and posts its reply instead of leaving the user on read.
+        let aborted_on_ask = !parsed.denied_actions.is_empty()
+            && parsed
+                .summary
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty());
+        if aborted_on_ask {
+            let denied_summary = parsed.denied_actions.join("; ");
+            if let Some(ref sid) = confirmed_sid {
+                let mut recovery_req = req.clone();
+                recovery_req.session_id = sid.clone();
+                recovery_req.resume_existing = true;
+                recovery_req.prompt = format!(
+                    "[SANDBOX RECOVERY]\n\
+                     Your previous tool call was blocked by the read-only sandbox ({denied_summary}).\n\
+                     Do NOT retry that command or any shell pipeline (`&&`, `|`, `find`, `echo`, etc.).\n\
+                     Using only what you already read plus `read_file` and the `bridge-dispatched` MCP server, \
+                     finish answering the user and call `bridge_post` right now to project='{}', channel='{}'.",
+                    req.project_slug, req.reply_channel
+                );
+                let rec_spec = self.build_command_spec(&recovery_req, guard.path())?;
+                let rec_raw = execute_command_spec(&rec_spec, req.timeout_secs).await?;
+                let rec_parsed = parse_cli_json_output(&rec_raw);
+                let rec_sid = rec_parsed.session_id.or(confirmed_sid);
+                let still_aborted = !rec_parsed.denied_actions.is_empty()
+                    && rec_parsed
+                        .summary
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty());
+                if still_aborted {
+                    return Err(DriverError::NonZeroExit {
+                        code: Some(0),
+                        stderr: format!(
+                            "agy turn aborted on denied_actions even after recovery: {}",
+                            rec_parsed.denied_actions.join("; ")
+                        ),
+                    });
+                }
+                return Ok(DriverTurnOutput {
+                    session_id: rec_sid,
+                    summary: rec_parsed.summary,
+                    raw_stdout: rec_raw,
+                });
+            }
+            return Err(DriverError::NonZeroExit {
+                code: Some(0),
+                stderr: format!("agy turn aborted on denied_actions: {denied_summary}"),
+            });
+        }
+
         Ok(DriverTurnOutput {
             session_id: confirmed_sid,
             summary: parsed.summary,
@@ -598,16 +673,18 @@ pub fn driver_for_agent(agent: &AgentDispatchConfig) -> Arc<dyn AgentDriver> {
     }
 }
 
-/// Parsed session ID and short summary extracted from CLI stdout JSON.
+/// Parsed session ID, short summary, and any denied tool actions extracted from CLI stdout JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCliOutput {
     /// Extracted `session_id` or `conversation_id`, if present.
     pub session_id: Option<String>,
     /// Short human-readable summary excerpt, if present.
     pub summary: Option<String>,
+    /// Concise descriptions of any `denied_actions` reported by the CLI (e.g. `agy` headless `Ask` aborts).
+    pub denied_actions: Vec<String>,
 }
 
-/// Extracts `session_id`/`conversation_id` and a short summary from CLI JSON output without panicking.
+/// Extracts `session_id`/`conversation_id`, summary, and `denied_actions` from CLI JSON output without panicking.
 #[must_use]
 pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
     let trimmed = raw_stdout.trim();
@@ -615,6 +692,7 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
         return ParsedCliOutput {
             session_id: None,
             summary: None,
+            denied_actions: Vec::new(),
         };
     }
 
@@ -631,6 +709,7 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
         return ParsedCliOutput {
             session_id: None,
             summary: (!excerpt.is_empty()).then_some(excerpt),
+            denied_actions: Vec::new(),
         };
     };
 
@@ -659,9 +738,44 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
                 .map(|s| s.chars().take(240).collect::<String>())
         });
 
+    let denied_actions = val
+        .get("denied_actions")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |items| {
+            items
+                .iter()
+                .filter_map(|entry| {
+                    if let Some(s) = entry.as_str() {
+                        let t = s.trim();
+                        return (!t.is_empty()).then(|| t.chars().take(160).collect());
+                    }
+                    let tool = entry
+                        .get("tool")
+                        .or_else(|| entry.get("tool_name"))
+                        .or_else(|| entry.get("name"))
+                        .and_then(Value::as_str)
+                        .map_or("tool", str::trim);
+                    let detail = entry
+                        .get("command")
+                        .or_else(|| entry.get("description"))
+                        .or_else(|| entry.get("reason"))
+                        .or_else(|| entry.get("detail"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let text = detail.map_or_else(
+                        || tool.to_string(),
+                        |d| format!("{tool}: {}", d.chars().take(140).collect::<String>()),
+                    );
+                    Some(text)
+                })
+                .collect()
+        });
+
     ParsedCliOutput {
         session_id,
         summary,
+        denied_actions,
     }
 }
 

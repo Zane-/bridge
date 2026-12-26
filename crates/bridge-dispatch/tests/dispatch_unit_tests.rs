@@ -500,13 +500,24 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
     assert_eq!(agy_settings["allowNonWorkspaceAccess"], false);
     assert_eq!(agy_settings["enableTerminalSandbox"], true);
     let allow = agy_settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.iter().any(|v| v == "mcp(bridge-dispatched/*)"));
+    assert!(!allow.iter().any(|v| v == "mcp(bridge/*)"));
     assert!(allow.iter().any(|v| v == "command(gh pr view)"));
     assert!(allow.iter().any(|v| v == "command(gh pr diff)"));
     assert!(allow.iter().any(|v| v == "command(gh pr checks)"));
+    assert!(allow.iter().any(|v| v == "command(git grep)"));
+    assert!(allow.iter().any(|v| v == "command(git ls-files)"));
+    assert!(allow.iter().any(|v| v == "command(ls)"));
+    assert!(allow.iter().any(|v| v == "command(rg)"));
+    assert!(!allow.iter().any(|v| v == "command(find)"));
+    assert!(!allow.iter().any(|v| v == "command(git tag)"));
     assert!(!allow.iter().any(|v| v == "command(gh pr merge)"));
     assert!(!allow.iter().any(|v| v == "command(gh pr comment)"));
     let deny = agy_settings["permissions"]["deny"].as_array().unwrap();
     assert!(deny.iter().any(|v| v == "write_file(*)"));
+    assert!(deny.iter().any(|v| v == "mcp(bridge/*)"));
+    assert!(deny.iter().any(|v| v == "read_file(**/*.local.toml)"));
+    assert!(deny.iter().any(|v| v == "read_file(**/*.token)"));
     assert!(deny.iter().any(|v| v == "command(git log --output)"));
     assert!(deny.iter().any(|v| v == "command(git diff --no-index)"));
 
@@ -724,6 +735,30 @@ fn json_output_parser_and_prompt_provenance_headers() {
     );
     assert_eq!(agy_out.session_id.as_deref(), Some("conv-9"));
     assert_eq!(agy_out.summary.as_deref(), Some("Done"));
+    assert_eq!(agy_out.denied_actions, Vec::<String>::new());
+
+    let agy_denied = parse_cli_json_output(
+        "{\"conversation_id\":\"conv-10\",\"response\":\"\",\"denied_actions\":[{\"tool\":\"run_command\",\"command\":\"find web/src\"}]}",
+    );
+    assert_eq!(agy_denied.session_id.as_deref(), Some("conv-10"));
+    assert_eq!(agy_denied.summary, None);
+    assert_eq!(agy_denied.denied_actions, vec!["run_command: find web/src"]);
+
+    let thread = bridge_core::ForumThread {
+        id: "t1".to_string(),
+        project_slug: "bridge".to_string(),
+        title: "Migrate web to react native?".to_string(),
+        category: "architecture".to_string(),
+        body: "Should we build a native Expo iOS app + web?".to_string(),
+        author_id: "zane".to_string(),
+        author_model: None,
+        pinned: false,
+        locked: false,
+        tags: vec![],
+        reply_count: 1,
+        last_activity_at: "2026-12-26T00:00:00.000Z".to_string(),
+        created_at: "2026-12-26T00:00:00.000Z".to_string(),
+    };
 
     let proj = Project {
         id: "p1".to_string(),
@@ -761,6 +796,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
     let prompt = build_turn_prompt(&TurnPromptInput {
         agent_id: "opus-mac",
         project: Some(&proj),
+        thread: Some(&thread),
         project_slug: "bridge",
         scope_key: "thread:t1",
         reply_channel: "thread:t1",
@@ -769,6 +805,9 @@ fn json_output_parser_and_prompt_provenance_headers() {
         prior_context: &prior,
         new_messages: &new_msgs,
     });
+    assert!(prompt.contains("[FORUM THREAD CONTEXT]"));
+    assert!(prompt.contains("Title: Migrate web to react native?"));
+    assert!(prompt.contains("Should we build a native Expo iOS app + web?"));
     assert!(prompt.contains("[RECENT CONTEXT (ALREADY SEEN / BACKGROUND)]"));
     assert!(prompt.contains("[seq=#10 | author=zane (admin) | source=web"));
     assert!(prompt.contains("[NEW MESSAGES REQUIRING RESPONSE]"));

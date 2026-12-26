@@ -674,6 +674,10 @@ async fn execute_single_trigger(
         .await
         .ok()
         .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
+    let thread_meta = match scope.reply_channel.strip_prefix("thread:") {
+        Some(tid) if !tid.trim().is_empty() => agent.client.get_thread(tid).await.ok(),
+        _ => None,
+    };
     let channel_msgs = agent
         .client
         .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
@@ -699,6 +703,7 @@ async fn execute_single_trigger(
     let prompt = build_turn_prompt(&TurnPromptInput {
         agent_id,
         project: project_meta.as_ref(),
+        thread: thread_meta.as_ref(),
         project_slug,
         scope_key: &scope.scope_key,
         reply_channel: &scope.reply_channel,

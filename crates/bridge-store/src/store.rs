@@ -822,6 +822,11 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn count_pending_approvals(&self) -> BridgeResult<usize> {
+        self.with_conn(|conn| approvals::count_pending_approvals(conn))
+            .await
+    }
+
     async fn decide_approval(
         &self,
         input: DecideApproval,

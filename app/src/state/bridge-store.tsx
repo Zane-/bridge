@@ -28,6 +28,7 @@ import type {
   AcceptanceCriterion,
   ActiveWaiter,
   AgentPresence,
+  AgentTelemetry,
   ApprovalRequest,
   AttachmentMeta,
   BootstrapResponse,
@@ -92,6 +93,7 @@ interface BridgeStoreValue {
   dispatchControl: DispatchControl;
   sessionRoutes: SessionRoute[];
   activeWaiters: ActiveWaiter[];
+  agentTelemetry: AgentTelemetry[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -191,10 +193,12 @@ interface BridgeStoreValue {
   latestRelease: ReleaseNote | null;
   seenReleaseVersions: string[];
   hasUnseenRelease: boolean;
+  pendingApprovalsTotal: number;
   whatsNewOpen: boolean;
   whatsNewInitialVersion: string | null;
   openWhatsNew: (version?: string) => void;
-  closeWhatsNew: (markSeen?: boolean) => Promise<void>;
+  closeWhatsNew: (markSeen?: boolean, version?: string) => Promise<void>;
+  refreshAgentTelemetry: () => Promise<void>;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -445,11 +449,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [messages, setMessages] = useState<Message[]>([]);
   const [threads, setThreads] = useState<ForumThread[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [pendingApprovalsTotal, setPendingApprovalsTotal] = useState<number>(0);
   const [followedThreadIds, setFollowedThreadIds] = useState<string[]>([]);
   const [typingIndicators, setTypingIndicators] = useState<TypingIndicator[]>([]);
   const [dispatchControl, setDispatchControl] = useState<DispatchControl>(EMPTY_DISPATCH_CONTROL);
   const [sessionRoutes, setSessionRoutes] = useState<SessionRoute[]>([]);
   const [activeWaiters, setActiveWaiters] = useState<ActiveWaiter[]>([]);
+  const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -472,9 +478,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [latestReleaseVersion, setLatestReleaseVersion] = useState<string>(BUNDLED_LATEST_VERSION);
   const [seenReleaseVersions, setSeenReleaseVersions] = useState<string[]>([]);
   const [releasesLoaded, setReleasesLoaded] = useState(false);
+  const [releasesFromServer, setReleasesFromServer] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [whatsNewAutoOpened, setWhatsNewAutoOpened] = useState(false);
   const [whatsNewInitialVersion, setWhatsNewInitialVersion] = useState<string | null>(null);
   const autoOpenedReleaseRef = useRef<string | null>(null);
+  const pendingApprovalIdsRef = useRef<Set<string>>(new Set());
 
   // Refs for synchronous access in SSE/API closures
   const serverUrlRef = useRef(serverUrl);
@@ -584,6 +593,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       if (data.approvals) {
         setApprovals((prev) => reconcileByJson(prev, data.approvals ?? []));
       }
+      if (typeof data.pending_approvals_total === 'number') {
+        setPendingApprovalsTotal(data.pending_approvals_total);
+      } else if (data.approvals) {
+        setPendingApprovalsTotal(data.approvals.filter((a) => a.state === 'pending').length);
+      }
       if (data.followed_thread_ids) {
         setFollowedThreadIds((prev) => reconcileByJson(prev, data.followed_thread_ids ?? []));
       }
@@ -592,6 +606,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         setDispatchControl((prev) => reconcileByJson(prev, data.dispatch!.control));
         setSessionRoutes((prev) => reconcileByJson(prev, data.dispatch!.routes ?? []));
         setActiveWaiters((prev) => reconcileByJson(prev, data.dispatch!.waiters ?? []));
+      }
+      if (data.agent_telemetry) {
+        setAgentTelemetry((prev) => reconcileByJson(prev, data.agent_telemetry ?? []));
       }
       const seq = Number(data.latest_seq ?? 0);
       setLatestSeq((prev) => (prev === seq ? prev : seq));
@@ -875,6 +892,27 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!approval?.id) return;
           if (!activeProjectRef.current || approval.project_slug === activeProjectRef.current) {
             setApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
+          }
+          // Track cross-project pending approvals so the approval-first guard never misses another project.
+          if (approval.state === 'pending') {
+            if (!pendingApprovalIdsRef.current.has(approval.id)) {
+              pendingApprovalIdsRef.current.add(approval.id);
+              setPendingApprovalsTotal((prev) => Math.max(prev + 1, pendingApprovalIdsRef.current.size));
+            }
+          } else {
+            const had = pendingApprovalIdsRef.current.delete(approval.id);
+            if (had) {
+              setPendingApprovalsTotal((prev) => Math.max(0, prev - 1));
+            }
+            // Re-sync exact global count from server after any decision/cancel/expiry.
+            void api
+              .getReleases()
+              .then((res) => {
+                if (typeof res.pending_approvals_total === 'number') {
+                  setPendingApprovalsTotal(res.pending_approvals_total);
+                }
+              })
+              .catch(() => {});
           }
           break;
         }
@@ -1527,9 +1565,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const hasUnseenRelease = useMemo(() => {
-    if (!releasesLoaded || !latestRelease) return false;
+    if (!releasesLoaded || !releasesFromServer || !latestRelease) return false;
     return !seenReleaseVersions.includes(latestRelease.version);
-  }, [latestRelease, releasesLoaded, seenReleaseVersions]);
+  }, [latestRelease, releasesFromServer, releasesLoaded, seenReleaseVersions]);
 
   const releasePrefKey = useCallback(
     (agentId?: string | null) =>
@@ -1541,7 +1579,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   useEffect(() => {
     if (authPhase !== 'authenticated') {
       setReleasesLoaded(false);
+      setReleasesFromServer(false);
       setWhatsNewOpen(false);
+      setWhatsNewAutoOpened(false);
       autoOpenedReleaseRef.current = null;
       return;
     }
@@ -1560,14 +1600,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           mergedSeen.add(localSeen);
           void api.markReleaseSeen(localSeen).catch(() => {});
         }
+        if (typeof res.pending_approvals_total === 'number') {
+          setPendingApprovalsTotal(res.pending_approvals_total);
+        }
         setReleases(incomingReleases);
         setLatestReleaseVersion(latestVer);
         setSeenReleaseVersions(Array.from(mergedSeen));
+        setReleasesFromServer(true);
       } catch {
         if (!active) return;
+        // Fallback keeps manual replay working, but releasesFromServer stays false so auto-open
+        // never re-greets a user whose seen state couldn't be verified against the server.
         setReleases(BUNDLED_RELEASES);
         setLatestReleaseVersion(BUNDLED_LATEST_VERSION);
         setSeenReleaseVersions(localSeen ? [localSeen] : []);
+        setReleasesFromServer(false);
       } finally {
         if (active) setReleasesLoaded(true);
       }
@@ -1577,16 +1624,27 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     };
   }, [api, authPhase, caller?.agent_id, releasePrefKey]);
 
-  // Auto-open the What's New slideshow once per major release (latest release only, never over pending approvals).
+  // Approval-first guard covers ALL projects via server count + active-project local list.
   const hasPendingApproval = useMemo(
-    () => approvals.some((a) => a.state === 'pending'),
-    [approvals],
+    () => pendingApprovalsTotal > 0 || approvals.some((a) => a.state === 'pending'),
+    [approvals, pendingApprovalsTotal],
   );
 
+  // If an approval arrives while an auto-opened slideshow is showing, dismiss it immediately
+  // without marking the release seen so the approval is never buried behind the tour.
+  useEffect(() => {
+    if (whatsNewOpen && whatsNewAutoOpened && hasPendingApproval) {
+      setWhatsNewOpen(false);
+      setWhatsNewAutoOpened(false);
+    }
+  }, [hasPendingApproval, whatsNewAutoOpened, whatsNewOpen]);
+
+  // Auto-open once per major release (latest only, verified from server, never over pending approvals).
   useEffect(() => {
     if (
       authPhase !== 'authenticated' ||
       !releasesLoaded ||
+      !releasesFromServer ||
       lastSyncedAt === null ||
       !latestRelease ||
       hasPendingApproval ||
@@ -1603,6 +1661,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     const timer = setTimeout(() => {
       autoOpenedReleaseRef.current = latestRelease.version;
       setWhatsNewInitialVersion(latestRelease.version);
+      setWhatsNewAutoOpened(true);
       setWhatsNewOpen(true);
     }, 320);
     return () => clearTimeout(timer);
@@ -1611,6 +1670,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     hasPendingApproval,
     lastSyncedAt,
     latestRelease,
+    releasesFromServer,
     releasesLoaded,
     seenReleaseVersions,
     whatsNewOpen,
@@ -1619,20 +1679,26 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const openWhatsNew = useCallback(
     (version?: string) => {
       setWhatsNewInitialVersion(version || latestRelease?.version || null);
+      setWhatsNewAutoOpened(false);
       setWhatsNewOpen(true);
     },
     [latestRelease?.version],
   );
 
   const closeWhatsNew = useCallback(
-    async (markSeen = true) => {
+    async (markSeen = true, shownVersion?: string) => {
       setWhatsNewOpen(false);
-      if (!markSeen || !latestRelease) return;
-      const version = latestRelease.version;
-      setSeenReleaseVersions((prev) => (prev.includes(version) ? prev : [...prev, version]));
-      await writePref(releasePrefKey(callerRef.current?.agent_id), version);
+      setWhatsNewAutoOpened(false);
+      const targetVersion = shownVersion || latestRelease?.version;
+      if (!markSeen || !targetVersion) return;
+      setSeenReleaseVersions((prev) =>
+        prev.includes(targetVersion) ? prev : [...prev, targetVersion],
+      );
+      if (latestRelease && targetVersion === latestRelease.version) {
+        await writePref(releasePrefKey(callerRef.current?.agent_id), targetVersion);
+      }
       try {
-        const res = await api.markReleaseSeen(version);
+        const res = await api.markReleaseSeen(targetVersion);
         if (res.seen_versions?.length) {
           setSeenReleaseVersions(res.seen_versions);
         }
@@ -1642,6 +1708,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     },
     [api, latestRelease, releasePrefKey],
   );
+
+  const refreshAgentTelemetry = useCallback(async () => {
+    try {
+      const res = await api.getAgentTelemetry(activeProjectRef.current || undefined);
+      setAgentTelemetry((prev) => reconcileByJson(prev, res.agents ?? []));
+    } catch {
+      // Non-fatal; next bootstrap or poll will reconcile.
+    }
+  }, [api]);
 
   const value = useMemo<BridgeStoreValue>(
     () => ({
@@ -1667,6 +1742,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       dispatchControl,
       sessionRoutes,
       activeWaiters,
+      agentTelemetry,
       latestSeq,
       bridges,
       connectionState,
@@ -1715,10 +1791,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       latestRelease,
       seenReleaseVersions,
       hasUnseenRelease,
+      pendingApprovalsTotal,
       whatsNewOpen,
       whatsNewInitialVersion,
       openWhatsNew,
       closeWhatsNew,
+      refreshAgentTelemetry,
     }),
     [
       api,
@@ -1743,6 +1821,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       dispatchControl,
       sessionRoutes,
       activeWaiters,
+      agentTelemetry,
       latestSeq,
       bridges,
       connectionState,
@@ -1790,10 +1869,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       latestRelease,
       seenReleaseVersions,
       hasUnseenRelease,
+      pendingApprovalsTotal,
       whatsNewOpen,
       whatsNewInitialVersion,
       openWhatsNew,
       closeWhatsNew,
+      refreshAgentTelemetry,
     ],
   );
 

@@ -20,6 +20,8 @@ pub struct ReleasesResponse {
     pub last_seen_version: Option<String>,
     /// All release versions marked seen by the authenticated person.
     pub seen_versions: Vec<String>,
+    /// Exact count of pending, unexpired approvals across all projects (used by the approval-first guard).
+    pub pending_approvals_total: usize,
     /// Ordered release entries (newest first).
     pub releases: Vec<ReleaseNote>,
 }
@@ -45,12 +47,14 @@ pub async fn get_releases(
     let caller = extract_caller(caller_ext)?;
     let manifest = release_manifest()?;
     let seen = state.store.list_seen_releases(&caller.agent_id).await?;
+    let pending_approvals_total = state.store.count_pending_approvals().await?;
     let last_seen_version = seen.last().map(|r| r.version.clone());
     let seen_versions = seen.into_iter().map(|r| r.version).collect();
     Ok(Json(ReleasesResponse {
         latest_version: manifest.latest_version.clone(),
         last_seen_version,
         seen_versions,
+        pending_approvals_total,
         releases: manifest.releases.clone(),
     }))
 }

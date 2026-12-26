@@ -123,6 +123,7 @@ export function WhatsNewModal() {
   const {
     releases,
     latestRelease,
+    pendingApprovalsTotal,
     whatsNewOpen,
     whatsNewInitialVersion,
     closeWhatsNew,
@@ -131,6 +132,7 @@ export function WhatsNewModal() {
   const [selectedVersion, setSelectedVersion] = useState<string>('');
   const [slideIndex, setSlideIndex] = useState(0);
   const [slideDir, setSlideDir] = useState<1 | -1>(1);
+  const wasOpenRef = React.useRef(false);
 
   const activeRelease: ReleaseNote | null = useMemo(() => {
     if (releases.length === 0) return null;
@@ -147,14 +149,17 @@ export function WhatsNewModal() {
   const isFirst = slideIndex <= 0;
   const isLast = slideIndex >= totalSlides - 1;
 
-  // Reset version & slide index cleanly whenever the modal opens.
+  // Reset version & slide index strictly on open (false -> true), never on background reloads.
   useEffect(() => {
-    if (!whatsNewOpen) return;
+    const justOpened = whatsNewOpen && !wasOpenRef.current;
+    wasOpenRef.current = whatsNewOpen;
+    if (!justOpened) return;
     const targetVer = whatsNewInitialVersion || latestRelease?.version || releases[0]?.version || '';
     setSelectedVersion(targetVer);
     setSlideIndex(0);
     setSlideDir(1);
-  }, [latestRelease, releases, whatsNewInitialVersion, whatsNewOpen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [whatsNewOpen, whatsNewInitialVersion]);
 
   // Modal backdrop + card spring entrance.
   const modalAnim = useSharedValue(0);
@@ -217,9 +222,9 @@ export function WhatsNewModal() {
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
         }
       }
-      void closeWhatsNew(true);
+      void closeWhatsNew(true, activeRelease?.version);
     },
-    [closeWhatsNew],
+    [activeRelease?.version, closeWhatsNew],
   );
 
   const handleCtaPress = useCallback(() => {
@@ -228,9 +233,9 @@ export function WhatsNewModal() {
     if (Platform.OS !== 'web') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     }
-    void closeWhatsNew(true);
+    void closeWhatsNew(true, activeRelease?.version);
     router.push(target);
-  }, [closeWhatsNew, currentSlide, router]);
+  }, [activeRelease?.version, closeWhatsNew, currentSlide, router]);
 
   // Keyboard navigation on Web (ArrowLeft / ArrowRight / Escape).
   useEffect(() => {
@@ -477,6 +482,40 @@ export function WhatsNewModal() {
                   );
                 })}
               </ScrollView>
+            ) : null}
+
+            {/* Waiting approval banner if manually replaying while an approval is pending */}
+            {pendingApprovalsTotal > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  void closeWhatsNew(false);
+                  router.push('/');
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: spacing.sm,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 8,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.warningSoft,
+                  borderWidth: 1,
+                  borderColor: colors.warningBorder,
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                  <Icon name="alert" size={14} color={colors.warning} />
+                  <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                    {pendingApprovalsTotal === 1
+                      ? '1 approval waiting — jump to Now'
+                      : `${pendingApprovalsTotal} approvals waiting — jump to Now`}
+                  </Text>
+                </View>
+                <Icon name="chevron-right" size={14} color={colors.warning} />
+              </Pressable>
             ) : null}
 
             {/* Interactive progress bar segments */}

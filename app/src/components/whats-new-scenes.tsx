@@ -235,13 +235,13 @@ function DispatcherScene({ active }: { active: boolean }) {
             paddingHorizontal: 8,
             paddingVertical: 3,
             borderRadius: radius.full,
-            backgroundColor: colors.successSoft,
+            backgroundColor: colors.warningSoft,
             borderWidth: 1,
-            borderColor: colors.successBorder,
+            borderColor: colors.warningBorder,
           }}
         >
-          <Text style={[typography.caption, { color: colors.success, fontWeight: '700', fontSize: 10.5 }]}>
-            READ · REVIEW · REPLY
+          <Text style={[typography.caption, { color: colors.warning, fontWeight: '700', fontSize: 10.5 }]}>
+            OFF BY DEFAULT · READY
           </Text>
         </View>
       </Animated.View>

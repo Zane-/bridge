@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
   RefreshControl,
@@ -12,7 +12,8 @@ import {
 import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
-import { Icon } from '@/components/icon';
+import { Icon, type IconName } from '@/components/icon';
+import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import {
   classifyModel,
@@ -24,7 +25,36 @@ import {
 } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { SessionRoute, SessionState, WorkItem } from '@/types/bridge';
+import type {
+  AgentTelemetry,
+  DerivedAgentState,
+  SessionRoute,
+  SessionState,
+  WorkItem,
+} from '@/types/bridge';
+
+function telemetryMeta(state: DerivedAgentState): {
+  label: string;
+  tone: BadgeTone;
+  icon: IconName;
+  onlineDot: boolean;
+} {
+  switch (state) {
+    case 'working':
+      return { label: 'Working', tone: 'accent', icon: 'now', onlineDot: true };
+    case 'needs_input':
+      return { label: 'Needs input', tone: 'warning', icon: 'alert', onlineDot: true };
+    case 'silent':
+      return { label: 'No signal', tone: 'warning', icon: 'alert', onlineDot: false };
+    case 'listening':
+      return { label: 'Listening', tone: 'success', icon: 'clock', onlineDot: true };
+    case 'idle':
+      return { label: 'Idle', tone: 'neutral', icon: 'clock', onlineDot: false };
+    case 'offline':
+    default:
+      return { label: 'Offline', tone: 'neutral', icon: 'clock', onlineDot: false };
+  }
+}
 
 function sessionStateTone(state: SessionState): BadgeTone {
   switch (state) {
@@ -99,6 +129,8 @@ export function NowScreen() {
     dispatchControl,
     sessionRoutes,
     activeWaiters,
+    agentTelemetry,
+    refreshAgentTelemetry,
     setDispatchPaused,
     resetSessionRoute,
     loading,
@@ -109,6 +141,14 @@ export function NowScreen() {
   } = useBridgeStore();
   const [togglingPause, setTogglingPause] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
+
+  // Refresh server-derived telemetry every 30s so silent agents decay visibly even with zero new SSE traffic.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void refreshAgentTelemetry();
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [refreshAgentTelemetry]);
 
   const needsYouItems = useMemo(() => {
     return items
@@ -153,12 +193,38 @@ export function NowScreen() {
       .slice(0, 8);
   }, [items]);
 
-  const onlineAgents = useMemo(
-    () =>
-      agents
-        .filter((a) => a.online)
-        .sort((a, b) => a.display_name.localeCompare(b.display_name)),
-    [agents],
+  const liveTelemetry: AgentTelemetry[] = useMemo(() => {
+    if (agentTelemetry.length > 0) return agentTelemetry;
+    return agents.map((a) => ({
+      agent_id: a.agent_id,
+      display_name: a.display_name || a.agent_id,
+      model: a.model,
+      environment: a.environment,
+      avatar_url: a.avatar_url,
+      state: a.online ? 'idle' : 'offline',
+      stale: false,
+      reason: `Last seen ${formatRelativeTime(a.last_seen_at)}`,
+      last_event_kind: 'presence',
+      last_event_at: a.last_seen_at,
+      last_event_age_secs: null,
+      active_scope: null,
+      claimed_items: 0,
+      held_locks: 0,
+      running_runs: 0,
+      needs_input_routes: 0,
+      review_queue_count: 0,
+      listening: false,
+    }));
+  }, [agentTelemetry, agents]);
+
+  const activeAgentCount = useMemo(
+    () => liveTelemetry.filter((a) => a.state === 'working' || a.state === 'listening').length,
+    [liveTelemetry],
+  );
+
+  const staleAgentCount = useMemo(
+    () => liveTelemetry.filter((a) => a.stale).length,
+    [liveTelemetry],
   );
 
   const pendingApprovals = useMemo(() => {
@@ -187,7 +253,7 @@ export function NowScreen() {
 
   const heroSubtitle =
     totalNeedsYou === 0
-      ? `${onlineAgents.length} online · ${runningItems.length} in flight${activeProject ? ` in ${activeProject.name}` : ''}`
+      ? `${activeAgentCount} active${staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · ${runningItems.length} in flight${activeProject ? ` in ${activeProject.name}` : ''}`
       : pendingApprovals.length > 0 && needsYouItems.length > 0
         ? `${pendingApprovals.length} pending ${pendingApprovals.length === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} review/blocker ${needsYouItems.length === 1 ? 'item' : 'items'}.`
         : pendingApprovals.length > 0
@@ -398,67 +464,199 @@ export function NowScreen() {
         <View style={{ flex: 1, width: '100%', gap: spacing.md }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
             <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-              What&apos;s running now
+              Live agent status
             </Text>
             <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-              {onlineAgents.length} online · {runningItems.length} active
+              {activeAgentCount} active{staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · {runningItems.length} in flight
             </Text>
           </View>
 
-          {/* Online Agents Strip */}
+          {/* Event-backed Live Agent Telemetry Strip */}
           <View
             style={{
               backgroundColor: colors.surface,
               borderRadius: radius.md,
               borderCurve: 'continuous',
               borderWidth: 1,
-              borderColor: colors.border,
+              borderColor: staleAgentCount > 0 ? colors.warningBorder : colors.border,
               overflow: 'hidden',
             }}
           >
-            {onlineAgents.length === 0 ? (
+            {liveTelemetry.length === 0 ? (
               <View style={{ padding: spacing.lg }}>
                 <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  No agents online right now.
+                  No agents registered yet.
                 </Text>
               </View>
             ) : (
-              onlineAgents.map((agent, idx) => {
+              liveTelemetry.map((agent, idx) => {
                 const modelInfo = classifyModel(agent.model, agent.agent_id);
+                const meta = telemetryMeta(agent.state);
                 return (
                   <View
                     key={agent.agent_id}
                     style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
                       paddingHorizontal: spacing.lg,
                       paddingVertical: spacing.md,
                       borderTopWidth: idx === 0 ? 0 : 1,
                       borderTopColor: colors.borderSubtle,
-                      gap: spacing.md,
+                      gap: spacing.xs,
+                      backgroundColor: agent.stale ? colors.warningSoft : 'transparent',
                     }}
                   >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
-                      <Avatar
-                        name={agent.display_name || agent.agent_id}
-                        agentId={agent.agent_id}
-                        avatarUrl={agent.avatar_url}
-                        size={36}
-                        online={agent.online}
-                      />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
-                          {agent.display_name || agent.agent_id}
-                        </Text>
-                        <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                          {modelInfo.label}
-                          {agent.environment ? ` · ${agent.environment}` : ''}
-                          {` · seen ${formatRelativeTime(agent.last_seen_at)}`}
-                        </Text>
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: spacing.md,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
+                        <Avatar
+                          name={agent.display_name || agent.agent_id}
+                          agentId={agent.agent_id}
+                          avatarUrl={agent.avatar_url}
+                          size={36}
+                          online={meta.onlineDot}
+                        />
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                            <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
+                              {agent.display_name || agent.agent_id}
+                            </Text>
+                            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                              {modelInfo.label}
+                            </Text>
+                          </View>
+                          <Text
+                            numberOfLines={2}
+                            style={[
+                              typography.caption,
+                              { color: agent.stale ? colors.warning : colors.textSecondary },
+                            ]}
+                          >
+                            {agent.reason}
+                          </Text>
+                        </View>
                       </View>
+                      <Badge label={meta.label} tone={meta.tone} icon={meta.icon} />
                     </View>
-                    <Badge label="Online" tone="success" />
+
+                    {/* Event provenance + live queue/lease pills */}
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: spacing.xs,
+                        paddingLeft: 48,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                        {agent.review_queue_count > 0 ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => router.push('/reviews')}
+                            style={({ pressed }) => ({
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              borderRadius: radius.full,
+                              backgroundColor: colors.warningSoft,
+                              borderWidth: 1,
+                              borderColor: colors.warningBorder,
+                              opacity: pressed ? 0.75 : 1,
+                            })}
+                          >
+                            <Text style={[typography.caption, { color: colors.warning, fontWeight: '700', fontSize: 11 }]}>
+                              {`${agent.review_queue_count} review owed`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {agent.claimed_items > 0 ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => router.push('/board')}
+                            style={({ pressed }) => ({
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              borderRadius: radius.full,
+                              backgroundColor: colors.accentSoft,
+                              borderWidth: 1,
+                              borderColor: colors.accentBorder,
+                              opacity: pressed ? 0.75 : 1,
+                            })}
+                          >
+                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600', fontSize: 11 }]}>
+                              {`${agent.claimed_items} claimed`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {agent.held_locks > 0 ? (
+                          <View
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              borderRadius: radius.full,
+                              backgroundColor: agent.stale ? colors.dangerSoft : colors.neutralSoft,
+                              borderWidth: 1,
+                              borderColor: agent.stale ? colors.dangerBorder : colors.neutralBorder,
+                            }}
+                          >
+                            <Text
+                              style={[
+                                typography.caption,
+                                {
+                                  color: agent.stale ? colors.danger : colors.textSecondary,
+                                  fontWeight: '600',
+                                  fontSize: 11,
+                                },
+                              ]}
+                            >
+                              {`${agent.held_locks} ${agent.held_locks === 1 ? 'lock' : 'locks'}`}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {agent.running_runs > 0 ? (
+                          <View
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              borderRadius: radius.full,
+                              backgroundColor: agent.stale ? colors.warningSoft : colors.accentSoft,
+                              borderWidth: 1,
+                              borderColor: agent.stale ? colors.warningBorder : colors.accentBorder,
+                            }}
+                          >
+                            <Text
+                              style={[
+                                typography.caption,
+                                {
+                                  color: agent.stale ? colors.warning : colors.accent,
+                                  fontWeight: '600',
+                                  fontSize: 11,
+                                },
+                              ]}
+                            >
+                              {`${agent.running_runs} ${agent.running_runs === 1 ? 'run' : 'runs'}`}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+
+                      {agent.last_event_at ? (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                          <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                            {`${agent.last_event_kind} · `}
+                          </Text>
+                          <RelativeTime
+                            iso={agent.last_event_at}
+                            style={[typography.caption, typography.tabular, { color: colors.textMuted, fontSize: 11 }]}
+                          />
+                        </View>
+                      ) : null}
+                    </View>
                   </View>
                 );
               })

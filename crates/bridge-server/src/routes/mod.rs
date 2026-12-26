@@ -8,6 +8,7 @@ mod events;
 mod handoff;
 mod items;
 mod releases;
+mod telemetry;
 mod workspace;
 
 use axum::Router;
@@ -31,6 +32,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/releases/{version}/seen",
             post(releases::mark_release_seen),
         )
+        .route("/api/telemetry/agents", get(telemetry::get_agent_telemetry))
         .route("/api/github/sync", post(workspace::post_github_sync))
         // Projects & agents
         .route(

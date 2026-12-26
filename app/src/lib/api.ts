@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 
 import type {
   AcceptanceCriterion,
+  AgentTelemetryResponse,
   ApprovalRequest,
   ApprovalState,
   AttachmentMeta,
@@ -349,6 +350,9 @@ export function createBridgeApi(config: ApiClientConfig) {
         `/api/releases/${encodeURIComponent(version)}/seen`,
         {},
       ),
+
+    getAgentTelemetry: (project?: string) =>
+      request<AgentTelemetryResponse>('GET', `/api/telemetry/agents${buildQuery({ project })}`),
   };
 }
 

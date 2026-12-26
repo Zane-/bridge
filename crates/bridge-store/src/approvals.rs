@@ -532,6 +532,19 @@ pub(crate) fn list_approvals(
     Ok(out)
 }
 
+/// Counts all currently pending, unexpired approvals across every project (no row limit).
+pub(crate) fn count_pending_approvals(conn: &Connection) -> BridgeResult<usize> {
+    expire_due_approvals(conn)?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM approvals WHERE state = 'pending'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("count pending approvals", &err))?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(0))
+}
+
 /// Atomically records the admin decision AND writes the immutable audit message inside the
 /// same `BEGIN IMMEDIATE` transaction so a decision can never commit without its audit record.
 pub(crate) fn decide_approval(

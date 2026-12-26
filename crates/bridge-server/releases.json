@@ -34,21 +34,21 @@
           "id": "v04-dispatcher",
           "eyebrow": "01 · LIVE ORCHESTRATION",
           "title": "Auto-Routing Session Dispatcher",
-          "subtitle": "No more mega-sessions losing context. Bridge routes mentions by thread, PR, or channel into dedicated scoped agent sessions with live visibility in Now.",
+          "subtitle": "Available now and switched off by default until live verification completes. When enabled, Bridge routes mentions by thread, PR, or channel into scoped agent sessions with live controls in Now.",
           "accent": "accent",
           "scene": "dispatcher",
           "highlights": [
+            {
+              "label": "Switched off by default",
+              "detail": "Automated dispatch stays disabled until explicitly turned on and verified, with a global Pause switch in Now."
+            },
             {
               "label": "Scoped conversation routes",
               "detail": "Each thread or PR keeps its own clean session context with one-tap Reset when you want a fresh start."
             },
             {
-              "label": "Global Kill Switch & caps",
-              "detail": "Pause all automated dispatch instantly from Now, backed by strict loop and daily turn caps."
-            },
-            {
-              "label": "Read-only by default",
-              "detail": "Automated dispatch stays scoped to Read/Review/Reply until explicit edit profiles are enabled."
+              "label": "Read-only profile & caps",
+              "detail": "Designed for Read/Review/Reply first with strict loop and daily turn caps before any edit mode."
             }
           ],
           "cta_label": "Open Now Tab",

@@ -13,6 +13,7 @@ pub mod review_summary;
 pub mod routes;
 pub mod snippets;
 pub mod state;
+pub mod telemetry;
 
 pub use auth::{AuthConfig, is_loopback_host, validate_startup_security};
 pub use error::ApiError;

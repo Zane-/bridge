@@ -345,6 +345,41 @@ export interface DispatchBootstrapSnapshot {
   waiters: ActiveWaiter[];
 }
 
+export type DerivedAgentState =
+  | 'working'
+  | 'needs_input'
+  | 'silent'
+  | 'listening'
+  | 'idle'
+  | 'offline';
+
+export interface AgentTelemetry {
+  agent_id: string;
+  display_name: string;
+  model?: string | null;
+  environment?: string | null;
+  avatar_url?: string | null;
+  state: DerivedAgentState;
+  stale: boolean;
+  reason: string;
+  last_event_kind: string;
+  last_event_at?: string | null;
+  last_event_age_secs?: number | null;
+  active_scope?: string | null;
+  claimed_items: number;
+  held_locks: number;
+  running_runs: number;
+  needs_input_routes: number;
+  review_queue_count: number;
+  listening: boolean;
+}
+
+export interface AgentTelemetryResponse {
+  computed_at: string;
+  project_slug?: string | null;
+  agents: AgentTelemetry[];
+}
+
 export interface BootstrapResponse {
   projects: Project[];
   active_project?: string | null;
@@ -357,8 +392,10 @@ export interface BootstrapResponse {
   threads: ForumThread[];
   typing?: TypingIndicator[];
   approvals?: ApprovalRequest[];
+  pending_approvals_total?: number;
   followed_thread_ids?: string[];
   dispatch?: DispatchBootstrapSnapshot;
+  agent_telemetry?: AgentTelemetry[];
   latest_seq: number;
   bridges: BridgesStatusResponse;
   auth: AuthStatus;
@@ -424,6 +461,7 @@ export interface ReleasesResponse {
   latest_version: string;
   last_seen_version?: string | null;
   seen_versions: string[];
+  pending_approvals_total?: number;
   releases: ReleaseNote[];
 }
 

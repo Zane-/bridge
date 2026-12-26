@@ -93,6 +93,72 @@ async fn releases_endpoint_tracks_seen_per_person_across_devices_and_rejects_unk
         .await?;
     assert!(opus_view["last_seen_version"].is_null());
     assert_eq!(opus_view["seen_versions"], json!([]));
+    assert_eq!(opus_view["pending_approvals_total"], 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn releases_and_bootstrap_report_cross_project_pending_approvals() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, zane_web_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    // A pending approval in another project (`bridge`) is reflected in both `/api/releases` and
+    // `/api/bootstrap?project=penny` so the approval-first guard never opens the slideshow over it.
+    server
+        .post_expect_json(
+            "/api/projects",
+            Some(&zane_web_tok),
+            json!({ "slug": "penny", "name": "Penny" }),
+            StatusCode::OK,
+        )
+        .await?;
+    server
+        .post_expect_json(
+            "/api/projects",
+            Some(&zane_web_tok),
+            json!({ "slug": "bridge", "name": "Bridge" }),
+            StatusCode::OK,
+        )
+        .await?;
+    server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&opus_tok),
+            json!({
+                "project_slug": "bridge",
+                "channel": "general",
+                "action_kind": "live_probe",
+                "title": "Run live security check",
+                "target": "bridge:dispatch",
+                "details": "Cross-project approval test"
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+
+    let releases_with_pending: Value = server
+        .client
+        .get(server.url("/api/releases"))
+        .bearer_auth(&zane_web_tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(releases_with_pending["pending_approvals_total"], 1);
+
+    let penny_boot: Value = server
+        .client
+        .get(server.url("/api/bootstrap?project=penny"))
+        .bearer_auth(&zane_web_tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(penny_boot["pending_approvals_total"], 1);
 
     Ok(())
 }

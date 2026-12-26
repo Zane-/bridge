@@ -1118,6 +1118,11 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Returns the exact count of unexpired `pending` approvals across all projects.
+    async fn count_pending_approvals(&self) -> BridgeResult<usize> {
+        Ok(0)
+    }
+
     /// Atomically records an admin decision on a pending [`ApprovalRequest`] and appends its
     /// immutable audit message in the same database transaction, broadcasting both
     /// [`HubEvent::ApprovalUpdated`] and [`HubEvent::MessagePosted`].

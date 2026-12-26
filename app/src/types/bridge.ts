@@ -384,6 +384,60 @@ export interface ConfigSnippetsResponse {
   snippets: ConfigSnippet[];
 }
 
+export type ReleaseAccent = 'accent' | 'success' | 'warning' | 'human';
+
+export type ReleaseScene =
+  | 'hero'
+  | 'dispatcher'
+  | 'approvals'
+  | 'tasks'
+  | 'mockups'
+  | 'generic';
+
+export interface ReleaseHighlight {
+  label: string;
+  detail: string;
+}
+
+export interface ReleaseSlide {
+  id: string;
+  eyebrow: string;
+  title: string;
+  subtitle: string;
+  accent: ReleaseAccent;
+  scene: ReleaseScene | string;
+  highlights: ReleaseHighlight[];
+  cta_label?: string;
+  cta_route?: string;
+}
+
+export interface ReleaseNote {
+  version: string;
+  badge: string;
+  title: string;
+  released_at: string;
+  summary: string;
+  slides: ReleaseSlide[];
+}
+
+export interface ReleasesResponse {
+  latest_version: string;
+  last_seen_version?: string | null;
+  seen_versions: string[];
+  releases: ReleaseNote[];
+}
+
+export interface MarkReleaseSeenResponse {
+  seen: {
+    agent_id: string;
+    version: string;
+    seen_at: string;
+  };
+  latest_version: string;
+  last_seen_version?: string | null;
+  seen_versions: string[];
+}
+
 export interface SessionResponse {
   authenticated: boolean;
   agent_id?: string;

@@ -296,6 +296,16 @@ CREATE TABLE IF NOT EXISTS thread_follows (
 
 CREATE INDEX IF NOT EXISTS idx_thread_follows_agent
     ON thread_follows (agent_id, following);
+
+CREATE TABLE IF NOT EXISTS release_reads (
+    agent_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_release_reads_agent
+    ON release_reads (agent_id, seen_at DESC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

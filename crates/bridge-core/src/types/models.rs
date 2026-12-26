@@ -764,3 +764,14 @@ pub struct ThreadFollow {
     /// RFC 3339 UTC last update timestamp.
     pub updated_at: String,
 }
+
+/// Per-user acknowledgement that a major Bridge release slideshow version has been seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSeen {
+    /// Normalized authenticated user or agent ID.
+    pub agent_id: String,
+    /// Release version string (e.g. `"0.4.0"`).
+    pub version: String,
+    /// RFC 3339 UTC timestamp when first marked seen.
+    pub seen_at: String,
+}

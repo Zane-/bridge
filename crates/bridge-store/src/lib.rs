@@ -10,6 +10,7 @@ mod items;
 mod locks;
 mod messages;
 mod projects;
+mod releases;
 mod reviews;
 mod schema;
 mod store;

@@ -11,6 +11,10 @@ import React, {
 } from 'react';
 import { AppState, Platform } from 'react-native';
 
+import {
+  BUNDLED_LATEST_VERSION,
+  BUNDLED_RELEASES,
+} from '@/data/releases';
 import { ApiError, type BridgeApiClient, createBridgeApi } from '@/lib/api';
 import {
   clearStoredCredentials,
@@ -39,6 +43,7 @@ import type {
   MessageReadEvent,
   Priority,
   Project,
+  ReleaseNote,
   ResourceLock,
   ReviewFinding,
   ReviewRecord,
@@ -182,6 +187,14 @@ interface BridgeStoreValue {
   ) => Promise<void>;
   copyText: (text: string, label?: string) => Promise<void>;
   showToast: (message: string, tone?: ToastItem['tone']) => void;
+  releases: ReleaseNote[];
+  latestRelease: ReleaseNote | null;
+  seenReleaseVersions: string[];
+  hasUnseenRelease: boolean;
+  whatsNewOpen: boolean;
+  whatsNewInitialVersion: string | null;
+  openWhatsNew: (version?: string) => void;
+  closeWhatsNew: (markSeen?: boolean) => Promise<void>;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -453,6 +466,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [hasMoreByChannel, setHasMoreByChannel] = useState<Record<string, boolean>>({});
   const [loadingOlderChannel, setLoadingOlderChannel] = useState<string | null>(null);
   const [projectHistoryExhausted, setProjectHistoryExhausted] = useState<Record<string, boolean>>({});
+
+  // What's New release slideshow state (server-backed per-person seen markers + local fallback)
+  const [releases, setReleases] = useState<ReleaseNote[]>(BUNDLED_RELEASES);
+  const [latestReleaseVersion, setLatestReleaseVersion] = useState<string>(BUNDLED_LATEST_VERSION);
+  const [seenReleaseVersions, setSeenReleaseVersions] = useState<string[]>([]);
+  const [releasesLoaded, setReleasesLoaded] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [whatsNewInitialVersion, setWhatsNewInitialVersion] = useState<string | null>(null);
+  const autoOpenedReleaseRef = useRef<string | null>(null);
 
   // Refs for synchronous access in SSE/API closures
   const serverUrlRef = useRef(serverUrl);
@@ -1496,6 +1518,131 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [unreadByChannel],
   );
 
+  const latestRelease = useMemo(
+    () =>
+      releases.find((r) => r.version === latestReleaseVersion) ??
+      releases[0] ??
+      null,
+    [latestReleaseVersion, releases],
+  );
+
+  const hasUnseenRelease = useMemo(() => {
+    if (!releasesLoaded || !latestRelease) return false;
+    return !seenReleaseVersions.includes(latestRelease.version);
+  }, [latestRelease, releasesLoaded, seenReleaseVersions]);
+
+  const releasePrefKey = useCallback(
+    (agentId?: string | null) =>
+      `bridge.last_seen_release.${(agentId || 'default').trim().toLowerCase()}`,
+    [],
+  );
+
+  // Fetch release manifest and per-person seen state once authenticated.
+  useEffect(() => {
+    if (authPhase !== 'authenticated') {
+      setReleasesLoaded(false);
+      setWhatsNewOpen(false);
+      autoOpenedReleaseRef.current = null;
+      return;
+    }
+    let active = true;
+    const actorId = caller?.agent_id ?? null;
+    void (async () => {
+      const localSeen = await readPref(releasePrefKey(actorId));
+      try {
+        const res = await api.getReleases();
+        if (!active) return;
+        const incomingReleases = res.releases?.length ? res.releases : BUNDLED_RELEASES;
+        const latestVer = res.latest_version || incomingReleases[0]?.version || BUNDLED_LATEST_VERSION;
+        const mergedSeen = new Set<string>(res.seen_versions ?? []);
+        if (localSeen && localSeen === latestVer && !mergedSeen.has(localSeen)) {
+          // Reconcile offline/cached seen marker up to the server so devices converge.
+          mergedSeen.add(localSeen);
+          void api.markReleaseSeen(localSeen).catch(() => {});
+        }
+        setReleases(incomingReleases);
+        setLatestReleaseVersion(latestVer);
+        setSeenReleaseVersions(Array.from(mergedSeen));
+      } catch {
+        if (!active) return;
+        setReleases(BUNDLED_RELEASES);
+        setLatestReleaseVersion(BUNDLED_LATEST_VERSION);
+        setSeenReleaseVersions(localSeen ? [localSeen] : []);
+      } finally {
+        if (active) setReleasesLoaded(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [api, authPhase, caller?.agent_id, releasePrefKey]);
+
+  // Auto-open the What's New slideshow once per major release (latest release only, never over pending approvals).
+  const hasPendingApproval = useMemo(
+    () => approvals.some((a) => a.state === 'pending'),
+    [approvals],
+  );
+
+  useEffect(() => {
+    if (
+      authPhase !== 'authenticated' ||
+      !releasesLoaded ||
+      lastSyncedAt === null ||
+      !latestRelease ||
+      hasPendingApproval ||
+      whatsNewOpen
+    ) {
+      return;
+    }
+    if (seenReleaseVersions.includes(latestRelease.version)) {
+      return;
+    }
+    if (autoOpenedReleaseRef.current === latestRelease.version) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      autoOpenedReleaseRef.current = latestRelease.version;
+      setWhatsNewInitialVersion(latestRelease.version);
+      setWhatsNewOpen(true);
+    }, 320);
+    return () => clearTimeout(timer);
+  }, [
+    authPhase,
+    hasPendingApproval,
+    lastSyncedAt,
+    latestRelease,
+    releasesLoaded,
+    seenReleaseVersions,
+    whatsNewOpen,
+  ]);
+
+  const openWhatsNew = useCallback(
+    (version?: string) => {
+      setWhatsNewInitialVersion(version || latestRelease?.version || null);
+      setWhatsNewOpen(true);
+    },
+    [latestRelease?.version],
+  );
+
+  const closeWhatsNew = useCallback(
+    async (markSeen = true) => {
+      setWhatsNewOpen(false);
+      if (!markSeen || !latestRelease) return;
+      const version = latestRelease.version;
+      setSeenReleaseVersions((prev) => (prev.includes(version) ? prev : [...prev, version]));
+      await writePref(releasePrefKey(callerRef.current?.agent_id), version);
+      try {
+        const res = await api.markReleaseSeen(version);
+        if (res.seen_versions?.length) {
+          setSeenReleaseVersions(res.seen_versions);
+        }
+      } catch {
+        // Local preference already persisted; server sync will reconcile on next launch.
+      }
+    },
+    [api, latestRelease, releasePrefKey],
+  );
+
   const value = useMemo<BridgeStoreValue>(
     () => ({
       api,
@@ -1564,6 +1711,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       submitReview,
       copyText,
       showToast,
+      releases,
+      latestRelease,
+      seenReleaseVersions,
+      hasUnseenRelease,
+      whatsNewOpen,
+      whatsNewInitialVersion,
+      openWhatsNew,
+      closeWhatsNew,
     }),
     [
       api,
@@ -1631,6 +1786,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       submitReview,
       copyText,
       showToast,
+      releases,
+      latestRelease,
+      seenReleaseVersions,
+      hasUnseenRelease,
+      whatsNewOpen,
+      whatsNewInitialVersion,
+      openWhatsNew,
+      closeWhatsNew,
     ],
   );
 

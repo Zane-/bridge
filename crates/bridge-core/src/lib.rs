@@ -40,6 +40,6 @@ pub use types::{
     DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DispatchRunState, DriverCapabilities,
     FindingSeverity, ForumThread, HandoffPacket, HubEvent, ItemKind, ItemStatus, Message,
     MessageRead, MessageReadEvent, MessageSource, PermissionProfile, Priority, Project,
-    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute, SessionState,
-    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
+    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

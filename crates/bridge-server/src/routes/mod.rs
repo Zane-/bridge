@@ -7,6 +7,7 @@ mod dispatch;
 mod events;
 mod handoff;
 mod items;
+mod releases;
 mod workspace;
 
 use axum::Router;
@@ -21,10 +22,15 @@ use crate::state::AppState;
 /// Builds the authenticated `/api/*` Axum router.
 pub fn api_router() -> Router<AppState> {
     Router::new()
-        // Bootstrap, bridges, config snippets, and GitHub sync
+        // Bootstrap, bridges, config snippets, releases, and GitHub sync
         .route("/api/bootstrap", get(workspace::get_bootstrap))
         .route("/api/bridges/status", get(workspace::get_bridges_status))
         .route("/api/config-snippets", get(workspace::get_config_snippets))
+        .route("/api/releases", get(releases::get_releases))
+        .route(
+            "/api/releases/{version}/seen",
+            post(releases::mark_release_seen),
+        )
         .route("/api/github/sync", post(workspace::post_github_sync))
         // Projects & agents
         .route(

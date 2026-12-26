@@ -13,9 +13,11 @@ import type {
   HandoffPacket,
   ItemKind,
   ItemStatus,
+  MarkReleaseSeenResponse,
   Message,
   MessageReadEvent,
   Priority,
+  ReleasesResponse,
   ReviewFinding,
   ReviewQueueEntry,
   ReviewRecord,
@@ -338,6 +340,15 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getConfigSnippets: (project?: string) =>
       request<ConfigSnippetsResponse>('GET', `/api/config-snippets${buildQuery({ project })}`),
+
+    getReleases: () => request<ReleasesResponse>('GET', '/api/releases'),
+
+    markReleaseSeen: (version: string) =>
+      request<MarkReleaseSeenResponse>(
+        'POST',
+        `/api/releases/${encodeURIComponent(version)}/seen`,
+        {},
+      ),
   };
 }
 

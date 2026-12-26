@@ -1,0 +1,85 @@
+//! REST handlers for the "What's New" release slideshow manifest and per-person seen markers.
+
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use bridge_core::{BridgeError, ReleaseSeen};
+use bridge_mcp::McpCaller;
+use serde::Serialize;
+
+use crate::error::{ApiError, ApiResult};
+use crate::releases::{ReleaseNote, is_known_release_version, release_manifest};
+use crate::routes::extract_caller;
+use crate::state::AppState;
+
+/// Response payload for `GET /api/releases`.
+#[derive(Debug, Serialize)]
+pub struct ReleasesResponse {
+    /// Current latest release version.
+    pub latest_version: String,
+    /// Most recent release version already marked seen by the authenticated person, if any.
+    pub last_seen_version: Option<String>,
+    /// All release versions marked seen by the authenticated person.
+    pub seen_versions: Vec<String>,
+    /// Ordered release entries (newest first).
+    pub releases: Vec<ReleaseNote>,
+}
+
+/// Response payload for `POST /api/releases/{version}/seen`.
+#[derive(Debug, Serialize)]
+pub struct MarkReleaseSeenResponse {
+    /// Persisted seen record for this user + version.
+    pub seen: ReleaseSeen,
+    /// Current latest release version.
+    pub latest_version: String,
+    /// Most recent release version marked seen by the authenticated person.
+    pub last_seen_version: Option<String>,
+    /// All release versions marked seen by the authenticated person.
+    pub seen_versions: Vec<String>,
+}
+
+/// `GET /api/releases`
+pub async fn get_releases(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<ReleasesResponse>> {
+    let caller = extract_caller(caller_ext)?;
+    let manifest = release_manifest()?;
+    let seen = state.store.list_seen_releases(&caller.agent_id).await?;
+    let last_seen_version = seen.last().map(|r| r.version.clone());
+    let seen_versions = seen.into_iter().map(|r| r.version).collect();
+    Ok(Json(ReleasesResponse {
+        latest_version: manifest.latest_version.clone(),
+        last_seen_version,
+        seen_versions,
+        releases: manifest.releases.clone(),
+    }))
+}
+
+/// `POST /api/releases/{version}/seen`
+pub async fn mark_release_seen(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(version): Path<String>,
+) -> ApiResult<Json<MarkReleaseSeenResponse>> {
+    let caller = extract_caller(caller_ext)?;
+    let trimmed = version.trim();
+    if !is_known_release_version(trimmed)? {
+        return Err(ApiError(BridgeError::NotFound(format!(
+            "release version '{trimmed}' not found"
+        ))));
+    }
+    let seen = state
+        .store
+        .mark_release_seen(&caller.agent_id, trimmed)
+        .await?;
+    let all_seen = state.store.list_seen_releases(&caller.agent_id).await?;
+    let last_seen_version = all_seen.last().map(|r| r.version.clone());
+    let seen_versions = all_seen.into_iter().map(|r| r.version).collect();
+    let manifest = release_manifest()?;
+    Ok(Json(MarkReleaseSeenResponse {
+        seen,
+        latest_version: manifest.latest_version.clone(),
+        last_seen_version,
+        seen_versions,
+    }))
+}

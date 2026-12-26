@@ -66,6 +66,9 @@ export function HubScreen() {
     syncGitHub,
     signOut,
     copyText,
+    latestRelease,
+    hasUnseenRelease,
+    openWhatsNew,
   } = useBridgeStore();
 
   const [snippets, setSnippets] = useState<ConfigSnippet[]>([]);
@@ -145,6 +148,60 @@ export function HubScreen() {
           alignSelf: 'center',
         }}
       >
+        {/* What's New Release Slideshow */}
+        {latestRelease ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Open What's New slideshow for v${latestRelease.version}`}
+            onPress={() => {
+              router.back();
+              setTimeout(() => openWhatsNew(latestRelease.version), 120);
+            }}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.md,
+              padding: spacing.lg,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: hasUnseenRelease ? colors.accentBorder : colors.border,
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
+              <View
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.accentSoft,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="sparkles" size={18} color={colors.accent} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+                  <Text style={[typography.headline, { color: colors.text }]}>
+                    {`What's New · v${latestRelease.version}`}
+                  </Text>
+                  {hasUnseenRelease ? <Badge label="NEW" tone="accent" /> : null}
+                </View>
+                <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+                  {`${latestRelease.title} · ${latestRelease.slides.length} slides`}
+                </Text>
+              </View>
+            </View>
+            <Icon name="chevron-right" size={16} color={colors.accent} />
+          </Pressable>
+        ) : null}
+
         {/* Online Agents Roster */}
         <View style={{ gap: spacing.sm }}>
           <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>

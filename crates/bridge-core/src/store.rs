@@ -10,9 +10,9 @@ use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentPresence, AgentRole, ApprovalOptionInput,
     ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome, DispatchControl,
     DispatchRun, DispatchRunState, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
-    MessageSource, PermissionProfile, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord,
-    ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord,
-    TypingIndicator, WorkItem,
+    MessageSource, PermissionProfile, Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding,
+    ReviewRecord, ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
+    TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Default item claim lease duration in seconds (30 minutes).
@@ -1078,6 +1078,22 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<Vec<String>> {
         let _ = (agent_id, project_slug);
         Ok(Vec::new())
+    }
+
+    // --- Release slideshow read markers (per person, cross-device) ---
+
+    /// Lists release versions already marked seen by `agent_id` (ordered oldest to newest `seen_at`).
+    async fn list_seen_releases(&self, agent_id: &str) -> BridgeResult<Vec<ReleaseSeen>> {
+        let _ = agent_id;
+        Ok(Vec::new())
+    }
+
+    /// Idempotently marks release `version` as seen for `agent_id`.
+    async fn mark_release_seen(&self, agent_id: &str, version: &str) -> BridgeResult<ReleaseSeen> {
+        let _ = (agent_id, version);
+        Err(crate::BridgeError::Storage(
+            "mark_release_seen is not implemented for this store".to_string(),
+        ))
     }
 
     // --- First-class approvals & decisions ---

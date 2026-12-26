@@ -13,7 +13,7 @@ use bridge_core::{
     CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval,
     DispatchControl, DispatchRouteFilter, DispatchRun, ForumThread, HubEvent, ItemFilter,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource,
-    PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock,
+    PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReleaseSeen,
     ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState, SetTyping,
     StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
     UpdateItem, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, dispatch, items, locks, messages, projects, reviews, schema, threads,
-    tokens,
+    approvals, attachments, dispatch, items, locks, messages, projects, releases, reviews, schema,
+    threads, tokens,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -779,6 +779,19 @@ impl BridgeStore for SqliteStore {
         let aid = agent_id.to_string();
         let proj = project_slug.map(ToString::to_string);
         self.with_conn(move |conn| approvals::list_followed_threads(conn, &aid, proj.as_deref()))
+            .await
+    }
+
+    async fn list_seen_releases(&self, agent_id: &str) -> BridgeResult<Vec<ReleaseSeen>> {
+        let aid = agent_id.to_string();
+        self.with_conn(move |conn| releases::list_seen_releases(conn, &aid))
+            .await
+    }
+
+    async fn mark_release_seen(&self, agent_id: &str, version: &str) -> BridgeResult<ReleaseSeen> {
+        let aid = agent_id.to_string();
+        let ver = version.to_string();
+        self.with_conn(move |conn| releases::mark_release_seen(conn, &aid, &ver))
             .await
     }
 

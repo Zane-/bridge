@@ -4,11 +4,13 @@ import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect } from 'react';
 import { ActivityIndicator, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate } from '@/components/auth-gate';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { ToastHost } from '@/components/toast-host';
+import { WhatsNewModal } from '@/components/whats-new-modal';
 import { BridgeStoreProvider, useBridgeStore } from '@/state/bridge-store';
 import { AppThemeProvider, useAppTheme } from '@/theme';
 
@@ -97,6 +99,7 @@ function AppNavigator() {
             />
           </Stack>
           <QuickRefSheet />
+          <WhatsNewModal />
         </View>
       )}
       <ToastHost />
@@ -106,12 +109,14 @@ function AppNavigator() {
 
 export default function RootLayout() {
   return (
-    <SafeAreaProvider>
-      <AppThemeProvider>
-        <BridgeStoreProvider>
-          <AppNavigator />
-        </BridgeStoreProvider>
-      </AppThemeProvider>
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <AppThemeProvider>
+          <BridgeStoreProvider>
+            <AppNavigator />
+          </BridgeStoreProvider>
+        </AppThemeProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }

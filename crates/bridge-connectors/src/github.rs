@@ -3,27 +3,29 @@
 pub(crate) mod parse;
 mod runner;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateItem, ItemKind, ItemStatus, Priority,
-    ReviewRecord, SubmitReview, UpdateItem, WorkItem,
+    BridgeError, BridgeResult, BridgeStore, CreateItem, ItemFilter, ItemKind, ItemStatus, Priority,
+    ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem, parse_timestamp,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use self::parse::GhPullRequest;
+use self::parse::{GhPrLifecycle, GhPullRequest};
 pub use self::parse::{
     GhStatusCheck, ParsedCrossReview, detect_author_model, format_cross_review_comment,
-    parse_cross_review_comment, summarize_checks_status,
+    normalize_reviewer_identity, parse_cross_review_comment, summarize_checks_status,
 };
 pub use self::runner::{CommandOutput, CommandRunner, SystemGhRunner};
 
 const PR_LIST_JSON_FIELDS: &str =
-    "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup";
-const PR_VIEW_JSON_FIELDS: &str =
-    "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments";
+    "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews";
+const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,state,mergedAt";
+const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
+const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
 
 /// Summary returned by [`GitHubBridge::sync_open_prs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,9 +44,15 @@ pub struct SyncReport {
     pub unchanged: usize,
     /// Items transitioned from `ChangesRequested` to `InReview` after a `head_sha` advance.
     pub reopened_for_review: usize,
-    /// Current-head `CROSS-REVIEW:` GitHub comments imported into Bridge.
+    /// `CROSS-REVIEW:` GitHub comments and reviews imported into Bridge.
     pub reviews_imported: usize,
-    /// Bridge work item IDs created or updated during this sync pass.
+    /// Existing open PR items transitioned to `Merged`.
+    #[serde(default)]
+    pub merged: usize,
+    /// Existing open PR items transitioned to `Closed` without merge.
+    #[serde(default)]
+    pub closed: usize,
+    /// Bridge work item IDs created, updated, or transitioned during this sync pass.
     pub item_ids: Vec<String>,
 }
 
@@ -106,11 +114,20 @@ impl GitHubBridge {
             ..SyncReport::default()
         };
 
+        let mut open_pr_numbers = BTreeSet::new();
         for pr in prs {
-            let item = self.upsert_pr(project_slug, &pr, &mut report).await?;
-            if !pr.comments.is_empty() {
-                report.reviews_imported += self.import_cross_review_comments(&item, &pr).await?;
+            if !pr.is_merged() && !pr.is_closed_unmerged() {
+                open_pr_numbers.insert(pr.number);
             }
+            let item = self.upsert_pr(project_slug, &pr, &mut report).await?;
+            if !pr.comments.is_empty() || !pr.reviews.is_empty() {
+                report.reviews_imported += self.import_cross_reviews(&item, &pr).await?;
+            }
+        }
+
+        if pr_numbers.is_none() {
+            self.reconcile_closed_prs(project_slug, repo, &open_pr_numbers, &mut report)
+                .await?;
         }
 
         Ok(report)
@@ -253,9 +270,14 @@ impl GitHubBridge {
             if reopened {
                 report.reopened_for_review += 1;
             }
+            let status_transition = patch.status;
             if has_update(&patch) {
                 let updated = self.store.update_item(&existing.id, patch).await?;
-                report.updated += 1;
+                match status_transition {
+                    Some(ItemStatus::Merged) => report.merged += 1,
+                    Some(ItemStatus::Closed) => report.closed += 1,
+                    _ => report.updated += 1,
+                }
                 report.item_ids.push(updated.id.clone());
                 Ok(updated)
             } else {
@@ -278,99 +300,375 @@ impl GitHubBridge {
         }
     }
 
-    async fn import_cross_review_comments(
+    async fn reconcile_closed_prs(
+        &self,
+        project_slug: &str,
+        repo: &str,
+        open_pr_numbers: &BTreeSet<u64>,
+        report: &mut SyncReport,
+    ) -> BridgeResult<()> {
+        let existing_items = self
+            .store
+            .list_items(ItemFilter {
+                project_slug: Some(project_slug.to_string()),
+                kind: Some(ItemKind::Pr),
+                ..Default::default()
+            })
+            .await?;
+
+        let mut missing_open: Vec<(u64, WorkItem)> = existing_items
+            .into_iter()
+            .filter_map(|item| {
+                if item.kind != ItemKind::Pr
+                    || matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+                {
+                    return None;
+                }
+                let pr_num = item.pr_number?;
+                (!open_pr_numbers.contains(&pr_num)).then_some((pr_num, item))
+            })
+            .collect();
+
+        if missing_open.is_empty() {
+            return Ok(());
+        }
+        missing_open.sort_by_key(|(pr_num, _)| *pr_num);
+
+        let merged_by_num = self.fetch_recently_merged_prs(repo).await?;
+
+        for (pr_num, item) in missing_open {
+            let (next_status, new_sha) = if let Some(merged) = merged_by_num.get(&pr_num) {
+                (
+                    Some(ItemStatus::Merged),
+                    non_empty(&merged.head_ref_oid).map(str::to_string),
+                )
+            } else {
+                match self.fetch_pr_lifecycle(repo, pr_num).await {
+                    Ok(info) => {
+                        let status = if info.is_merged() {
+                            Some(ItemStatus::Merged)
+                        } else if info.is_closed_unmerged() {
+                            Some(ItemStatus::Closed)
+                        } else {
+                            None
+                        };
+                        (status, non_empty(&info.head_ref_oid).map(str::to_string))
+                    }
+                    Err(err) => {
+                        warn!(
+                            project_slug,
+                            repo,
+                            pr_number = pr_num,
+                            error = %err,
+                            "failed to check lifecycle state for PR absent from open list"
+                        );
+                        (None, None)
+                    }
+                }
+            };
+
+            let Some(status) = next_status else {
+                continue;
+            };
+
+            let mut patch = UpdateItem {
+                status: Some(status),
+                ..Default::default()
+            };
+            if let Some(sha) = new_sha
+                && item.head_sha.as_deref() != Some(sha.as_str())
+            {
+                patch.head_sha = Some(sha);
+            }
+
+            let updated = self.store.update_item(&item.id, patch).await?;
+            match status {
+                ItemStatus::Merged => report.merged += 1,
+                ItemStatus::Closed => report.closed += 1,
+                _ => {}
+            }
+            report.item_ids.push(updated.id);
+        }
+
+        Ok(())
+    }
+
+    async fn fetch_recently_merged_prs(
+        &self,
+        repo: &str,
+    ) -> BridgeResult<BTreeMap<u64, GhPrLifecycle>> {
+        let args = vec![
+            "pr".to_string(),
+            "list".to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--state".to_string(),
+            "merged".to_string(),
+            "--limit".to_string(),
+            "30".to_string(),
+            "--json".to_string(),
+            PR_MERGED_LIST_JSON_FIELDS.to_string(),
+        ];
+        let output = self.runner.run("gh", &args, None).await?;
+        if !output.is_success() {
+            warn!(
+                repo,
+                exit = output.status_code,
+                stderr = output.stderr.trim(),
+                "gh pr list --state merged failed; falling back to per-PR state check"
+            );
+            return Ok(BTreeMap::new());
+        }
+        let list: Vec<GhPrLifecycle> = serde_json::from_str(&output.stdout).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse gh pr list --state merged JSON for {repo}: {err}"
+            ))
+        })?;
+        Ok(list.into_iter().map(|pr| (pr.number, pr)).collect())
+    }
+
+    async fn fetch_pr_lifecycle(&self, repo: &str, pr_number: u64) -> BridgeResult<GhPrLifecycle> {
+        let args = vec![
+            "pr".to_string(),
+            "view".to_string(),
+            pr_number.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--json".to_string(),
+            PR_STATE_VIEW_JSON_FIELDS.to_string(),
+        ];
+        let output = self.runner.run("gh", &args, None).await?;
+        if !output.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "gh pr view failed for {repo}#{pr_number} (exit {}): {}",
+                output.status_code,
+                output.stderr.trim()
+            )));
+        }
+        serde_json::from_str(&output.stdout).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse gh pr view lifecycle JSON for {repo}#{pr_number}: {err}"
+            ))
+        })
+    }
+
+    async fn import_cross_reviews(
         &self,
         item: &WorkItem,
         pr: &GhPullRequest,
     ) -> BridgeResult<usize> {
-        let mut existing_reviews: Option<Vec<ReviewRecord>> = None;
+        let candidates = collect_cross_review_candidates(pr);
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut reviews = self.store.list_reviews(&item.id).await?;
         let mut imported = 0usize;
+        let is_terminal = matches!(item.status, ItemStatus::Merged | ItemStatus::Closed);
+        let mut desired_status = item.status;
+        let mut observed_status = item.status;
 
-        for comment in &pr.comments {
-            let Some(parsed) = parse_cross_review_comment(&comment.body) else {
-                continue;
-            };
-            let Some(comment_sha) = parsed.head_sha.as_deref().and_then(non_empty) else {
-                continue;
-            };
-            if !sha_matches(&pr.head_ref_oid, comment_sha) {
-                debug!(
-                    item_id = %item.id,
-                    comment_sha,
-                    head_sha = %pr.head_ref_oid,
-                    "skipping stale GitHub CROSS-REVIEW comment"
-                );
-                continue;
-            }
-
-            let reviewer_id = parsed
-                .reviewer_id
-                .as_deref()
-                .and_then(non_empty)
-                .or_else(|| {
-                    comment
-                        .author
-                        .as_ref()
-                        .and_then(|actor| non_empty(&actor.login))
-                })
-                .unwrap_or("github-reviewer")
-                .to_string();
-
-            let reviews = if let Some(list) = existing_reviews.as_mut() {
-                list
-            } else {
-                let loaded = self.store.list_reviews(&item.id).await?;
-                existing_reviews.insert(loaded)
-            };
-
+        for candidate in candidates {
             let already_recorded = reviews.iter().any(|rev| {
-                let same_url = comment.url.as_deref().is_some_and(|url| {
+                let same_url = candidate.url.as_deref().is_some_and(|url| {
                     !url.is_empty() && rev.github_comment_url.as_deref() == Some(url)
                 });
-                let same_reviewer_and_sha = rev.reviewer_id.eq_ignore_ascii_case(&reviewer_id)
-                    && sha_matches(&rev.head_sha, comment_sha);
-                same_url || same_reviewer_and_sha
+                let same_tuple = rev.item_id == item.id
+                    && rev.reviewer_id.eq_ignore_ascii_case(&candidate.reviewer_id)
+                    && sha_matches(&rev.head_sha, &candidate.resolved_head_sha)
+                    && rev.verdict == candidate.verdict;
+                same_url || same_tuple
             });
             if already_recorded {
                 continue;
             }
 
-            let summary = if parsed.summary.is_empty() {
-                format!("Imported GitHub CROSS-REVIEW ({})", parsed.verdict)
-            } else {
-                parsed.summary
-            };
+            if !candidate.is_current_head {
+                debug!(
+                    item_id = %item.id,
+                    comment_sha = %candidate.resolved_head_sha,
+                    head_sha = %pr.head_ref_oid,
+                    reviewer_id = %candidate.reviewer_id,
+                    "importing older-head GitHub CROSS-REVIEW verdict"
+                );
+            }
 
+            let verdict = candidate.verdict;
+            let is_current_head = candidate.is_current_head;
             match self
                 .store
                 .submit_review(SubmitReview {
                     item_id: item.id.clone(),
-                    reviewer_id,
-                    reviewer_model: None,
-                    head_sha: pr.head_ref_oid.clone(),
-                    verdict: parsed.verdict,
-                    summary,
+                    reviewer_id: candidate.reviewer_id,
+                    reviewer_model: candidate.reviewer_model,
+                    head_sha: candidate.resolved_head_sha,
+                    verdict,
+                    summary: candidate.summary,
                     findings: Vec::new(),
-                    github_comment_url: comment.url.clone(),
+                    github_comment_url: candidate.url,
                 })
                 .await
             {
                 Ok(record) => {
                     reviews.push(record);
                     imported += 1;
+                    match verdict {
+                        ReviewVerdict::Approved => observed_status = ItemStatus::Approved,
+                        ReviewVerdict::ChangesRequested => {
+                            observed_status = ItemStatus::ChangesRequested;
+                        }
+                        ReviewVerdict::Commented => {}
+                    }
+                    if is_current_head && !is_terminal {
+                        match verdict {
+                            ReviewVerdict::Approved => desired_status = ItemStatus::Approved,
+                            ReviewVerdict::ChangesRequested => {
+                                desired_status = ItemStatus::ChangesRequested;
+                            }
+                            ReviewVerdict::Commented => {}
+                        }
+                    }
                 }
                 Err(err) => {
                     warn!(
                         item_id = %item.id,
                         error = %err,
-                        "failed to import GitHub CROSS-REVIEW comment"
+                        "failed to import GitHub CROSS-REVIEW comment/review"
                     );
                 }
             }
         }
 
+        // Importing older-head reviews (or reviews on an already-merged/closed PR) must never
+        // overwrite the item's live lifecycle status in the store.
+        if imported > 0 && observed_status != desired_status {
+            let _ = self
+                .store
+                .update_item(
+                    &item.id,
+                    UpdateItem {
+                        status: Some(desired_status),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+
         Ok(imported)
     }
+}
+
+struct ReviewCandidate {
+    is_current_head: bool,
+    sort_timestamp_nanos: Option<i128>,
+    raw_timestamp: String,
+    source_order: usize,
+    reviewer_id: String,
+    reviewer_model: Option<String>,
+    resolved_head_sha: String,
+    verdict: ReviewVerdict,
+    summary: String,
+    url: Option<String>,
+}
+
+fn collect_cross_review_candidates(pr: &GhPullRequest) -> Vec<ReviewCandidate> {
+    let mut candidates = Vec::new();
+    let mut order = 0usize;
+
+    for comment in &pr.comments {
+        if let Some(candidate) = build_review_candidate(
+            pr,
+            &comment.body,
+            comment.author.as_ref().map(|a| a.login.as_str()),
+            comment.url.as_deref(),
+            comment.created_at.as_deref(),
+            order,
+        ) {
+            candidates.push(candidate);
+        }
+        order += 1;
+    }
+
+    for review in &pr.reviews {
+        if let Some(candidate) = build_review_candidate(
+            pr,
+            &review.body,
+            review.author.as_ref().map(|a| a.login.as_str()),
+            review.url.as_deref(),
+            review.submitted_at.as_deref(),
+            order,
+        ) {
+            candidates.push(candidate);
+        }
+        order += 1;
+    }
+
+    // Order older-head verdicts ahead of current-head verdicts, and chronologically within each,
+    // so SQLite insertion order (`created_at ASC, rowid ASC`) matches logical timeline order.
+    candidates.sort_by(|a, b| {
+        a.is_current_head
+            .cmp(&b.is_current_head)
+            .then_with(|| a.sort_timestamp_nanos.cmp(&b.sort_timestamp_nanos))
+            .then_with(|| a.raw_timestamp.cmp(&b.raw_timestamp))
+            .then_with(|| a.source_order.cmp(&b.source_order))
+    });
+
+    candidates
+}
+
+fn build_review_candidate(
+    pr: &GhPullRequest,
+    body: &str,
+    author_login: Option<&str>,
+    url: Option<&str>,
+    timestamp: Option<&str>,
+    source_order: usize,
+) -> Option<ReviewCandidate> {
+    let parsed = parse_cross_review_comment(body)?;
+    let comment_sha = parsed.head_sha.as_deref().and_then(non_empty)?;
+
+    let is_current_head = sha_matches(&pr.head_ref_oid, comment_sha);
+    let resolved_head_sha = if is_current_head {
+        pr.head_ref_oid.trim().to_string()
+    } else {
+        comment_sha.to_string()
+    };
+
+    let raw_reviewer = parsed
+        .reviewer_id
+        .as_deref()
+        .and_then(non_empty)
+        .or_else(|| author_login.and_then(non_empty))
+        .unwrap_or("github-reviewer");
+    let (reviewer_id, reviewer_model) = normalize_reviewer_identity(raw_reviewer);
+
+    let summary = if parsed.summary.is_empty() {
+        format!("Imported GitHub CROSS-REVIEW ({})", parsed.verdict)
+    } else {
+        parsed.summary
+    };
+
+    let clean_ts = timestamp.and_then(non_empty).unwrap_or("");
+    let sort_timestamp_nanos = if clean_ts.is_empty() {
+        None
+    } else {
+        parse_timestamp(clean_ts)
+            .ok()
+            .map(jiff::Timestamp::as_nanosecond)
+    };
+
+    Some(ReviewCandidate {
+        is_current_head,
+        sort_timestamp_nanos,
+        raw_timestamp: clean_ts.to_string(),
+        source_order,
+        reviewer_id,
+        reviewer_model,
+        resolved_head_sha,
+        verdict: parsed.verdict,
+        summary,
+        url: url.and_then(non_empty).map(str::to_string),
+    })
 }
 
 fn build_pr_create_input(
@@ -379,7 +677,11 @@ fn build_pr_create_input(
     author_model: &'static str,
     checks_status: Option<String>,
 ) -> CreateItem {
-    let status = if pr.is_draft {
+    let status = if pr.is_merged() {
+        ItemStatus::Merged
+    } else if pr.is_closed_unmerged() {
+        ItemStatus::Closed
+    } else if pr.is_draft {
         ItemStatus::InProgress
     } else {
         ItemStatus::InReview
@@ -451,6 +753,19 @@ fn build_pr_update_patch(
     }
     if checks_status.is_some() && existing.checks_status != checks_status {
         patch.checks_status = checks_status;
+    }
+
+    if pr.is_merged() {
+        if existing.status != ItemStatus::Merged {
+            patch.status = Some(ItemStatus::Merged);
+        }
+        return (patch, false);
+    }
+    if pr.is_closed_unmerged() {
+        if existing.status != ItemStatus::Closed {
+            patch.status = Some(ItemStatus::Closed);
+        }
+        return (patch, false);
     }
 
     let reopened = matches!(

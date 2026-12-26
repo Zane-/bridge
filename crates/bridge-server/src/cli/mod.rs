@@ -31,6 +31,8 @@ pub const ENV_BRIDGE_DB: &str = "BRIDGE_DB";
 pub const CLI_DEFAULT_DISCORD_TOKEN_ENV: &str = DEFAULT_DISCORD_BOT_TOKEN_ENV;
 /// Fallback Discord bot token environment variable name.
 pub const CLI_FALLBACK_DISCORD_TOKEN_ENV: &str = FALLBACK_DISCORD_BOT_TOKEN_ENV;
+/// Default periodic background GitHub PR sync interval in seconds (`0` disables).
+pub const CLI_DEFAULT_GITHUB_SYNC_SECS: u64 = 120;
 
 /// Returns a trimmed non-empty environment variable value, if set.
 pub(crate) fn non_empty_env(name: &str) -> Option<String> {
@@ -156,7 +158,7 @@ pub enum Commands {
 }
 
 /// Arguments for `bridge serve`.
-#[derive(Debug, Default, Args)]
+#[derive(Debug, Args)]
 pub struct ServeArgs {
     /// Optional TOML configuration file path (CLI flags override file values).
     #[arg(long)]
@@ -185,9 +187,30 @@ pub struct ServeArgs {
     /// Optional default GitHub `owner/repo` fallback when a project has no `repo`.
     #[arg(long)]
     pub github_repo: Option<String>,
+    /// Periodic background GitHub PR sync interval in seconds (default `120`; `0` disables).
+    #[arg(long, default_value_t = CLI_DEFAULT_GITHUB_SYNC_SECS)]
+    pub github_sync_secs: u64,
     /// Optional default project slug for inbound Discord messages (env `BRIDGE_PROJECT`).
     #[arg(long)]
     pub default_project: Option<String>,
+}
+
+impl Default for ServeArgs {
+    fn default() -> Self {
+        Self {
+            config: None,
+            host: None,
+            port: None,
+            db: None,
+            allow_remote: false,
+            dev_no_auth: false,
+            discord_channel: None,
+            discord_token_env: None,
+            github_repo: None,
+            github_sync_secs: CLI_DEFAULT_GITHUB_SYNC_SECS,
+            default_project: None,
+        }
+    }
 }
 
 /// Arguments for `bridge mcp-stdio`.

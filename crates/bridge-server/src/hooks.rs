@@ -210,7 +210,9 @@ impl BridgeHooks for GitHubBridgeHooks {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert(
                         "synced".to_string(),
-                        Value::from(report.created + report.updated),
+                        Value::from(
+                            report.created + report.updated + report.merged + report.closed,
+                        ),
                     );
                 }
                 Ok(payload)

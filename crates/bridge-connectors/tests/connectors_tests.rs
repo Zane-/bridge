@@ -8,8 +8,8 @@ use std::time::Duration;
 use bridge_connectors::github::GhStatusCheck;
 use bridge_connectors::{
     CommandOutput, DiscordBridge, GitHubBridge, detect_author_model, format_cross_review_comment,
-    is_bridge_mirror_message, parse_cross_review_comment, summarize_checks_status,
-    truncate_discord_content,
+    is_bridge_mirror_message, normalize_reviewer_identity, parse_cross_review_comment,
+    summarize_checks_status, truncate_discord_content,
 };
 use bridge_core::{BridgeStore, HubEvent, ItemStatus, MessageSource, ReviewVerdict};
 use common::InMemoryStore;
@@ -126,7 +126,7 @@ async fn github_sync_open_prs_upserts_and_reopens_on_sha_advance() {
         "--limit",
         "50",
         "--json",
-        "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup",
+        "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews",
     ];
     assert_eq!(runner.calls()[0].program, "gh");
     assert_eq!(runner.calls()[0].args, expected_args);
@@ -159,7 +159,8 @@ async fn github_sync_open_prs_upserts_and_reopens_on_sha_advance() {
 }
 
 #[tokio::test]
-async fn github_sync_specific_pr_imports_current_head_cross_review_without_duplicating() {
+async fn github_sync_specific_pr_imports_current_and_older_head_cross_reviews_without_duplicating()
+{
     let store = InMemoryStore::new();
     let pr_json = pr_view_with_comments_json();
     let runner = FakeCommandRunner::new(vec![Ok(ok_out(pr_json.clone())), Ok(ok_out(pr_json))]);
@@ -169,21 +170,334 @@ async fn github_sync_specific_pr_imports_current_head_cross_review_without_dupli
         .sync_open_prs("penny", "org/penny", Some(&[42]))
         .await
         .unwrap();
-    assert_eq!((r1.created, r1.reviews_imported), (1, 1));
+    assert_eq!((r1.created, r1.reviews_imported), (1, 2));
 
     let item = store.find_item_by_pr("penny", 42).await.unwrap().unwrap();
     assert_eq!(item.status, ItemStatus::Approved);
     let reviews = store.list_reviews(&item.id).await.unwrap();
-    assert_eq!(reviews.len(), 1);
-    assert_eq!(reviews[0].reviewer_id, "opus");
-    assert_eq!(reviews[0].verdict, ReviewVerdict::Approved);
+    assert_eq!(reviews.len(), 2);
+    // Older-head review imported first with its older SHA; current-head review imported second with full headRefOid.
+    assert_eq!(reviews[0].reviewer_id, "opus-mac");
+    assert_eq!(reviews[0].reviewer_model.as_deref(), Some("Claude Opus"));
+    assert_eq!(reviews[0].head_sha, "1111222");
+    assert_eq!(reviews[0].verdict, ReviewVerdict::ChangesRequested);
+
+    assert_eq!(reviews[1].reviewer_id, "opus-mac");
+    assert_eq!(reviews[1].reviewer_model.as_deref(), Some("Claude Opus"));
+    assert_eq!(reviews[1].head_sha, "9999888877776666");
+    assert_eq!(reviews[1].verdict, ReviewVerdict::Approved);
 
     let r2 = bridge
         .sync_open_prs("penny", "org/penny", Some(&[42]))
         .await
         .unwrap();
     assert_eq!(r2.reviews_imported, 0);
-    assert_eq!(store.list_reviews(&item.id).await.unwrap().len(), 1);
+    assert_eq!(store.list_reviews(&item.id).await.unwrap().len(), 2);
+}
+
+#[test]
+fn github_parse_cross_review_formats_first_line_only_and_normalizes_identities() {
+    // Canonical format with nested parentheses in reviewer name.
+    let canon = parse_cross_review_comment(
+        "\n  \nCROSS-REVIEW: APPROVED (reviewer: Antigravity (Gemini Neon), head: a1b2c3d)\n\nLooks solid.",
+    )
+    .unwrap();
+    assert_eq!(canon.verdict, ReviewVerdict::Approved);
+    assert_eq!(
+        canon.reviewer_id.as_deref(),
+        Some("Antigravity (Gemini Neon)")
+    );
+    assert_eq!(canon.head_sha.as_deref(), Some("a1b2c3d"));
+    assert_eq!(canon.summary, "Looks solid.");
+
+    // Canonical with CHANGES_REQUESTED and reversed key order + parentheses.
+    let canon_cr = parse_cross_review_comment(
+        "CROSS-REVIEW: CHANGES_REQUESTED (head: deadbeef, reviewer: Claude (Opus 5.6))\n\nFix race.",
+    )
+    .unwrap();
+    assert_eq!(canon_cr.verdict, ReviewVerdict::ChangesRequested);
+    assert_eq!(canon_cr.reviewer_id.as_deref(), Some("Claude (Opus 5.6)"));
+    assert_eq!(canon_cr.head_sha.as_deref(), Some("deadbeef"));
+
+    // Shorthand format with nested parentheses & spaces.
+    let short_neon = parse_cross_review_comment(
+        "CROSS-REVIEW: APPROVED @ 7f8e9a0 by Antigravity (Gemini Neon)\n\nVerified live.",
+    )
+    .unwrap();
+    assert_eq!(short_neon.verdict, ReviewVerdict::Approved);
+    assert_eq!(
+        short_neon.reviewer_id.as_deref(),
+        Some("Antigravity (Gemini Neon)")
+    );
+    assert_eq!(short_neon.head_sha.as_deref(), Some("7f8e9a0"));
+    assert_eq!(short_neon.summary, "Verified live.");
+
+    let short_opus = parse_cross_review_comment(
+        "CROSS-REVIEW: CHANGES REQUESTED @ 1234567 by Claude (Opus 5.6)",
+    )
+    .unwrap();
+    assert_eq!(short_opus.verdict, ReviewVerdict::ChangesRequested);
+    assert_eq!(short_opus.reviewer_id.as_deref(), Some("Claude (Opus 5.6)"));
+    assert_eq!(short_opus.head_sha.as_deref(), Some("1234567"));
+
+    let short_commented =
+        parse_cross_review_comment("CROSS-REVIEW: COMMENTED @ abc1234 by codex-bot").unwrap();
+    assert_eq!(short_commented.verdict, ReviewVerdict::Commented);
+    assert_eq!(short_commented.reviewer_id.as_deref(), Some("codex-bot"));
+    assert_eq!(short_commented.head_sha.as_deref(), Some("abc1234"));
+
+    // First non-empty line ONLY: ignore quoted `>`, inline backticks, code blocks, mid-body lines, prose.
+    for ignored in [
+        "> CROSS-REVIEW: APPROVED (reviewer: neon, head: a1b2c3d)",
+        "`CROSS-REVIEW: APPROVED @ a1b2c3d by neon`",
+        "```\nCROSS-REVIEW: APPROVED (reviewer: neon, head: a1b2c3d)\n```",
+        "Thanks for the note!\n\nCROSS-REVIEW: APPROVED @ a1b2c3d by neon",
+        "CROSS-REVIEW: APPROVED is the header format we use in Penny.",
+        "CROSS-REVIEW: APPROVED (reviewer: unclosed",
+    ] {
+        assert_eq!(
+            parse_cross_review_comment(ignored),
+            None,
+            "should ignore: {ignored}"
+        );
+    }
+
+    // Reviewer normalization rules.
+    assert_eq!(
+        normalize_reviewer_identity("Antigravity (Gemini Neon)"),
+        ("neon-mac".to_string(), Some("Gemini Neon".to_string()))
+    );
+    assert_eq!(
+        normalize_reviewer_identity("neon"),
+        ("neon-mac".to_string(), Some("Gemini Neon".to_string()))
+    );
+    assert_eq!(
+        normalize_reviewer_identity("Claude (Opus 5.6)"),
+        ("opus-mac".to_string(), Some("Claude Opus".to_string()))
+    );
+    assert_eq!(
+        normalize_reviewer_identity("Tuppence"),
+        ("opus-mac".to_string(), Some("Claude Opus".to_string()))
+    );
+    assert_eq!(
+        normalize_reviewer_identity("external-human"),
+        ("external-human".to_string(), None)
+    );
+}
+
+fn lifecycle_sync1_open_json() -> String {
+    serde_json::json!([
+        {
+            "number": 1518,
+            "title": "P10.1: live stream reconnect",
+            "url": "https://github.com/Zane-/penny/pull/1518",
+            "headRefName": "claude/stream-reconnect",
+            "headRefOid": "aaaa1111bbbb2222cccc3333",
+            "isDraft": false,
+            "body": "Author: Claude Opus",
+            "statusCheckRollup": [{"__typename": "StatusContext", "context": "presubmit/local", "state": "SUCCESS"}],
+            "comments": [
+                {
+                    "author": {"login": "Zane-"},
+                    "body": "> CROSS-REVIEW: CHANGES REQUESTED @ aaaa111 by Neon\n\nQuoting earlier note.",
+                    "createdAt": "2026-12-25T10:00:00Z",
+                    "url": "https://github.com/Zane-/penny/pull/1518#issuecomment-1"
+                },
+                {
+                    "author": {"login": "Zane-"},
+                    "body": "CROSS-REVIEW: APPROVED @ aaaa111 by Antigravity (Gemini Neon)\n\nVerified clean.",
+                    "createdAt": "2026-12-25T11:00:00Z",
+                    "url": "https://github.com/Zane-/penny/pull/1518#issuecomment-2"
+                }
+            ],
+            "reviews": [
+                {
+                    "author": {"login": "Zane-"},
+                    "body": "CROSS-REVIEW: COMMENTED (reviewer: external-auditor, head: aaaa111)\n\nNit checked.",
+                    "state": "COMMENTED",
+                    "submittedAt": "2026-12-25T10:30:00Z"
+                },
+                {
+                    "author": {"login": "Zane-"},
+                    "body": "CROSS-REVIEW: APPROVED (reviewer: Gemini, head: aaaa111)\n\nDuplicate tuple in review.",
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-25T11:05:00Z"
+                }
+            ]
+        },
+        {
+            "number": 1524,
+            "title": "P10.2: stale-head PR waiting for re-review",
+            "url": "https://github.com/Zane-/penny/pull/1524",
+            "headRefName": "task/p10-2-stale",
+            "headRefOid": "ffff9999eeee8888dddd7777",
+            "isDraft": false,
+            "body": "Author: Antigravity (Neon)",
+            "statusCheckRollup": [],
+            "comments": [],
+            "reviews": [{
+                "author": {"login": "Zane-"},
+                "body": "CROSS-REVIEW: APPROVED (reviewer: Claude (Opus 5.6), head: 0000111)\n\nApproved earlier head.",
+                "state": "APPROVED",
+                "submittedAt": "2026-12-25T09:00:00Z"
+            }]
+        },
+        {
+            "number": 1530,
+            "title": "P10.3: superseded PR to close",
+            "url": "https://github.com/Zane-/penny/pull/1530",
+            "headRefName": "claude/superseded",
+            "headRefOid": "3333444455556666",
+            "isDraft": true,
+            "body": "Author: Claude Opus",
+            "statusCheckRollup": [],
+            "comments": [],
+            "reviews": []
+        }
+    ])
+    .to_string()
+}
+
+fn lifecycle_sync2_fixtures() -> (String, String, String) {
+    let sync2_open = serde_json::json!([{
+        "number": 1524,
+        "title": "P10.2: stale-head PR waiting for re-review",
+        "url": "https://github.com/Zane-/penny/pull/1524",
+        "headRefName": "task/p10-2-stale",
+        "headRefOid": "ffff9999eeee8888dddd7777",
+        "isDraft": false,
+        "body": "Author: Antigravity (Neon)",
+        "statusCheckRollup": [],
+        "comments": [{
+            "author": {"login": "Zane-"},
+            "body": "CROSS-REVIEW: APPROVED @ ffff999 by Tuppence\n\nRe-verified new head.",
+            "createdAt": "2026-12-25T12:00:00Z"
+        }],
+        "reviews": [{
+            "author": {"login": "Zane-"},
+            "body": "CROSS-REVIEW: APPROVED (reviewer: Claude (Opus 5.6), head: 0000111)\n\nApproved earlier head.",
+            "state": "APPROVED",
+            "submittedAt": "2026-12-25T09:00:00Z"
+        }]
+    }])
+    .to_string();
+
+    let sync2_merged = serde_json::json!([{
+        "number": 1518,
+        "mergedAt": "2026-12-25T11:30:00Z",
+        "headRefOid": "aaaa1111bbbb2222cccc3333"
+    }])
+    .to_string();
+
+    let sync2_view_1530 = serde_json::json!({
+        "number": 1530,
+        "state": "CLOSED",
+        "mergedAt": null,
+        "headRefOid": "3333444455556666"
+    })
+    .to_string();
+
+    (sync2_open, sync2_merged, sync2_view_1530)
+}
+
+#[tokio::test]
+async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconciles_merged_closed() {
+    let store = InMemoryStore::new();
+    let sync1_open = lifecycle_sync1_open_json();
+    let (sync2_open, sync2_merged, sync2_view_1530) = lifecycle_sync2_fixtures();
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(sync1_open)),
+        Ok(ok_out(sync2_open)),
+        Ok(ok_out(sync2_merged)),
+        Ok(ok_out(sync2_view_1530)),
+    ]);
+    let bridge = GitHubBridge::new(store.clone(), runner.clone());
+
+    let r1 = bridge
+        .sync_open_prs("penny", "Zane-/penny", None)
+        .await
+        .unwrap();
+    assert_eq!(r1.created, 3);
+    assert_eq!(r1.reviews_imported, 3);
+    assert_eq!((r1.merged, r1.closed), (0, 0));
+
+    let pr1518 = store.find_item_by_pr("penny", 1518).await.unwrap().unwrap();
+    assert_eq!(pr1518.status, ItemStatus::Approved);
+    let rev1518 = store.list_reviews(&pr1518.id).await.unwrap();
+    assert_eq!(rev1518.len(), 2);
+    assert_eq!(rev1518[0].reviewer_id, "external-auditor");
+    assert_eq!(rev1518[0].reviewer_model, None);
+    assert_eq!(rev1518[1].reviewer_id, "neon-mac");
+    assert_eq!(rev1518[1].reviewer_model.as_deref(), Some("Gemini Neon"));
+    assert_eq!(rev1518[1].head_sha, "aaaa1111bbbb2222cccc3333");
+
+    // #1524 only had an older-head approval, so its live status stays InReview.
+    let pr1524 = store.find_item_by_pr("penny", 1524).await.unwrap().unwrap();
+    assert_eq!(pr1524.status, ItemStatus::InReview);
+    let rev1524 = store.list_reviews(&pr1524.id).await.unwrap();
+    assert_eq!(rev1524.len(), 1);
+    assert_eq!(rev1524[0].reviewer_id, "opus-mac");
+    assert_eq!(rev1524[0].head_sha, "0000111");
+
+    // Sync 2 reconciles #1518 -> Merged, #1530 -> Closed, and imports #1524's current-head approval.
+    let r2 = bridge
+        .sync_open_prs("penny", "Zane-/penny", None)
+        .await
+        .unwrap();
+    assert_eq!(r2.reviews_imported, 1);
+    assert_eq!((r2.merged, r2.closed), (1, 1));
+
+    assert_eq!(
+        store
+            .find_item_by_pr("penny", 1518)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ItemStatus::Merged
+    );
+    assert_eq!(
+        store
+            .find_item_by_pr("penny", 1530)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ItemStatus::Closed
+    );
+    let pr1524_after = store.find_item_by_pr("penny", 1524).await.unwrap().unwrap();
+    assert_eq!(pr1524_after.status, ItemStatus::Approved);
+    assert_eq!(store.list_reviews(&pr1524_after.id).await.unwrap().len(), 2);
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls[2].args,
+        [
+            "pr",
+            "list",
+            "--repo",
+            "Zane-/penny",
+            "--state",
+            "merged",
+            "--limit",
+            "30",
+            "--json",
+            "number,mergedAt,headRefOid",
+        ]
+    );
+    assert_eq!(
+        calls[3].args,
+        [
+            "pr",
+            "view",
+            "1530",
+            "--repo",
+            "Zane-/penny",
+            "--json",
+            "number,state,mergedAt,headRefOid",
+        ]
+    );
 }
 
 #[tokio::test]

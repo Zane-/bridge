@@ -2,14 +2,16 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bridge_connectors::DiscordBridge;
+use bridge_connectors::{DiscordBridge, GitHubBridge};
 use bridge_core::{BridgeConfig, BridgeStore};
 use bridge_store::SqliteStore;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tokio::time::MissedTickBehavior;
+use tracing::{debug, info, warn};
 
 use crate::auth::{AuthConfig, validate_startup_security};
 use crate::cli::{
@@ -127,8 +129,10 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     );
 
     let bridges = BridgeRuntimeStatus::new(github_status, discord_status);
-    let hooks = Arc::new(GitHubBridgeHooks::with_system_gh(
+    let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
+    let hooks = Arc::new(GitHubBridgeHooks::new(
         Arc::clone(&store_dyn),
+        Arc::clone(&github_bridge),
         cfg.github.default_repo.clone(),
         bridges.clone(),
     ));
@@ -140,7 +144,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     } else {
         AuthConfig::fail_closed()
     };
-    let state = AppState::new(store_dyn, hooks, auth, bridges, hub_public_url);
+    let state = AppState::new(
+        Arc::clone(&store_dyn),
+        hooks,
+        auth,
+        bridges.clone(),
+        hub_public_url,
+    );
     let router = build_router(state);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -160,6 +170,30 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
                 warn!(error = %err, "discord inbound bridge exited with error");
             }
         }));
+    }
+
+    if args.github_sync_secs > 0 {
+        if gh_available {
+            let interval = Duration::from_secs(args.github_sync_secs);
+            info!(
+                interval_secs = args.github_sync_secs,
+                "Periodic background GitHub PR sync enabled"
+            );
+            let sync_store = Arc::clone(&store_dyn);
+            let sync_bridge = Arc::clone(&github_bridge);
+            let sync_status = bridges.clone();
+            let sync_rx = shutdown_rx.clone();
+            bridge_handles.push(tokio::spawn(async move {
+                run_github_sync_loop(sync_store, sync_bridge, sync_status, interval, sync_rx).await;
+            }));
+        } else {
+            info!(
+                interval_secs = args.github_sync_secs,
+                "Periodic background GitHub PR sync skipped (gh CLI not found on PATH)"
+            );
+        }
+    } else {
+        info!("Periodic background GitHub PR sync disabled (--github-sync-secs 0)");
     }
 
     let listener = TcpListener::bind(&bind_addr)
@@ -254,6 +288,109 @@ fn setup_discord_bridge(
     )
 }
 
+async fn run_github_sync_loop(
+    store: Arc<dyn BridgeStore>,
+    bridge: Arc<GitHubBridge>,
+    status: BridgeRuntimeStatus,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let _ = run_github_sync_once(store.as_ref(), bridge.as_ref(), &status, &shutdown_rx).await;
+            }
+        }
+    }
+}
+
+async fn run_github_sync_once(
+    store: &dyn BridgeStore,
+    bridge: &GitHubBridge,
+    status: &BridgeRuntimeStatus,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> usize {
+    let projects = match store.list_projects().await {
+        Ok(list) => list,
+        Err(err) => {
+            warn!(error = %err, "periodic GitHub sync failed to list projects");
+            return 0;
+        }
+    };
+
+    let mut synced_projects = 0usize;
+    for project in projects {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let Some(repo) = project
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        else {
+            continue;
+        };
+
+        match bridge.sync_open_prs(&project.slug, repo, None).await {
+            Ok(report) => {
+                synced_projects += 1;
+                status.record_github_sync_ok(repo);
+                let changes = report.created
+                    + report.updated
+                    + report.reviews_imported
+                    + report.merged
+                    + report.closed;
+                if changes > 0 {
+                    info!(
+                        project = %project.slug,
+                        repo,
+                        fetched = report.fetched,
+                        created = report.created,
+                        updated = report.updated,
+                        reviews_imported = report.reviews_imported,
+                        merged = report.merged,
+                        closed = report.closed,
+                        "periodic GitHub sync updated Bridge items"
+                    );
+                } else {
+                    debug!(
+                        project = %project.slug,
+                        repo,
+                        fetched = report.fetched,
+                        "periodic GitHub sync complete with no changes"
+                    );
+                }
+            }
+            Err(err) => {
+                status.record_github_sync_err(&err.to_string());
+                warn!(
+                    project = %project.slug,
+                    repo,
+                    error = %err,
+                    "periodic GitHub sync failed for project"
+                );
+            }
+        }
+    }
+
+    synced_projects
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -281,20 +418,202 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_serve_config;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bridge_connectors::{CommandOutput, CommandRunner, GitHubBridge};
+    use bridge_core::{BridgeError, BridgeResult, BridgeStore, UpsertProject};
+    use bridge_store::SqliteStore;
+    use clap::Parser;
+    use tokio::sync::watch;
+
+    use super::{resolve_serve_config, run_github_sync_loop};
     use crate::cli::{
-        CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_FALLBACK_DISCORD_TOKEN_ENV, ServeArgs,
-        resolve_discord_bot_token_with,
+        CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_GITHUB_SYNC_SECS,
+        CLI_FALLBACK_DISCORD_TOKEN_ENV, Cli, Commands, ServeArgs, resolve_discord_bot_token_with,
     };
+    use crate::hooks::{BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeStatus};
+
+    struct QueuedGhRunner {
+        responses: Mutex<VecDeque<CommandOutput>>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl QueuedGhRunner {
+        fn new(responses: Vec<CommandOutput>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into()),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls
+                .lock()
+                .map_or_else(|_| Vec::new(), |guard| guard.clone())
+        }
+    }
+
+    #[async_trait]
+    impl CommandRunner for QueuedGhRunner {
+        async fn run(
+            &self,
+            _program: &str,
+            args: &[String],
+            _stdin: Option<&str>,
+        ) -> BridgeResult<CommandOutput> {
+            if let Ok(mut guard) = self.calls.lock() {
+                guard.push(args.to_vec());
+            }
+            self.responses
+                .lock()
+                .map_err(|_| BridgeError::Connector("mutex poisoned".to_string()))?
+                .pop_front()
+                .ok_or_else(|| BridgeError::Connector("no queued gh output".to_string()))
+        }
+    }
 
     #[test]
     fn serve_defaults_use_loopback_7777_and_fail_closed() {
-        let cfg = resolve_serve_config(&ServeArgs::default()).unwrap();
+        let args = ServeArgs::default();
+        assert_eq!(args.github_sync_secs, CLI_DEFAULT_GITHUB_SYNC_SECS);
+        let cfg = resolve_serve_config(&args).unwrap();
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 7777);
         assert_eq!(cfg.discord.bot_token_env, CLI_DEFAULT_DISCORD_TOKEN_ENV);
         assert!(!cfg.allow_remote);
         assert!(!cfg.dev_no_auth);
+    }
+
+    fn parse_serve(args: &[&str]) -> ServeArgs {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let serve_args = match cli.command {
+            Commands::Serve(a) => Some(a),
+            _ => None,
+        };
+        serve_args.unwrap()
+    }
+
+    #[test]
+    fn cli_parses_github_sync_secs_default_custom_and_zero() {
+        let default_args = parse_serve(&["bridge", "serve"]);
+        assert_eq!(default_args.github_sync_secs, 120);
+
+        let custom_args = parse_serve(&["bridge", "serve", "--github-sync-secs", "45"]);
+        assert_eq!(custom_args.github_sync_secs, 45);
+
+        let disabled_args = parse_serve(&[
+            "bridge",
+            "serve",
+            "--github-repo",
+            "Zane-/penny",
+            "--github-sync-secs",
+            "0",
+        ]);
+        assert_eq!(disabled_args.github_sync_secs, 0);
+        assert!(resolve_serve_config(&disabled_args).is_ok());
+    }
+
+    async fn seed_project(store: &dyn BridgeStore, slug: &str, name: &str, repo: Option<&str>) {
+        store
+            .upsert_project(UpsertProject {
+                slug: slug.to_string(),
+                name: name.to_string(),
+                repo: repo.map(str::to_string),
+                default_branch: "main".to_string(),
+                goal: None,
+                codepaths: None,
+                conventions: None,
+                discord_channel_id: None,
+                discord_webhook_url: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn periodic_github_sync_iterates_repo_projects_survives_errors_and_shuts_down() {
+        let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+        seed_project(store.as_ref(), "alpha-err", "Alpha", Some("org/broken")).await;
+        seed_project(store.as_ref(), "no-repo", "Local Only", Some("   ")).await;
+        seed_project(store.as_ref(), "penny", "Penny", Some("Zane-/penny")).await;
+
+        let penny_pr = serde_json::json!([{
+            "number": 1524,
+            "title": "P6.5 (fix): OMS hedge",
+            "url": "https://github.com/Zane-/penny/pull/1524",
+            "headRefName": "claude/oms-hedge",
+            "headRefOid": "abcdef1234567890",
+            "isDraft": false,
+            "body": "Author: Claude Opus",
+            "statusCheckRollup": [],
+            "comments": [],
+            "reviews": []
+        }])
+        .to_string();
+
+        let runner = QueuedGhRunner::new(vec![
+            CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "HTTP 500 temporary".to_string(),
+            },
+            CommandOutput {
+                status_code: 0,
+                stdout: penny_pr,
+                stderr: String::new(),
+            },
+        ]);
+        let bridge = Arc::new(GitHubBridge::new(
+            Arc::clone(&store),
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+        ));
+        let status = BridgeRuntimeStatus::new(
+            GitHubBridgeStatus {
+                enabled: true,
+                connected: true,
+                repo: None,
+                last_sync_at: None,
+                error: None,
+            },
+            DiscordBridgeStatus::default(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(run_github_sync_loop(
+            Arc::clone(&store),
+            bridge,
+            status.clone(),
+            Duration::from_secs(3600),
+            shutdown_rx,
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while store
+            .find_item_by_pr("penny", 1524)
+            .await
+            .unwrap()
+            .is_none()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(runner.calls().len(), 2);
+        let synced_item = store.find_item_by_pr("penny", 1524).await.unwrap().unwrap();
+        assert_eq!(synced_item.pr_number, Some(1524));
+        let snap = status.snapshot();
+        assert_eq!(snap.github.repo.as_deref(), Some("Zane-/penny"));
+        assert!(snap.github.last_sync_at.is_some());
+        assert_eq!(snap.github.error, None);
     }
 
     #[test]

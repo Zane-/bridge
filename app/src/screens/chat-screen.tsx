@@ -71,6 +71,7 @@ export function ChatScreen() {
   const listRef = useRef<FlatList<Message>>(null);
   const lastScrolledKeyRef = useRef<string>('');
   const shouldPinToBottomRef = useRef<boolean>(true);
+  const pinLockUntilRef = useRef<number>(0);
 
   useFocusEffect(
     useCallback(() => {
@@ -119,21 +120,32 @@ export function ChatScreen() {
     });
   }, []);
 
-  // Auto-scroll to latest (bottom) message on initial load, channel switch, or incoming messages.
+  // Auto-scroll to latest (bottom) message on initial load, channel switch,
+  // returning from Forum -> Channels, or incoming messages.
   useEffect(() => {
-    if (mode !== 'channels' || channelMessages.length === 0) return;
+    if (mode !== 'channels') {
+      lastScrolledKeyRef.current = '';
+      shouldPinToBottomRef.current = true;
+      return undefined;
+    }
+    if (channelMessages.length === 0) return undefined;
     const channelKey = `${activeProjectSlug}:${activeChannel}`;
     const lastSeq = channelMessages[channelMessages.length - 1]?.seq ?? 0;
     const scrollKey = `${channelKey}:${lastSeq}`;
-    if (lastScrolledKeyRef.current === scrollKey) return;
+    if (lastScrolledKeyRef.current === scrollKey) return undefined;
 
     const switchedChannel = !lastScrolledKeyRef.current.startsWith(`${channelKey}:`);
     lastScrolledKeyRef.current = scrollKey;
     if (switchedChannel || shouldPinToBottomRef.current) {
       shouldPinToBottomRef.current = true;
+      pinLockUntilRef.current = Date.now() + 320;
       scrollToLatest(!switchedChannel);
-      const t = setTimeout(() => scrollToLatest(false), 120);
-      return () => clearTimeout(t);
+      const t1 = setTimeout(() => scrollToLatest(false), 120);
+      const t2 = setTimeout(() => scrollToLatest(false), 260);
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+      };
     }
     return undefined;
   }, [mode, activeProjectSlug, activeChannel, channelMessages, scrollToLatest]);
@@ -271,7 +283,7 @@ export function ChatScreen() {
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.canvas }}>
       {/* Top Segmented Control: Channels | Forum */}
       <View
         style={{
@@ -312,7 +324,14 @@ export function ChatScreen() {
                 key={tab}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
-                onPress={() => setMode(tab)}
+                onPress={() => {
+                  if (tab === 'channels' && mode !== 'channels') {
+                    lastScrolledKeyRef.current = '';
+                    shouldPinToBottomRef.current = true;
+                    pinLockUntilRef.current = Date.now() + 320;
+                  }
+                  setMode(tab);
+                }}
                 style={{
                   flex: 1,
                   minHeight: 36,
@@ -369,7 +388,7 @@ export function ChatScreen() {
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           keyboardVerticalOffset={Platform.OS === 'ios' ? 96 : 0}
-          style={{ flex: 1 }}
+          style={{ flex: 1, minHeight: 0 }}
         >
           {/* Channel Switcher Pills */}
           <View
@@ -454,6 +473,7 @@ export function ChatScreen() {
           {/* Message Stream */}
           <FlatList
             ref={listRef}
+            style={{ flex: 1, minHeight: 0 }}
             data={channelMessages}
             keyExtractor={(item) => String(item.seq)}
             renderItem={renderMessageRow}
@@ -464,6 +484,7 @@ export function ChatScreen() {
               }
             }}
             onScroll={(e) => {
+              if (Date.now() < pinLockUntilRef.current) return;
               const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
               const distanceFromBottom =
                 contentSize.height - (contentOffset.y + layoutMeasurement.height);
@@ -474,6 +495,9 @@ export function ChatScreen() {
               flexGrow: 1,
               paddingBottom: 24,
             }}
+            ListFooterComponent={
+              channelMessages.length > 0 ? <View style={{ height: 48 }} /> : undefined
+            }
             ListEmptyComponent={
               <View style={{ padding: spacing.xxl, alignItems: 'center', gap: spacing.sm }}>
                 <Icon name="hash" size={28} color={colors.textMuted} />

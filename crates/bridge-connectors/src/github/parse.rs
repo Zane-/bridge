@@ -48,7 +48,7 @@ pub struct GhStatusCheck {
     pub conclusion: Option<String>,
 }
 
-/// Pull request comment returned by `gh pr view --json comments`.
+/// Pull request comment returned by `gh pr list/view --json comments`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub(super) struct GhComment {
     #[serde(default)]
@@ -57,6 +57,59 @@ pub(super) struct GhComment {
     pub(super) body: String,
     #[serde(default)]
     pub(super) url: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    pub(super) created_at: Option<String>,
+}
+
+/// Pull request review returned by `gh pr list/view --json reviews`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub(super) struct GhReview {
+    #[serde(default)]
+    pub(super) author: Option<GhActor>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) body: String,
+    #[serde(default)]
+    pub(super) state: Option<String>,
+    #[serde(default, rename = "submittedAt")]
+    pub(super) submitted_at: Option<String>,
+    #[serde(default)]
+    pub(super) url: Option<String>,
+}
+
+/// Lightweight PR lifecycle record returned by `gh pr list --state merged` or `gh pr view`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub(super) struct GhPrLifecycle {
+    pub(super) number: u64,
+    #[serde(default)]
+    pub(super) state: Option<String>,
+    #[serde(default, rename = "mergedAt")]
+    pub(super) merged_at: Option<String>,
+    #[serde(
+        default,
+        rename = "headRefOid",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub(super) head_ref_oid: String,
+}
+
+impl GhPrLifecycle {
+    pub(super) fn is_merged(&self) -> bool {
+        self.merged_at
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .state
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("MERGED"))
+    }
+
+    pub(super) fn is_closed_unmerged(&self) -> bool {
+        !self.is_merged()
+            && self
+                .state
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("CLOSED"))
+    }
 }
 
 /// Pull request metadata returned by `gh pr list` / `gh pr view`.
@@ -91,8 +144,34 @@ pub(super) struct GhPullRequest {
     pub(super) status_check_rollup: Vec<GhStatusCheck>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) comments: Vec<GhComment>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) reviews: Vec<GhReview>,
     #[serde(default)]
     pub(super) author: Option<GhActor>,
+    #[serde(default)]
+    pub(super) state: Option<String>,
+    #[serde(default, rename = "mergedAt")]
+    pub(super) merged_at: Option<String>,
+}
+
+impl GhPullRequest {
+    pub(super) fn is_merged(&self) -> bool {
+        self.merged_at
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .state
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("MERGED"))
+    }
+
+    pub(super) fn is_closed_unmerged(&self) -> bool {
+        !self.is_merged()
+            && self
+                .state
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("CLOSED"))
+    }
 }
 
 /// Structured fields parsed from an existing `CROSS-REVIEW:` GitHub comment.
@@ -325,7 +404,34 @@ const fn severity_label(severity: FindingSeverity) -> &'static str {
     }
 }
 
-/// Parses a `CROSS-REVIEW:` protocol header and summary from a GitHub comment body.
+/// Normalizes a raw reviewer identity (from a `CROSS-REVIEW:` header or GitHub login)
+/// into Bridge's canonical `(reviewer_id, reviewer_model)` pair.
+///
+/// - `Antigravity` / `Gemini` / `Neon` -> `("neon-mac", Some("Gemini Neon"))`
+/// - `Claude` / `Opus` / `Tuppence` -> `("opus-mac", Some("Claude Opus"))`
+/// - Any other non-empty name is preserved as `(trimmed, None)`.
+#[must_use]
+pub fn normalize_reviewer_identity(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("github-reviewer".to_string(), None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("antigravity") || lower.contains("gemini") || lower.contains("neon") {
+        return ("neon-mac".to_string(), Some("Gemini Neon".to_string()));
+    }
+    if lower.contains("claude") || lower.contains("opus") || lower.contains("tuppence") {
+        return ("opus-mac".to_string(), Some("Claude Opus".to_string()));
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Parses a `CROSS-REVIEW:` protocol header and summary from a GitHub comment or review body.
+///
+/// Matches ONLY the **first non-empty line** of `body` (so quoted `>` lines, inline backticks,
+/// fenced code blocks, and mid-body mentions never false-match) and supports both protocol formats:
+/// - Canonical: `CROSS-REVIEW: <VERDICT> (reviewer: <name>, head: <sha>)`
+/// - Shorthand: `CROSS-REVIEW: <VERDICT> @ <sha> by <name>`
 #[must_use]
 pub fn parse_cross_review_comment(body: &str) -> Option<ParsedCrossReview> {
     let mut lines = body.lines().peekable();
@@ -344,19 +450,15 @@ pub fn parse_cross_review_comment(body: &str) -> Option<ParsedCrossReview> {
     }
 
     let rest = header_line.get(prefix_len..)?.trim();
-    let (verdict_part, meta_part) = match rest.find('(') {
-        Some(open_idx) => (rest.get(..open_idx)?.trim(), rest.get(open_idx..)),
-        None => (rest, None),
+    let (verdict, meta) = parse_verdict_prefix(rest)?;
+    let (reviewer_id, head_sha) = if meta.is_empty() {
+        (None, None)
+    } else if meta.starts_with('(') {
+        parse_canonical_meta(meta)?
+    } else {
+        let after_at = meta.strip_prefix('@')?;
+        parse_shorthand_meta(after_at)?
     };
-
-    let verdict = match verdict_part.to_ascii_uppercase().as_str() {
-        "APPROVED" => ReviewVerdict::Approved,
-        "CHANGES REQUESTED" | "CHANGES_REQUESTED" => ReviewVerdict::ChangesRequested,
-        "COMMENTED" => ReviewVerdict::Commented,
-        _ => return None,
-    };
-
-    let (reviewer_id, head_sha) = parse_header_meta(meta_part);
 
     let remaining: Vec<&str> = lines.collect();
     let summary_block = remaining.join("\n");
@@ -375,20 +477,39 @@ pub fn parse_cross_review_comment(body: &str) -> Option<ParsedCrossReview> {
     })
 }
 
-fn parse_header_meta(meta: Option<&str>) -> (Option<String>, Option<String>) {
-    let Some(raw) = meta else {
-        return (None, None);
-    };
-    let inner = raw
-        .trim()
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(raw);
+fn parse_verdict_prefix(rest: &str) -> Option<(ReviewVerdict, &str)> {
+    const CANDIDATES: [(&str, ReviewVerdict); 4] = [
+        ("CHANGES REQUESTED", ReviewVerdict::ChangesRequested),
+        ("CHANGES_REQUESTED", ReviewVerdict::ChangesRequested),
+        ("APPROVED", ReviewVerdict::Approved),
+        ("COMMENTED", ReviewVerdict::Commented),
+    ];
+
+    for (label, verdict) in CANDIDATES {
+        if let Some(head) = rest.get(..label.len())
+            && head.eq_ignore_ascii_case(label)
+        {
+            let tail = rest.get(label.len()..)?;
+            let valid_boundary = tail.is_empty()
+                || tail.starts_with(char::is_whitespace)
+                || tail.starts_with('(')
+                || tail.starts_with('@');
+            if valid_boundary {
+                return Some((verdict, tail.trim()));
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_canonical_meta(meta: &str) -> Option<(Option<String>, Option<String>)> {
+    let inner = extract_balanced_parens(meta)?;
 
     let mut reviewer_id = None;
     let mut head_sha = None;
 
-    for part in inner.split(',') {
+    for part in split_top_level_commas(inner) {
         let trimmed = part.trim();
         if let Some((key, val)) = trimmed.split_once(':') {
             let value = val.trim();
@@ -403,5 +524,87 @@ fn parse_header_meta(meta: Option<&str>) -> (Option<String>, Option<String>) {
         }
     }
 
-    (reviewer_id, head_sha)
+    Some((reviewer_id, head_sha))
+}
+
+fn extract_balanced_parens(input: &str) -> Option<&str> {
+    if !input.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut close_idx = None;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close_idx?;
+    if !input.get(close + 1..)?.trim().is_empty() {
+        return None;
+    }
+    input.get(1..close)
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if let Some(slice) = input.get(start..idx) {
+                    parts.push(slice);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = input.get(start..) {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_shorthand_meta(after_at: &str) -> Option<(Option<String>, Option<String>)> {
+    let trimmed = after_at.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (sha_raw, remainder) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (trimmed.get(..idx)?.trim(), trimmed.get(idx..)?.trim()),
+        None => (trimmed, ""),
+    };
+    if sha_raw.is_empty() {
+        return None;
+    }
+
+    if remainder.is_empty() {
+        return Some((None, Some(sha_raw.to_string())));
+    }
+
+    let by_prefix = remainder.get(..2)?;
+    let after_by = remainder.get(2..)?;
+    if !by_prefix.eq_ignore_ascii_case("by") || !after_by.starts_with(char::is_whitespace) {
+        return None;
+    }
+
+    let reviewer = after_by.trim();
+    if reviewer.is_empty() {
+        return None;
+    }
+
+    Some((Some(reviewer.to_string()), Some(sha_raw.to_string())))
 }

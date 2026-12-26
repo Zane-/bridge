@@ -230,3 +230,142 @@ async fn github_sync_draft_pr_surfaces_in_mcp_review_queue_and_tracks_head_sha()
     assert_eq!(q3["items"][0]["id"], pr_id);
     assert_eq!(q3["items"][0]["head_sha"], "draftsha2222");
 }
+
+fn cross_review_lifecycle_outputs() -> Vec<CommandOutput> {
+    let pr1524 = json!({
+        "number": 1524,
+        "title": "Stale-head PR needing re-review",
+        "url": "https://github.com/acme/penny/pull/1524",
+        "headRefName": "task/stale-head",
+        "headRefOid": "9999ffff8888eeee",
+        "isDraft": false,
+        "body": "Author: Antigravity (Neon)",
+        "statusCheckRollup": [],
+        "comments": [],
+        "reviews": [{
+            "author": {"login": "Zane-"},
+            "body": "CROSS-REVIEW: APPROVED (reviewer: Claude (Opus 5.6), head: 0000111)\n\nEarlier head ok.",
+            "state": "APPROVED",
+            "submittedAt": "2026-12-26T00:30:00Z"
+        }]
+    });
+    let first_open = CommandOutput {
+        status_code: 0,
+        stdout: json!([
+            {
+                "number": 1518,
+                "title": "Ready PR approved by Neon",
+                "url": "https://github.com/acme/penny/pull/1518",
+                "headRefName": "claude/ready-pr",
+                "headRefOid": "1111aaaa2222bbbb",
+                "isDraft": false,
+                "body": "Author: Claude Opus",
+                "statusCheckRollup": [{"__typename": "StatusContext", "context": "presubmit/local", "state": "SUCCESS"}],
+                "comments": [{
+                    "author": {"login": "Zane-"},
+                    "body": "CROSS-REVIEW: APPROVED @ 1111aaa by Antigravity (Gemini Neon)\n\nLGTM",
+                    "createdAt": "2026-12-26T01:00:00Z"
+                }],
+                "reviews": []
+            },
+            pr1524.clone()
+        ])
+        .to_string(),
+        stderr: String::new(),
+    };
+    let second_open = CommandOutput {
+        status_code: 0,
+        stdout: json!([pr1524]).to_string(),
+        stderr: String::new(),
+    };
+    let second_merged = CommandOutput {
+        status_code: 0,
+        stdout: json!([{
+            "number": 1518,
+            "mergedAt": "2026-12-26T02:00:00Z",
+            "headRefOid": "1111aaaa2222bbbb"
+        }])
+        .to_string(),
+        stderr: String::new(),
+    };
+    vec![first_open, second_open, second_merged]
+}
+
+#[tokio::test]
+async fn github_sync_imports_cross_reviews_for_review_summary_and_marks_merged_prs() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), cross_review_lifecycle_outputs())
+        .await
+        .unwrap();
+    let (_, zane) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    srv.seed_penny_project(&zane).await.unwrap();
+
+    // First sync imports both PRs and both CROSS-REVIEW verdicts (1 exact head, 1 older head).
+    let s1 = srv
+        .post_expect_json(
+            "/api/github/sync",
+            Some(&zane),
+            json!({"project_slug": "penny"}),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1["created"], 2);
+    assert_eq!(s1["reviews_imported"], 2);
+
+    let boot1 = srv
+        .get_json("/api/bootstrap?project=penny", Some(&zane))
+        .await
+        .unwrap();
+    let items1 = boot1["items"].as_array().unwrap();
+    let id1518 = items1.iter().find(|i| i["pr_number"] == 1518).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id1524 = items1.iter().find(|i| i["pr_number"] == 1524).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sum1518 = &boot1["review_summaries"][&id1518];
+    assert_eq!(sum1518["review_status"], "Ready to merge");
+    assert_eq!(sum1518["review_marks"]["neon"]["label"], "Approved");
+    assert_eq!(sum1518["review_marks"]["neon"]["stale"], false);
+
+    let sum1524 = &boot1["review_summaries"][&id1524];
+    assert_eq!(sum1524["review_status"], "New head, review again");
+    assert_eq!(sum1524["review_marks"]["tuppence"]["label"], "Old head");
+    assert_eq!(sum1524["review_marks"]["tuppence"]["stale"], true);
+
+    // Second sync detects #1518 merged -> status transitions to `merged`, synced count reflects it.
+    let s2 = srv
+        .post_expect_json(
+            "/api/github/sync",
+            Some(&zane),
+            json!({"project_slug": "penny"}),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(s2["merged"], 1);
+    assert_eq!(s2["synced"], 1);
+
+    let boot2 = srv
+        .get_json("/api/bootstrap?project=penny", Some(&zane))
+        .await
+        .unwrap();
+    let item1518_after = boot2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id1518)
+        .unwrap();
+    assert_eq!(item1518_after["status"], "merged");
+
+    let queue = srv
+        .get_json("/api/review-queue?project=penny", Some(&zane))
+        .await
+        .unwrap();
+    let queue_arr = queue.as_array().unwrap();
+    assert!(queue_arr.iter().all(|e| e["id"] != id1518));
+    assert!(queue_arr.iter().any(|e| e["id"] == id1524));
+}

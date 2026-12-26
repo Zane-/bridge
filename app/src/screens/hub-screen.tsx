@@ -7,7 +7,9 @@ import {
   ScrollView,
   Switch,
   Text,
+  type TextStyle,
   View,
+  type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -18,6 +20,32 @@ import { classifyModel, formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ConfigSnippet } from '@/types/bridge';
+
+const SNIPPET_TAB_LABELS: Record<string, string> = {
+  'claude-code': 'Claude Code',
+  antigravity: 'Antigravity',
+  codex: 'Codex',
+  tunnel: 'Tunnel',
+};
+
+function snippetTabLabel(snippet: ConfigSnippet): string {
+  return SNIPPET_TAB_LABELS[snippet.id] ?? snippet.title;
+}
+
+const WEB_CODE_SCROLL_STYLE: ViewStyle | undefined =
+  Platform.OS === 'web'
+    ? ({
+        overflowX: 'auto',
+        scrollbarWidth: 'thin',
+      } as unknown as ViewStyle)
+    : undefined;
+
+const WEB_CODE_TEXT_STYLE: TextStyle | undefined =
+  Platform.OS === 'web'
+    ? ({
+        whiteSpace: 'pre',
+      } as unknown as TextStyle)
+    : undefined;
 
 export function HubScreen() {
   const { colors, mode, toggleMode } = useAppTheme();
@@ -382,7 +410,7 @@ export function HubScreen() {
         </View>
 
         {/* Connect MCP Snippets */}
-        <View style={{ gap: spacing.sm }}>
+        <View style={{ gap: spacing.sm, minWidth: 0, width: '100%' }}>
           <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>Connect MCP</Text>
           <View
             style={{
@@ -393,6 +421,8 @@ export function HubScreen() {
               borderColor: colors.border,
               padding: spacing.md,
               gap: spacing.md,
+              minWidth: 0,
+              width: '100%',
             }}
           >
             {loadingSnippets ? (
@@ -402,7 +432,8 @@ export function HubScreen() {
                 <ScrollView
                   horizontal
                   showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ gap: spacing.xs, paddingRight: 24 }}
+                  style={{ width: '100%' }}
+                  contentContainerStyle={{ gap: 6, paddingRight: spacing.xs }}
                 >
                   {snippets.map((s) => {
                     const selected = s.id === activeSnippet?.id;
@@ -413,8 +444,8 @@ export function HubScreen() {
                         accessibilityState={{ selected }}
                         onPress={() => setActiveSnippetId(s.id)}
                         style={{
-                          minHeight: 36,
-                          paddingHorizontal: spacing.md,
+                          minHeight: 34,
+                          paddingHorizontal: 10,
                           borderRadius: radius.full,
                           justifyContent: 'center',
                           flexShrink: 0,
@@ -430,7 +461,7 @@ export function HubScreen() {
                             { color: selected ? colors.accent : colors.textSecondary, fontWeight: '600' },
                           ]}
                         >
-                          {s.title}
+                          {snippetTabLabel(s)}
                         </Text>
                       </Pressable>
                     );
@@ -438,7 +469,7 @@ export function HubScreen() {
                 </ScrollView>
 
                 {activeSnippet ? (
-                  <View style={{ gap: spacing.sm, minWidth: 0, maxWidth: '100%' }}>
+                  <View style={{ gap: spacing.sm, minWidth: 0, width: '100%' }}>
                     <Text style={[typography.subhead, { color: colors.textSecondary }]}>
                       {activeSnippet.description}
                     </Text>
@@ -449,15 +480,62 @@ export function HubScreen() {
                         borderWidth: 1,
                         borderColor: colors.border,
                         overflow: 'hidden',
-                        maxWidth: '100%',
+                        width: '100%',
+                        minWidth: 0,
                       }}
                     >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: spacing.sm,
+                          paddingHorizontal: spacing.md,
+                          paddingVertical: spacing.xs,
+                          borderBottomWidth: 1,
+                          borderBottomColor: colors.borderSubtle,
+                          backgroundColor: colors.surfaceRaised,
+                        }}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}
+                        >
+                          {activeSnippet.title}
+                        </Text>
+                        <Text
+                          style={[
+                            typography.mono,
+                            { color: colors.textMuted, fontSize: 11, fontWeight: '600' },
+                          ]}
+                        >
+                          {activeSnippet.language.toUpperCase()}
+                        </Text>
+                      </View>
                       <ScrollView
                         horizontal
                         showsHorizontalScrollIndicator
-                        contentContainerStyle={{ padding: spacing.md, paddingRight: spacing.xl }}
+                        persistentScrollbar
+                        style={[{ width: '100%' }, WEB_CODE_SCROLL_STYLE]}
+                        contentContainerStyle={{
+                          padding: spacing.md,
+                          paddingRight: spacing.xl,
+                          flexGrow: 1,
+                        }}
                       >
-                        <Text selectable style={[typography.mono, { color: colors.textSecondary }]}>
+                        <Text
+                          selectable
+                          style={[
+                            typography.mono,
+                            {
+                              color: colors.textSecondary,
+                              fontSize: 12.5,
+                              lineHeight: 19,
+                              flexShrink: 0,
+                            },
+                            WEB_CODE_TEXT_STYLE,
+                          ]}
+                        >
                           {activeSnippet.code}
                         </Text>
                       </ScrollView>

@@ -12,6 +12,6 @@ pub use discord::{
 };
 pub use github::{
     CommandOutput, CommandRunner, GitHubBridge, ParsedCrossReview, SyncReport, SystemGhRunner,
-    detect_author_model, format_cross_review_comment, parse_cross_review_comment,
-    summarize_checks_status,
+    detect_author_model, format_cross_review_comment, normalize_reviewer_identity,
+    parse_cross_review_comment, summarize_checks_status,
 };

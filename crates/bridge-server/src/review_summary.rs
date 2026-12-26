@@ -164,20 +164,40 @@ fn compute_checks_mark(checks_status: Option<&str>) -> ReviewMark {
     }
 }
 
-fn is_newer(candidate: &ReviewRecord, existing: &ReviewRecord) -> bool {
-    (candidate.created_at.as_str(), candidate.id.as_str())
-        > (existing.created_at.as_str(), existing.id.as_str())
-}
-
-fn latest_review_for_slot(reviews: &[ReviewRecord], slot: ReviewerSlot) -> Option<&ReviewRecord> {
-    reviews
+fn latest_review_for_slot<'a>(
+    reviews: &'a [ReviewRecord],
+    slot: ReviewerSlot,
+    current_sha: Option<&str>,
+) -> Option<&'a ReviewRecord> {
+    let slot_reviews: Vec<(usize, &ReviewRecord)> = reviews
         .iter()
-        .filter(|r| classify_slot(r.reviewer_model.as_deref(), &r.reviewer_id) == slot)
-        .max_by(|a, b| {
+        .enumerate()
+        .filter(|(_, r)| classify_slot(r.reviewer_model.as_deref(), &r.reviewer_id) == slot)
+        .collect();
+
+    if let Some(sha) = current_sha {
+        let exact = slot_reviews
+            .iter()
+            .copied()
+            .filter(|(_, r)| r.head_sha.trim().eq_ignore_ascii_case(sha))
+            .max_by(|(a_idx, a), (b_idx, b)| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a_idx.cmp(b_idx))
+            });
+        if let Some((_, rev)) = exact {
+            return Some(rev);
+        }
+    }
+
+    slot_reviews
+        .into_iter()
+        .max_by(|(a_idx, a), (b_idx, b)| {
             a.created_at
                 .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a_idx.cmp(b_idx))
         })
+        .map(|(_, rev)| rev)
 }
 
 fn compute_slot_mark(
@@ -243,8 +263,8 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let neon_latest = latest_review_for_slot(reviews, ReviewerSlot::Neon);
-    let tuppence_latest = latest_review_for_slot(reviews, ReviewerSlot::Tuppence);
+    let neon_latest = latest_review_for_slot(reviews, ReviewerSlot::Neon, head_sha);
+    let tuppence_latest = latest_review_for_slot(reviews, ReviewerSlot::Tuppence, head_sha);
 
     let neon_mark = compute_slot_mark(ReviewerSlot::Neon, author_slot, head_sha, neon_latest);
     let tuppence_mark = compute_slot_mark(
@@ -256,34 +276,39 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
     let checks_mark = compute_checks_mark(item.checks_status.as_deref());
 
     // Only opposite-family / non-self reviews count toward cross-model review status.
-    let eligible_reviews: Vec<&ReviewRecord> = reviews
+    let eligible_reviews: Vec<(usize, &ReviewRecord)> = reviews
         .iter()
-        .filter(|r| is_cross_model_eligible(author_slot, &item.author_id, r))
+        .enumerate()
+        .filter(|(_, r)| is_cross_model_eligible(author_slot, &item.author_id, r))
         .collect();
 
     // When `head_sha` is missing/empty, exact-head matching is impossible: current_reviews is empty.
-    let mut latest_current_by_reviewer: BTreeMap<String, &ReviewRecord> = BTreeMap::new();
+    let mut latest_current_by_reviewer: BTreeMap<String, (usize, &ReviewRecord)> = BTreeMap::new();
     if let Some(sha) = head_sha {
-        for rev in &eligible_reviews {
+        for &(idx, rev) in &eligible_reviews {
             if !rev.head_sha.trim().eq_ignore_ascii_case(sha) {
                 continue;
             }
             let key = reviewer_key(rev);
-            let replace = latest_current_by_reviewer
-                .get(&key)
-                .is_none_or(|existing| is_newer(rev, existing));
+            let replace =
+                latest_current_by_reviewer
+                    .get(&key)
+                    .is_none_or(|&(existing_idx, existing)| {
+                        (rev.created_at.as_str(), idx)
+                            > (existing.created_at.as_str(), existing_idx)
+                    });
             if replace {
-                latest_current_by_reviewer.insert(key, rev);
+                latest_current_by_reviewer.insert(key, (idx, rev));
             }
         }
     }
 
     let has_current_approval = latest_current_by_reviewer
         .values()
-        .any(|r| r.verdict == ReviewVerdict::Approved);
+        .any(|(_, r)| r.verdict == ReviewVerdict::Approved);
     let has_current_changes = latest_current_by_reviewer
         .values()
-        .any(|r| r.verdict == ReviewVerdict::ChangesRequested);
+        .any(|(_, r)| r.verdict == ReviewVerdict::ChangesRequested);
     let has_stale_head =
         head_sha.is_some() && !eligible_reviews.is_empty() && latest_current_by_reviewer.is_empty();
 
@@ -535,5 +560,35 @@ mod tests {
         assert_eq!(blocked_summary.review_status, "Needs Zane");
         assert_eq!(blocked_summary.review_bucket, ReviewBucket::NeedsZane);
         assert!(blocked_summary.review_bucket.rank() < summary.review_bucket.rank());
+    }
+
+    #[test]
+    fn exact_head_review_wins_over_older_head_even_with_same_timestamp() {
+        let pr = sample_pr("opus-mac", "Claude", ItemStatus::Approved);
+        // Simulate burst GitHub sync importing an older-head review and a current-head review
+        // in the same millisecond (with an intentionally lexicographically larger ID on the old review).
+        let stale = sample_review(
+            "zzzz-old",
+            "neon-mac",
+            "Gemini Neon",
+            "0000oldhead",
+            ReviewVerdict::ChangesRequested,
+            "2026-12-26T08:00:00.123Z",
+        );
+        let current = sample_review(
+            "0000-cur",
+            "neon-mac",
+            "Gemini Neon",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-26T08:00:00.123Z",
+        );
+
+        let summary = compute_review_summary(&pr, &[stale, current]);
+        assert_eq!(summary.review_status, "Ready to merge");
+        assert_eq!(summary.review_bucket, ReviewBucket::Ready);
+        assert_eq!(summary.review_marks.neon.state, MarkState::Approved);
+        assert_eq!(summary.review_marks.neon.label, "Approved");
+        assert!(!summary.review_marks.neon.stale);
     }
 }

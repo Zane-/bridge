@@ -1,0 +1,347 @@
+//! REST handlers for the Auto-Routing Session Dispatcher (active waiters, server-owned session
+//! routes, pause control, and record-first dispatch claims).
+
+use axum::Json;
+use axum::extract::{Extension, Path, Query, State};
+use bridge_core::{
+    ActiveWaiter, AgentRole, BridgeError, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
+    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunState, MessageSource,
+    PermissionProfile, SessionRoute, SessionState,
+};
+use bridge_mcp::McpCaller;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::{require_admin, require_write};
+use crate::error::{ApiError, ApiResult};
+use crate::routes::{clean_opt, extract_caller};
+use crate::state::AppState;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DispatchFilterQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub scope_key: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/dispatch/status`
+pub async fn get_dispatch_status(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<DispatchFilterQuery>,
+) -> ApiResult<Json<Value>> {
+    let _caller = extract_caller(caller_ext)?;
+    let project = clean_opt(query.project);
+    let agent_id = clean_opt(query.agent_id);
+    let control = state.store.get_dispatch_control().await?;
+    let waiters = state.store.list_active_waiters(agent_id.as_deref()).await?;
+    let routes = state
+        .store
+        .list_session_routes(DispatchRouteFilter {
+            project_slug: project.clone(),
+            agent_id: agent_id.clone(),
+            scope_key: clean_opt(query.scope_key),
+        })
+        .await?;
+    let recent_runs = state
+        .store
+        .list_dispatch_runs(
+            project.as_deref(),
+            agent_id.as_deref(),
+            query.limit.unwrap_or(40),
+        )
+        .await?;
+
+    Ok(Json(json!({
+        "control": control,
+        "waiters": waiters,
+        "routes": routes,
+        "recent_runs": recent_runs,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PauseDispatchRequest {
+    pub paused: bool,
+}
+
+/// `POST /api/dispatch/pause` (admin only)
+pub async fn set_dispatch_paused(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<PauseDispatchRequest>,
+) -> ApiResult<Json<DispatchControl>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let control = state
+        .store
+        .set_dispatch_paused(body.paused, &caller.agent_id)
+        .await?;
+    Ok(Json(control))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WaitersQuery {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+/// `GET /api/dispatch/waiters`
+pub async fn list_waiters(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<WaitersQuery>,
+) -> ApiResult<Json<Vec<ActiveWaiter>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let agent = clean_opt(query.agent_id);
+    let waiters = state.store.list_active_waiters(agent.as_deref()).await?;
+    Ok(Json(waiters))
+}
+
+/// `GET /api/dispatch/routes`
+pub async fn list_routes(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<DispatchFilterQuery>,
+) -> ApiResult<Json<Vec<SessionRoute>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let routes = state
+        .store
+        .list_session_routes(DispatchRouteFilter {
+            project_slug: clean_opt(query.project),
+            agent_id: clean_opt(query.agent_id),
+            scope_key: clean_opt(query.scope_key),
+        })
+        .await?;
+    Ok(Json(routes))
+}
+
+/// `POST /api/dispatch/routes/{id}/reset`
+pub async fn reset_route(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SessionRoute>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    if caller.role != AgentRole::Admin
+        && let Some(route) = state.store.get_session_route(id.trim()).await?
+        && !route.agent_id.eq_ignore_ascii_case(&caller.agent_id)
+    {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let updated = state.store.reset_session_route(id.trim()).await?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetRouteStateRequest {
+    pub state: SessionState,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `POST /api/dispatch/routes/{id}/state`
+pub async fn set_route_state(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<SetRouteStateRequest>,
+) -> ApiResult<Json<SessionRoute>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    if caller.role != AgentRole::Admin
+        && let Some(route) = state.store.get_session_route(id.trim()).await?
+        && !route.agent_id.eq_ignore_ascii_case(&caller.agent_id)
+    {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let updated = state
+        .store
+        .set_session_route_state(id.trim(), body.state, body.note.as_deref())
+        .await?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClaimDispatchRequest {
+    pub agent_id: String,
+    #[serde(alias = "project")]
+    pub project_slug: String,
+    pub scope_key: String,
+    pub reply_channel: String,
+    pub runtime: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub permission_profile: PermissionProfile,
+    #[serde(default)]
+    pub preassigned_session_id: Option<String>,
+    pub trigger_seq: i64,
+    pub trigger_source: MessageSource,
+    pub trigger_author_id: String,
+    #[serde(default)]
+    pub trigger_author_role: Option<AgentRole>,
+    pub worker_id: String,
+    #[serde(default)]
+    pub force_rotate: bool,
+}
+
+/// `POST /api/dispatch/claim`
+pub async fn claim_dispatch(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<ClaimDispatchRequest>,
+) -> ApiResult<Json<ClaimDispatchOutcome>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    if !body.agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let outcome = state
+        .store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: body.agent_id,
+            project_slug: body.project_slug,
+            scope_key: body.scope_key,
+            reply_channel: body.reply_channel,
+            runtime: body.runtime,
+            cwd: body.cwd,
+            permission_profile: body.permission_profile,
+            preassigned_session_id: body.preassigned_session_id,
+            trigger_seq: body.trigger_seq,
+            trigger_source: body.trigger_source,
+            trigger_author_id: body.trigger_author_id,
+            trigger_author_role: body.trigger_author_role,
+            worker_id: body.worker_id,
+            force_rotate: body.force_rotate,
+        })
+        .await?;
+    Ok(Json(outcome))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompleteRunRequest {
+    pub run_state: DispatchRunState,
+    pub session_state: SessionState,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub last_dispatched_seq: Option<i64>,
+    #[serde(default)]
+    pub human_triggered: bool,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `POST /api/dispatch/runs/{id}/complete`
+pub async fn complete_run(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<CompleteRunRequest>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let expected_agent_id = if caller.role == AgentRole::Admin {
+        None
+    } else {
+        Some(caller.agent_id.clone())
+    };
+    let (run, route) = state
+        .store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: id.trim().to_string(),
+            run_state: body.run_state,
+            session_state: body.session_state,
+            session_id: body.session_id,
+            last_dispatched_seq: body.last_dispatched_seq,
+            human_triggered: body.human_triggered,
+            summary: body.summary,
+            error: body.error,
+            expected_agent_id,
+        })
+        .await?;
+    Ok(Json(json!({ "run": run, "route": route })))
+}
+
+/// `GET /api/dispatch/runs`
+pub async fn list_runs(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<DispatchFilterQuery>,
+) -> ApiResult<Json<Vec<DispatchRun>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let project = clean_opt(query.project);
+    let agent = clean_opt(query.agent_id);
+    let runs = state
+        .store
+        .list_dispatch_runs(
+            project.as_deref(),
+            agent.as_deref(),
+            query.limit.unwrap_or(50),
+        )
+        .await?;
+    Ok(Json(runs))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RetireStaleRequest {
+    #[serde(default)]
+    pub exclude_worker_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+/// `POST /api/dispatch/runs/retire-stale`
+pub async fn retire_stale_runs(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    payload: Option<Json<RetireStaleRequest>>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let req = payload.map_or_default(|Json(r)| r);
+    let exclude = clean_opt(req.exclude_worker_id);
+    let scoped_agent = if caller.role == AgentRole::Admin {
+        clean_opt(req.agent_id)
+    } else {
+        Some(caller.agent_id.clone())
+    };
+    let retired = state
+        .store
+        .retire_stale_dispatch_runs(exclude.as_deref(), scoped_agent.as_deref())
+        .await?;
+    Ok(Json(json!({ "retired": retired })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DailyCountQuery {
+    pub agent_id: String,
+    pub since: String,
+}
+
+/// `GET /api/dispatch/daily-count?agent_id=<id>&since=<iso>`
+pub async fn daily_count(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<DailyCountQuery>,
+) -> ApiResult<Json<Value>> {
+    let _caller = extract_caller(caller_ext)?;
+    let count = state
+        .store
+        .count_daily_dispatch_runs(&query.agent_id, &query.since)
+        .await?;
+    Ok(Json(json!({
+        "agent_id": query.agent_id,
+        "since": query.since,
+        "count": count,
+    })))
+}

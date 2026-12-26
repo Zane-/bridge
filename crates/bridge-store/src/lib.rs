@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod attachments;
+mod dispatch;
 mod helpers;
 mod items;
 mod locks;

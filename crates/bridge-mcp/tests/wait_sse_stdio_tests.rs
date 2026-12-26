@@ -705,3 +705,50 @@ async fn bridge_wait_periodic_heartbeat_refreshes_presence_while_parked_over_htt
         "heartbeat should emit exactly one AgentUpdated for the offline->online flip"
     );
 }
+
+#[tokio::test]
+async fn bridge_wait_wakes_on_new_forum_thread_when_include_item_events_false() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("neon-mac", AgentRole::Agent)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let store_bg = Arc::clone(&store);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = store_bg
+            .create_thread(CreateThread {
+                project_slug: "bridge".to_string(),
+                title: "T3code study".to_string(),
+                body: "Hi @all take a look".to_string(),
+                category: Some("architecture".to_string()),
+                author_id: "zane".to_string(),
+                author_model: None,
+                tags: vec!["study".to_string()],
+                pinned: false,
+            })
+            .await;
+    });
+
+    let t0 = Instant::now();
+    let (is_err, woke) = call_tool(
+        &client,
+        &base,
+        "bridge_wait",
+        json!({
+            "since_seq": 0,
+            "include_item_events": false,
+            "timeout_secs": 3
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(woke["woke"], true);
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert_eq!(woke["events"].as_array().unwrap().len(), 1);
+    assert_eq!(woke["events"][0]["type"], "thread_updated");
+}

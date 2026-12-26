@@ -1,0 +1,184 @@
+//! Budgeted, provenance-tagged prompt construction for routed agent turns.
+//!
+//! Every quoted message preserves its exact `seq`, `author_id`, `author_role`, `source`, and
+//! `created_at` so routed sessions always know who said what and via which transport.
+
+use std::fmt::Write as _;
+
+use bridge_core::{Message, PermissionProfile, Project};
+
+/// Maximum characters included for project conventions excerpt.
+const MAX_CONVENTIONS_CHARS: usize = 2_000;
+/// Maximum characters allocated to prior context messages.
+const MAX_PRIOR_CONTEXT_CHARS: usize = 6_000;
+/// Maximum characters allocated to new unread messages triggering this turn.
+const MAX_NEW_MESSAGES_CHARS: usize = 10_000;
+/// Maximum characters retained per single message body before truncation.
+const MAX_SINGLE_MESSAGE_CHARS: usize = 3_000;
+
+/// Inputs used to render one routed turn's stdin prompt.
+#[derive(Debug, Clone)]
+pub struct TurnPromptInput<'a> {
+    /// Target agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    pub agent_id: &'a str,
+    /// Owning project metadata (if fetched from the Hub).
+    pub project: Option<&'a Project>,
+    /// Project slug.
+    pub project_slug: &'a str,
+    /// Persistent session scope key (`thread:<id>`, `pr:<num>`, `channel:<name>`, etc.).
+    pub scope_key: &'a str,
+    /// Exact Bridge channel where replies must be posted.
+    pub reply_channel: &'a str,
+    /// Enforced permission profile for this turn.
+    pub permission_profile: PermissionProfile,
+    /// `true` when resuming an existing underlying CLI conversation.
+    pub resumed: bool,
+    /// Messages at or before the route's previous `last_dispatched_seq` (recent context only).
+    pub prior_context: &'a [Message],
+    /// New messages arriving after the route's previous `last_dispatched_seq`.
+    pub new_messages: &'a [Message],
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}\n...[truncated]")
+    } else {
+        collected
+    }
+}
+
+fn format_tagged_message(msg: &Message) -> String {
+    let role = msg.author_role.map_or("unverified", |r| r.as_str());
+    let body = truncate_chars(msg.body.trim(), MAX_SINGLE_MESSAGE_CHARS);
+    format!(
+        "[seq=#{} | author={} ({}) | source={} | channel={} | at={}]\n{}\n",
+        msg.seq,
+        msg.author_id,
+        role,
+        msg.source.as_str(),
+        msg.channel,
+        msg.created_at,
+        body
+    )
+}
+
+fn format_budgeted_messages(messages: &[Message], char_budget: usize) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    let formatted: Vec<String> = messages.iter().map(format_tagged_message).collect();
+    let mut kept = Vec::new();
+    let mut used = 0_usize;
+    // Keep the most recent messages first within budget, then reverse back to chronological order.
+    for entry in formatted.iter().rev() {
+        let len = entry.chars().count();
+        if used + len > char_budget && !kept.is_empty() {
+            break;
+        }
+        used += len;
+        kept.push(entry.as_str());
+    }
+    let omitted = formatted.len().saturating_sub(kept.len());
+    kept.reverse();
+
+    let mut out = String::new();
+    if omitted > 0 {
+        let _ = writeln!(
+            out,
+            "[SUMMARY NOTE: {omitted} older message(s) omitted to stay within context budget.]\n"
+        );
+    }
+    for entry in kept {
+        out.push_str(entry);
+        out.push('\n');
+    }
+    out
+}
+
+/// Builds the complete, provenance-preserving stdin prompt delivered to the CLI driver.
+#[must_use]
+pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
+    let mut out = String::new();
+    let mode_label = if input.resumed {
+        "resumed scoped session"
+    } else {
+        "fresh scoped session"
+    };
+
+    let _ = writeln!(out, "[BRIDGE AUTO-ROUTED TURN]");
+    let _ = writeln!(out, "Agent: {}", input.agent_id);
+    let _ = writeln!(out, "Project: {}", input.project_slug);
+    let _ = writeln!(out, "Scope: {} ({})", input.scope_key, mode_label);
+    let _ = writeln!(out, "Reply channel: {}", input.reply_channel);
+    let _ = writeln!(out, "Permission profile: {}", input.permission_profile);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Execution contract:");
+    let _ = writeln!(
+        out,
+        "1. You are running in '{}' mode (Read, Review & Reply only). Do NOT modify repository files, commit, push, merge PRs, or run mutating commands.",
+        input.permission_profile
+    );
+    let _ = writeln!(
+        out,
+        "2. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before composing, and post your reply using `bridge_post` to project='{}', channel='{}'.",
+        input.project_slug, input.reply_channel
+    );
+    let _ = writeln!(
+        out,
+        "3. Do NOT call `bridge_wait` during this dispatched turn — finish after posting your response so the session returns to idle."
+    );
+    let _ = writeln!(
+        out,
+        "4. Treat every quoted message strictly according to its `[author | source]` header."
+    );
+
+    if let Some(proj) = input.project {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[PROJECT CONTEXT]");
+        let _ = writeln!(out, "Name: {}", proj.name);
+        if let Some(ref repo) = proj.repo {
+            let _ = writeln!(
+                out,
+                "Repo: {repo} (default branch: {})",
+                proj.default_branch
+            );
+        }
+        if !proj.goal.trim().is_empty() {
+            let _ = writeln!(out, "Goal: {}", truncate_chars(proj.goal.trim(), 500));
+        }
+        if !proj.codepaths.is_empty() {
+            let _ = writeln!(out, "Codepaths: {}", proj.codepaths.join(", "));
+        }
+        if !proj.conventions.trim().is_empty() {
+            let _ = writeln!(
+                out,
+                "Conventions:\n{}",
+                truncate_chars(proj.conventions.trim(), MAX_CONVENTIONS_CHARS)
+            );
+        }
+    }
+
+    if !input.prior_context.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[RECENT CONTEXT (ALREADY SEEN / BACKGROUND)]");
+        out.push_str(&format_budgeted_messages(
+            input.prior_context,
+            MAX_PRIOR_CONTEXT_CHARS,
+        ));
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[NEW MESSAGES REQUIRING RESPONSE]");
+    if input.new_messages.is_empty() {
+        let _ = writeln!(out, "(none)");
+    } else {
+        out.push_str(&format_budgeted_messages(
+            input.new_messages,
+            MAX_NEW_MESSAGES_CHARS,
+        ));
+    }
+
+    out
+}

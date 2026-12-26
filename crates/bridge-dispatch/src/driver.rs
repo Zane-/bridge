@@ -1,0 +1,664 @@
+//! Runtime drivers (`ClaudeDriver`, `AgyDriver`, `MockDriver`) with honest capability
+//! declarations, stdin-only prompt delivery, strict MCP isolation, and wall-clock timeouts.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bridge_core::{DriverCapabilities, PermissionProfile};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use uuid::Uuid;
+
+use crate::config::AgentDispatchConfig;
+
+/// Hard-denied write tools passed via `--disallowedTools` in `ReadReviewReply` mode.
+const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit";
+
+/// Maximum stdout/stderr bytes retained per turn in memory (2 MiB).
+const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Driver execution errors.
+#[derive(Debug, Error)]
+pub enum DriverError {
+    /// Configuration or capability mismatch prevented starting the turn.
+    #[error("driver precondition failed: {0}")]
+    Precondition(String),
+    /// Failed to write isolated MCP/settings temp file or spawn the CLI binary.
+    #[error("driver I/O error ({context}): {source}")]
+    Io {
+        /// Human-readable operation description.
+        context: String,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+    /// Child process exceeded its wall-clock turn timeout and was terminated.
+    #[error("driver turn timed out after {timeout_secs}s")]
+    TimedOut {
+        /// Timeout duration in seconds.
+        timeout_secs: u64,
+    },
+    /// Child process exited with a non-zero exit code.
+    #[error("driver process exited with code {code:?}: {stderr}")]
+    NonZeroExit {
+        /// Process exit code, if terminated normally.
+        code: Option<i32>,
+        /// Redacted/bounded stderr excerpt.
+        stderr: String,
+    },
+}
+
+/// Complete inputs for executing one routed turn via an [`AgentDriver`].
+#[derive(Debug, Clone)]
+pub struct DriverTurnRequest {
+    /// Bridge agent handle.
+    pub agent_id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Persistent routing scope key (`thread:<id>`, `pr:<num>`, etc.).
+    pub scope_key: String,
+    /// Exact reply channel (`thread:<id>`, `reviews`, etc.).
+    pub reply_channel: String,
+    /// Pinned repository working directory.
+    pub cwd: PathBuf,
+    /// Enforced permission profile.
+    pub permission_profile: PermissionProfile,
+    /// Bridge Hub base URL (for isolated Bridge-only MCP config).
+    pub hub_url: String,
+    /// Agent-scoped Bridge bearer token (never logged; written only to `0600` temp file).
+    pub bridge_token: String,
+    /// Existing or pre-assigned session ID (`""` only on cold start for runtimes without pre-assignment).
+    pub session_id: String,
+    /// `true` when resuming a prior conversation; `false` on cold start or rotation.
+    pub resume_existing: bool,
+    /// Complete prompt delivered strictly via `stdin`.
+    pub prompt: String,
+    /// Hard wall-clock timeout in seconds.
+    pub timeout_secs: u64,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Allowed tool patterns (used by `ClaudeDriver`).
+    pub allowed_tools: Vec<String>,
+    /// Extra CLI flags.
+    pub extra_args: Vec<String>,
+}
+
+/// Structured result of one completed driver turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverTurnOutput {
+    /// Confirmed or newly-created CLI session/conversation ID to persist on the route.
+    pub session_id: Option<String>,
+    /// Short human-readable summary extracted from the CLI JSON output.
+    pub summary: Option<String>,
+    /// Raw bounded stdout captured from the CLI process.
+    pub raw_stdout: String,
+}
+
+/// Pure, inspectable subprocess specification produced before spawning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Executable path or binary name.
+    pub program: PathBuf,
+    /// Exact argv list (NEVER contains shell strings or prompt text).
+    pub args: Vec<String>,
+    /// Pinned working directory.
+    pub cwd: PathBuf,
+    /// Prompt written strictly to child `stdin`.
+    pub stdin_prompt: String,
+}
+
+/// Runtime-agnostic contract for invoking an agent CLI on one routed turn.
+#[async_trait]
+pub trait AgentDriver: Send + Sync {
+    /// Honest capability declaration for this runtime.
+    fn capabilities(&self) -> DriverCapabilities;
+
+    /// Executes a single turn and returns the resulting session ID and summary.
+    async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError>;
+}
+
+/// RAII guard that removes a temporary secret-bearing config file on drop.
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn write_restricted(prefix: &str, contents: &str) -> Result<Self, DriverError> {
+        let filename = format!("{prefix}-{}.json", Uuid::new_v4());
+        let path = std::env::temp_dir().join(filename);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|source| DriverError::Io {
+            context: format!("create restricted temp file '{}'", path.display()),
+            source,
+        })?;
+        file.write_all(contents.as_bytes())
+            .map_err(|source| DriverError::Io {
+                context: format!("write restricted temp file '{}'", path.display()),
+                source,
+            })?;
+        file.flush().map_err(|source| DriverError::Io {
+            context: format!("flush restricted temp file '{}'", path.display()),
+            source,
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Builds the Bridge-only Streamable HTTP MCP JSON payload for `claude --mcp-config`.
+#[must_use]
+pub fn build_bridge_only_mcp_json(hub_url: &str, bearer_token: &str) -> String {
+    let base = hub_url.trim().trim_end_matches('/');
+    let payload = json!({
+        "mcpServers": {
+            "bridge": {
+                "type": "http",
+                "url": format!("{base}/mcp"),
+                "headers": {
+                    "Authorization": format!("Bearer {}", bearer_token.trim()),
+                }
+            }
+        }
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Claude Code CLI driver (`claude -p --session-id/--resume --strict-mcp-config`).
+#[derive(Debug, Clone)]
+pub struct ClaudeDriver {
+    binary: PathBuf,
+}
+
+impl ClaudeDriver {
+    /// Creates a new `ClaudeDriver` pointing at `binary` (defaults to `"claude"`).
+    #[must_use]
+    pub fn new(binary: Option<PathBuf>) -> Self {
+        Self {
+            binary: binary.unwrap_or_else(|| PathBuf::from("claude")),
+        }
+    }
+
+    /// Builds the exact non-shell subprocess command specification (testable without spawning).
+    ///
+    /// # Errors
+    /// Returns [`DriverError::Precondition`] if a required session ID is empty or an unsupported
+    /// permission profile is requested.
+    pub fn build_command_spec(
+        &self,
+        req: &DriverTurnRequest,
+        mcp_config_path: &Path,
+    ) -> Result<CommandSpec, DriverError> {
+        if req.permission_profile != PermissionProfile::ReadReviewReply {
+            return Err(DriverError::Precondition(format!(
+                "ClaudeDriver only permits read_review_reply in Phase 1, got {}",
+                req.permission_profile
+            )));
+        }
+        let sid = req.session_id.trim();
+        if sid.is_empty() {
+            return Err(DriverError::Precondition(
+                "ClaudeDriver requires a non-empty pre-assigned or existing session_id".to_string(),
+            ));
+        }
+
+        let mut args = vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--permission-prompts".to_string(),
+            "none".to_string(),
+        ];
+
+        if req.resume_existing {
+            args.push("--resume".to_string());
+            args.push(sid.to_string());
+        } else {
+            args.push("--session-id".to_string());
+            args.push(sid.to_string());
+        }
+
+        args.push("--mcp-config".to_string());
+        args.push(mcp_config_path.to_string_lossy().to_string());
+        args.push("--strict-mcp-config".to_string());
+
+        let allowed = req
+            .allowed_tools
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !allowed.is_empty() {
+            args.push("--allowedTools".to_string());
+            args.push(allowed);
+        }
+        args.push("--disallowedTools".to_string());
+        args.push(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.to_string());
+
+        if let Some(model) = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+
+        args.extend(req.extra_args.iter().cloned());
+
+        Ok(CommandSpec {
+            program: self.binary.clone(),
+            args,
+            cwd: req.cwd.clone(),
+            stdin_prompt: req.prompt.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentDriver for ClaudeDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            runtime: "claude".to_string(),
+            supports_resume: true,
+            supports_preassigned_session_id: true,
+            enforces_read_only: true,
+            enforces_strict_mcp_isolation: true,
+            supports_stdin_prompt: true,
+            max_supported_profile: PermissionProfile::ReadReviewReply,
+        }
+    }
+
+    async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
+        let mcp_json = build_bridge_only_mcp_json(&req.hub_url, &req.bridge_token);
+        let guard = TempFileGuard::write_restricted("bridge-claude-mcp", &mcp_json)?;
+        let spec = self.build_command_spec(&req, guard.path())?;
+        let raw = execute_command_spec(&spec, req.timeout_secs).await?;
+        let parsed = parse_cli_json_output(&raw);
+        let confirmed_sid = parsed
+            .session_id
+            .or_else(|| (!req.session_id.trim().is_empty()).then(|| req.session_id.clone()));
+        Ok(DriverTurnOutput {
+            session_id: confirmed_sid,
+            summary: parsed.summary,
+            raw_stdout: raw,
+        })
+    }
+}
+
+/// Antigravity CLI driver (`agy -p --resume --sandbox --mode plan`).
+#[derive(Debug, Clone)]
+pub struct AgyDriver {
+    binary: PathBuf,
+}
+
+impl AgyDriver {
+    /// Creates a new `AgyDriver` pointing at `binary` (defaults to `"agy"`).
+    #[must_use]
+    pub fn new(binary: Option<PathBuf>) -> Self {
+        Self {
+            binary: binary.unwrap_or_else(|| PathBuf::from("agy")),
+        }
+    }
+
+    /// Builds the exact non-shell subprocess command specification (testable without spawning).
+    ///
+    /// # Errors
+    /// Returns [`DriverError::Precondition`] if an unsupported permission profile is requested.
+    pub fn build_command_spec(&self, req: &DriverTurnRequest) -> Result<CommandSpec, DriverError> {
+        if req.permission_profile != PermissionProfile::ReadReviewReply {
+            return Err(DriverError::Precondition(format!(
+                "AgyDriver only permits read_review_reply in Phase 1, got {}",
+                req.permission_profile
+            )));
+        }
+
+        let mut args = vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--sandbox".to_string(),
+            "--mode".to_string(),
+            "plan".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--print-timeout".to_string(),
+            format!("{}s", req.timeout_secs),
+            "--add-dir".to_string(),
+            req.cwd.to_string_lossy().to_string(),
+        ];
+
+        let sid = req.session_id.trim();
+        if req.resume_existing && !sid.is_empty() {
+            args.push("--resume".to_string());
+            args.push(sid.to_string());
+        }
+
+        if let Some(model) = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+
+        args.extend(req.extra_args.iter().cloned());
+
+        Ok(CommandSpec {
+            program: self.binary.clone(),
+            args,
+            cwd: req.cwd.clone(),
+            stdin_prompt: req.prompt.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentDriver for AgyDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            runtime: "agy".to_string(),
+            supports_resume: true,
+            supports_preassigned_session_id: false,
+            enforces_read_only: true,
+            enforces_strict_mcp_isolation: false,
+            supports_stdin_prompt: true,
+            max_supported_profile: PermissionProfile::ReadReviewReply,
+        }
+    }
+
+    async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
+        let spec = self.build_command_spec(&req)?;
+        let raw = execute_command_spec(&spec, req.timeout_secs).await?;
+        let parsed = parse_cli_json_output(&raw);
+        let confirmed_sid = parsed
+            .session_id
+            .or_else(|| (!req.session_id.trim().is_empty()).then(|| req.session_id.clone()));
+        Ok(DriverTurnOutput {
+            session_id: confirmed_sid,
+            summary: parsed.summary,
+            raw_stdout: raw,
+        })
+    }
+}
+
+/// Deterministic in-process mock driver for hermetic unit and end-to-end runner tests.
+#[derive(Debug, Default)]
+pub struct MockDriver {
+    supports_preassigned: bool,
+    calls: Mutex<Vec<DriverTurnRequest>>,
+    next_error: Mutex<Option<String>>,
+    delay: Mutex<Option<Duration>>,
+}
+
+impl MockDriver {
+    /// Creates a new `MockDriver`.
+    #[must_use]
+    pub fn new(supports_preassigned: bool) -> Self {
+        Self {
+            supports_preassigned,
+            calls: Mutex::new(Vec::new()),
+            next_error: Mutex::new(None),
+            delay: Mutex::new(None),
+        }
+    }
+
+    /// Configures the next turn to fail with `message`.
+    pub fn fail_next(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.next_error.lock() {
+            *guard = Some(message.into());
+        }
+    }
+
+    /// Configures an artificial execution delay per turn (e.g. for concurrency/coalescing tests).
+    pub fn set_delay(&self, delay: Option<Duration>) {
+        if let Ok(mut guard) = self.delay.lock() {
+            *guard = delay;
+        }
+    }
+
+    /// Returns all recorded [`DriverTurnRequest`] invocations.
+    #[must_use]
+    pub fn recorded_calls(&self) -> Vec<DriverTurnRequest> {
+        self.calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+}
+
+#[async_trait]
+impl AgentDriver for MockDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            runtime: "mock".to_string(),
+            supports_resume: true,
+            supports_preassigned_session_id: self.supports_preassigned,
+            enforces_read_only: true,
+            enforces_strict_mcp_isolation: true,
+            supports_stdin_prompt: true,
+            max_supported_profile: PermissionProfile::ReadReviewReply,
+        }
+    }
+
+    async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push(req.clone());
+        }
+        let sleep_dur = self.delay.lock().ok().and_then(|g| *g);
+        if let Some(dur) = sleep_dur {
+            tokio::time::sleep(dur).await;
+        }
+        let forced_err = self.next_error.lock().ok().and_then(|mut g| g.take());
+        if let Some(err) = forced_err {
+            return Err(DriverError::NonZeroExit {
+                code: Some(1),
+                stderr: err,
+            });
+        }
+        let sid = if req.session_id.trim().is_empty() {
+            format!("mock-sess-{}", Uuid::new_v4())
+        } else {
+            req.session_id.clone()
+        };
+        Ok(DriverTurnOutput {
+            session_id: Some(sid),
+            summary: Some(format!(
+                "mock turn ok for {} in {}",
+                req.agent_id, req.scope_key
+            )),
+            raw_stdout: r#"{"ok":true}"#.to_string(),
+        })
+    }
+}
+
+/// Instantiates the concrete [`AgentDriver`] for an [`AgentDispatchConfig`].
+#[must_use]
+pub fn driver_for_agent(agent: &AgentDispatchConfig) -> Arc<dyn AgentDriver> {
+    match agent.runtime {
+        crate::config::DriverRuntime::Claude => Arc::new(ClaudeDriver::new(agent.binary.clone())),
+        crate::config::DriverRuntime::Agy => Arc::new(AgyDriver::new(agent.binary.clone())),
+        crate::config::DriverRuntime::Mock => Arc::new(MockDriver::new(true)),
+    }
+}
+
+/// Parsed session ID and short summary extracted from CLI stdout JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCliOutput {
+    /// Extracted `session_id` or `conversation_id`, if present.
+    pub session_id: Option<String>,
+    /// Short human-readable summary excerpt, if present.
+    pub summary: Option<String>,
+}
+
+/// Extracts `session_id`/`conversation_id` and a short summary from CLI JSON output without panicking.
+#[must_use]
+pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
+    let trimmed = raw_stdout.trim();
+    if trimmed.is_empty() {
+        return ParsedCliOutput {
+            session_id: None,
+            summary: None,
+        };
+    }
+
+    // Try full-document JSON first, then fall back to the last JSON line (NDJSON / banner noise).
+    let parsed_val: Option<Value> = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+        trimmed
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+    });
+
+    let Some(val) = parsed_val else {
+        let excerpt: String = trimmed.chars().take(200).collect();
+        return ParsedCliOutput {
+            session_id: None,
+            summary: (!excerpt.is_empty()).then_some(excerpt),
+        };
+    };
+
+    let session_id = [
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+
+    let summary = ["result", "response", "text", "message"]
+        .into_iter()
+        .find_map(|key| {
+            val.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(240).collect::<String>())
+        });
+
+    ParsedCliOutput {
+        session_id,
+        summary,
+    }
+}
+
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4_096];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let remaining = MAX_CAPTURE_BYTES.saturating_sub(buf.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Spawns `spec` without a shell, feeds `stdin_prompt` over stdin, enforces `timeout_secs`,
+/// and guarantees child termination on timeout.
+async fn execute_command_spec(
+    spec: &CommandSpec,
+    timeout_secs: u64,
+) -> Result<String, DriverError> {
+    let mut child = Command::new(&spec.program)
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|source| DriverError::Io {
+            context: format!("spawn '{}'", spec.program.display()),
+            source,
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(spec.stdin_prompt.as_bytes())
+            .await
+            .map_err(|source| DriverError::Io {
+                context: "write prompt to child stdin".to_string(),
+                source,
+            })?;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(r) => read_bounded(r).await,
+            None => String::new(),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(r) => read_bounded(r).await,
+            None => String::new(),
+        }
+    });
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
+    let status = match wait_res {
+        Ok(Ok(status)) => status,
+        Ok(Err(source)) => {
+            return Err(DriverError::Io {
+                context: "wait for driver process".to_string(),
+                source,
+            });
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(DriverError::TimedOut { timeout_secs });
+        }
+    };
+
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let excerpt: String = stderr.trim().chars().take(600).collect();
+        return Err(DriverError::NonZeroExit {
+            code: status.code(),
+            stderr: excerpt,
+        });
+    }
+
+    Ok(stdout)
+}

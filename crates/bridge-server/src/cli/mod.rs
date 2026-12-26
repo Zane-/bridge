@@ -155,6 +155,8 @@ pub enum Commands {
     ConfigSnippet(ConfigSnippetArgs),
     /// Run diagnostics against SQLite storage, tokens, projects, `gh`, and bridge env vars.
     Doctor(DoctorArgs),
+    /// Run the Auto-Routing Session Dispatcher daemon (ships disabled until opted in).
+    Dispatch(DispatchArgs),
 }
 
 /// Arguments for `bridge serve`.
@@ -348,6 +350,40 @@ pub struct DoctorArgs {
     pub discord_token_env: String,
 }
 
+/// Arguments for `bridge dispatch`.
+#[derive(Debug, Args)]
+pub struct DispatchArgs {
+    /// Path to `dispatch.toml` (defaults to `~/.local/share/bridge/dispatch.toml`).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Print or write a safe starter `dispatch.toml` (`enabled = false`) and exit.
+    #[arg(long)]
+    pub init_config: bool,
+    /// Evaluate routing, provenance, waiters, and caps without claiming routes or spawning CLIs.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Process one catch-up sweep and exit instead of running continuously.
+    #[arg(long)]
+    pub once: bool,
+    /// Optional starting sequence cursor override (default: current latest seq on Hub).
+    #[arg(long)]
+    pub since_seq: Option<i64>,
+}
+
+/// Returns the default dispatcher config path (`~/.local/share/bridge/dispatch.toml`).
+#[must_use]
+pub fn default_dispatch_config_path() -> PathBuf {
+    if let Some(home) = non_empty_env("HOME") {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("bridge")
+            .join("dispatch.toml")
+    } else {
+        PathBuf::from("./dispatch.toml")
+    }
+}
+
 /// Dispatches a parsed [`Cli`] command.
 ///
 /// # Errors
@@ -364,5 +400,6 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Doctor(args) => commands::run_doctor(args).await,
+        Commands::Dispatch(args) => commands::run_dispatch(args).await,
     }
 }

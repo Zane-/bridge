@@ -1,0 +1,33 @@
+//! Bridge Auto-Routing Session Dispatcher (`bridge-dispatch`).
+//!
+//! Routes authenticated Bridge messages (`web`/`mcp` from `admin`/`agent`) to scoped, resumable
+//! CLI sessions (`ClaudeDriver`, `AgyDriver`, `MockDriver`) with strict provenance gating,
+//! record-first Hub claims, interactive waiter stand-down, bounce caps, and turn/idle rotation.
+
+pub mod config;
+pub mod driver;
+pub mod hub_client;
+pub mod prompt;
+pub mod router;
+pub mod runner;
+
+pub use config::{
+    AgentDispatchConfig, ConfigError, DEFAULT_CLAUDE_READ_REVIEW_TOOLS, DEFAULT_DAILY_TURN_CAP,
+    DEFAULT_DISPATCH_HUB_URL, DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES,
+    DEFAULT_MAX_CONCURRENT, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS,
+    DEFAULT_ROTATE_AFTER_TURNS, DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime,
+    ProjectDispatchConfig, starter_config_toml,
+};
+pub use driver::{
+    AgentDriver, AgyDriver, ClaudeDriver, CommandSpec, DriverError, DriverTurnOutput,
+    DriverTurnRequest, MockDriver, ParsedCliOutput, build_bridge_only_mcp_json, driver_for_agent,
+    parse_cli_json_output,
+};
+pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
+pub use prompt::{TurnPromptInput, build_turn_prompt};
+pub use router::{
+    ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, evaluate_route_policy,
+    evaluate_trigger, extract_pr_numbers, has_active_waiter, is_trusted_role, is_trusted_source,
+    message_targets_agent, resolve_scope,
+};
+pub use runner::{DispatchStats, DispatcherRunner, RunOptions};

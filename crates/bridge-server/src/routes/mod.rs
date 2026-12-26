@@ -2,6 +2,7 @@
 
 mod attachments;
 mod board;
+mod dispatch;
 mod events;
 mod items;
 mod workspace;
@@ -91,6 +92,30 @@ pub fn api_router() -> Router<AppState> {
             "/api/threads/{id}",
             get(board::get_thread).patch(board::update_thread),
         )
+        // Auto-routing session dispatcher control, waiters, routes, and record-first claims
+        .route("/api/dispatch/status", get(dispatch::get_dispatch_status))
+        .route("/api/dispatch/pause", post(dispatch::set_dispatch_paused))
+        .route("/api/dispatch/waiters", get(dispatch::list_waiters))
+        .route("/api/dispatch/routes", get(dispatch::list_routes))
+        .route(
+            "/api/dispatch/routes/{id}/reset",
+            post(dispatch::reset_route),
+        )
+        .route(
+            "/api/dispatch/routes/{id}/state",
+            post(dispatch::set_route_state),
+        )
+        .route("/api/dispatch/claim", post(dispatch::claim_dispatch))
+        .route("/api/dispatch/runs", get(dispatch::list_runs))
+        .route(
+            "/api/dispatch/runs/retire-stale",
+            post(dispatch::retire_stale_runs),
+        )
+        .route(
+            "/api/dispatch/runs/{id}/complete",
+            post(dispatch::complete_run),
+        )
+        .route("/api/dispatch/daily-count", get(dispatch::daily_count))
         // Live Server-Sent Events stream
         .route("/api/events", get(events::stream_events))
 }

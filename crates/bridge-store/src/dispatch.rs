@@ -1,0 +1,838 @@
+//! Persistent SQLite operations for auto-routing session routes, pause control, and record-first
+//! dispatch claims.
+
+use bridge_core::{
+    AgentRole, BridgeError, BridgeResult, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
+    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunState, MessageSource,
+    PermissionProfile, SessionRoute, SessionState, now_rfc3339,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
+use uuid::Uuid;
+
+use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64};
+
+const ROUTE_COLUMNS: &str = "
+    id, agent_id, project_slug, scope_key, reply_channel, runtime, session_id, cwd,
+    state, permission_profile, turn_count, consecutive_agent_turns, last_dispatched_seq,
+    last_error, created_at, updated_at, reset_at
+";
+
+const RUN_COLUMNS: &str = "
+    id, route_id, agent_id, project_slug, scope_key, trigger_seq, trigger_source,
+    trigger_author_id, trigger_author_role, state, worker_id, summary, error,
+    started_at, finished_at
+";
+
+fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
+    let state_raw: String = row
+        .get(8)
+        .map_err(|err| map_sqlite_err("read session_routes.state", &err))?;
+    let profile_raw: String = row
+        .get(9)
+        .map_err(|err| map_sqlite_err("read session_routes.permission_profile", &err))?;
+    Ok(SessionRoute {
+        id: row
+            .get(0)
+            .map_err(|err| map_sqlite_err("read session_routes.id", &err))?,
+        agent_id: row
+            .get(1)
+            .map_err(|err| map_sqlite_err("read session_routes.agent_id", &err))?,
+        project_slug: row
+            .get(2)
+            .map_err(|err| map_sqlite_err("read session_routes.project_slug", &err))?,
+        scope_key: row
+            .get(3)
+            .map_err(|err| map_sqlite_err("read session_routes.scope_key", &err))?,
+        reply_channel: row
+            .get(4)
+            .map_err(|err| map_sqlite_err("read session_routes.reply_channel", &err))?,
+        runtime: row
+            .get(5)
+            .map_err(|err| map_sqlite_err("read session_routes.runtime", &err))?,
+        session_id: row
+            .get(6)
+            .map_err(|err| map_sqlite_err("read session_routes.session_id", &err))?,
+        cwd: row
+            .get(7)
+            .map_err(|err| map_sqlite_err("read session_routes.cwd", &err))?,
+        state: parse_stored_enum::<SessionState>("session_routes.state", &state_raw)?,
+        permission_profile: parse_stored_enum::<PermissionProfile>(
+            "session_routes.permission_profile",
+            &profile_raw,
+        )?,
+        turn_count: row
+            .get(10)
+            .map_err(|err| map_sqlite_err("read session_routes.turn_count", &err))?,
+        consecutive_agent_turns: row
+            .get(11)
+            .map_err(|err| map_sqlite_err("read session_routes.consecutive_agent_turns", &err))?,
+        last_dispatched_seq: row
+            .get(12)
+            .map_err(|err| map_sqlite_err("read session_routes.last_dispatched_seq", &err))?,
+        last_error: row
+            .get(13)
+            .map_err(|err| map_sqlite_err("read session_routes.last_error", &err))?,
+        created_at: row
+            .get(14)
+            .map_err(|err| map_sqlite_err("read session_routes.created_at", &err))?,
+        updated_at: row
+            .get(15)
+            .map_err(|err| map_sqlite_err("read session_routes.updated_at", &err))?,
+        reset_at: row
+            .get(16)
+            .map_err(|err| map_sqlite_err("read session_routes.reset_at", &err))?,
+    })
+}
+
+fn row_to_run(row: &Row<'_>) -> BridgeResult<DispatchRun> {
+    let source_raw: String = row
+        .get(6)
+        .map_err(|err| map_sqlite_err("read dispatch_runs.trigger_source", &err))?;
+    let role_raw: Option<String> = row
+        .get(8)
+        .map_err(|err| map_sqlite_err("read dispatch_runs.trigger_author_role", &err))?;
+    let state_raw: String = row
+        .get(9)
+        .map_err(|err| map_sqlite_err("read dispatch_runs.state", &err))?;
+    Ok(DispatchRun {
+        id: row
+            .get(0)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.id", &err))?,
+        route_id: row
+            .get(1)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.route_id", &err))?,
+        agent_id: row
+            .get(2)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.agent_id", &err))?,
+        project_slug: row
+            .get(3)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.project_slug", &err))?,
+        scope_key: row
+            .get(4)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.scope_key", &err))?,
+        trigger_seq: row
+            .get(5)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.trigger_seq", &err))?,
+        trigger_source: parse_stored_enum::<MessageSource>(
+            "dispatch_runs.trigger_source",
+            &source_raw,
+        )?,
+        trigger_author_id: row
+            .get(7)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.trigger_author_id", &err))?,
+        trigger_author_role: role_raw
+            .as_deref()
+            .map(|r| parse_stored_enum::<AgentRole>("dispatch_runs.trigger_author_role", r))
+            .transpose()?,
+        state: parse_stored_enum::<DispatchRunState>("dispatch_runs.state", &state_raw)?,
+        worker_id: row
+            .get(10)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.worker_id", &err))?,
+        summary: row
+            .get(11)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.summary", &err))?,
+        error: row
+            .get(12)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.error", &err))?,
+        started_at: row
+            .get(13)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.started_at", &err))?,
+        finished_at: row
+            .get(14)
+            .map_err(|err| map_sqlite_err("read dispatch_runs.finished_at", &err))?,
+    })
+}
+
+fn fetch_route_by_id(conn: &Connection, id: &str) -> BridgeResult<Option<SessionRoute>> {
+    let sql = format!("SELECT {ROUTE_COLUMNS} FROM session_routes WHERE id = ?1");
+    conn.query_row(&sql, params![id], |row| Ok(row_to_route(row)))
+        .optional()
+        .map_err(|err| map_sqlite_err("query session_route by id", &err))?
+        .transpose()
+}
+
+fn fetch_route_by_key(
+    conn: &Connection,
+    agent_id: &str,
+    project_slug: &str,
+    scope_key: &str,
+) -> BridgeResult<Option<SessionRoute>> {
+    let sql = format!(
+        "SELECT {ROUTE_COLUMNS} FROM session_routes
+         WHERE agent_id = ?1 AND project_slug = ?2 AND scope_key = ?3"
+    );
+    conn.query_row(&sql, params![agent_id, project_slug, scope_key], |row| {
+        Ok(row_to_route(row))
+    })
+    .optional()
+    .map_err(|err| map_sqlite_err("query session_route by key", &err))?
+    .transpose()
+}
+
+pub(crate) fn get_dispatch_control(conn: &Connection) -> BridgeResult<DispatchControl> {
+    let row = conn
+        .query_row(
+            "SELECT paused, updated_at, updated_by FROM dispatch_control WHERE id = 1",
+            [],
+            |row| {
+                Ok(DispatchControl {
+                    paused: row.get::<_, i64>(0)? != 0,
+                    updated_at: row.get(1)?,
+                    updated_by: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query dispatch_control", &err))?;
+    Ok(row.unwrap_or_else(|| DispatchControl {
+        paused: false,
+        updated_at: now_rfc3339(),
+        updated_by: None,
+    }))
+}
+
+pub(crate) fn set_dispatch_paused(
+    conn: &mut Connection,
+    paused: bool,
+    updated_by: &str,
+) -> BridgeResult<DispatchControl> {
+    let actor = require_non_empty("updated_by", updated_by)?.to_string();
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO dispatch_control (id, paused, updated_at, updated_by)
+         VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+            paused = excluded.paused,
+            updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by",
+        params![i64::from(paused), now, actor],
+    )
+    .map_err(|err| map_sqlite_err("upsert dispatch_control", &err))?;
+    Ok(DispatchControl {
+        paused,
+        updated_at: now,
+        updated_by: Some(actor),
+    })
+}
+
+pub(crate) fn list_session_routes(
+    conn: &Connection,
+    filter: &DispatchRouteFilter,
+) -> BridgeResult<Vec<SessionRoute>> {
+    let mut sql = format!("SELECT {ROUTE_COLUMNS} FROM session_routes WHERE 1 = 1");
+    let mut values: Vec<Value> = Vec::new();
+    if let Some(project) = filter
+        .project_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(" AND project_slug = ?");
+        values.push(Value::Text(project.to_string()));
+    }
+    if let Some(agent) = filter
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(" AND LOWER(agent_id) = LOWER(?)");
+        values.push(Value::Text(agent.to_string()));
+    }
+    if let Some(scope) = filter
+        .scope_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(" AND scope_key = ?");
+        values.push(Value::Text(scope.to_string()));
+    }
+    sql.push_str(" ORDER BY updated_at DESC, id ASC");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare list_session_routes", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| Ok(row_to_route(row)))
+        .map_err(|err| map_sqlite_err("query list_session_routes", &err))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let parsed = row.map_err(|err| map_sqlite_err("decode session_route", &err))?;
+        out.push(parsed?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_session_route(
+    conn: &Connection,
+    route_id: &str,
+) -> BridgeResult<Option<SessionRoute>> {
+    let id = route_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    fetch_route_by_id(conn, id)
+}
+
+pub(crate) fn reset_session_route(
+    conn: &mut Connection,
+    route_id: &str,
+) -> BridgeResult<SessionRoute> {
+    let id = require_non_empty("route_id", route_id)?.to_string();
+    let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin reset_session_route tx", &err))?;
+
+    let updated = tx
+        .execute(
+            "UPDATE session_routes
+             SET session_id = '', state = 'idle', turn_count = 0,
+                 consecutive_agent_turns = 0, last_error = NULL,
+                 updated_at = ?1, reset_at = ?1
+             WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|err| map_sqlite_err("reset session_route", &err))?;
+    if updated == 0 {
+        return Err(BridgeError::NotFound(format!("session route '{id}'")));
+    }
+
+    let route = fetch_route_by_id(&tx, &id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("session route '{id}'")))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit reset_session_route tx", &err))?;
+    Ok(route)
+}
+
+pub(crate) fn set_session_route_state(
+    conn: &mut Connection,
+    route_id: &str,
+    state: SessionState,
+    note: Option<&str>,
+) -> BridgeResult<SessionRoute> {
+    let id = require_non_empty("route_id", route_id)?.to_string();
+    let now = now_rfc3339();
+    let cleaned_note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_session_route_state tx", &err))?;
+
+    let updated = tx
+        .execute(
+            "UPDATE session_routes SET state = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+            params![state.as_str(), cleaned_note, now, id],
+        )
+        .map_err(|err| map_sqlite_err("update session_route state", &err))?;
+    if updated == 0 {
+        return Err(BridgeError::NotFound(format!("session route '{id}'")));
+    }
+
+    let route = fetch_route_by_id(&tx, &id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("session route '{id}'")))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_session_route_state tx", &err))?;
+    Ok(route)
+}
+
+struct NormalizedClaim {
+    agent_id: String,
+    project_slug: String,
+    scope_key: String,
+    reply_channel: String,
+    runtime: String,
+    worker_id: String,
+    trigger_author_id: String,
+    trigger_author_role: Option<AgentRole>,
+    trigger_seq: i64,
+    trigger_source: MessageSource,
+    permission_profile: PermissionProfile,
+    cwd: String,
+    preassigned: Option<String>,
+    force_rotate: bool,
+}
+
+fn normalize_claim(input: &ClaimDispatch) -> BridgeResult<NormalizedClaim> {
+    Ok(NormalizedClaim {
+        agent_id: require_non_empty("agent_id", &input.agent_id)?.to_string(),
+        project_slug: require_non_empty("project_slug", &input.project_slug)?.to_string(),
+        scope_key: require_non_empty("scope_key", &input.scope_key)?.to_string(),
+        reply_channel: require_non_empty("reply_channel", &input.reply_channel)?.to_string(),
+        runtime: require_non_empty("runtime", &input.runtime)?.to_string(),
+        worker_id: require_non_empty("worker_id", &input.worker_id)?.to_string(),
+        trigger_author_id: require_non_empty("trigger_author_id", &input.trigger_author_id)?
+            .to_string(),
+        trigger_author_role: input.trigger_author_role,
+        trigger_seq: input.trigger_seq,
+        trigger_source: input.trigger_source,
+        permission_profile: input.permission_profile,
+        cwd: input.cwd.trim().to_string(),
+        preassigned: input
+            .preassigned_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        force_rotate: input.force_rotate,
+    })
+}
+
+enum RouteClaimSlot {
+    Acquired(String),
+    Busy(Box<SessionRoute>),
+}
+
+fn acquire_route_slot(
+    tx: &rusqlite::Transaction<'_>,
+    claim: &NormalizedClaim,
+    now: &str,
+) -> BridgeResult<RouteClaimSlot> {
+    let existing = fetch_route_by_key(tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
+    match existing {
+        Some(route) if route.state == SessionState::Working => {
+            Ok(RouteClaimSlot::Busy(Box::new(route)))
+        }
+        Some(route) => {
+            let (next_session_id, next_turns, next_reset_at) =
+                if claim.force_rotate || route.session_id.trim().is_empty() {
+                    (
+                        claim.preassigned.clone().unwrap_or_default(),
+                        0_i64,
+                        if claim.force_rotate {
+                            Some(now.to_string())
+                        } else {
+                            route.reset_at.clone()
+                        },
+                    )
+                } else {
+                    (
+                        route.session_id.clone(),
+                        route.turn_count,
+                        route.reset_at.clone(),
+                    )
+                };
+            let next_cwd = if claim.cwd.is_empty() {
+                route.cwd.clone()
+            } else {
+                claim.cwd.clone()
+            };
+            tx.execute(
+                "UPDATE session_routes
+                 SET reply_channel = ?1, runtime = ?2, session_id = ?3, cwd = ?4,
+                     state = 'working', permission_profile = ?5, turn_count = ?6,
+                     last_error = NULL, updated_at = ?7, reset_at = ?8
+                 WHERE id = ?9",
+                params![
+                    claim.reply_channel,
+                    claim.runtime,
+                    next_session_id,
+                    next_cwd,
+                    claim.permission_profile.as_str(),
+                    next_turns,
+                    now,
+                    next_reset_at,
+                    route.id,
+                ],
+            )
+            .map_err(|err| map_sqlite_err("update route for claim_dispatch", &err))?;
+            Ok(RouteClaimSlot::Acquired(route.id))
+        }
+        None => {
+            let new_id = format!("rt-{}", Uuid::new_v4());
+            let initial_session_id = claim.preassigned.clone().unwrap_or_default();
+            tx.execute(
+                "INSERT INTO session_routes (
+                    id, agent_id, project_slug, scope_key, reply_channel, runtime,
+                    session_id, cwd, state, permission_profile, turn_count,
+                    consecutive_agent_turns, last_dispatched_seq, last_error,
+                    created_at, updated_at, reset_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'working', ?9, 0, 0, 0, NULL, ?10, ?10, NULL)",
+                params![
+                    new_id,
+                    claim.agent_id,
+                    claim.project_slug,
+                    claim.scope_key,
+                    claim.reply_channel,
+                    claim.runtime,
+                    initial_session_id,
+                    claim.cwd,
+                    claim.permission_profile.as_str(),
+                    now,
+                ],
+            )
+            .map_err(|err| map_sqlite_err("insert route for claim_dispatch", &err))?;
+            Ok(RouteClaimSlot::Acquired(new_id))
+        }
+    }
+}
+
+/// Record-first atomic dispatch claim:
+/// 1. Rejects if global dispatcher is paused.
+/// 2. Upserts or loads the route for `(agent_id, project_slug, scope_key)` and refuses if already `working`.
+/// 3. Inserts the `dispatch_runs` claim row (protected by `UNIQUE(agent_id, trigger_seq)` when `trigger_seq > 0`).
+/// 4. Transitions the route to `working` (storing pre-assigned `session_id` if cold-starting or rotating).
+pub(crate) fn claim_dispatch(
+    conn: &mut Connection,
+    input: &ClaimDispatch,
+) -> BridgeResult<ClaimDispatchOutcome> {
+    let claim = normalize_claim(input)?;
+    let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin claim_dispatch tx", &err))?;
+
+    if get_dispatch_control(&tx)?.paused {
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit paused claim_dispatch tx", &err))?;
+        return Ok(ClaimDispatchOutcome {
+            claimed: false,
+            reason: Some("paused".to_string()),
+            route: None,
+            run: None,
+        });
+    }
+
+    if claim.trigger_seq > 0 {
+        let already: i64 = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM dispatch_runs WHERE agent_id = ?1 AND trigger_seq = ?2)",
+                params![claim.agent_id, claim.trigger_seq],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_err("check existing dispatch claim", &err))?;
+        if already != 0 {
+            let existing_route =
+                fetch_route_by_key(&tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
+            tx.commit()
+                .map_err(|err| map_sqlite_err("commit duplicate claim_dispatch tx", &err))?;
+            return Ok(ClaimDispatchOutcome {
+                claimed: false,
+                reason: Some("already_claimed".to_string()),
+                route: existing_route,
+                run: None,
+            });
+        }
+    }
+
+    let route_id = match acquire_route_slot(&tx, &claim, &now)? {
+        RouteClaimSlot::Acquired(id) => id,
+        RouteClaimSlot::Busy(route) => {
+            tx.commit()
+                .map_err(|err| map_sqlite_err("commit busy claim_dispatch tx", &err))?;
+            return Ok(ClaimDispatchOutcome {
+                claimed: false,
+                reason: Some("route_working".to_string()),
+                route: Some(*route),
+                run: None,
+            });
+        }
+    };
+
+    let run_id = format!("drun-{}", Uuid::new_v4());
+    tx.execute(
+        "INSERT INTO dispatch_runs (
+            id, route_id, agent_id, project_slug, scope_key, trigger_seq,
+            trigger_source, trigger_author_id, trigger_author_role, state,
+            worker_id, summary, error, started_at, finished_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL)",
+        params![
+            run_id,
+            route_id,
+            claim.agent_id,
+            claim.project_slug,
+            claim.scope_key,
+            claim.trigger_seq,
+            claim.trigger_source.as_str(),
+            claim.trigger_author_id,
+            claim.trigger_author_role.map(AgentRole::as_str),
+            claim.worker_id,
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;
+
+    let route = fetch_route_by_id(&tx, &route_id)?
+        .ok_or_else(|| BridgeError::Storage("claimed session_route disappeared".to_string()))?;
+    let run = DispatchRun {
+        id: run_id,
+        route_id,
+        agent_id: claim.agent_id,
+        project_slug: claim.project_slug,
+        scope_key: claim.scope_key,
+        trigger_seq: claim.trigger_seq,
+        trigger_source: claim.trigger_source,
+        trigger_author_id: claim.trigger_author_id,
+        trigger_author_role: claim.trigger_author_role,
+        state: DispatchRunState::Claimed,
+        worker_id: claim.worker_id,
+        summary: None,
+        error: None,
+        started_at: now,
+        finished_at: None,
+    };
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit claim_dispatch tx", &err))?;
+
+    Ok(ClaimDispatchOutcome {
+        claimed: true,
+        reason: None,
+        route: Some(route),
+        run: Some(run),
+    })
+}
+
+pub(crate) fn complete_dispatch_run(
+    conn: &mut Connection,
+    input: &CompleteDispatchRun,
+) -> BridgeResult<(DispatchRun, SessionRoute)> {
+    let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
+    let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin complete_dispatch_run tx", &err))?;
+
+    let select_run_sql = format!("SELECT {RUN_COLUMNS} FROM dispatch_runs WHERE id = ?1");
+    let existing_run = tx
+        .query_row(&select_run_sql, params![run_id], |row| Ok(row_to_run(row)))
+        .optional()
+        .map_err(|err| map_sqlite_err("query dispatch_run by id", &err))?
+        .transpose()?
+        .ok_or_else(|| BridgeError::NotFound(format!("dispatch run '{run_id}'")))?;
+
+    if let Some(expected) = input
+        .expected_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !existing_run.agent_id.eq_ignore_ascii_case(expected)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+
+    let summary = input
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let error = input
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    tx.execute(
+        "UPDATE dispatch_runs
+         SET state = ?1, summary = ?2, error = ?3, finished_at = ?4
+         WHERE id = ?5",
+        params![input.run_state.as_str(), summary, error, now, run_id],
+    )
+    .map_err(|err| map_sqlite_err("update dispatch_run completion", &err))?;
+
+    let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
+        BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
+    })?;
+
+    let next_session_id = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| route.session_id.clone(), ToString::to_string);
+    let next_turn_count = if input.run_state == DispatchRunState::Succeeded {
+        route.turn_count.saturating_add(1)
+    } else {
+        route.turn_count
+    };
+    let next_agent_turns = if input.human_triggered {
+        0
+    } else if input.run_state == DispatchRunState::Succeeded {
+        route.consecutive_agent_turns.saturating_add(1)
+    } else {
+        route.consecutive_agent_turns
+    };
+    let next_seq = input
+        .last_dispatched_seq
+        .map_or(route.last_dispatched_seq, |seq| {
+            route.last_dispatched_seq.max(seq)
+        });
+
+    tx.execute(
+        "UPDATE session_routes
+         SET state = ?1, session_id = ?2, turn_count = ?3,
+             consecutive_agent_turns = ?4, last_dispatched_seq = ?5,
+             last_error = ?6, updated_at = ?7
+         WHERE id = ?8",
+        params![
+            input.session_state.as_str(),
+            next_session_id,
+            next_turn_count,
+            next_agent_turns,
+            next_seq,
+            error,
+            now,
+            route.id,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("update session_route on run completion", &err))?;
+
+    let updated_route = fetch_route_by_id(&tx, &route.id)?
+        .ok_or_else(|| BridgeError::Storage("updated session_route missing".to_string()))?;
+    let updated_run = DispatchRun {
+        state: input.run_state,
+        summary,
+        error,
+        finished_at: Some(now),
+        ..existing_run
+    };
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit complete_dispatch_run tx", &err))?;
+    Ok((updated_run, updated_route))
+}
+
+pub(crate) fn list_dispatch_runs(
+    conn: &Connection,
+    project_slug: Option<&str>,
+    agent_id: Option<&str>,
+    limit: usize,
+) -> BridgeResult<Vec<DispatchRun>> {
+    let clamped = limit.clamp(1, 200);
+    let mut sql = format!("SELECT {RUN_COLUMNS} FROM dispatch_runs WHERE 1 = 1");
+    let mut values: Vec<Value> = Vec::new();
+    if let Some(project) = project_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND project_slug = ?");
+        values.push(Value::Text(project.to_string()));
+    }
+    if let Some(agent) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND LOWER(agent_id) = LOWER(?)");
+        values.push(Value::Text(agent.to_string()));
+    }
+    sql.push_str(" ORDER BY started_at DESC, id DESC LIMIT ?");
+    values.push(Value::Integer(usize_to_i64("limit", clamped)?));
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare list_dispatch_runs", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| Ok(row_to_run(row)))
+        .map_err(|err| map_sqlite_err("query list_dispatch_runs", &err))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let parsed = row.map_err(|err| map_sqlite_err("decode dispatch_run", &err))?;
+        out.push(parsed?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn count_daily_dispatch_runs(
+    conn: &Connection,
+    agent_id: &str,
+    since_iso: &str,
+) -> BridgeResult<u64> {
+    let agent = require_non_empty("agent_id", agent_id)?;
+    let since = require_non_empty("since_iso", since_iso)?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM dispatch_runs
+             WHERE LOWER(agent_id) = LOWER(?1)
+               AND started_at >= ?2
+               AND state != 'retired'",
+            params![agent, since],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("count daily dispatch_runs", &err))?;
+    Ok(u64::try_from(count.max(0)).unwrap_or(0))
+}
+
+/// Retires orphaned in-flight `claimed`/`running` dispatch runs without replaying side effects,
+/// returning affected `working` routes to `idle` and returning `(retired_count, updated_routes)`.
+pub(crate) fn retire_stale_dispatch_runs(
+    conn: &mut Connection,
+    exclude_worker_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> BridgeResult<(usize, Vec<SessionRoute>)> {
+    let now = now_rfc3339();
+    let exclude = exclude_worker_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let agent = agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin retire_stale_dispatch_runs tx", &err))?;
+
+    let mut where_clause = String::from("state IN ('claimed', 'running')");
+    let mut filter_values: Vec<Value> = Vec::new();
+    if let Some(wid) = exclude {
+        where_clause.push_str(" AND worker_id != ?");
+        filter_values.push(Value::Text(wid));
+    }
+    if let Some(aid) = agent {
+        where_clause.push_str(" AND LOWER(agent_id) = LOWER(?)");
+        filter_values.push(Value::Text(aid));
+    }
+
+    let route_ids: Vec<String> = {
+        let sql = format!("SELECT DISTINCT route_id FROM dispatch_runs WHERE {where_clause}");
+        let mut stmt = tx
+            .prepare(&sql)
+            .map_err(|err| map_sqlite_err("prepare select stale route_ids", &err))?;
+        let rows = stmt
+            .query_map(params_from_iter(filter_values.clone()), |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|err| map_sqlite_err("query stale route_ids", &err))?;
+        let mut ids = Vec::new();
+        for r in rows {
+            ids.push(r.map_err(|err| map_sqlite_err("decode stale route_id", &err))?);
+        }
+        ids
+    };
+
+    let update_sql = format!(
+        "UPDATE dispatch_runs
+         SET state = 'retired', error = 'retired on worker recovery', finished_at = ?
+         WHERE {where_clause}"
+    );
+    let mut update_values = Vec::with_capacity(filter_values.len() + 1);
+    update_values.push(Value::Text(now.clone()));
+    update_values.extend(filter_values);
+    let retired = tx
+        .execute(&update_sql, params_from_iter(update_values))
+        .map_err(|err| map_sqlite_err("retire stale dispatch_runs", &err))?;
+
+    let mut updated_routes = Vec::new();
+    for rid in route_ids {
+        let changed = tx
+            .execute(
+                "UPDATE session_routes
+                 SET state = 'idle', last_error = 'previous run retired on recovery', updated_at = ?1
+                 WHERE id = ?2 AND state = 'working'",
+                params![now, rid],
+            )
+            .map_err(|err| map_sqlite_err("reset stale working route", &err))?;
+        if changed > 0
+            && let Some(route) = fetch_route_by_id(&tx, &rid)?
+        {
+            updated_routes.push(route);
+        }
+    }
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit retire_stale_dispatch_runs tx", &err))?;
+    Ok((retired, updated_routes))
+}

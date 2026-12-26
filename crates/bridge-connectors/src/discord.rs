@@ -280,7 +280,8 @@ impl DiscordBridge {
             | HubEvent::ItemUpdated(_)
             | HubEvent::LockChanged { .. }
             | HubEvent::AgentUpdated(_)
-            | HubEvent::TypingUpdated { .. } => Ok(None),
+            | HubEvent::TypingUpdated { .. }
+            | HubEvent::SessionUpdated(_) => Ok(None),
         }
     }
 

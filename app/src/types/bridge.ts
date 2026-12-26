@@ -231,6 +231,52 @@ export interface CallerInfo {
   role: AgentRole;
 }
 
+export type SessionState = 'idle' | 'working' | 'needs_input' | 'done' | 'failed' | 'paused';
+
+export type PermissionProfile = 'read_review_reply' | 'worktree_edit';
+
+export interface ActiveWaiter {
+  waiter_id: string;
+  agent_id: string;
+  project_slug?: string | null;
+  channel?: string | null;
+  active: boolean;
+  started_at: string;
+  grace_until: string;
+}
+
+export interface DispatchControl {
+  paused: boolean;
+  updated_at: string;
+  updated_by?: string | null;
+}
+
+export interface SessionRoute {
+  id: string;
+  agent_id: string;
+  project_slug: string;
+  scope_key: string;
+  reply_channel: string;
+  runtime: string;
+  session_id: string;
+  cwd: string;
+  state: SessionState;
+  permission_profile: PermissionProfile;
+  turn_count: number;
+  consecutive_agent_turns: number;
+  last_dispatched_seq: number;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+  reset_at?: string | null;
+}
+
+export interface DispatchBootstrapSnapshot {
+  control: DispatchControl;
+  routes: SessionRoute[];
+  waiters: ActiveWaiter[];
+}
+
 export interface BootstrapResponse {
   projects: Project[];
   active_project?: string | null;
@@ -242,6 +288,7 @@ export interface BootstrapResponse {
   messages: Message[];
   threads: ForumThread[];
   typing?: TypingIndicator[];
+  dispatch?: DispatchBootstrapSnapshot;
   latest_seq: number;
   bridges: BridgesStatusResponse;
   auth: AuthStatus;
@@ -299,6 +346,7 @@ export type HubEvent =
         status?: string | null;
         expires_at?: string | null;
       };
-    };
+    }
+  | { type: 'session_updated'; data: SessionRoute };
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

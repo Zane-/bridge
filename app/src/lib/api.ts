@@ -4,6 +4,8 @@ import type {
   AttachmentMeta,
   BootstrapResponse,
   ConfigSnippetsResponse,
+  DispatchBootstrapSnapshot,
+  DispatchControl,
   ForumThread,
   ItemStatus,
   Message,
@@ -13,6 +15,8 @@ import type {
   ReviewRecord,
   ReviewVerdict,
   SessionResponse,
+  SessionRoute,
+  SessionState,
   ThreadDetailResponse,
   TypingIndicator,
   WorkItem,
@@ -259,6 +263,21 @@ export function createBridgeApi(config: ApiClientConfig) {
     syncGitHub: (projectSlug?: string) =>
       request<Record<string, unknown>>('POST', '/api/github/sync', {
         project_slug: projectSlug,
+      }),
+
+    getDispatchStatus: (params?: { project?: string; agent_id?: string }) =>
+      request<DispatchBootstrapSnapshot>('GET', `/api/dispatch/status${buildQuery(params)}`),
+
+    setDispatchPaused: (paused: boolean) =>
+      request<DispatchControl>('POST', '/api/dispatch/pause', { paused }),
+
+    resetSessionRoute: (routeId: string) =>
+      request<SessionRoute>('POST', `/api/dispatch/routes/${encodeURIComponent(routeId)}/reset`, {}),
+
+    setSessionRouteState: (routeId: string, state: SessionState, note?: string) =>
+      request<SessionRoute>('POST', `/api/dispatch/routes/${encodeURIComponent(routeId)}/state`, {
+        state,
+        note,
       }),
 
     getConfigSnippets: (project?: string) =>

@@ -5,7 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    AgentRole, FindingSeverity, ItemKind, ItemStatus, MessageSource, Priority, ReviewVerdict,
+    AgentRole, DispatchRunState, FindingSeverity, ItemKind, ItemStatus, MessageSource,
+    PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 use crate::auth::redact_webhook_url;
 
@@ -377,6 +378,8 @@ pub enum HubEvent {
         #[serde(default)]
         expires_at: Option<String>,
     },
+    /// A routed dispatcher session changed state (`idle`, `working`, `needs_input`, `done`, `failed`, `paused`).
+    SessionUpdated(SessionRoute),
 }
 
 impl HubEvent {
@@ -392,6 +395,7 @@ impl HubEvent {
             Self::AgentUpdated(_) => "agent_updated",
             Self::ThreadUpdated(_) => "thread_updated",
             Self::TypingUpdated { .. } => "typing_updated",
+            Self::SessionUpdated(_) => "session_updated",
         }
     }
 
@@ -405,6 +409,7 @@ impl HubEvent {
             Self::LockChanged { project_slug, .. } | Self::TypingUpdated { project_slug, .. } => {
                 Some(project_slug.as_str())
             }
+            Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
         }
     }
@@ -460,4 +465,153 @@ pub struct StoredAttachment {
     pub meta: AttachmentMeta,
     /// Raw attachment payload bytes.
     pub data: Vec<u8>,
+}
+
+/// Live or recently-parked interactive `bridge_wait` listener tracked in memory on the Hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWaiter {
+    /// Unique waiter registration ID.
+    pub waiter_id: String,
+    /// Authenticated agent handle parked in `bridge_wait`.
+    pub agent_id: String,
+    /// Optional project filter (`None` means waiting across all projects).
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Optional channel filter (`None` means waiting across all channels).
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// `true` while currently blocked in `bridge_wait`; `false` while inside the stand-down grace window.
+    pub active: bool,
+    /// RFC 3339 UTC timestamp when this wait began.
+    pub started_at: String,
+    /// RFC 3339 UTC timestamp until which dispatchers stand down for this interactive waiter.
+    pub grace_until: String,
+}
+
+/// Honest capability declaration exposed by a dispatcher runtime driver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DriverCapabilities {
+    /// Runtime identifier (`"claude"`, `"agy"`, `"mock"`).
+    pub runtime: String,
+    /// Whether this runtime supports resuming an existing session ID.
+    pub supports_resume: bool,
+    /// Whether the caller may pre-assign a UUID before cold-starting the process.
+    pub supports_preassigned_session_id: bool,
+    /// Whether the driver enforces read/review/reply isolation via CLI flags.
+    pub enforces_read_only: bool,
+    /// Whether the driver restricts MCP access strictly to the Bridge MCP server.
+    pub enforces_strict_mcp_isolation: bool,
+    /// Whether prompts are delivered strictly over stdin rather than shell/argv interpolation.
+    pub supports_stdin_prompt: bool,
+    /// Highest permission profile this driver honestly supports enforcing.
+    pub max_supported_profile: PermissionProfile,
+}
+
+/// Persistent session binding for one `(agent_id, project_slug, scope_key)` route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRoute {
+    /// Unique route UUID.
+    pub id: String,
+    /// Target agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    pub agent_id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Scope key (`"thread:<id>"`, `"item:<id>"`, `"pr:<num>"`, or `"channel:<name>"`).
+    pub scope_key: String,
+    /// Target Bridge channel where replies belong (e.g. `"thread:<id>"`, `"reviews"`, `"general"`).
+    pub reply_channel: String,
+    /// Backing CLI runtime (`"claude"`, `"agy"`, etc.).
+    pub runtime: String,
+    /// Underlying CLI session/conversation ID (`""` when reset and awaiting next cold start).
+    pub session_id: String,
+    /// Pinned local working directory for this session.
+    pub cwd: String,
+    /// Server-owned execution state.
+    pub state: SessionState,
+    /// Enforced permission profile for this route.
+    pub permission_profile: PermissionProfile,
+    /// Total completed turns on the current underlying session ID.
+    pub turn_count: i64,
+    /// Consecutive turns triggered by peer agents since the last human message.
+    pub consecutive_agent_turns: i64,
+    /// Highest message sequence number already dispatched into this route.
+    pub last_dispatched_seq: i64,
+    /// Optional human-readable error or needs-input reason.
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC last update timestamp.
+    pub updated_at: String,
+    /// RFC 3339 UTC timestamp when the route was last explicitly reset, if ever.
+    #[serde(default)]
+    pub reset_at: Option<String>,
+}
+
+/// Record-first execution ledger entry for one dispatched turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchRun {
+    /// Unique run UUID.
+    pub id: String,
+    /// Owning [`SessionRoute`] ID.
+    pub route_id: String,
+    /// Target agent handle.
+    pub agent_id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Routing scope key.
+    pub scope_key: String,
+    /// Triggering message `seq` (`> 0` for messages, `0` for manual/thread triggers).
+    pub trigger_seq: i64,
+    /// Provenance transport source of the triggering event.
+    pub trigger_source: MessageSource,
+    /// Verified author handle of the triggering event.
+    pub trigger_author_id: String,
+    /// Verified authorization role of the triggering author, when known.
+    #[serde(default)]
+    pub trigger_author_role: Option<AgentRole>,
+    /// Current run lifecycle state.
+    pub state: DispatchRunState,
+    /// Dispatcher worker instance identifier that claimed this run.
+    pub worker_id: String,
+    /// Optional short completion summary.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Optional failure or timeout detail.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// RFC 3339 UTC start timestamp.
+    pub started_at: String,
+    /// RFC 3339 UTC completion timestamp, when finished.
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+/// Global persistent pause/resume switch for the auto-routing dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchControl {
+    /// When `true`, dispatchers must not claim or start new turns.
+    pub paused: bool,
+    /// RFC 3339 UTC timestamp of the last toggle.
+    pub updated_at: String,
+    /// Operator handle that last toggled pause state, if any.
+    #[serde(default)]
+    pub updated_by: Option<String>,
+}
+
+/// Result of an atomic record-first [`crate::BridgeStore::claim_dispatch`] attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimDispatchOutcome {
+    /// `true` when this worker won the atomic claim and may spawn the turn.
+    pub claimed: bool,
+    /// Optional human-readable reason when `claimed == false` (e.g. `"paused"`, `"already_claimed"`, `"route_working"`).
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Upserted/locked route when `claimed == true` (or current route when busy).
+    #[serde(default)]
+    pub route: Option<SessionRoute>,
+    /// Recorded [`DispatchRun`] when `claimed == true`.
+    #[serde(default)]
+    pub run: Option<DispatchRun>,
 }

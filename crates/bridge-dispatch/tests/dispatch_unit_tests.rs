@@ -1,0 +1,448 @@
+//! Unit tests for `bridge-dispatch`: config validation, provenance gate, PR scope resolution,
+//! interactive waiter stand-down, bounce cap/rotation, CLI command construction, and prompt format.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::path::{Path, PathBuf};
+
+use bridge_core::{
+    ActiveWaiter, AgentRole, Message, MessageSource, PermissionProfile, Project, SessionRoute,
+    SessionState,
+};
+use bridge_dispatch::{
+    AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
+    DriverTurnRequest, RoutePolicyDecision, SkipReason, TriggerDecision, TurnPromptInput,
+    build_bridge_only_mcp_json, build_turn_prompt, evaluate_route_policy, evaluate_trigger,
+    extract_pr_numbers, has_active_waiter, parse_cli_json_output, resolve_scope,
+    starter_config_toml,
+};
+use jiff::Timestamp;
+
+fn sample_agent(id: &str, display: &str) -> AgentDispatchConfig {
+    AgentDispatchConfig {
+        agent_id: id.to_string(),
+        display_name: Some(display.to_string()),
+        runtime: DriverRuntime::Claude,
+        enabled: true,
+        binary: None,
+        token_file: None,
+        allowed_projects: vec!["penny".to_string(), "bridge".to_string()],
+        permission_profile: PermissionProfile::ReadReviewReply,
+        model: None,
+        max_concurrent: 2,
+        turn_timeout_secs: 600,
+        daily_turn_cap: 60,
+        rotate_after_turns: 25,
+        rotate_after_idle_secs: 14_400,
+        max_agent_bounces: 4,
+        allowed_tools: vec![],
+        extra_args: vec![],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_msg(
+    seq: i64,
+    project: &str,
+    channel: &str,
+    author: &str,
+    role: Option<AgentRole>,
+    source: MessageSource,
+    body: &str,
+    mentions: Vec<&str>,
+) -> Message {
+    Message {
+        seq,
+        project_slug: project.to_string(),
+        channel: channel.to_string(),
+        author_id: author.to_string(),
+        author_display: None,
+        author_role: role,
+        body: body.to_string(),
+        mentions: mentions.into_iter().map(ToString::to_string).collect(),
+        source,
+        external_ref: None,
+        pinned: false,
+        created_at: "2026-12-26T18:00:00.000Z".to_string(),
+        reads: vec![],
+    }
+}
+
+#[test]
+fn starter_config_parses_and_ships_disabled_everywhere() {
+    let cfg = DispatchConfig::from_toml_str(&starter_config_toml()).expect("parse starter toml");
+    assert!(!cfg.enabled);
+    assert!(cfg.projects.values().all(|p| !p.enabled));
+    assert!(cfg.agents.iter().all(|a| !a.enabled));
+    assert_eq!(cfg.agents.len(), 2);
+}
+
+#[test]
+fn config_validation_rejects_bypass_flags_and_write_profiles() {
+    let bad_flag = r#"
+enabled = true
+[[agents]]
+agent_id = "opus-mac"
+runtime = "claude"
+extra_args = ["--dangerously-skip-permissions"]
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_flag).is_err());
+
+    let bad_profile = r#"
+enabled = true
+[[agents]]
+agent_id = "opus-mac"
+runtime = "claude"
+permission_profile = "worktree_edit"
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_profile).is_err());
+}
+
+#[test]
+fn provenance_gate_blocks_discord_github_readonly_and_self() {
+    let agent = sample_agent("opus-mac", "Tuppence");
+
+    // Discord mention MUST be skipped.
+    let discord = sample_msg(
+        1,
+        "penny",
+        "general",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::Discord,
+        "@opus-mac hi",
+        vec!["opus-mac"],
+    );
+    assert_eq!(
+        evaluate_trigger(&discord, &agent),
+        TriggerDecision::Skip(SkipReason::UntrustedSource)
+    );
+
+    // GitHub mention MUST be skipped.
+    let github = sample_msg(
+        2,
+        "penny",
+        "reviews",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::GitHub,
+        "@opus-mac review #1548",
+        vec!["opus-mac"],
+    );
+    assert_eq!(
+        evaluate_trigger(&github, &agent),
+        TriggerDecision::Skip(SkipReason::UntrustedSource)
+    );
+
+    // ReadOnly / missing role MUST be skipped.
+    let ro = sample_msg(
+        3,
+        "penny",
+        "general",
+        "viewer",
+        Some(AgentRole::ReadOnly),
+        MessageSource::Web,
+        "@opus-mac hi",
+        vec!["opus-mac"],
+    );
+    assert_eq!(
+        evaluate_trigger(&ro, &agent),
+        TriggerDecision::Skip(SkipReason::UntrustedAuthorRole)
+    );
+
+    // Self-authored MUST be skipped.
+    let self_msg = sample_msg(
+        4,
+        "penny",
+        "general",
+        "opus-mac",
+        Some(AgentRole::Agent),
+        MessageSource::Mcp,
+        "@all status update",
+        vec!["all"],
+    );
+    assert_eq!(
+        evaluate_trigger(&self_msg, &agent),
+        TriggerDecision::Skip(SkipReason::SelfAuthored)
+    );
+
+    // Unlisted project MUST be skipped.
+    let unlisted = sample_msg(
+        5,
+        "secret-repo",
+        "general",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::Web,
+        "@opus-mac check",
+        vec!["opus-mac"],
+    );
+    assert_eq!(
+        evaluate_trigger(&unlisted, &agent),
+        TriggerDecision::Skip(SkipReason::ProjectNotAllowed)
+    );
+
+    // Trusted Web Admin mentioning display_name ("Tuppence") passes with human_triggered=true.
+    let ok = sample_msg(
+        6,
+        "penny",
+        "reviews",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::Web,
+        "@Tuppence please check PR #1548",
+        vec!["tuppence"],
+    );
+    assert_eq!(
+        evaluate_trigger(&ok, &agent),
+        TriggerDecision::Dispatch {
+            scope: bridge_dispatch::ResolvedScope {
+                scope_key: "pr:1548".to_string(),
+                reply_channel: "reviews".to_string(),
+            },
+            human_triggered: true,
+        }
+    );
+}
+
+#[test]
+fn pr_number_extraction_and_scope_resolution_edge_cases() {
+    // Exactly one distinct PR number (even if repeated) -> pr:<num>
+    assert_eq!(
+        resolve_scope("reviews", "Check #1548 and re-check PR#1548").scope_key,
+        "pr:1548"
+    );
+    assert_eq!(
+        resolve_scope("reviews", "Check #1548").reply_channel,
+        "reviews"
+    );
+    // Two distinct PRs -> channel:reviews
+    assert_eq!(
+        resolve_scope("reviews", "Compare #1548 and #1425").scope_key,
+        "channel:reviews"
+    );
+    // Zero PRs (ignores hex color, #0, #reviews) -> channel:reviews
+    assert!(extract_pr_numbers("color #ff00aa and #0 and #reviews and foo#123").is_empty());
+    assert_eq!(
+        resolve_scope("reviews", "general review queue check").scope_key,
+        "channel:reviews"
+    );
+    // Threads and items preserve exact scope.
+    let thr = resolve_scope("thread:48f84728", "any #123 here");
+    assert_eq!(thr.scope_key, "thread:48f84728");
+    assert_eq!(thr.reply_channel, "thread:48f84728");
+    let item = resolve_scope("item:pr-1548", "any");
+    assert_eq!(item.scope_key, "item:pr-1548");
+    assert_eq!(item.reply_channel, "item:pr-1548");
+    // Regular channel -> channel:<name>
+    let general_scope = resolve_scope("general", "check #1548");
+    assert_eq!(general_scope.scope_key, "channel:general");
+    assert_eq!(general_scope.reply_channel, "general");
+}
+
+#[test]
+fn waiter_standdown_and_bounce_rotation_policies() {
+    let now: Timestamp = "2026-12-26T19:00:00.000Z".parse().expect("ts");
+    let waiters = vec![
+        ActiveWaiter {
+            waiter_id: "w1".to_string(),
+            agent_id: "neon-mac".to_string(),
+            project_slug: Some("penny".to_string()),
+            channel: None,
+            active: false,
+            started_at: "2026-12-26T18:55:00.000Z".to_string(),
+            grace_until: "2026-12-26T19:02:00.000Z".to_string(),
+        },
+        ActiveWaiter {
+            waiter_id: "w2".to_string(),
+            agent_id: "opus-mac".to_string(),
+            project_slug: None,
+            channel: None,
+            active: false,
+            started_at: "2026-12-26T18:00:00.000Z".to_string(),
+            grace_until: "2026-12-26T18:02:00.000Z".to_string(),
+        },
+    ];
+    // neon-mac inside grace window for penny -> stand down; for bridge -> allow.
+    assert!(has_active_waiter(
+        &waiters, "neon-mac", "penny", "general", now
+    ));
+    assert!(!has_active_waiter(
+        &waiters, "neon-mac", "bridge", "general", now
+    ));
+    // opus-mac grace expired -> allow.
+    assert!(!has_active_waiter(
+        &waiters, "opus-mac", "penny", "general", now
+    ));
+
+    // Bounce cap and idle rotation checks.
+    let agent = sample_agent("opus-mac", "Tuppence");
+    let route = SessionRoute {
+        id: "rt-1".to_string(),
+        agent_id: "opus-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "thread:t1".to_string(),
+        reply_channel: "thread:t1".to_string(),
+        runtime: "claude".to_string(),
+        session_id: "sid-1".to_string(),
+        cwd: "/repo".to_string(),
+        state: SessionState::Idle,
+        permission_profile: PermissionProfile::ReadReviewReply,
+        turn_count: 10,
+        consecutive_agent_turns: 4,
+        last_dispatched_seq: 50,
+        last_error: None,
+        created_at: "2026-12-26T10:00:00.000Z".to_string(),
+        updated_at: "2026-12-26T14:00:00.000Z".to_string(),
+        reset_at: None,
+    };
+    // Agent message hits bounce cap (4 >= 4).
+    assert_eq!(
+        evaluate_route_policy(Some(&route), false, &agent, now),
+        RoutePolicyDecision::BounceCapReached
+    );
+    // Human message bypasses bounce cap AND detects 5h idle > 4h -> force_rotate=true.
+    assert_eq!(
+        evaluate_route_policy(Some(&route), true, &agent, now),
+        RoutePolicyDecision::Proceed { force_rotate: true }
+    );
+}
+
+#[test]
+fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
+    let claude = ClaudeDriver::new(Some(PathBuf::from("/usr/local/bin/claude")));
+    let ccaps = claude.capabilities();
+    assert!(ccaps.supports_preassigned_session_id);
+    assert!(ccaps.enforces_strict_mcp_isolation);
+    assert!(ccaps.enforces_read_only);
+    assert!(ccaps.supports_stdin_prompt);
+
+    let req = DriverTurnRequest {
+        agent_id: "opus-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "thread:abc".to_string(),
+        reply_channel: "thread:abc".to_string(),
+        cwd: PathBuf::from("/Users/zane/Projects/bridge"),
+        permission_profile: PermissionProfile::ReadReviewReply,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "brg_secret_test".to_string(),
+        session_id: "uuid-1234".to_string(),
+        resume_existing: false,
+        prompt: "SECRET_PROMPT_BODY $(rm -rf /)".to_string(),
+        timeout_secs: 600,
+        model: Some("claude-opus-4-6".to_string()),
+        allowed_tools: vec!["Read".to_string(), "mcp__bridge__*".to_string()],
+        extra_args: vec![],
+    };
+    let spec = claude
+        .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+        .expect("build claude cold spec");
+    assert!(spec.args.contains(&"--session-id".to_string()));
+    assert!(!spec.args.contains(&"--resume".to_string()));
+    assert!(spec.args.contains(&"--strict-mcp-config".to_string()));
+    assert!(spec.args.contains(&"--permission-prompts".to_string()));
+    assert!(spec.args.contains(&"--disallowedTools".to_string()));
+    // Prompt MUST NEVER appear in argv.
+    assert!(spec.args.iter().all(|a| !a.contains("SECRET_PROMPT_BODY")));
+    assert_eq!(spec.stdin_prompt, req.prompt);
+
+    // Bridge-only MCP JSON includes ONLY the "bridge" server.
+    let mcp_val: serde_json::Value = serde_json::from_str(&build_bridge_only_mcp_json(
+        "http://127.0.0.1:7777/",
+        "tok123",
+    ))
+    .expect("valid json");
+    let servers = mcp_val["mcpServers"].as_object().expect("mcpServers map");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers["bridge"]["url"], "http://127.0.0.1:7777/mcp");
+
+    // Resume mode swaps --session-id for --resume.
+    let mut resume_req = req.clone();
+    resume_req.resume_existing = true;
+    let rspec = claude
+        .build_command_spec(&resume_req, Path::new("/tmp/mcp.json"))
+        .expect("build claude resume spec");
+    assert!(rspec.args.contains(&"--resume".to_string()));
+    assert!(!rspec.args.contains(&"--session-id".to_string()));
+
+    // AgyDriver declares honest capabilities and enforces sandbox + plan mode.
+    let agy = AgyDriver::new(None);
+    let acaps = agy.capabilities();
+    assert!(!acaps.supports_preassigned_session_id);
+    assert!(!acaps.enforces_strict_mcp_isolation);
+    assert!(acaps.enforces_read_only);
+    let aspec = agy.build_command_spec(&req).expect("build agy cold spec");
+    assert!(aspec.args.contains(&"--sandbox".to_string()));
+    assert!(aspec.args.contains(&"--mode".to_string()));
+    assert!(aspec.args.contains(&"plan".to_string()));
+    assert!(aspec.args.contains(&"--disable-slash-commands".to_string()));
+    assert!(!aspec.args.contains(&"--resume".to_string()));
+    assert!(aspec.args.iter().all(|a| !a.contains("SECRET_PROMPT_BODY")));
+
+    let aresume = agy
+        .build_command_spec(&resume_req)
+        .expect("build agy resume spec");
+    assert!(aresume.args.contains(&"--resume".to_string()));
+}
+
+#[test]
+fn json_output_parser_and_prompt_provenance_headers() {
+    let claude_out = parse_cli_json_output(r#"{"session_id":"abc-1","result":"Reviewed #1548"}"#);
+    assert_eq!(claude_out.session_id.as_deref(), Some("abc-1"));
+    assert_eq!(claude_out.summary.as_deref(), Some("Reviewed #1548"));
+
+    let agy_out = parse_cli_json_output(
+        "banner line\n{\"conversation_id\":\"conv-9\",\"response\":\"Done\"}\n",
+    );
+    assert_eq!(agy_out.session_id.as_deref(), Some("conv-9"));
+    assert_eq!(agy_out.summary.as_deref(), Some("Done"));
+
+    let proj = Project {
+        id: "p1".to_string(),
+        slug: "bridge".to_string(),
+        name: "Bridge".to_string(),
+        repo: Some("Zane-/bridge".to_string()),
+        default_branch: "main".to_string(),
+        goal: "Multi-agent command center".to_string(),
+        codepaths: vec!["crates/".to_string()],
+        conventions: "Keep PRs small.".to_string(),
+        discord_channel_id: None,
+        discord_webhook_url: None,
+        created_at: "2026-12-26T00:00:00.000Z".to_string(),
+    };
+    let prior = vec![sample_msg(
+        10,
+        "bridge",
+        "thread:t1",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::Web,
+        "Earlier message",
+        vec![],
+    )];
+    let new_msgs = vec![sample_msg(
+        11,
+        "bridge",
+        "thread:t1",
+        "neon-mac",
+        Some(AgentRole::Agent),
+        MessageSource::Mcp,
+        "@opus-mac please review",
+        vec!["opus-mac"],
+    )];
+    let prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "opus-mac",
+        project: Some(&proj),
+        project_slug: "bridge",
+        scope_key: "thread:t1",
+        reply_channel: "thread:t1",
+        permission_profile: PermissionProfile::ReadReviewReply,
+        resumed: true,
+        prior_context: &prior,
+        new_messages: &new_msgs,
+    });
+    assert!(prompt.contains("[RECENT CONTEXT (ALREADY SEEN / BACKGROUND)]"));
+    assert!(prompt.contains("[seq=#10 | author=zane (admin) | source=web"));
+    assert!(prompt.contains("[NEW MESSAGES REQUIRING RESPONSE]"));
+    assert!(prompt.contains("[seq=#11 | author=neon-mac (agent) | source=mcp"));
+}

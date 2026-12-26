@@ -1,0 +1,440 @@
+//! Configuration schema and validation for the Bridge Auto-Routing Session Dispatcher.
+//!
+//! Safety-by-default: the dispatcher ships disabled (`enabled = false`) at the global,
+//! per-project, and per-agent layers until explicitly opted in.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use bridge_core::PermissionProfile;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default Bridge Hub URL when not explicitly configured.
+pub const DEFAULT_DISPATCH_HUB_URL: &str = "http://127.0.0.1:7777";
+/// Default fallback catch-up poll interval in seconds alongside live SSE.
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 15;
+/// Default interactive `bridge_wait` stand-down grace window in seconds.
+pub const DEFAULT_DISPATCH_WAITER_GRACE_SECS: u64 = 120;
+/// Default max concurrent turns per agent.
+pub const DEFAULT_MAX_CONCURRENT: usize = 2;
+/// Default hard wall-clock turn timeout in seconds (10 minutes).
+pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+/// Default daily turn cap per agent.
+pub const DEFAULT_DAILY_TURN_CAP: u64 = 60;
+/// Default max turns before rotating a routed session.
+pub const DEFAULT_ROTATE_AFTER_TURNS: i64 = 25;
+/// Default idle duration before rotating a routed session (4 hours).
+pub const DEFAULT_ROTATE_AFTER_IDLE_SECS: u64 = 14_400;
+/// Default max consecutive agent-to-agent turns without a human message.
+pub const DEFAULT_MAX_AGENT_BOUNCES: i64 = 4;
+
+/// Default minimal tool allow-list for `ClaudeDriver` in `read_review_reply` mode.
+///
+/// Explicitly excludes `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and blanket `Bash`.
+pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "mcp__bridge__*",
+    "Bash(git status:*)",
+    "Bash(git diff:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(gh pr view:*)",
+    "Bash(gh pr diff:*)",
+    "Bash(gh pr checks:*)",
+];
+
+/// Supported underlying CLI runtimes for routed turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverRuntime {
+    /// Claude Code CLI (`claude -p --session-id/--resume --strict-mcp-config`).
+    Claude,
+    /// Antigravity CLI (`agy -p --resume --sandbox --mode plan`).
+    Agy,
+    /// In-process deterministic mock runtime for testing and dry runs.
+    Mock,
+}
+
+impl DriverRuntime {
+    /// Stable lowercase identifier persisted on `SessionRoute::runtime`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Mock => "mock",
+        }
+    }
+}
+
+impl fmt::Display for DriverRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Configuration loading and validation errors.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Failed to read configuration or token file from disk.
+    #[error("failed to read {path}: {source}")]
+    Io {
+        /// File path that could not be read.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        source: std::io::Error,
+    },
+    /// Invalid TOML syntax or schema mismatch.
+    #[error("invalid dispatch TOML config: {0}")]
+    Parse(#[from] toml::de::Error),
+    /// Semantic validation failure.
+    #[error("invalid dispatch configuration: {0}")]
+    Validation(String),
+}
+
+/// Per-project dispatch routing configuration (opt-in via `enabled = true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDispatchConfig {
+    /// Explicit per-project opt-in (defaults to `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Pinned local repository working directory passed to resumed CLI sessions.
+    pub cwd: PathBuf,
+}
+
+/// Per-agent dispatch configuration (opt-in via `enabled = true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDispatchConfig {
+    /// Bridge agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    pub agent_id: String,
+    /// Optional human-friendly display name also matched in `@mentions` (e.g. `"Tuppence"`, `"Neon"`).
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Underlying CLI runtime driver.
+    pub runtime: DriverRuntime,
+    /// Explicit per-agent opt-in (defaults to `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional override for the CLI executable path.
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
+    /// Path to a file containing this agent's scoped Bridge bearer token (recommended over shared admin token).
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Explicit allow-list of project slugs this agent may be dispatched for.
+    #[serde(default)]
+    pub allowed_projects: Vec<String>,
+    /// Enforced permission profile (Phase 1 supports `read_review_reply`).
+    #[serde(default)]
+    pub permission_profile: PermissionProfile,
+    /// Optional model override forwarded to the underlying CLI.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Maximum concurrent turns for this agent (`1..=8`, default `2`).
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+    /// Wall-clock timeout per turn in seconds (`30..=3600`, default `600`).
+    #[serde(default = "default_turn_timeout_secs")]
+    pub turn_timeout_secs: u64,
+    /// Maximum non-retired turns per UTC day (`1..=1000`, default `60`).
+    #[serde(default = "default_daily_turn_cap")]
+    pub daily_turn_cap: u64,
+    /// Rotate underlying CLI conversation after this many turns (default `25`).
+    #[serde(default = "default_rotate_after_turns")]
+    pub rotate_after_turns: i64,
+    /// Rotate underlying CLI conversation after this many idle seconds (default `14400` = 4h).
+    #[serde(default = "default_rotate_after_idle_secs")]
+    pub rotate_after_idle_secs: u64,
+    /// Maximum consecutive agent-to-agent turns without a human message before pausing in `needs_input` (default `4`).
+    #[serde(default = "default_max_agent_bounces")]
+    pub max_agent_bounces: i64,
+    /// Explicit `--allowedTools` list for `ClaudeDriver` (defaults to [`DEFAULT_CLAUDE_READ_REVIEW_TOOLS`]).
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Optional extra CLI flags appended verbatim.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+impl AgentDispatchConfig {
+    /// Effective tool allow-list for `ClaudeDriver`.
+    #[must_use]
+    pub fn effective_allowed_tools(&self) -> Vec<String> {
+        if self.allowed_tools.is_empty() {
+            DEFAULT_CLAUDE_READ_REVIEW_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            self.allowed_tools.clone()
+        }
+    }
+
+    /// Returns `true` when `project_slug` is explicitly allow-listed for this agent.
+    #[must_use]
+    pub fn allows_project(&self, project_slug: &str) -> bool {
+        self.allowed_projects
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(project_slug.trim()))
+    }
+}
+
+/// Top-level `dispatch.toml` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchConfig {
+    /// Global opt-in kill switch (defaults to `false` — ships switched off).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bridge Hub HTTP base URL (default `http://127.0.0.1:7777`).
+    #[serde(default = "default_hub_url")]
+    pub hub_url: String,
+    /// Optional stable worker identifier; defaults to a unique per-process ID.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    /// Optional fallback Hub bearer token file used for SSE/polling when an agent omits `token_file`.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Periodic catch-up poll interval in seconds alongside SSE (default `15`).
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// Interactive waiter stand-down grace window in seconds (default `120`).
+    #[serde(default = "default_waiter_grace_secs")]
+    pub waiter_grace_secs: u64,
+    /// Project routing map keyed by project slug.
+    #[serde(default)]
+    pub projects: BTreeMap<String, ProjectDispatchConfig>,
+    /// Configured agent dispatchers.
+    #[serde(default)]
+    pub agents: Vec<AgentDispatchConfig>,
+}
+
+impl Default for DispatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hub_url: default_hub_url(),
+            worker_id: None,
+            token_file: None,
+            poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
+            waiter_grace_secs: DEFAULT_DISPATCH_WAITER_GRACE_SECS,
+            projects: BTreeMap::new(),
+            agents: Vec::new(),
+        }
+    }
+}
+
+impl DispatchConfig {
+    /// Loads and validates a `dispatch.toml` file from disk.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if the file cannot be read, parsed, or validated.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str(&raw)
+    }
+
+    /// Parses and validates a TOML string into a [`DispatchConfig`].
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] on parse or validation failure.
+    pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
+        let mut cfg: Self = toml::from_str(raw)?;
+        cfg.hub_url = cfg.hub_url.trim().trim_end_matches('/').to_string();
+        if cfg.hub_url.is_empty() {
+            cfg.hub_url = DEFAULT_DISPATCH_HUB_URL.to_string();
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates semantic safety invariants across all configured projects and agents.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Validation`] if any invariant is violated.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut seen_agents = BTreeSet::new();
+        for agent in &self.agents {
+            let trimmed = agent.agent_id.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::Validation(
+                    "agent_id must not be empty".to_string(),
+                ));
+            }
+            if !seen_agents.insert(trimmed.to_ascii_lowercase()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate agent_id '{trimmed}' in dispatch config"
+                )));
+            }
+            if agent.permission_profile != PermissionProfile::ReadReviewReply {
+                return Err(ConfigError::Validation(format!(
+                    "agent '{trimmed}' requests unsupported permission_profile '{}'; Phase 1 only permits 'read_review_reply'",
+                    agent.permission_profile
+                )));
+            }
+            if agent.max_concurrent == 0 || agent.max_concurrent > 8 {
+                return Err(ConfigError::Validation(format!(
+                    "agent '{trimmed}' max_concurrent must be between 1 and 8"
+                )));
+            }
+            if agent.turn_timeout_secs < 10 || agent.turn_timeout_secs > 3_600 {
+                return Err(ConfigError::Validation(format!(
+                    "agent '{trimmed}' turn_timeout_secs must be between 10 and 3600"
+                )));
+            }
+            if agent.daily_turn_cap == 0 || agent.daily_turn_cap > 1_000 {
+                return Err(ConfigError::Validation(format!(
+                    "agent '{trimmed}' daily_turn_cap must be between 1 and 1000"
+                )));
+            }
+            if agent.rotate_after_turns <= 0 {
+                return Err(ConfigError::Validation(format!(
+                    "agent '{trimmed}' rotate_after_turns must be > 0"
+                )));
+            }
+            if agent.max_agent_bounces <= 0 {
+                return Err(ConfigError::Validation(format!(
+                    "agent '{trimmed}' max_agent_bounces must be > 0"
+                )));
+            }
+            for raw_flag in &agent.extra_args {
+                let lowered = raw_flag.to_ascii_lowercase();
+                if lowered.contains("skip-permissions") || lowered.contains("bypass") {
+                    return Err(ConfigError::Validation(format!(
+                        "agent '{trimmed}' extra_args forbids permission-bypass flag '{raw_flag}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves a path expanding a leading `~/` against `HOME`.
+    #[must_use]
+    pub fn expand_tilde(path: &Path) -> PathBuf {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("~/")
+            && let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        path.to_path_buf()
+    }
+
+    /// Reads a trimmed bearer token from disk, expanding `~/`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Io`] or [`ConfigError::Validation`] if unreadable or empty.
+    pub fn read_token_file(path: &Path) -> Result<String, ConfigError> {
+        let expanded = Self::expand_tilde(path);
+        let raw = std::fs::read_to_string(&expanded).map_err(|source| ConfigError::Io {
+            path: expanded.clone(),
+            source,
+        })?;
+        let token = raw.trim().to_string();
+        if token.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "token file '{}' is empty",
+                expanded.display()
+            )));
+        }
+        Ok(token)
+    }
+}
+
+/// Returns a safe, commented starter `dispatch.toml` with `enabled = false` everywhere.
+#[must_use]
+pub fn starter_config_toml() -> String {
+    r#"# Bridge Auto-Routing Session Dispatcher configuration
+# Ships switched OFF by default (`enabled = false` globally, per project, and per agent).
+# Flip `enabled = true` only after reviewing driver isolation and running `bridge dispatch --dry-run`.
+
+enabled = false
+hub_url = "http://127.0.0.1:7777"
+token_file = "~/.local/share/bridge/admin.token"
+poll_interval_secs = 15
+waiter_grace_secs = 120
+
+[projects.bridge]
+enabled = false
+cwd = "~/Projects/bridge"
+
+[projects.penny]
+enabled = false
+cwd = "~/Projects/penny"
+
+[[agents]]
+agent_id = "opus-mac"
+display_name = "Tuppence"
+runtime = "claude"
+enabled = false
+token_file = "~/.local/share/bridge/opus.token"
+allowed_projects = ["bridge", "penny"]
+permission_profile = "read_review_reply"
+max_concurrent = 2
+turn_timeout_secs = 600
+daily_turn_cap = 60
+rotate_after_turns = 25
+rotate_after_idle_secs = 14400
+max_agent_bounces = 4
+
+[[agents]]
+agent_id = "neon-mac"
+display_name = "Neon"
+runtime = "agy"
+enabled = false
+token_file = "~/.local/share/bridge/neon.token"
+allowed_projects = ["bridge", "penny"]
+permission_profile = "read_review_reply"
+max_concurrent = 2
+turn_timeout_secs = 600
+daily_turn_cap = 60
+rotate_after_turns = 25
+rotate_after_idle_secs = 14400
+max_agent_bounces = 4
+"#
+    .to_string()
+}
+
+fn default_hub_url() -> String {
+    DEFAULT_DISPATCH_HUB_URL.to_string()
+}
+
+const fn default_poll_interval_secs() -> u64 {
+    DEFAULT_POLL_INTERVAL_SECS
+}
+
+const fn default_waiter_grace_secs() -> u64 {
+    DEFAULT_DISPATCH_WAITER_GRACE_SECS
+}
+
+const fn default_max_concurrent() -> usize {
+    DEFAULT_MAX_CONCURRENT
+}
+
+const fn default_turn_timeout_secs() -> u64 {
+    DEFAULT_TURN_TIMEOUT_SECS
+}
+
+const fn default_daily_turn_cap() -> u64 {
+    DEFAULT_DAILY_TURN_CAP
+}
+
+const fn default_rotate_after_turns() -> i64 {
+    DEFAULT_ROTATE_AFTER_TURNS
+}
+
+const fn default_rotate_after_idle_secs() -> u64 {
+    DEFAULT_ROTATE_AFTER_IDLE_SECS
+}
+
+const fn default_max_agent_bounces() -> i64 {
+    DEFAULT_MAX_AGENT_BOUNCES
+}

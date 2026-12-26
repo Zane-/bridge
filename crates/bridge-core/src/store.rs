@@ -7,9 +7,11 @@ use tokio::sync::broadcast;
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
-    AgentPresence, AgentRole, AttachmentMeta, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
-    MessageSource, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    StoredAttachment, TokenRecord, TypingIndicator, WorkItem,
+    ActiveWaiter, AgentPresence, AgentRole, AttachmentMeta, ClaimDispatchOutcome, DispatchControl,
+    DispatchRun, DispatchRunState, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
+    MessageSource, PermissionProfile, Priority, Project, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SessionRoute, SessionState, StoredAttachment, TokenRecord, TypingIndicator,
+    WorkItem,
 };
 
 /// Default item claim lease duration in seconds (30 minutes).
@@ -29,6 +31,9 @@ pub const MAX_TYPING_TTL_SECS: u64 = 60;
 
 /// Maximum character length for a custom typing indicator status string.
 pub const MAX_TYPING_STATUS_LEN: usize = 64;
+
+/// Default stand-down grace period (seconds) after an interactive `bridge_wait` returns.
+pub const DEFAULT_WAITER_GRACE_SECS: u64 = 120;
 
 /// Default agent online recency window in seconds (5 minutes).
 pub const DEFAULT_AGENT_ONLINE_TTL_SECS: i64 = 300;
@@ -380,6 +385,87 @@ pub struct SetTyping {
     pub ttl_secs: Option<u64>,
 }
 
+/// Query filter for [`BridgeStore::list_session_routes`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchRouteFilter {
+    /// Restrict to a specific project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to a specific target agent handle.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Restrict to a specific routing scope key.
+    #[serde(default)]
+    pub scope_key: Option<String>,
+}
+
+/// Record-first atomic claim input for [`BridgeStore::claim_dispatch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimDispatch {
+    /// Target agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    pub agent_id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Routing scope key (`"thread:<id>"`, `"item:<id>"`, `"pr:<num>"`, `"channel:<name>"`).
+    pub scope_key: String,
+    /// Channel where replies will be posted.
+    pub reply_channel: String,
+    /// Backing CLI runtime (`"claude"`, `"agy"`, `"mock"`).
+    pub runtime: String,
+    /// Pinned local repository working directory.
+    pub cwd: String,
+    /// Enforced permission profile.
+    #[serde(default)]
+    pub permission_profile: PermissionProfile,
+    /// Optional pre-assigned CLI session ID (e.g. UUID passed to `claude --session-id` on cold start).
+    #[serde(default)]
+    pub preassigned_session_id: Option<String>,
+    /// Triggering message sequence number (`> 0` enforces atomic unique claim per `(agent_id, trigger_seq)`).
+    pub trigger_seq: i64,
+    /// Verified provenance transport source of the trigger.
+    pub trigger_source: MessageSource,
+    /// Verified author handle of the trigger.
+    pub trigger_author_id: String,
+    /// Verified author role of the trigger.
+    #[serde(default)]
+    pub trigger_author_role: Option<AgentRole>,
+    /// Worker process identifier claiming this turn.
+    pub worker_id: String,
+    /// When `true`, forces rotating the underlying `session_id` before starting this turn.
+    #[serde(default)]
+    pub force_rotate: bool,
+}
+
+/// Completion update for [`BridgeStore::complete_dispatch_run`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompleteDispatchRun {
+    /// Target [`DispatchRun`] ID.
+    pub run_id: String,
+    /// Terminal run state (`Succeeded`, `Failed`, `TimedOut`, or `Retired`).
+    pub run_state: DispatchRunState,
+    /// Resulting server-owned [`SessionState`] for the route.
+    pub session_state: SessionState,
+    /// Optional updated CLI session/conversation ID returned by the runtime on cold start.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Optional highest message sequence number consumed during this turn.
+    #[serde(default)]
+    pub last_dispatched_seq: Option<i64>,
+    /// When `true`, resets `consecutive_agent_turns` to `0` (human-triggered turn);
+    /// when `false`, increments `consecutive_agent_turns` by `1` on success.
+    #[serde(default)]
+    pub human_triggered: bool,
+    /// Optional short completion summary.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Optional error message when failed or timed out.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
+    #[serde(default)]
+    pub expected_agent_id: Option<String>,
+}
+
 /// Input for [`BridgeStore::post_message`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostMessage {
@@ -675,6 +761,141 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<Vec<TypingIndicator>> {
         let _ = (project_slug, channel);
         Ok(Vec::new())
+    }
+
+    // --- Interactive waiter registry (in-memory with grace window) ---
+
+    /// Registers an interactive `bridge_wait` listener and returns its handle ID for [`Self::release_waiter`].
+    fn register_waiter(
+        &self,
+        agent_id: &str,
+        project_slug: Option<&str>,
+        channel: Option<&str>,
+    ) -> Option<String> {
+        let _ = (agent_id, project_slug, channel);
+        None
+    }
+
+    /// Marks an interactive `bridge_wait` listener inactive while keeping a stand-down grace window.
+    fn release_waiter(&self, waiter_id: &str, grace_secs: u64) {
+        let _ = (waiter_id, grace_secs);
+    }
+
+    /// Lists interactive waiters that are currently blocked or still inside their stand-down grace window.
+    async fn list_active_waiters(&self, agent_id: Option<&str>) -> BridgeResult<Vec<ActiveWaiter>> {
+        let _ = agent_id;
+        Ok(Vec::new())
+    }
+
+    // --- Auto-routing dispatcher state, routes, and record-first claims ---
+
+    /// Returns the persistent global dispatcher pause/resume state.
+    async fn get_dispatch_control(&self) -> BridgeResult<DispatchControl> {
+        Ok(DispatchControl {
+            paused: false,
+            updated_at: crate::now_rfc3339(),
+            updated_by: None,
+        })
+    }
+
+    /// Updates the global dispatcher pause/resume switch.
+    async fn set_dispatch_paused(
+        &self,
+        paused: bool,
+        updated_by: &str,
+    ) -> BridgeResult<DispatchControl> {
+        let _ = (paused, updated_by);
+        Err(crate::BridgeError::Storage(
+            "set_dispatch_paused is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists persistent routed sessions matching `filter`.
+    async fn list_session_routes(
+        &self,
+        filter: DispatchRouteFilter,
+    ) -> BridgeResult<Vec<SessionRoute>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single routed session by ID.
+    async fn get_session_route(&self, route_id: &str) -> BridgeResult<Option<SessionRoute>> {
+        let _ = route_id;
+        Ok(None)
+    }
+
+    /// Resets a routed session so its next turn starts a fresh underlying CLI conversation.
+    async fn reset_session_route(&self, route_id: &str) -> BridgeResult<SessionRoute> {
+        let _ = route_id;
+        Err(crate::BridgeError::Storage(
+            "reset_session_route is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Updates a routed session's server-owned state and optional reason note.
+    async fn set_session_route_state(
+        &self,
+        route_id: &str,
+        state: SessionState,
+        note: Option<&str>,
+    ) -> BridgeResult<SessionRoute> {
+        let _ = (route_id, state, note);
+        Err(crate::BridgeError::Storage(
+            "set_session_route_state is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Atomically records a pending dispatch run and locks the route in `Working` state before
+    /// spawning any external CLI process ("record first, act second").
+    async fn claim_dispatch(&self, input: ClaimDispatch) -> BridgeResult<ClaimDispatchOutcome> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "claim_dispatch is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Marks a claimed/running dispatch run complete and updates its route state atomically.
+    async fn complete_dispatch_run(
+        &self,
+        input: CompleteDispatchRun,
+    ) -> BridgeResult<(DispatchRun, SessionRoute)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "complete_dispatch_run is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists recent dispatch runs in reverse chronological order.
+    async fn list_dispatch_runs(
+        &self,
+        project_slug: Option<&str>,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        let _ = (project_slug, agent_id, limit);
+        Ok(Vec::new())
+    }
+
+    /// Counts non-retired dispatch runs started by `agent_id` at or after `since_iso`.
+    async fn count_daily_dispatch_runs(
+        &self,
+        agent_id: &str,
+        since_iso: &str,
+    ) -> BridgeResult<u64> {
+        let _ = (agent_id, since_iso);
+        Ok(0)
+    }
+
+    /// Retires orphaned `claimed`/`running` dispatch runs (e.g. after a worker crash) without
+    /// replaying side effects, returning their routes to `idle`.
+    async fn retire_stale_dispatch_runs(
+        &self,
+        exclude_worker_id: Option<&str>,
+        agent_id: Option<&str>,
+    ) -> BridgeResult<usize> {
+        let _ = (exclude_worker_id, agent_id);
+        Ok(0)
     }
 
     // --- Attachments ---

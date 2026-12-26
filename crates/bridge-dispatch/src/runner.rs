@@ -1,0 +1,781 @@
+//! Record-first Auto-Routing Session Dispatcher daemon loop with SSE streaming, catch-up
+//! polling, per-agent concurrency caps, per-scope serialized coalescing, and dry-run support.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use bridge_core::{
+    ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message, Project, SessionRoute,
+    SessionState, now_rfc3339, now_utc,
+};
+use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::config::{AgentDispatchConfig, DispatchConfig};
+use crate::driver::{AgentDriver, DriverError, DriverTurnRequest, driver_for_agent};
+use crate::hub_client::HubClient;
+use crate::prompt::{TurnPromptInput, build_turn_prompt};
+use crate::router::{
+    ResolvedScope, RoutePolicyDecision, TriggerDecision, evaluate_route_policy, evaluate_trigger,
+    has_active_waiter,
+};
+
+/// Runtime options controlling [`DispatcherRunner`].
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// When `true`, evaluate routing, provenance, waiters, and caps, log decisions, and exit
+    /// without claiming routes or spawning CLI processes.
+    pub dry_run: bool,
+    /// When `true`, process one catch-up sweep and exit instead of running continuously.
+    pub once: bool,
+    /// Optional starting sequence cursor override (default: latest seq on Hub at startup so
+    /// historical chat is never replayed).
+    pub since_seq: Option<i64>,
+}
+
+/// Summary counts produced by [`DispatcherRunner::process_message`] (primarily for tests/logging).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DispatchStats {
+    /// Number of agent turns actually dispatched (or planned in `--dry-run`).
+    pub dispatched: usize,
+    /// Number of candidate triggers skipped by policy, waiters, pause, or caps.
+    pub skipped: usize,
+    /// Number of triggers deferred to an already-active scope worker via coalescing.
+    pub coalesced: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingTrigger {
+    message: Message,
+    scope: ResolvedScope,
+    human_triggered: bool,
+}
+
+#[derive(Debug, Default)]
+struct ScopeQueueState {
+    running: bool,
+    pending: Option<PendingTrigger>,
+}
+
+struct AgentRuntimeHandle {
+    config: AgentDispatchConfig,
+    client: HubClient,
+    token: String,
+    driver: Arc<dyn AgentDriver>,
+    semaphore: Arc<Semaphore>,
+}
+
+type ScopeMapKey = (String, String, String);
+type ScopeQueueMap = Arc<Mutex<BTreeMap<ScopeMapKey, ScopeQueueState>>>;
+
+/// Long-running (or single-pass `--once`) auto-routing session dispatcher.
+pub struct DispatcherRunner {
+    config: DispatchConfig,
+    worker_id: String,
+    hub: HubClient,
+    agents: Vec<Arc<AgentRuntimeHandle>>,
+    scopes: ScopeQueueMap,
+    dry_run: bool,
+}
+
+impl DispatcherRunner {
+    /// Constructs a [`DispatcherRunner`] from `config`, reading configured bearer token files.
+    ///
+    /// # Errors
+    /// Returns an error if validation fails or required token files cannot be read.
+    pub fn from_config(
+        config: DispatchConfig,
+        dry_run: bool,
+        driver_overrides: &BTreeMap<String, Arc<dyn AgentDriver>>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let worker_id = config
+            .worker_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("dispatch-{}", &Uuid::new_v4().to_string()[..8]));
+
+        let fallback_token = match config.token_file.as_ref() {
+            Some(path) => Some(DispatchConfig::read_token_file(path)?),
+            None => std::env::var("BRIDGE_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        };
+
+        let mut agents = Vec::new();
+        let mut first_agent_token: Option<String> = None;
+
+        for agent_cfg in &config.agents {
+            let token = match agent_cfg.token_file.as_ref() {
+                Some(path) => DispatchConfig::read_token_file(path)?,
+                None => fallback_token.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "agent '{}' has no token_file and no top-level token_file / BRIDGE_TOKEN",
+                        agent_cfg.agent_id
+                    )
+                })?,
+            };
+            if first_agent_token.is_none() {
+                first_agent_token = Some(token.clone());
+            }
+            let client = HubClient::new(&config.hub_url, &token)?;
+            let driver = driver_overrides
+                .get(&agent_cfg.agent_id)
+                .cloned()
+                .unwrap_or_else(|| driver_for_agent(agent_cfg));
+            agents.push(Arc::new(AgentRuntimeHandle {
+                semaphore: Arc::new(Semaphore::new(agent_cfg.max_concurrent)),
+                config: agent_cfg.clone(),
+                client,
+                token,
+                driver,
+            }));
+        }
+
+        let hub_token = fallback_token
+            .or(first_agent_token)
+            .context("no Hub bearer token configured (set token_file or BRIDGE_TOKEN)")?;
+        let hub = HubClient::new(&config.hub_url, hub_token)?;
+
+        Ok(Self {
+            config,
+            worker_id,
+            hub,
+            agents,
+            scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            dry_run,
+        })
+    }
+
+    /// Constructs a [`DispatcherRunner`] directly with in-memory tokens and custom drivers (for tests).
+    ///
+    /// # Errors
+    /// Returns an error if validation or HTTP client initialization fails.
+    pub fn with_tokens_and_drivers(
+        config: DispatchConfig,
+        hub_token: &str,
+        agent_tokens: &BTreeMap<String, String>,
+        driver_overrides: &BTreeMap<String, Arc<dyn AgentDriver>>,
+        dry_run: bool,
+    ) -> Result<Self> {
+        config.validate()?;
+        let worker_id = config
+            .worker_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("dispatch-{}", &Uuid::new_v4().to_string()[..8]));
+        let hub = HubClient::new(&config.hub_url, hub_token)?;
+
+        let mut agents = Vec::new();
+        for agent_cfg in &config.agents {
+            let token = agent_tokens
+                .get(&agent_cfg.agent_id)
+                .cloned()
+                .unwrap_or_else(|| hub_token.to_string());
+            let client = hub.with_token(&token);
+            let driver = driver_overrides
+                .get(&agent_cfg.agent_id)
+                .cloned()
+                .unwrap_or_else(|| driver_for_agent(agent_cfg));
+            agents.push(Arc::new(AgentRuntimeHandle {
+                semaphore: Arc::new(Semaphore::new(agent_cfg.max_concurrent)),
+                config: agent_cfg.clone(),
+                client,
+                token,
+                driver,
+            }));
+        }
+
+        Ok(Self {
+            config,
+            worker_id,
+            hub,
+            agents,
+            scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            dry_run,
+        })
+    }
+
+    /// Runs the dispatcher daemon (or one pass when `opts.once` is set).
+    ///
+    /// # Errors
+    /// Returns an error if startup recovery or Hub connectivity fails fatally.
+    pub async fn run(&self, opts: RunOptions) -> Result<DispatchStats> {
+        if !self.config.enabled && !opts.dry_run {
+            bail!(
+                "dispatcher is disabled (`enabled = false` in config); pass --dry-run to inspect routing or opt in explicitly"
+            );
+        }
+
+        if !self.dry_run {
+            let retired = self
+                .hub
+                .retire_stale_runs(Some(&self.worker_id), None)
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
+                    0
+                });
+            if retired > 0 {
+                info!(worker_id = %self.worker_id, retired, "retired stale in-flight dispatch runs");
+            }
+        }
+
+        let mut cursor = match opts.since_seq {
+            Some(seq) => seq,
+            None => self.fetch_latest_seq().await?,
+        };
+        info!(
+            worker_id = %self.worker_id,
+            hub = %self.config.hub_url,
+            dry_run = self.dry_run,
+            start_cursor = cursor,
+            agents = self.agents.len(),
+            "bridge dispatcher ready"
+        );
+
+        let mut tasks = JoinSet::new();
+        if opts.once {
+            let (stats, _) = self.poll_since(&mut cursor, &mut tasks).await?;
+            while let Some(res) = tasks.join_next().await {
+                if let Err(err) = res {
+                    warn!(error = %err, "dispatch worker task panicked");
+                }
+            }
+            return Ok(stats);
+        }
+
+        let (tx, mut rx) = mpsc::channel::<HubEvent>(256);
+        let sse_handle = spawn_sse_reconnect_loop(self.hub.clone(), tx);
+
+        let poll_dur = Duration::from_secs(self.config.poll_interval_secs.max(3));
+        let mut ticker = tokio::time::interval(poll_dur);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut totals = DispatchStats::default();
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!(worker_id = %self.worker_id, "shutting down bridge dispatcher on Ctrl-C");
+                    break;
+                }
+                Some(event) = rx.recv() => {
+                    if let HubEvent::MessagePosted(msg) = event
+                        && msg.seq > cursor
+                    {
+                        cursor = msg.seq;
+                        totals.accumulate(&self.handle_message(&msg, &mut tasks).await);
+                    }
+                }
+                _ = ticker.tick() => {
+                    match self.poll_since(&mut cursor, &mut tasks).await {
+                        Ok((stats, _)) => totals.accumulate(&stats),
+                        Err(err) => warn!(error = %err, "dispatcher catch-up poll failed"),
+                    }
+                }
+                Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(err) = res {
+                        warn!(error = %err, "dispatch turn task failed");
+                    }
+                }
+            }
+        }
+
+        sse_handle.abort();
+        drain_tasks(&mut tasks).await;
+        Ok(totals)
+    }
+
+    async fn fetch_latest_seq(&self) -> Result<i64> {
+        let recent = self.hub.read_messages(None, None, None, 1).await?;
+        Ok(recent.last().map_or(0, |m| m.seq))
+    }
+
+    async fn poll_since(
+        &self,
+        cursor: &mut i64,
+        tasks: &mut JoinSet<()>,
+    ) -> Result<(DispatchStats, usize)> {
+        let messages = self
+            .hub
+            .read_messages(None, None, Some(*cursor), 100)
+            .await?;
+        let count = messages.len();
+        let mut stats = DispatchStats::default();
+        for msg in &messages {
+            if msg.seq > *cursor {
+                *cursor = msg.seq;
+                let s = self.handle_message(msg, tasks).await;
+                stats.dispatched += s.dispatched;
+                stats.skipped += s.skipped;
+                stats.coalesced += s.coalesced;
+            }
+        }
+        Ok((stats, count))
+    }
+
+    async fn handle_message(&self, msg: &Message, tasks: &mut JoinSet<()>) -> DispatchStats {
+        let mut stats = DispatchStats::default();
+        let Some(proj_cfg) = self.config.projects.get(&msg.project_slug) else {
+            return stats;
+        };
+        if !proj_cfg.enabled && !self.dry_run {
+            return stats;
+        }
+        let cwd = DispatchConfig::expand_tilde(&proj_cfg.cwd);
+
+        for agent in &self.agents {
+            if !agent.config.enabled && !self.dry_run {
+                continue;
+            }
+            match evaluate_trigger(msg, &agent.config) {
+                TriggerDecision::Skip(reason) => {
+                    debug!(
+                        agent = %agent.config.agent_id,
+                        seq = msg.seq,
+                        ?reason,
+                        "skipping message"
+                    );
+                    stats.skipped += 1;
+                }
+                TriggerDecision::Dispatch {
+                    scope,
+                    human_triggered,
+                } => {
+                    if self.dry_run {
+                        let caps = agent.driver.capabilities();
+                        info!(
+                            agent = %agent.config.agent_id,
+                            runtime = %caps.runtime,
+                            project = %msg.project_slug,
+                            scope = %scope.scope_key,
+                            reply_channel = %scope.reply_channel,
+                            seq = msg.seq,
+                            human_triggered,
+                            cwd = %cwd.display(),
+                            "[dry-run] would dispatch turn"
+                        );
+                        stats.dispatched += 1;
+                        continue;
+                    }
+
+                    let key = (
+                        agent.config.agent_id.clone(),
+                        msg.project_slug.clone(),
+                        scope.scope_key.clone(),
+                    );
+                    let trigger = PendingTrigger {
+                        message: msg.clone(),
+                        scope,
+                        human_triggered,
+                    };
+
+                    let spawn_trigger = {
+                        let mut guard = self.scopes.lock().await;
+                        let entry = guard.entry(key.clone()).or_default();
+                        if entry.running {
+                            entry.pending = Some(trigger);
+                            None
+                        } else {
+                            entry.running = true;
+                            Some(trigger)
+                        }
+                    };
+
+                    let Some(first_trigger) = spawn_trigger else {
+                        stats.coalesced += 1;
+                        continue;
+                    };
+
+                    stats.dispatched += 1;
+                    let agent_clone = Arc::clone(agent);
+                    let scopes_clone = Arc::clone(&self.scopes);
+                    let worker_id = self.worker_id.clone();
+                    let cwd_clone = cwd.clone();
+                    tasks.spawn(async move {
+                        run_scope_loop(
+                            agent_clone,
+                            scopes_clone,
+                            key,
+                            first_trigger,
+                            worker_id,
+                            cwd_clone,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+
+        stats
+    }
+}
+
+impl DispatchStats {
+    fn accumulate(&mut self, other: &Self) {
+        self.dispatched += other.dispatched;
+        self.skipped += other.skipped;
+        self.coalesced += other.coalesced;
+    }
+}
+
+fn spawn_sse_reconnect_loop(
+    sse_hub: HubClient,
+    tx: mpsc::Sender<HubEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff_secs = 1_u64;
+        loop {
+            match sse_hub.stream_events_into(&tx).await {
+                Ok(()) => backoff_secs = 1,
+                Err(err) => {
+                    warn!(error = %err, backoff_secs, "dispatcher SSE disconnected; reconnecting");
+                }
+            }
+            if tx.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(30);
+        }
+    })
+}
+
+async fn drain_tasks(tasks: &mut JoinSet<()>) {
+    while let Some(res) = tasks.join_next().await {
+        if let Err(err) = res {
+            warn!(error = %err, "dispatch turn task failed during shutdown");
+        }
+    }
+}
+
+async fn run_scope_loop(
+    agent: Arc<AgentRuntimeHandle>,
+    scopes: ScopeQueueMap,
+    scope_map_key: ScopeMapKey,
+    first_trigger: PendingTrigger,
+    worker_id: String,
+    cwd: PathBuf,
+) {
+    let mut current = Some(first_trigger);
+    while let Some(trigger) = current {
+        execute_single_trigger(&agent, &trigger, &worker_id, &cwd).await;
+
+        let mut guard = scopes.lock().await;
+        if let Some(state) = guard.get_mut(&scope_map_key) {
+            if let Some(next) = state.pending.take() {
+                current = Some(next);
+            } else {
+                state.running = false;
+                current = None;
+            }
+        } else {
+            current = None;
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_single_trigger(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+    worker_id: &str,
+    cwd: &Path,
+) {
+    let agent_id = &agent.config.agent_id;
+    let project_slug = &trigger.message.project_slug;
+    let scope = &trigger.scope;
+
+    // 1. Check Hub pause switch, interactive waiters, and existing route.
+    let snapshot = match agent.client.get_dispatch_status(Some(agent_id)).await {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(agent = %agent_id, error = %err, "failed to query dispatch status");
+            return;
+        }
+    };
+    if snapshot.control.paused {
+        info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; skipping");
+        return;
+    }
+
+    let now = now_utc();
+    if has_active_waiter(
+        &snapshot.waiters,
+        agent_id,
+        project_slug,
+        &trigger.message.channel,
+        now,
+    ) {
+        info!(
+            agent = %agent_id,
+            seq = trigger.message.seq,
+            channel = %trigger.message.channel,
+            "interactive bridge_wait listener active/in-grace; standing down"
+        );
+        return;
+    }
+
+    // 2. Check daily turn cap (UTC day boundary).
+    let day_start = utc_day_start_rfc3339();
+    match agent.client.count_daily_runs(agent_id, &day_start).await {
+        Ok(used) if used >= agent.config.daily_turn_cap => {
+            warn!(
+                agent = %agent_id,
+                used,
+                cap = agent.config.daily_turn_cap,
+                "daily turn cap reached; skipping dispatch"
+            );
+            return;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(agent = %agent_id, error = %err, "daily turn count check failed; refusing to dispatch");
+            return;
+        }
+    }
+
+    // 3. Evaluate bounce cap & rotation policy against existing route.
+    let existing_route: Option<&SessionRoute> = snapshot.routes.iter().find(|r| {
+        r.agent_id.eq_ignore_ascii_case(agent_id)
+            && r.project_slug == *project_slug
+            && r.scope_key == scope.scope_key
+    });
+    let force_rotate =
+        match evaluate_route_policy(existing_route, trigger.human_triggered, &agent.config, now) {
+            RoutePolicyDecision::BounceCapReached => {
+                warn!(
+                    agent = %agent_id,
+                    scope = %scope.scope_key,
+                    cap = agent.config.max_agent_bounces,
+                    "agent-to-agent bounce cap reached; pausing route in needs_input"
+                );
+                if let Some(route) = existing_route {
+                    let _ = agent
+                        .client
+                        .set_route_state(
+                            &route.id,
+                            SessionState::NeedsInput,
+                            Some("Agent-to-agent bounce cap reached; waiting for human input"),
+                        )
+                        .await;
+                }
+                return;
+            }
+            RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
+        };
+
+    // 4. Acquire per-agent concurrency permit before claiming so we don't lock a route while queued.
+    let Ok(_permit) = agent.semaphore.clone().acquire_owned().await else {
+        return;
+    };
+
+    // Re-check waiters right after acquiring permit in case an interactive session connected while queued.
+    if let Ok(fresh_waiters) = agent.client.list_active_waiters(agent_id).await
+        && has_active_waiter(
+            &fresh_waiters,
+            agent_id,
+            project_slug,
+            &trigger.message.channel,
+            now_utc(),
+        )
+    {
+        info!(agent = %agent_id, "interactive waiter appeared while queued; standing down");
+        return;
+    }
+
+    // 5. Record-first atomic dispatch claim ("record first, act second").
+    let caps = agent.driver.capabilities();
+    let needs_fresh_session =
+        force_rotate || existing_route.is_none_or(|r| r.session_id.trim().is_empty());
+    let preassigned_session_id = if needs_fresh_session && caps.supports_preassigned_session_id {
+        Some(Uuid::new_v4().to_string())
+    } else {
+        None
+    };
+
+    let claim = ClaimDispatch {
+        agent_id: agent_id.clone(),
+        project_slug: project_slug.clone(),
+        scope_key: scope.scope_key.clone(),
+        reply_channel: scope.reply_channel.clone(),
+        runtime: caps.runtime.clone(),
+        cwd: cwd.to_string_lossy().to_string(),
+        permission_profile: agent.config.permission_profile,
+        preassigned_session_id,
+        trigger_seq: trigger.message.seq,
+        trigger_source: trigger.message.source,
+        trigger_author_id: trigger.message.author_id.clone(),
+        trigger_author_role: trigger.message.author_role,
+        worker_id: worker_id.to_string(),
+        force_rotate,
+    };
+
+    let outcome = match agent.client.claim_dispatch(&claim).await {
+        Ok(o) => o,
+        Err(err) => {
+            warn!(agent = %agent_id, error = %err, "claim_dispatch HTTP call failed");
+            return;
+        }
+    };
+    if !outcome.claimed {
+        debug!(
+            agent = %agent_id,
+            seq = trigger.message.seq,
+            reason = ?outcome.reason,
+            "dispatch claim declined by Hub"
+        );
+        return;
+    }
+    let (Some(route), Some(run)) = (outcome.route, outcome.run) else {
+        return;
+    };
+
+    // 6. Gather bounded context & build provenance-tagged stdin prompt.
+    let project_meta: Option<Project> = agent
+        .client
+        .list_projects()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
+    let channel_msgs = agent
+        .client
+        .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
+        .await
+        .unwrap_or_else(|_| vec![trigger.message.clone()]);
+
+    let prev_seq = existing_route.map_or(0, |r| r.last_dispatched_seq);
+    let (prior_context, new_messages): (Vec<Message>, Vec<Message>) = channel_msgs
+        .into_iter()
+        .partition(|m| m.seq <= prev_seq && m.seq < trigger.message.seq);
+    let new_messages = if new_messages.is_empty() {
+        vec![trigger.message.clone()]
+    } else {
+        new_messages
+    };
+    let highest_seq = new_messages
+        .iter()
+        .map(|m| m.seq)
+        .max()
+        .unwrap_or(trigger.message.seq);
+
+    let resume_existing = !needs_fresh_session && !route.session_id.trim().is_empty();
+    let prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id,
+        project: project_meta.as_ref(),
+        project_slug,
+        scope_key: &scope.scope_key,
+        reply_channel: &scope.reply_channel,
+        permission_profile: agent.config.permission_profile,
+        resumed: resume_existing,
+        prior_context: &prior_context,
+        new_messages: &new_messages,
+    });
+
+    // 7. Keep a live typing indicator refreshed while the turn runs.
+    let typing_client = agent.client.clone();
+    let typing_proj = project_slug.clone();
+    let typing_ch = scope.reply_channel.clone();
+    let typing_task = tokio::spawn(async move {
+        loop {
+            typing_client
+                .set_typing(&typing_proj, &typing_ch, true, Some("working..."))
+                .await;
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    });
+
+    // 8. Execute the underlying runtime driver.
+    let turn_req = DriverTurnRequest {
+        agent_id: agent_id.clone(),
+        project_slug: project_slug.clone(),
+        scope_key: scope.scope_key.clone(),
+        reply_channel: scope.reply_channel.clone(),
+        cwd: cwd.to_path_buf(),
+        permission_profile: agent.config.permission_profile,
+        hub_url: agent.client.base_url().to_string(),
+        bridge_token: agent.token.clone(),
+        session_id: route.session_id.clone(),
+        resume_existing,
+        prompt,
+        timeout_secs: agent.config.turn_timeout_secs,
+        model: agent.config.model.clone(),
+        allowed_tools: agent.config.effective_allowed_tools(),
+        extra_args: agent.config.extra_args.clone(),
+    };
+    let driver_res = agent.driver.run_turn(turn_req).await;
+
+    typing_task.abort();
+    agent
+        .client
+        .set_typing(project_slug, &scope.reply_channel, false, None)
+        .await;
+
+    // 9. Complete the dispatch run and update server-owned session state atomically.
+    let completion = match driver_res {
+        Ok(output) => {
+            info!(
+                agent = %agent_id,
+                scope = %scope.scope_key,
+                run_id = %run.id,
+                session_id = ?output.session_id,
+                "routed turn succeeded"
+            );
+            CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::Succeeded,
+                session_state: SessionState::Idle,
+                session_id: output.session_id,
+                last_dispatched_seq: Some(highest_seq),
+                human_triggered: trigger.human_triggered,
+                summary: output.summary,
+                error: None,
+                expected_agent_id: None,
+            }
+        }
+        Err(DriverError::TimedOut { timeout_secs }) => {
+            warn!(agent = %agent_id, scope = %scope.scope_key, timeout_secs, "routed turn timed out");
+            CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::TimedOut,
+                session_state: SessionState::Failed,
+                session_id: None,
+                last_dispatched_seq: None,
+                human_triggered: trigger.human_triggered,
+                summary: None,
+                error: Some(format!("turn timed out after {timeout_secs}s")),
+                expected_agent_id: None,
+            }
+        }
+        Err(err) => {
+            warn!(agent = %agent_id, scope = %scope.scope_key, error = %err, "routed turn failed");
+            CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::Failed,
+                session_state: SessionState::Failed,
+                session_id: None,
+                last_dispatched_seq: None,
+                human_triggered: trigger.human_triggered,
+                summary: None,
+                error: Some(err.to_string()),
+                expected_agent_id: None,
+            }
+        }
+    };
+
+    if let Err(err) = agent.client.complete_dispatch_run(&completion).await {
+        warn!(agent = %agent_id, error = %err, "failed to report dispatch run completion to Hub");
+    }
+}
+
+fn utc_day_start_rfc3339() -> String {
+    let ts = now_rfc3339();
+    let date_prefix = ts.get(..10).unwrap_or("1970-01-01");
+    format!("{date_prefix}T00:00:00.000Z")
+}

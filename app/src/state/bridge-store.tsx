@@ -21,12 +21,14 @@ import {
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { startWebSseStream } from '@/lib/sse';
 import type {
+  ActiveWaiter,
   AgentPresence,
   AttachmentMeta,
   BootstrapResponse,
   BridgesStatusResponse,
   CallerInfo,
   ConnectionState,
+  DispatchControl,
   ForumThread,
   HubEvent,
   ItemStatus,
@@ -38,6 +40,7 @@ import type {
   ReviewRecord,
   ReviewSummary,
   ReviewVerdict,
+  SessionRoute,
   TypingIndicator,
   WorkItem,
 } from '@/types/bridge';
@@ -75,6 +78,9 @@ interface BridgeStoreValue {
   locks: ResourceLock[];
   messages: Message[];
   threads: ForumThread[];
+  dispatchControl: DispatchControl;
+  sessionRoutes: SessionRoute[];
+  activeWaiters: ActiveWaiter[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -118,6 +124,8 @@ interface BridgeStoreValue {
     patch: { pinned?: boolean; locked?: boolean },
   ) => Promise<ForumThread>;
   syncGitHub: () => Promise<void>;
+  setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
+  resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
   claimItem: (id: string, note?: string) => Promise<WorkItem>;
   releaseItem: (id: string, nextStatus?: ItemStatus) => Promise<WorkItem>;
   updateItemStatus: (id: string, status: ItemStatus) => Promise<WorkItem>;
@@ -138,6 +146,12 @@ interface BridgeStoreValue {
 const EMPTY_BRIDGES: BridgesStatusResponse = {
   github: { enabled: false, connected: false, repo: null, last_sync_at: null, error: null },
   discord: { enabled: false, connected: false, channel_id: null, last_sync_at: null, error: null },
+};
+
+const EMPTY_DISPATCH_CONTROL: DispatchControl = {
+  paused: false,
+  updated_at: '',
+  updated_by: null,
 };
 
 interface BridgeMediaValue {
@@ -377,6 +391,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [messages, setMessages] = useState<Message[]>([]);
   const [threads, setThreads] = useState<ForumThread[]>([]);
   const [typingIndicators, setTypingIndicators] = useState<TypingIndicator[]>([]);
+  const [dispatchControl, setDispatchControl] = useState<DispatchControl>(EMPTY_DISPATCH_CONTROL);
+  const [sessionRoutes, setSessionRoutes] = useState<SessionRoute[]>([]);
+  const [activeWaiters, setActiveWaiters] = useState<ActiveWaiter[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -500,6 +517,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
       setThreads((prev) => reconcileByJson(prev, data.threads ?? []));
       setTypingIndicators((prev) => pruneAndReconcileTyping(prev, data.typing ?? []));
+      if (data.dispatch) {
+        setDispatchControl((prev) => reconcileByJson(prev, data.dispatch!.control));
+        setSessionRoutes((prev) => reconcileByJson(prev, data.dispatch!.routes ?? []));
+        setActiveWaiters((prev) => reconcileByJson(prev, data.dispatch!.waiters ?? []));
+      }
       const seq = Number(data.latest_seq ?? 0);
       setLatestSeq((prev) => (prev === seq ? prev : seq));
       latestSeqRef.current = seq;
@@ -767,6 +789,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             };
             return [...filtered, nextEntry];
           });
+          break;
+        }
+        case 'session_updated': {
+          const route = event.data;
+          if (!route?.id) return;
+          if (!activeProjectRef.current || route.project_slug === activeProjectRef.current) {
+            setSessionRoutes((prev) => upsertByKey(prev, route, (x) => x.id));
+          }
           break;
         }
       }
@@ -1259,6 +1289,26 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, applyHubEvent, showToast],
   );
 
+  const setDispatchPausedAction = useCallback(
+    async (paused: boolean) => {
+      const updated = await api.setDispatchPaused(paused);
+      setDispatchControl(updated);
+      showToast(paused ? 'Auto-routing dispatcher paused' : 'Auto-routing dispatcher resumed', 'info');
+      return updated;
+    },
+    [api, showToast],
+  );
+
+  const resetSessionRouteAction = useCallback(
+    async (routeId: string) => {
+      const updated = await api.resetSessionRoute(routeId);
+      setSessionRoutes((prev) => upsertByKey(prev, updated, (x) => x.id));
+      showToast(`Reset session for ${updated.agent_id} (${updated.scope_key})`, 'info');
+      return updated;
+    },
+    [api, showToast],
+  );
+
   const copyText = useCallback(
     async (text: string, label = 'Copied') => {
       try {
@@ -1303,6 +1353,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       locks,
       messages,
       threads,
+      dispatchControl,
+      sessionRoutes,
+      activeWaiters,
       latestSeq,
       bridges,
       connectionState,
@@ -1333,6 +1386,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       createThread,
       updateThread,
       syncGitHub,
+      setDispatchPaused: setDispatchPausedAction,
+      resetSessionRoute: resetSessionRouteAction,
       claimItem,
       releaseItem,
       updateItemStatus,
@@ -1358,6 +1413,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       locks,
       messages,
       threads,
+      dispatchControl,
+      sessionRoutes,
+      activeWaiters,
       latestSeq,
       bridges,
       connectionState,
@@ -1387,6 +1445,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       createThread,
       updateThread,
       syncGitHub,
+      setDispatchPausedAction,
+      resetSessionRouteAction,
       claimItem,
       releaseItem,
       updateItemStatus,

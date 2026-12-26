@@ -1,0 +1,269 @@
+//! Pure, deterministic routing, provenance gating, PR-scope extraction, waiter stand-down,
+//! bounce-cap enforcement, and session rotation policy.
+
+use std::collections::BTreeSet;
+
+use bridge_core::{ActiveWaiter, AgentRole, Message, MessageSource, SessionRoute, is_expired};
+use jiff::Timestamp;
+
+use crate::config::AgentDispatchConfig;
+
+/// Deterministic session scope derived from a message's channel and body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedScope {
+    /// Persistent routing key (`thread:<id>`, `item:<id>`, `pr:<num>`, or `channel:<name>`).
+    pub scope_key: String,
+    /// Channel where replies must be posted back.
+    pub reply_channel: String,
+}
+
+/// Result of evaluating whether a message should trigger a dispatched turn for an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerDecision {
+    /// Message passed provenance, targeting, and allow-list gates and should be routed.
+    Dispatch {
+        /// Deterministic session scope and reply channel.
+        scope: ResolvedScope,
+        /// `true` when triggered by a verified human (`Admin`), resetting agent bounce counters.
+        human_triggered: bool,
+    },
+    /// Message was cleanly ignored with a structured reason for audit logs.
+    Skip(SkipReason),
+}
+
+/// Structured reason why a message was not dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Trigger came from an untrusted transport (e.g. `discord`, `github`, `system`).
+    UntrustedSource,
+    /// Trigger lacked a verified `Admin` or `Agent` author role.
+    UntrustedAuthorRole,
+    /// Message was authored by the target agent itself (self-trigger guard).
+    SelfAuthored,
+    /// Target project is not allow-listed for this agent.
+    ProjectNotAllowed,
+    /// Message did not explicitly `@mention` this agent, its display name, or `@all`.
+    NotAddressed,
+}
+
+/// Route-level execution policy evaluation (bounce cap + turn/idle rotation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutePolicyDecision {
+    /// Proceed with the turn; `force_rotate` indicates whether to start a fresh CLI session ID.
+    Proceed {
+        /// Whether to rotate the underlying CLI conversation before executing this turn.
+        force_rotate: bool,
+    },
+    /// Stop dispatching because consecutive agent-to-agent turns reached `max_agent_bounces`.
+    BounceCapReached,
+}
+
+/// Returns `true` strictly when the message arrived via an authenticated Bridge transport
+/// (`web` or `mcp`) from a verified `Admin` or `Agent` identity.
+///
+/// Messages mirrored from `discord`, `github`, or `system` NEVER pass this gate.
+#[must_use]
+pub const fn is_trusted_source(source: MessageSource) -> bool {
+    matches!(source, MessageSource::Web | MessageSource::Mcp)
+}
+
+/// Returns `true` strictly when the author role is a verified `Admin` or `Agent`.
+#[must_use]
+pub const fn is_trusted_role(role: Option<AgentRole>) -> bool {
+    matches!(role, Some(AgentRole::Admin | AgentRole::Agent))
+}
+
+/// Evaluates whether `msg` explicitly addresses `agent` via `@agent_id`, `@display_name`, or `@all`.
+#[must_use]
+pub fn message_targets_agent(msg: &Message, agent: &AgentDispatchConfig) -> bool {
+    let id_target = agent.agent_id.trim();
+    let display_target = agent
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    msg.mentions.iter().any(|m| {
+        let handle = m.trim();
+        handle.eq_ignore_ascii_case("all")
+            || handle.eq_ignore_ascii_case(id_target)
+            || display_target.is_some_and(|d| handle.eq_ignore_ascii_case(d))
+    })
+}
+
+/// Evaluates provenance, self-trigger guard, project allow-list, target matching, and scope resolution.
+#[must_use]
+pub fn evaluate_trigger(msg: &Message, agent: &AgentDispatchConfig) -> TriggerDecision {
+    if !is_trusted_source(msg.source) {
+        return TriggerDecision::Skip(SkipReason::UntrustedSource);
+    }
+    if !is_trusted_role(msg.author_role) {
+        return TriggerDecision::Skip(SkipReason::UntrustedAuthorRole);
+    }
+    if msg
+        .author_id
+        .trim()
+        .eq_ignore_ascii_case(agent.agent_id.trim())
+    {
+        return TriggerDecision::Skip(SkipReason::SelfAuthored);
+    }
+    if !agent.allows_project(&msg.project_slug) {
+        return TriggerDecision::Skip(SkipReason::ProjectNotAllowed);
+    }
+    if !message_targets_agent(msg, agent) {
+        return TriggerDecision::Skip(SkipReason::NotAddressed);
+    }
+
+    let scope = resolve_scope(&msg.channel, &msg.body);
+    let human_triggered = msg.author_role == Some(AgentRole::Admin);
+    TriggerDecision::Dispatch {
+        scope,
+        human_triggered,
+    }
+}
+
+/// Resolves a channel + message body to its persistent session `scope_key` and `reply_channel`.
+///
+/// Rules:
+/// - `thread:<id>` -> `scope_key = "thread:<id>"`, `reply_channel = "thread:<id>"`
+/// - `item:<id>` -> `scope_key = "item:<id>"`, `reply_channel = "item:<id>"`
+/// - `reviews` with **exactly one** distinct PR number (`#1548`) -> `scope_key = "pr:1548"`, `reply_channel = "reviews"`
+/// - `reviews` with 0 or 2+ PR numbers -> `scope_key = "channel:reviews"`, `reply_channel = "reviews"`
+/// - Any other channel `<name>` -> `scope_key = "channel:<name>"`, `reply_channel = "<name>"`
+#[must_use]
+pub fn resolve_scope(channel: &str, body: &str) -> ResolvedScope {
+    let ch = channel.trim();
+    if ch.starts_with("thread:") || ch.starts_with("item:") {
+        return ResolvedScope {
+            scope_key: ch.to_string(),
+            reply_channel: ch.to_string(),
+        };
+    }
+    if ch.eq_ignore_ascii_case("reviews") {
+        let prs = extract_pr_numbers(body);
+        if prs.len() == 1
+            && let Some(&pr_num) = prs.iter().next()
+        {
+            return ResolvedScope {
+                scope_key: format!("pr:{pr_num}"),
+                reply_channel: "reviews".to_string(),
+            };
+        }
+        return ResolvedScope {
+            scope_key: "channel:reviews".to_string(),
+            reply_channel: "reviews".to_string(),
+        };
+    }
+    ResolvedScope {
+        scope_key: format!("channel:{ch}"),
+        reply_channel: ch.to_string(),
+    }
+}
+
+/// Extracts distinct positive GitHub PR numbers written as `#<digits>` in `body`.
+///
+/// Ignores tokens embedded inside words/URLs/hex colors (requires `#` to start at index 0 or
+/// follow whitespace, `(`, `[`, `,`, `:`, `/`, or `PR`/`pr`, and requires all trailing characters
+/// until a non-alphanumeric delimiter to be ASCII digits, 1..=7 digits, non-zero).
+#[must_use]
+pub fn extract_pr_numbers(body: &str) -> BTreeSet<u64> {
+    let bytes = body.as_bytes();
+    let mut found = BTreeSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let valid_prefix = i == 0 || {
+                let prev = bytes[i - 1];
+                prev.is_ascii_whitespace()
+                    || matches!(prev, b'(' | b'[' | b',' | b':' | b'{' | b'"' | b'\'' | b'`')
+                    || (i >= 2
+                        && bytes[i - 2].eq_ignore_ascii_case(&b'p')
+                        && bytes[i - 1].eq_ignore_ascii_case(&b'r')
+                        && (i == 2 || !bytes[i - 3].is_ascii_alphanumeric()))
+            };
+            if valid_prefix {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let digit_len = end - start;
+                let valid_suffix = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                if (1..=7).contains(&digit_len)
+                    && valid_suffix
+                    && let Ok(num) = body[start..end].parse::<u64>()
+                    && num > 0
+                {
+                    found.insert(num);
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Returns `true` if any active or grace-window interactive `bridge_wait` listener covers
+/// `(agent_id, project_slug, channel)` at `now`, instructing the dispatcher to stand down.
+#[must_use]
+pub fn has_active_waiter(
+    waiters: &[ActiveWaiter],
+    agent_id: &str,
+    project_slug: &str,
+    channel: &str,
+    now: Timestamp,
+) -> bool {
+    waiters.iter().any(|w| {
+        if !w.agent_id.eq_ignore_ascii_case(agent_id) {
+            return false;
+        }
+        let still_standing_down = w.active || !is_expired(&w.grace_until, now).unwrap_or(true);
+        if !still_standing_down {
+            return false;
+        }
+        let project_matches = w
+            .project_slug
+            .as_deref()
+            .is_none_or(|p| p.eq_ignore_ascii_case(project_slug));
+        let channel_matches = w
+            .channel
+            .as_deref()
+            .is_none_or(|c| c.eq_ignore_ascii_case(channel));
+        project_matches && channel_matches
+    })
+}
+
+/// Evaluates bounce cap and turn/idle rotation policy for an existing (or absent) route.
+#[must_use]
+pub fn evaluate_route_policy(
+    existing: Option<&SessionRoute>,
+    human_triggered: bool,
+    agent: &AgentDispatchConfig,
+    now: Timestamp,
+) -> RoutePolicyDecision {
+    let Some(route) = existing else {
+        return RoutePolicyDecision::Proceed {
+            force_rotate: false,
+        };
+    };
+
+    if !human_triggered && route.consecutive_agent_turns >= agent.max_agent_bounces {
+        return RoutePolicyDecision::BounceCapReached;
+    }
+
+    let exceeded_turns = route.turn_count >= agent.rotate_after_turns;
+    let exceeded_idle = if agent.rotate_after_idle_secs > 0 && !route.session_id.trim().is_empty() {
+        route.updated_at.parse::<Timestamp>().is_ok_and(|updated| {
+            let idle_secs = now.as_second().saturating_sub(updated.as_second());
+            u64::try_from(idle_secs.max(0)).unwrap_or(0) >= agent.rotate_after_idle_secs
+        })
+    } else {
+        false
+    };
+
+    RoutePolicyDecision::Proceed {
+        force_rotate: exceeded_turns || exceeded_idle,
+    }
+}

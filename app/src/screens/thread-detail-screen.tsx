@@ -120,8 +120,20 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { api, agents, caller, threads, messages, pinMessage, ackMessages, updateThread, showToast } =
-    useBridgeStore();
+  const {
+    api,
+    agents,
+    caller,
+    threads,
+    messages,
+    sessionRoutes,
+    resetSessionRoute,
+    pinMessage,
+    ackMessages,
+    updateThread,
+    showToast,
+  } = useBridgeStore();
+  const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
@@ -303,6 +315,26 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     [agentsById, findAgent, handleQuoteReply, handleReplyToMessage, handleTogglePinReply, pinningSeq],
   );
 
+  const threadRoutes = useMemo(() => {
+    const scope = `thread:${threadId}`;
+    return sessionRoutes.filter((r) => r.scope_key === scope);
+  }, [sessionRoutes, threadId]);
+
+  const handleResetThreadRoute = useCallback(
+    async (routeId: string) => {
+      if (resettingRouteId) return;
+      setResettingRouteId(routeId);
+      try {
+        await resetSessionRoute(routeId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to reset session', 'danger');
+      } finally {
+        setResettingRouteId(null);
+      }
+    },
+    [resetSessionRoute, resettingRouteId, showToast],
+  );
+
   const threadHeader = useMemo(() => {
     if (!thread) return undefined;
     const threadAuthor = findAgent(thread.author_id);
@@ -371,13 +403,109 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
           />
         </View>
 
+        {/* Bound Scoped Sessions (if any) */}
+        {threadRoutes.length > 0 ? (
+          <View
+            style={{
+              backgroundColor: colors.surface,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: colors.border,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
+              gap: spacing.xs,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Icon name="terminal" size={13} color={colors.accent} />
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                Scoped Sessions
+              </Text>
+            </View>
+            {threadRoutes.map((route) => {
+              const agent = findAgent(route.agent_id);
+              const canReset =
+                caller?.role === 'admin' ||
+                (caller?.agent_id &&
+                  caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+              return (
+                <View
+                  key={route.id}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: spacing.sm,
+                  }}
+                >
+                  <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                    {`${agent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
+                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                    <Badge
+                      label={route.state.replace('_', ' ')}
+                      tone={
+                        route.state === 'working'
+                          ? 'accent'
+                          : route.state === 'failed'
+                            ? 'danger'
+                            : route.state === 'needs_input'
+                              ? 'warning'
+                              : 'neutral'
+                      }
+                    />
+                    {canReset ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={resettingRouteId === route.id}
+                        onPress={() => void handleResetThreadRoute(route.id)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 3,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                          opacity: resettingRouteId === route.id ? 0.5 : 1,
+                        })}
+                      >
+                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                          Reset
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+
         {/* Replies Heading */}
         <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
           {`Replies (${replies.length})`}
         </Text>
       </View>
     );
-  }, [colors.border, colors.surface, colors.text, colors.textMuted, findAgent, handleTogglePin, replies.length, thread]);
+  }, [
+    caller?.agent_id,
+    caller?.role,
+    colors.accent,
+    colors.border,
+    colors.surface,
+    colors.surfaceRaised,
+    colors.text,
+    colors.textMuted,
+    colors.textSecondary,
+    findAgent,
+    handleResetThreadRoute,
+    handleTogglePin,
+    replies.length,
+    resettingRouteId,
+    thread,
+    threadRoutes,
+  ]);
 
   return (
     <KeyboardAvoidingView

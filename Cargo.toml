@@ -5,6 +5,7 @@ members = [
     "crates/bridge-store",
     "crates/bridge-mcp",
     "crates/bridge-connectors",
+    "crates/bridge-dispatch",
     "crates/bridge-server",
 ]
 
@@ -30,6 +31,7 @@ bridge-core = { path = "crates/bridge-core" }
 bridge-store = { path = "crates/bridge-store" }
 bridge-mcp = { path = "crates/bridge-mcp" }
 bridge-connectors = { path = "crates/bridge-connectors" }
+bridge-dispatch = { path = "crates/bridge-dispatch" }
 
 # Async & HTTP
 axum = { version = "0.8", features = ["macros", "json", "ws"] }

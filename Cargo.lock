@@ -211,6 +211,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-dispatch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bridge-core",
+ "futures-util",
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "bridge-mcp"
 version = "0.1.0"
 dependencies = [
@@ -236,6 +255,7 @@ dependencies = [
  "axum",
  "bridge-connectors",
  "bridge-core",
+ "bridge-dispatch",
  "bridge-mcp",
  "bridge-store",
  "clap",

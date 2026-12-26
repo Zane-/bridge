@@ -7,26 +7,35 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, AgentPresence, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ClaimItem,
+    AcquireLock, ActiveWaiter, AgentPresence, AttachmentMeta, BridgeError, BridgeResult,
+    BridgeStore, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
     CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken, DEFAULT_TYPING_TTL_SECS,
-    ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message,
-    MessageReadEvent, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent,
-    ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SetTyping,
-    StoredAttachment, SubmitReview, ThreadFilter, TokenRecord, TypingIndicator, UpdateItem,
-    UpdateThread, UpsertProject, WorkItem, is_expired, now_utc, rfc3339_after_secs_from,
+    DEFAULT_WAITER_GRACE_SECS, DispatchControl, DispatchRouteFilter, DispatchRun, ForumThread,
+    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent,
+    MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
+    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState,
+    SetTyping, StoredAttachment, SubmitReview, ThreadFilter, TokenRecord, TypingIndicator,
+    UpdateItem, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
 use tracing::debug;
+use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
-use crate::{attachments, items, locks, messages, projects, reviews, schema, threads, tokens};
+use crate::{
+    attachments, dispatch, items, locks, messages, projects, reviews, schema, threads, tokens,
+};
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
 pub const EVENT_CHANNEL_CAPACITY: usize = 1_024;
 
 /// Maximum number of concurrent ephemeral typing indicators tracked in memory.
 const MAX_ACTIVE_TYPING_INDICATORS: usize = 512;
+
+/// Maximum number of concurrent interactive waiter registrations tracked in memory.
+const MAX_ACTIVE_WAITERS: usize = 512;
 
 type TypingKey = (String, String, String);
 
@@ -48,12 +57,18 @@ fn prune_expired_typing(map: &mut BTreeMap<TypingKey, TypingIndicator>) {
     map.retain(|_, ind| !is_expired(&ind.expires_at, now).unwrap_or(true));
 }
 
+fn prune_expired_waiters(map: &mut BTreeMap<String, ActiveWaiter>) {
+    let now = now_utc();
+    map.retain(|_, waiter| waiter.active || !is_expired(&waiter.grace_until, now).unwrap_or(true));
+}
+
 /// `SQLite`-backed [`BridgeStore`] with WAL concurrency and in-process [`HubEvent`] broadcasting.
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     events: broadcast::Sender<HubEvent>,
     typing: Arc<Mutex<BTreeMap<TypingKey, TypingIndicator>>>,
+    waiters: Arc<Mutex<BTreeMap<String, ActiveWaiter>>>,
 }
 
 impl fmt::Debug for SqliteStore {
@@ -102,6 +117,7 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             events,
             typing: Arc::new(Mutex::new(BTreeMap::new())),
+            waiters: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -487,6 +503,201 @@ impl BridgeStore for SqliteStore {
             .cloned()
             .collect();
         Ok(out)
+    }
+
+    fn register_waiter(
+        &self,
+        agent_id: &str,
+        project_slug: Option<&str>,
+        channel: Option<&str>,
+    ) -> Option<String> {
+        let agent = agent_id.trim();
+        if agent.is_empty() {
+            return None;
+        }
+        let mut guard = self.waiters.lock().ok()?;
+        prune_expired_waiters(&mut guard);
+        if guard.len() >= MAX_ACTIVE_WAITERS
+            && let Some(oldest) = guard
+                .iter()
+                .filter(|(_, w)| !w.active)
+                .min_by(|(_, a), (_, b)| a.grace_until.cmp(&b.grace_until))
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+        let waiter_id = format!("wt-{}", Uuid::new_v4());
+        let now = now_utc();
+        let waiter = ActiveWaiter {
+            waiter_id: waiter_id.clone(),
+            agent_id: agent.to_string(),
+            project_slug: project_slug
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            channel: channel
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            active: true,
+            started_at: now_rfc3339(),
+            grace_until: rfc3339_after_secs_from(now, DEFAULT_WAITER_GRACE_SECS)
+                .unwrap_or_else(|_| now_rfc3339()),
+        };
+        guard.insert(waiter_id.clone(), waiter);
+        Some(waiter_id)
+    }
+
+    fn release_waiter(&self, waiter_id: &str, grace_secs: u64) {
+        let Ok(mut guard) = self.waiters.lock() else {
+            return;
+        };
+        prune_expired_waiters(&mut guard);
+        if grace_secs == 0 {
+            guard.remove(waiter_id);
+            return;
+        }
+        if let Some(waiter) = guard.get_mut(waiter_id) {
+            waiter.active = false;
+            waiter.grace_until =
+                rfc3339_after_secs_from(now_utc(), grace_secs).unwrap_or_else(|_| now_rfc3339());
+        }
+    }
+
+    async fn list_active_waiters(&self, agent_id: Option<&str>) -> BridgeResult<Vec<ActiveWaiter>> {
+        let filter_agent = agent_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut guard = self
+            .waiters
+            .lock()
+            .map_err(|_| BridgeError::Storage("waiters state mutex poisoned".to_string()))?;
+        prune_expired_waiters(&mut guard);
+        let out = guard
+            .values()
+            .filter(|w| filter_agent.is_none_or(|a| w.agent_id.eq_ignore_ascii_case(a)))
+            .cloned()
+            .collect();
+        Ok(out)
+    }
+
+    async fn get_dispatch_control(&self) -> BridgeResult<DispatchControl> {
+        self.with_conn(|conn| dispatch::get_dispatch_control(conn))
+            .await
+    }
+
+    async fn set_dispatch_paused(
+        &self,
+        paused: bool,
+        updated_by: &str,
+    ) -> BridgeResult<DispatchControl> {
+        let actor = updated_by.to_string();
+        self.with_conn(move |conn| dispatch::set_dispatch_paused(conn, paused, &actor))
+            .await
+    }
+
+    async fn list_session_routes(
+        &self,
+        filter: DispatchRouteFilter,
+    ) -> BridgeResult<Vec<SessionRoute>> {
+        self.with_conn(move |conn| dispatch::list_session_routes(conn, &filter))
+            .await
+    }
+
+    async fn get_session_route(&self, route_id: &str) -> BridgeResult<Option<SessionRoute>> {
+        let id = route_id.to_string();
+        self.with_conn(move |conn| dispatch::get_session_route(conn, &id))
+            .await
+    }
+
+    async fn reset_session_route(&self, route_id: &str) -> BridgeResult<SessionRoute> {
+        let id = route_id.to_string();
+        let route = self
+            .with_conn(move |conn| dispatch::reset_session_route(conn, &id))
+            .await?;
+        self.emit(HubEvent::SessionUpdated(route.clone()));
+        Ok(route)
+    }
+
+    async fn set_session_route_state(
+        &self,
+        route_id: &str,
+        state: SessionState,
+        note: Option<&str>,
+    ) -> BridgeResult<SessionRoute> {
+        let id = route_id.to_string();
+        let owned_note = note.map(ToString::to_string);
+        let route = self
+            .with_conn(move |conn| {
+                dispatch::set_session_route_state(conn, &id, state, owned_note.as_deref())
+            })
+            .await?;
+        self.emit(HubEvent::SessionUpdated(route.clone()));
+        Ok(route)
+    }
+
+    async fn claim_dispatch(&self, input: ClaimDispatch) -> BridgeResult<ClaimDispatchOutcome> {
+        let outcome = self
+            .with_conn(move |conn| dispatch::claim_dispatch(conn, &input))
+            .await?;
+        if outcome.claimed
+            && let Some(ref route) = outcome.route
+        {
+            self.emit(HubEvent::SessionUpdated(route.clone()));
+        }
+        Ok(outcome)
+    }
+
+    async fn complete_dispatch_run(
+        &self,
+        input: CompleteDispatchRun,
+    ) -> BridgeResult<(DispatchRun, SessionRoute)> {
+        let (run, route) = self
+            .with_conn(move |conn| dispatch::complete_dispatch_run(conn, &input))
+            .await?;
+        self.emit(HubEvent::SessionUpdated(route.clone()));
+        Ok((run, route))
+    }
+
+    async fn list_dispatch_runs(
+        &self,
+        project_slug: Option<&str>,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        let project = project_slug.map(ToString::to_string);
+        let agent = agent_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            dispatch::list_dispatch_runs(conn, project.as_deref(), agent.as_deref(), limit)
+        })
+        .await
+    }
+
+    async fn count_daily_dispatch_runs(
+        &self,
+        agent_id: &str,
+        since_iso: &str,
+    ) -> BridgeResult<u64> {
+        let agent = agent_id.to_string();
+        let since = since_iso.to_string();
+        self.with_conn(move |conn| dispatch::count_daily_dispatch_runs(conn, &agent, &since))
+            .await
+    }
+
+    async fn retire_stale_dispatch_runs(
+        &self,
+        exclude_worker_id: Option<&str>,
+        agent_id: Option<&str>,
+    ) -> BridgeResult<usize> {
+        let exclude = exclude_worker_id.map(ToString::to_string);
+        let agent = agent_id.map(ToString::to_string);
+        let (retired, routes) = self
+            .with_conn(move |conn| {
+                dispatch::retire_stale_dispatch_runs(conn, exclude.as_deref(), agent.as_deref())
+            })
+            .await?;
+        for route in routes {
+            self.emit(HubEvent::SessionUpdated(route));
+        }
+        Ok(retired)
     }
 
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {

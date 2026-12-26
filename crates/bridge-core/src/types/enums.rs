@@ -388,3 +388,164 @@ impl FromStr for MessageSource {
         }
     }
 }
+
+/// Server-owned execution state of a routed agent session.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// No active turn running; ready to accept the next routed message.
+    #[default]
+    Idle,
+    /// A dispatched turn is actively running for this scope.
+    Working,
+    /// Waiting on human input or approval (e.g. bounce cap reached or question posed).
+    NeedsInput,
+    /// Work in this scope completed cleanly.
+    Done,
+    /// Most recent dispatched turn failed or timed out.
+    Failed,
+    /// Administratively paused.
+    Paused,
+}
+
+impl SessionState {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::NeedsInput => "needs_input",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+impl fmt::Display for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SessionState {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "idle" => Ok(Self::Idle),
+            "working" => Ok(Self::Working),
+            "needs_input" => Ok(Self::NeedsInput),
+            "done" => Ok(Self::Done),
+            "failed" => Ok(Self::Failed),
+            "paused" => Ok(Self::Paused),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown session state: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Lifecycle state of a single record-first dispatched turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchRunState {
+    /// Recorded and claimed atomically before spawning any external process.
+    Claimed,
+    /// External agent CLI process is currently executing.
+    Running,
+    /// Turn finished cleanly.
+    Succeeded,
+    /// Turn exited with an error.
+    Failed,
+    /// Turn exceeded its configured timeout and was terminated.
+    TimedOut,
+    /// Orphaned in-flight claim retired on recovery without replaying side effects.
+    Retired,
+}
+
+impl DispatchRunState {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::Retired => "retired",
+        }
+    }
+}
+
+impl fmt::Display for DispatchRunState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DispatchRunState {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claimed" => Ok(Self::Claimed),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "timed_out" => Ok(Self::TimedOut),
+            "retired" => Ok(Self::Retired),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown dispatch run state: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Permission profile declared for a routed agent session.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionProfile {
+    /// Phase 1 safe default: read repository, review code, and reply on Bridge only.
+    #[default]
+    ReadReviewReply,
+    /// Future opt-in mode: edit files inside an isolated git worktree (still never merge/deploy/trade).
+    WorktreeEdit,
+}
+
+impl PermissionProfile {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadReviewReply => "read_review_reply",
+            Self::WorktreeEdit => "worktree_edit",
+        }
+    }
+}
+
+impl fmt::Display for PermissionProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PermissionProfile {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read_review_reply" => Ok(Self::ReadReviewReply),
+            "worktree_edit" => Ok(Self::WorktreeEdit),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown permission profile: '{other}'"
+            ))),
+        }
+    }
+}

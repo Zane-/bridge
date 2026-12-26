@@ -1,5 +1,6 @@
 //! Non-server CLI subcommands: `mcp-stdio`, `token`, `project`, `sync-github`, `config-snippet`, `doctor`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -7,12 +8,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use bridge_connectors::GitHubBridge;
 use bridge_core::{AgentRole, BridgeStore, CreateToken, UpsertProject, redact_webhook_url};
+use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions, starter_config_toml};
 use bridge_store::SqliteStore;
 
 use crate::cli::{
-    CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_FALLBACK_DISCORD_TOKEN_ENV, ConfigSnippetArgs, DoctorArgs,
-    McpStdioArgs, ProjectCmd, SyncGitHubArgs, TokenCmd, resolve_db_path, resolve_discord_bot_token,
-    resolve_hub_url, resolve_project_slug,
+    CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_FALLBACK_DISCORD_TOKEN_ENV, ConfigSnippetArgs, DispatchArgs,
+    DoctorArgs, McpStdioArgs, ProjectCmd, SyncGitHubArgs, TokenCmd, default_dispatch_config_path,
+    resolve_db_path, resolve_discord_bot_token, resolve_hub_url, resolve_project_slug,
 };
 use crate::hooks::check_gh_available;
 use crate::snippets::build_config_snippets;
@@ -228,6 +230,55 @@ pub(super) async fn run_doctor(args: DoctorArgs) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+pub(super) async fn run_dispatch(args: DispatchArgs) -> Result<()> {
+    let config_path = args.config.unwrap_or_else(default_dispatch_config_path);
+
+    if args.init_config {
+        if config_path.exists() {
+            bail!(
+                "refusing to overwrite existing dispatch config at '{}'; remove it or pass a different --config path",
+                config_path.display()
+            );
+        }
+        if let Some(parent) = config_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("create parent directory for '{}'", config_path.display())
+            })?;
+        }
+        std::fs::write(&config_path, starter_config_toml()).with_context(|| {
+            format!("write starter dispatch config '{}'", config_path.display())
+        })?;
+        println!(
+            "Wrote disabled starter dispatch config to {}",
+            config_path.display()
+        );
+        println!(
+            "Next: inspect it, run `bridge dispatch --config {} --dry-run --once`, and opt in explicitly.",
+            config_path.display()
+        );
+        return Ok(());
+    }
+
+    let config = DispatchConfig::load(&config_path)?;
+    let runner = DispatcherRunner::from_config(config, args.dry_run, &BTreeMap::new())?;
+    let stats = runner
+        .run(RunOptions {
+            dry_run: args.dry_run,
+            once: args.once,
+            since_seq: args.since_seq,
+        })
+        .await?;
+    if args.once || args.dry_run {
+        println!(
+            "dispatch complete: dispatched={} skipped={} coalesced={}",
+            stats.dispatched, stats.skipped, stats.coalesced
+        );
+    }
     Ok(())
 }
 

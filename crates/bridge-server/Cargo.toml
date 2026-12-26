@@ -23,6 +23,7 @@ axum.workspace = true
 clap.workspace = true
 bridge-connectors.workspace = true
 bridge-core.workspace = true
+bridge-dispatch.workspace = true
 bridge-mcp.workspace = true
 bridge-store.workspace = true
 futures-util.workspace = true

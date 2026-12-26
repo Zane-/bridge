@@ -191,6 +191,68 @@ CREATE TABLE IF NOT EXISTS attachments (
 
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
     ON attachments (project_slug, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS dispatch_control (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    paused INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS session_routes (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    reply_channel TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'idle',
+    permission_profile TEXT NOT NULL DEFAULT 'read_review_reply',
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    consecutive_agent_turns INTEGER NOT NULL DEFAULT 0,
+    last_dispatched_seq INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    reset_at TEXT,
+    UNIQUE (agent_id, project_slug, scope_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_routes_project_updated
+    ON session_routes (project_slug, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_session_routes_agent_state
+    ON session_routes (agent_id, state, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS dispatch_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    route_id TEXT NOT NULL REFERENCES session_routes(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    trigger_seq INTEGER NOT NULL,
+    trigger_source TEXT NOT NULL,
+    trigger_author_id TEXT NOT NULL,
+    trigger_author_role TEXT,
+    state TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    summary TEXT,
+    error TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatch_runs_agent_trigger_seq
+    ON dispatch_runs (agent_id, trigger_seq)
+    WHERE trigger_seq > 0;
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_runs_started_at
+    ON dispatch_runs (started_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_runs_agent_started
+    ON dispatch_runs (agent_id, started_at DESC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

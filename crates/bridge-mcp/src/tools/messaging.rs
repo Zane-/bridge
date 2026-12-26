@@ -1,11 +1,12 @@
 //! Tool handlers for channel messaging and zero-token blocking `bridge_wait`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
-    DEFAULT_MESSAGE_LIMIT, HubEvent, MAX_MESSAGE_LIMIT, MessageSource, PostMessage,
-    ReadMessagesFilter, SetTyping, extract_mentions, resolve_mentions_against_agents,
+    DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, MessageSource,
+    PostMessage, ReadMessagesFilter, SetTyping, extract_mentions, resolve_mentions_against_agents,
     thread_channel,
 };
 use serde::Deserialize;
@@ -303,12 +304,15 @@ impl WaitMatcher {
                         .any(|m| m.eq_ignore_ascii_case(target) || m.eq_ignore_ascii_case("all"));
                     return Ok(has_match);
                 }
-                Ok(self.include_item_events)
+                // Brand-new forum threads (reply_count == 0) always wake listeners even when
+                // include_item_events is false; edits/pins still respect include_item_events.
+                Ok(self.include_item_events || thread.reply_count == 0)
             }
             HubEvent::MessageUpdated(_)
             | HubEvent::LockChanged { .. }
             | HubEvent::AgentUpdated(_)
-            | HubEvent::TypingUpdated { .. } => Ok(false),
+            | HubEvent::TypingUpdated { .. }
+            | HubEvent::SessionUpdated(_) => Ok(false),
         }
     }
 
@@ -398,6 +402,19 @@ async fn drain_matching_events(
     Ok(events)
 }
 
+struct WaiterGuard {
+    store: Arc<dyn BridgeStore>,
+    waiter_id: Option<String>,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            self.store.release_waiter(&id, DEFAULT_WAITER_GRACE_SECS);
+        }
+    }
+}
+
 pub(crate) async fn handle_wait(
     state: &McpState,
     caller: &McpCaller,
@@ -413,6 +430,15 @@ pub(crate) async fn handle_wait(
         Some(handle) => Some(handle),
         None if args.mentions_only => normalize_mention(Some(caller.agent_id.clone())),
         None => None,
+    };
+
+    let _waiter_guard = WaiterGuard {
+        store: Arc::clone(&state.store),
+        waiter_id: state.store.register_waiter(
+            &caller.agent_id,
+            args.project_slug.as_deref(),
+            args.channel.as_deref(),
+        ),
     };
 
     let matcher = WaitMatcher {

@@ -4,10 +4,12 @@ mod enums;
 mod models;
 
 pub use enums::{
-    AgentRole, FindingSeverity, ItemKind, ItemStatus, MessageSource, Priority, ReviewVerdict,
+    AgentRole, DispatchRunState, FindingSeverity, ItemKind, ItemStatus, MessageSource,
+    PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 pub use models::{
-    AgentPresence, AttachmentMeta, DEFAULT_THREAD_CATEGORY, ForumThread, HubEvent, Message,
-    MessageRead, MessageReadEvent, Project, ResourceLock, ReviewFinding, ReviewRecord,
+    ActiveWaiter, AgentPresence, AttachmentMeta, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
+    DispatchControl, DispatchRun, DriverCapabilities, ForumThread, HubEvent, Message, MessageRead,
+    MessageReadEvent, Project, ResourceLock, ReviewFinding, ReviewRecord, SessionRoute,
     StoredAttachment, TokenRecord, TypingIndicator, WorkItem,
 };

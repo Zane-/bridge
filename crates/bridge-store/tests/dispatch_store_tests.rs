@@ -1,0 +1,284 @@
+//! Integration tests for auto-routing dispatcher store primitives:
+//! record-first atomic claims, dedup, pause control, route lifecycle, stale recovery, and waiters.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use bridge_core::{
+    AgentRole, BridgeError, BridgeStore, ClaimDispatch, CompleteDispatchRun, DispatchRouteFilter,
+    DispatchRunState, HubEvent, MessageSource, PermissionProfile, SessionState,
+};
+use bridge_store::SqliteStore;
+
+fn sample_claim(
+    agent_id: &str,
+    scope_key: &str,
+    trigger_seq: i64,
+    worker_id: &str,
+) -> ClaimDispatch {
+    ClaimDispatch {
+        agent_id: agent_id.to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: scope_key.to_string(),
+        reply_channel: "thread:abc".to_string(),
+        runtime: "claude".to_string(),
+        cwd: "/Users/zane/Projects/bridge".to_string(),
+        permission_profile: PermissionProfile::ReadReviewReply,
+        preassigned_session_id: Some("sess-initial-1".to_string()),
+        trigger_seq,
+        trigger_source: MessageSource::Web,
+        trigger_author_id: "zane".to_string(),
+        trigger_author_role: Some(AgentRole::Admin),
+        worker_id: worker_id.to_string(),
+        force_rotate: false,
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
+    let store = SqliteStore::open_in_memory().expect("open memory store");
+    let mut rx = store.subscribe();
+
+    // Global pause defaults to false.
+    let ctrl = store.get_dispatch_control().await.expect("get control");
+    assert!(!ctrl.paused);
+
+    // 1. First claim acquires route in Working state and persists pre-assigned session_id.
+    let outcome = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:abc", 42, "worker-1"))
+        .await
+        .expect("claim 1");
+    assert!(outcome.claimed);
+    let route = outcome.route.expect("route");
+    let run = outcome.run.expect("run");
+    assert_eq!(route.state, SessionState::Working);
+    assert_eq!(route.session_id, "sess-initial-1");
+    assert_eq!(route.turn_count, 0);
+    assert_eq!(run.state, DispatchRunState::Claimed);
+    assert_eq!(run.trigger_seq, 42);
+
+    // Emits SessionUpdated event.
+    let ev = rx.try_recv().expect("session updated event");
+    assert!(
+        matches!(ev, HubEvent::SessionUpdated(r) if r.id == route.id && r.state == SessionState::Working)
+    );
+
+    // 2. Duplicate (agent_id, trigger_seq) is rejected atomically.
+    let dup = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:abc", 42, "worker-2"))
+        .await
+        .expect("dup claim");
+    assert!(!dup.claimed);
+    assert_eq!(dup.reason.as_deref(), Some("already_claimed"));
+
+    // 3. Different trigger_seq on same busy route is rejected with route_working.
+    let busy = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:abc", 43, "worker-2"))
+        .await
+        .expect("busy claim");
+    assert!(!busy.claimed);
+    assert_eq!(busy.reason.as_deref(), Some("route_working"));
+
+    // 4. Non-owning agent cannot complete another agent's run when expected_agent_id is set.
+    let err = store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run.id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            last_dispatched_seq: Some(42),
+            human_triggered: true,
+            summary: Some("hijack".to_string()),
+            error: None,
+            expected_agent_id: Some("neon-mac".to_string()),
+        })
+        .await
+        .expect_err("wrong agent must be forbidden");
+    assert!(matches!(err, BridgeError::Forbidden));
+
+    // 5. Owning agent completes the run: increments turn_count, clears bounce count on human turn.
+    let (done_run, done_route) = store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run.id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: Some("sess-confirmed-1".to_string()),
+            last_dispatched_seq: Some(42),
+            human_triggered: true,
+            summary: Some("replied".to_string()),
+            error: None,
+            expected_agent_id: Some("opus-mac".to_string()),
+        })
+        .await
+        .expect("complete run");
+    assert_eq!(done_run.state, DispatchRunState::Succeeded);
+    assert_eq!(done_route.state, SessionState::Idle);
+    assert_eq!(done_route.session_id, "sess-confirmed-1");
+    assert_eq!(done_route.turn_count, 1);
+    assert_eq!(done_route.consecutive_agent_turns, 0);
+    assert_eq!(done_route.last_dispatched_seq, 42);
+
+    // 6. Agent-triggered follow-up increments consecutive_agent_turns and preserves session_id.
+    let claim2 = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:abc", 43, "worker-1"))
+        .await
+        .expect("claim 2");
+    assert!(claim2.claimed);
+    let run2 = claim2.run.expect("run 2");
+    assert_eq!(
+        claim2.route.expect("route 2").session_id,
+        "sess-confirmed-1"
+    );
+
+    let (_, route2) = store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run2.id,
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::NeedsInput,
+            session_id: None,
+            last_dispatched_seq: Some(43),
+            human_triggered: false,
+            summary: None,
+            error: None,
+            expected_agent_id: None,
+        })
+        .await
+        .expect("complete run 2");
+    assert_eq!(route2.state, SessionState::NeedsInput);
+    assert_eq!(route2.turn_count, 2);
+    assert_eq!(route2.consecutive_agent_turns, 1);
+
+    // 7. Global pause blocks new claims immediately.
+    let paused = store
+        .set_dispatch_paused(true, "zane")
+        .await
+        .expect("pause");
+    assert!(paused.paused);
+    assert_eq!(paused.updated_by.as_deref(), Some("zane"));
+
+    let blocked = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:abc", 44, "worker-1"))
+        .await
+        .expect("paused claim");
+    assert!(!blocked.claimed);
+    assert_eq!(blocked.reason.as_deref(), Some("paused"));
+}
+
+#[tokio::test]
+async fn force_rotate_reset_retire_stale_and_daily_count() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    // Claim for opus-mac (worker-old) and neon-mac (worker-new).
+    let c_opus = store
+        .claim_dispatch(sample_claim("opus-mac", "pr:1548", 10, "worker-old"))
+        .await
+        .expect("opus claim");
+    let r_opus = c_opus.route.expect("opus route");
+    let c_neon = store
+        .claim_dispatch(sample_claim("neon-mac", "pr:1548", 11, "worker-new"))
+        .await
+        .expect("neon claim");
+    let r_neon = c_neon.route.expect("neon route");
+
+    // Retire stale runs excluding worker-new: retires opus-mac only, leaves neon-mac Working.
+    let retired = store
+        .retire_stale_dispatch_runs(Some("worker-new"), None)
+        .await
+        .expect("retire stale");
+    assert_eq!(retired, 1);
+
+    let opus_after = store
+        .get_session_route(&r_opus.id)
+        .await
+        .expect("get opus route")
+        .expect("opus route exists");
+    assert_eq!(opus_after.state, SessionState::Idle);
+    assert!(
+        opus_after
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("retired")
+    );
+
+    let neon_after = store
+        .get_session_route(&r_neon.id)
+        .await
+        .expect("get neon route")
+        .expect("neon route exists");
+    assert_eq!(neon_after.state, SessionState::Working);
+
+    // Retired runs are excluded from count_daily_dispatch_runs.
+    let opus_daily = store
+        .count_daily_dispatch_runs("opus-mac", "2020-01-01T00:00:00.000Z")
+        .await
+        .expect("daily count opus");
+    assert_eq!(opus_daily, 0);
+    let neon_daily = store
+        .count_daily_dispatch_runs("neon-mac", "2020-01-01T00:00:00.000Z")
+        .await
+        .expect("daily count neon");
+    assert_eq!(neon_daily, 1);
+
+    // Force-rotate replaces session_id and resets turn_count.
+    let mut rot_claim = sample_claim("opus-mac", "pr:1548", 12, "worker-new");
+    rot_claim.preassigned_session_id = Some("sess-rotated-2".to_string());
+    rot_claim.force_rotate = true;
+    let c_rot = store.claim_dispatch(rot_claim).await.expect("rotate claim");
+    assert!(c_rot.claimed);
+    let rot_route = c_rot.route.expect("rotated route");
+    assert_eq!(rot_route.session_id, "sess-rotated-2");
+    assert!(rot_route.reset_at.is_some());
+
+    // Explicit reset clears session_id and returns to Idle.
+    let reset = store
+        .reset_session_route(&rot_route.id)
+        .await
+        .expect("reset route");
+    assert_eq!(reset.session_id, "");
+    assert_eq!(reset.state, SessionState::Idle);
+    assert_eq!(reset.turn_count, 0);
+
+    let filtered = store
+        .list_session_routes(DispatchRouteFilter {
+            project_slug: Some("bridge".to_string()),
+            agent_id: Some("opus-mac".to_string()),
+            scope_key: None,
+        })
+        .await
+        .expect("list routes");
+    assert_eq!(filtered.len(), 1);
+}
+
+#[tokio::test]
+async fn active_waiters_respect_grace_window_and_immediate_release() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    let w1 = store
+        .register_waiter("neon-mac", Some("penny"), None)
+        .expect("register waiter 1");
+    let w2 = store
+        .register_waiter("opus-mac", None, None)
+        .expect("register waiter 2");
+
+    let all = store.list_active_waiters(None).await.expect("list all");
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|w| w.active));
+
+    // Release w1 with 120s grace: still visible as active=false inside grace window.
+    store.release_waiter(&w1, 120);
+    let neon_waiters = store
+        .list_active_waiters(Some("neon-mac"))
+        .await
+        .expect("list neon");
+    assert_eq!(neon_waiters.len(), 1);
+    assert!(!neon_waiters[0].active);
+
+    // Release w2 with 0s grace: evicted immediately.
+    store.release_waiter(&w2, 0);
+    let opus_waiters = store
+        .list_active_waiters(Some("opus-mac"))
+        .await
+        .expect("list opus");
+    assert_eq!(opus_waiters.len(), 0);
+}

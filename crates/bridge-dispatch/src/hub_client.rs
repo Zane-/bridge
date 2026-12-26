@@ -1,0 +1,440 @@
+//! Authenticated HTTP + SSE client used by the dispatcher to communicate with Bridge Hub.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use bridge_core::{
+    ActiveWaiter, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl,
+    DispatchRun, HubEvent, Message, Project, SessionRoute, SessionState,
+};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tracing::debug;
+
+/// Authenticated HTTP client targeting one Bridge Hub instance.
+#[derive(Debug, Clone)]
+pub struct HubClient {
+    base_url: String,
+    token: String,
+    http: Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompleteRunResponse {
+    run: DispatchRun,
+    route: SessionRoute,
+}
+
+#[derive(Debug, Deserialize)]
+struct DailyCountResponse {
+    count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RetireStaleResponse {
+    retired: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchStatusResponse {
+    control: DispatchControl,
+    waiters: Vec<ActiveWaiter>,
+    routes: Vec<SessionRoute>,
+}
+
+/// Snapshot returned by `GET /api/dispatch/status`.
+#[derive(Debug, Clone)]
+pub struct DispatchSnapshot {
+    /// Global pause/resume state.
+    pub control: DispatchControl,
+    /// Active interactive `bridge_wait` listeners (including grace windows).
+    pub waiters: Vec<ActiveWaiter>,
+    /// Persisted routed sessions.
+    pub routes: Vec<SessionRoute>,
+}
+
+impl HubClient {
+    /// Constructs a new `HubClient` for `base_url` and `token`.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP client fails to initialize.
+    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .context("build reqwest client for bridge-dispatch")?;
+        Ok(Self {
+            base_url: base_url.into().trim().trim_end_matches('/').to_string(),
+            token: token.into().trim().to_string(),
+            http,
+        })
+    }
+
+    /// Returns a clone of this client authenticated with a different bearer token (e.g. per-agent).
+    #[must_use]
+    pub fn with_token(&self, token: impl Into<String>) -> Self {
+        Self {
+            base_url: self.base_url.clone(),
+            token: token.into().trim().to_string(),
+            http: self.http.clone(),
+        }
+    }
+
+    /// Normalized Hub base URL.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Lists all configured Bridge projects.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/projects", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/projects")?;
+        ensure_ok(resp, "GET /api/projects")
+            .await?
+            .json()
+            .await
+            .context("decode /api/projects")
+    }
+
+    /// Reads messages matching optional project, channel, `since` seq, and limit.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn read_messages(
+        &self,
+        project: Option<&str>,
+        channel: Option<&str>,
+        since_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let mut params: Vec<(&str, String)> = vec![("limit", limit.to_string())];
+        if let Some(p) = project {
+            params.push(("project", p.to_string()));
+        }
+        if let Some(c) = channel {
+            params.push(("channel", c.to_string()));
+        }
+        if let Some(seq) = since_seq {
+            params.push(("since_seq", seq.to_string()));
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/messages", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&params)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/messages")?;
+        ensure_ok(resp, "GET /api/messages")
+            .await?
+            .json()
+            .await
+            .context("decode /api/messages")
+    }
+
+    /// Fetches global dispatch pause control, active waiters, and persisted session routes.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn get_dispatch_status(&self, agent_id: Option<&str>) -> Result<DispatchSnapshot> {
+        let mut req = self
+            .http
+            .get(format!("{}/api/dispatch/status", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15));
+        if let Some(aid) = agent_id {
+            req = req.query(&[("agent_id", aid)]);
+        }
+        let resp = req.send().await.context("GET /api/dispatch/status")?;
+        let parsed: DispatchStatusResponse = ensure_ok(resp, "GET /api/dispatch/status")
+            .await?
+            .json()
+            .await
+            .context("decode /api/dispatch/status")?;
+        Ok(DispatchSnapshot {
+            control: parsed.control,
+            waiters: parsed.waiters,
+            routes: parsed.routes,
+        })
+    }
+
+    /// Lists active interactive `bridge_wait` listeners for `agent_id`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn list_active_waiters(&self, agent_id: &str) -> Result<Vec<ActiveWaiter>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/dispatch/waiters", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[("agent_id", agent_id)])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/dispatch/waiters")?;
+        ensure_ok(resp, "GET /api/dispatch/waiters")
+            .await?
+            .json()
+            .await
+            .context("decode /api/dispatch/waiters")
+    }
+
+    /// Atomically claims a dispatch turn ("record first, act second").
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn claim_dispatch(&self, input: &ClaimDispatch) -> Result<ClaimDispatchOutcome> {
+        let resp = self
+            .http
+            .post(format!("{}/api/dispatch/claim", self.base_url))
+            .bearer_auth(&self.token)
+            .json(input)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/dispatch/claim")?;
+        ensure_ok(resp, "POST /api/dispatch/claim")
+            .await?
+            .json()
+            .await
+            .context("decode /api/dispatch/claim")
+    }
+
+    /// Marks a claimed dispatch run complete and updates its route state atomically.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn complete_dispatch_run(
+        &self,
+        input: &CompleteDispatchRun,
+    ) -> Result<(DispatchRun, SessionRoute)> {
+        let body = json!({
+            "run_state": input.run_state,
+            "session_state": input.session_state,
+            "session_id": input.session_id,
+            "last_dispatched_seq": input.last_dispatched_seq,
+            "human_triggered": input.human_triggered,
+            "summary": input.summary,
+            "error": input.error,
+        });
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/dispatch/runs/{}/complete",
+                self.base_url, input.run_id
+            ))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/dispatch/runs/{id}/complete")?;
+        let parsed: CompleteRunResponse = ensure_ok(resp, "POST /api/dispatch/runs/{id}/complete")
+            .await?
+            .json()
+            .await
+            .context("decode complete_dispatch_run")?;
+        Ok((parsed.run, parsed.route))
+    }
+
+    /// Updates a route's server-owned state (e.g. `needs_input` when bounce cap triggers).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn set_route_state(
+        &self,
+        route_id: &str,
+        state: SessionState,
+        note: Option<&str>,
+    ) -> Result<SessionRoute> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/dispatch/routes/{route_id}/state",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(&json!({ "state": state, "note": note }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/dispatch/routes/{id}/state")?;
+        ensure_ok(resp, "POST /api/dispatch/routes/{id}/state")
+            .await?
+            .json()
+            .await
+            .context("decode set_route_state")
+    }
+
+    /// Counts non-retired turns started by `agent_id` at or after `since_iso`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn count_daily_runs(&self, agent_id: &str, since_iso: &str) -> Result<u64> {
+        let resp = self
+            .http
+            .get(format!("{}/api/dispatch/daily-count", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[("agent_id", agent_id), ("since", since_iso)])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/dispatch/daily-count")?;
+        let parsed: DailyCountResponse = ensure_ok(resp, "GET /api/dispatch/daily-count")
+            .await?
+            .json()
+            .await
+            .context("decode /api/dispatch/daily-count")?;
+        Ok(parsed.count)
+    }
+
+    /// Retires orphaned in-flight runs left behind by crashed dispatcher workers.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn retire_stale_runs(
+        &self,
+        exclude_worker_id: Option<&str>,
+        agent_id: Option<&str>,
+    ) -> Result<usize> {
+        let resp = self
+            .http
+            .post(format!("{}/api/dispatch/runs/retire-stale", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "exclude_worker_id": exclude_worker_id,
+                "agent_id": agent_id,
+            }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/dispatch/runs/retire-stale")?;
+        let parsed: RetireStaleResponse = ensure_ok(resp, "POST /api/dispatch/runs/retire-stale")
+            .await?
+            .json()
+            .await
+            .context("decode /api/dispatch/runs/retire-stale")?;
+        Ok(parsed.retired)
+    }
+
+    /// Best-effort typing indicator update for an executing routed turn.
+    pub async fn set_typing(
+        &self,
+        project_slug: &str,
+        channel: &str,
+        typing: bool,
+        status: Option<&str>,
+    ) {
+        let body = json!({
+            "project": project_slug,
+            "channel": channel,
+            "typing": typing,
+            "status": status,
+            "ttl_secs": 30,
+        });
+        let _ = self
+            .http
+            .post(format!("{}/api/typing", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+    }
+
+    /// Streams live [`HubEvent`] notifications from `GET /api/events` into `tx` until the stream
+    /// closes or errors.
+    ///
+    /// # Errors
+    /// Returns an error if the SSE connection fails to open or breaks mid-stream.
+    pub async fn stream_events_into(&self, tx: &mpsc::Sender<HubEvent>) -> Result<()> {
+        let resp = self
+            .http
+            .get(format!("{}/api/events", self.base_url))
+            .bearer_auth(&self.token)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .context("GET /api/events")?;
+        let mut resp = ensure_ok(resp, "GET /api/events").await?;
+
+        let mut buffer = String::new();
+        while let Some(chunk) = resp.chunk().await.context("read SSE chunk")? {
+            let text = String::from_utf8_lossy(&chunk);
+            buffer.push_str(&text);
+
+            // Process complete SSE frames separated by blank lines (`\n\n` or `\r\n\r\n`).
+            while let Some((frame, rest)) = split_sse_frame(&buffer) {
+                let frame_owned = frame.to_string();
+                buffer = rest.to_string();
+                if let Some(event) = parse_sse_frame(&frame_owned)
+                    && tx.send(event).await.is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let excerpt: String = body.trim().chars().take(300).collect();
+    bail!("{label} returned HTTP {status}: {excerpt}");
+}
+
+fn split_sse_frame(buf: &str) -> Option<(&str, &str)> {
+    if let Some(idx) = buf.find("\n\n") {
+        return Some((&buf[..idx], &buf[idx + 2..]));
+    }
+    if let Some(idx) = buf.find("\r\n\r\n") {
+        return Some((&buf[..idx], &buf[idx + 4..]));
+    }
+    None
+}
+
+/// Parses one SSE frame into a [`HubEvent`] when it carries a JSON `data:` payload.
+#[must_use]
+pub fn parse_sse_frame(frame: &str) -> Option<HubEvent> {
+    let mut data_lines = Vec::new();
+    for raw_line in frame.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start());
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let joined = data_lines.join("\n");
+    if joined.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<HubEvent>(&joined) {
+        Ok(ev) => Some(ev),
+        Err(err) => {
+            // Silently ignore keepalive / non-HubEvent frames (e.g. ping payloads).
+            let _: Result<Value, _> = serde_json::from_str(&joined);
+            debug!(error = %err, "ignoring non-HubEvent SSE frame");
+            None
+        }
+    }
+}

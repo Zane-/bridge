@@ -10,6 +10,7 @@ import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate } from '@/components/auth-gate';
+import { ComposerBubbleMenuProvider } from '@/components/composer-bubble-menu';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { RunInspectorModal } from '@/components/run-inspector-modal';
 import { ToastHost } from '@/components/toast-host';
@@ -161,7 +162,9 @@ export default function RootLayout() {
         <SafeAreaProvider>
           <AppThemeProvider>
             <BridgeStoreProvider>
-              <AppNavigator />
+              <ComposerBubbleMenuProvider>
+                <AppNavigator />
+              </ComposerBubbleMenuProvider>
             </BridgeStoreProvider>
           </AppThemeProvider>
         </SafeAreaProvider>

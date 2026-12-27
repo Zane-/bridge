@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Text, View } from 'react-native';
 
-import { shortSha } from '@/lib/format';
+import { classifyModel, shortSha } from '@/lib/format';
+import { useBridgeStore } from '@/state/bridge-store';
 import { spacing, typography, useAppTheme } from '@/theme';
 import type { MarkState, ReviewMark, ReviewMarks } from '@/types/bridge';
 
@@ -79,11 +80,26 @@ function SingleMark({ name, mark }: { name: string; mark: ReviewMark }) {
 }
 
 /**
- * Fixed-order 3-mark row: Neon -> Tuppence -> Checks.
+ * Fixed-order 3-mark row: Peer reviewer A (Gemini family) -> Peer reviewer B (Claude family) -> Checks.
+ * Resolves labels dynamically from connected agent display names so every workspace shows its own team.
  * Always pairs an icon + word (never color alone); verdicts on an older head render muted gray
  * with the exact prior reviewed SHA, and changes-requested marks include finding counts.
  */
 export function ReviewMarksRow({ marks }: { marks: ReviewMarks }) {
+  const { agents } = useBridgeStore();
+  const { geminiName, claudeName } = useMemo(() => {
+    const geminiAgent = agents.find(
+      (a) => classifyModel(a.model, a.agent_id).family === 'gemini',
+    );
+    const claudeAgent = agents.find(
+      (a) => classifyModel(a.model, a.agent_id).family === 'claude',
+    );
+    return {
+      geminiName: geminiAgent?.display_name?.trim() || 'Gemini',
+      claudeName: claudeAgent?.display_name?.trim() || 'Claude',
+    };
+  }, [agents]);
+
   return (
     <View
       style={{
@@ -93,8 +109,8 @@ export function ReviewMarksRow({ marks }: { marks: ReviewMarks }) {
         gap: spacing.md,
       }}
     >
-      <SingleMark name="Neon" mark={marks.neon} />
-      <SingleMark name="Tuppence" mark={marks.tuppence} />
+      <SingleMark name={geminiName} mark={marks.neon} />
+      <SingleMark name={claudeName} mark={marks.tuppence} />
       <SingleMark name="Checks" mark={marks.checks} />
     </View>
   );

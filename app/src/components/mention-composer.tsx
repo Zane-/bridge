@@ -23,6 +23,10 @@ import {
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import {
+  type BubbleAnchorRect,
+  useComposerBubbleMenu,
+} from '@/components/composer-bubble-menu';
 import { Icon, type IconName } from '@/components/icon';
 import { classifyModel, formatBytes, splitMentionPreviewRuns } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
@@ -232,11 +236,24 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const [highlightIndex, setHighlightIndex] = useState(0);
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-    const [showFormatBar, setShowFormatBar] = useState(false);
     const [turnMode, setTurnMode] = useState<ComposerTurnMode>('auto');
-    const [showModePicker, setShowModePicker] = useState(false);
     const [webScrollY, setWebScrollY] = useState(0);
     const prevValueRef = useRef(value);
+    const formatButtonRef = useRef<React.ComponentRef<typeof View>>(null);
+    const modeButtonRef = useRef<React.ComponentRef<typeof View>>(null);
+    const { activeMenuId, openMenu, closeMenu } = useComposerBubbleMenu();
+    const formatMenuId = useMemo(
+      () => `composer-format-${channel ?? 'default'}`,
+      [channel],
+    );
+    const modeMenuId = useMemo(
+      () => `composer-mode-${channel ?? 'default'}`,
+      [channel],
+    );
+    const isFormatMenuOpen = activeMenuId === formatMenuId;
+    const isModeMenuOpen = activeMenuId === modeMenuId;
+
+    useEffect(() => () => closeMenu(), [closeMenu]);
 
     // Ensure native UITextView/EditText clears immediately when the controlled value resets to empty.
     useEffect(() => {
@@ -716,8 +733,123 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       await onSend(finalBody);
       setAttachments([]);
       setTurnMode('auto');
-      setShowModePicker(false);
-    }, [canSend, clearTypingState, onSend, readyAttachments, turnMode, value]);
+      closeMenu();
+    }, [canSend, clearTypingState, closeMenu, onSend, readyAttachments, turnMode, value]);
+
+    useEffect(() => {
+      if (showPopover) {
+        closeMenu();
+      }
+    }, [closeMenu, showPopover]);
+
+    const measureAnchor = useCallback(
+      (
+        ref: React.RefObject<React.ComponentRef<typeof View> | null>,
+        onMeasured: (rect: BubbleAnchorRect) => void,
+      ) => {
+        const node = ref.current as
+          | (React.ComponentRef<typeof View> & {
+              measureInWindow?: (
+                cb: (x: number, y: number, width: number, height: number) => void,
+              ) => void;
+            })
+          | null;
+        if (!node || typeof node.measureInWindow !== 'function') {
+          onMeasured({ x: 16, y: 560, width: 64, height: 28 });
+          return;
+        }
+        node.measureInWindow((x: number, y: number, width: number, height: number) => {
+          if (width > 0 || height > 0) {
+            onMeasured({ x, y, width, height });
+          } else {
+            onMeasured({ x: 16, y: 560, width: 64, height: 28 });
+          }
+        });
+      },
+      [],
+    );
+
+    const handleToggleFormatMenu = useCallback(() => {
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      if (isFormatMenuOpen) {
+        closeMenu(formatMenuId);
+        return;
+      }
+      measureAnchor(formatButtonRef, (anchor) => {
+        openMenu({
+          id: formatMenuId,
+          anchor,
+          preferredWidth: 184,
+          items: [
+            {
+              key: 'bold',
+              label: 'Bold',
+              glyph: 'B',
+              glyphStyle: { fontWeight: '800' },
+              rightTag: '**bold**',
+              accessibilityLabel: 'Format bold',
+              onPress: () => applyMarkdownFormat('bold'),
+            },
+            {
+              key: 'italic',
+              label: 'Italic',
+              glyph: 'I',
+              glyphStyle: { fontStyle: 'italic', fontWeight: '600' },
+              rightTag: '*italic*',
+              accessibilityLabel: 'Format italic',
+              onPress: () => applyMarkdownFormat('italic'),
+            },
+            {
+              key: 'code',
+              label: 'Code',
+              glyph: '</>',
+              glyphStyle: { fontWeight: '700' },
+              rightTag: '`code`',
+              accessibilityLabel: 'Format code',
+              onPress: () => applyMarkdownFormat('code'),
+            },
+            {
+              key: 'quote',
+              label: 'Quote',
+              glyph: '❝',
+              glyphStyle: { fontWeight: '700' },
+              rightTag: '> quote',
+              accessibilityLabel: 'Format quote',
+              onPress: () => applyMarkdownFormat('quote'),
+            },
+          ],
+        });
+      });
+    }, [applyMarkdownFormat, closeMenu, formatMenuId, isFormatMenuOpen, measureAnchor, openMenu]);
+
+    const handleToggleModeMenu = useCallback(() => {
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      if (isModeMenuOpen) {
+        closeMenu(modeMenuId);
+        return;
+      }
+      measureAnchor(modeButtonRef, (anchor) => {
+        openMenu({
+          id: modeMenuId,
+          anchor,
+          preferredWidth: 274,
+          items: COMPOSER_TURN_MODES.map((m) => ({
+            key: m.key,
+            label: m.label,
+            hint: m.hint,
+            icon: m.icon,
+            active: turnMode === m.key,
+            accessibilityRole: 'radio',
+            accessibilityLabel: `${m.label} mode: ${m.hint}`,
+            onPress: () => setTurnMode(m.key),
+          })),
+        });
+      });
+    }, [closeMenu, isModeMenuOpen, measureAnchor, modeMenuId, openMenu, turnMode]);
 
     const handleKeyPress = useCallback(
       (e: { nativeEvent: unknown; preventDefault?: () => void }) => {
@@ -750,9 +882,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             return;
           }
         }
-        if (native.key === 'Escape' && showModePicker) {
+        if (native.key === 'Escape' && (isFormatMenuOpen || isModeMenuOpen)) {
           e.preventDefault?.();
-          setShowModePicker(false);
+          closeMenu();
           return;
         }
         if (native.key === 'Enter' && !native.shiftKey) {
@@ -762,11 +894,13 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       },
       [
         activeMention,
+        closeMenu,
         filteredOptions,
         handleSubmit,
+        isFormatMenuOpen,
+        isModeMenuOpen,
         safeHighlight,
         selectMentionOption,
-        showModePicker,
         showPopover,
       ],
     );
@@ -919,137 +1053,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                 );
               })}
             </ScrollView>
-          </View>
-        ) : null}
-
-        {/* Drop-Up Turn Mode Picker Menu */}
-        {showModePicker && !showPopover ? (
-          <View
-            style={{
-              marginHorizontal: spacing.md,
-              marginTop: spacing.sm,
-              maxWidth: 360,
-              backgroundColor: colors.surfaceRaised,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.accentBorder,
-              boxShadow: colors.shadowCard,
-              overflow: 'hidden',
-            }}
-          >
-            <View
-              style={{
-                paddingHorizontal: spacing.md,
-                paddingVertical: 7,
-                backgroundColor: colors.surfaceMuted,
-                borderBottomWidth: 1,
-                borderBottomColor: colors.borderSubtle,
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
-                TURN MODE
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Close turn mode menu"
-                hitSlop={8}
-                onPress={() => setShowModePicker(false)}
-              >
-                <Icon name="close" size={14} color={colors.textMuted} />
-              </Pressable>
-            </View>
-            <View style={{ paddingVertical: 4 }}>
-              {COMPOSER_TURN_MODES.map((m, idx) => {
-                const active = turnMode === m.key;
-                return (
-                  <Pressable
-                    key={m.key}
-                    accessibilityRole="radio"
-                    accessibilityState={{ checked: active }}
-                    accessibilityLabel={`${m.label} mode: ${m.hint}`}
-                    onPress={() => {
-                      if (Platform.OS === 'ios') {
-                        void Haptics.selectionAsync();
-                      }
-                      setTurnMode(m.key);
-                      setShowModePicker(false);
-                    }}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: spacing.sm,
-                      paddingHorizontal: spacing.md,
-                      paddingVertical: 9,
-                      minHeight: MIN_TOUCH_TARGET,
-                      backgroundColor:
-                        active || pressed ? colors.accentSoft : 'transparent',
-                      borderBottomWidth: idx < COMPOSER_TURN_MODES.length - 1 ? 1 : 0,
-                      borderBottomColor: colors.borderSubtle,
-                    })}
-                  >
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: spacing.sm,
-                        flex: 1,
-                        minWidth: 0,
-                      }}
-                    >
-                      <View
-                        style={{
-                          width: 28,
-                          height: 28,
-                          borderRadius: radius.sm,
-                          backgroundColor: active ? colors.accent : colors.surfaceMuted,
-                          borderWidth: 1,
-                          borderColor: active ? colors.accent : colors.borderSubtle,
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          flexShrink: 0,
-                        }}
-                      >
-                        <Icon
-                          name={m.icon}
-                          size={14}
-                          color={active ? colors.onAccent : colors.textSecondary}
-                        />
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            typography.subhead,
-                            {
-                              color: active ? colors.accent : colors.text,
-                              fontWeight: '700',
-                            },
-                          ]}
-                        >
-                          {m.label}
-                        </Text>
-                        <Text
-                          numberOfLines={1}
-                          ellipsizeMode="tail"
-                          style={[
-                            typography.caption,
-                            { color: colors.textMuted, fontSize: 12 },
-                          ]}
-                        >
-                          {m.hint}
-                        </Text>
-                      </View>
-                    </View>
-                    {active ? <Icon name="check" size={14} color={colors.accent} /> : null}
-                  </Pressable>
-                );
-              })}
-            </View>
           </View>
         ) : null}
 
@@ -1271,115 +1274,96 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             </Text>
           </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Toggle markdown formatting tools"
-            onPress={() => setShowFormatBar((prev) => !prev)}
-            style={({ pressed }) => ({
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: radius.full,
-              backgroundColor:
-                showFormatBar || pressed ? colors.accentSoft : colors.surfaceMuted,
-              borderWidth: 1,
-              borderColor:
-                showFormatBar || pressed ? colors.accentBorder : colors.borderSubtle,
-            })}
-          >
-            <Text
-              style={[
-                typography.caption,
-                { color: showFormatBar ? colors.accent : colors.textSecondary, fontWeight: '700' },
-              ]}
+          <View ref={formatButtonRef} collapsable={false}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Formatting options"
+              accessibilityState={{ expanded: isFormatMenuOpen }}
+              onPress={handleToggleFormatMenu}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 3,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: radius.full,
+                backgroundColor:
+                  isFormatMenuOpen || pressed ? colors.accentSoft : colors.surfaceMuted,
+                borderWidth: 1,
+                borderColor:
+                  isFormatMenuOpen || pressed ? colors.accentBorder : colors.borderSubtle,
+              })}
             >
-              Aa
-            </Text>
-          </Pressable>
+              <Text
+                style={[
+                  typography.caption,
+                  {
+                    color: isFormatMenuOpen ? colors.accent : colors.textSecondary,
+                    fontWeight: '700',
+                  },
+                ]}
+              >
+                Aa
+              </Text>
+              <Icon
+                name={isFormatMenuOpen ? 'chevron-down' : 'chevron-up'}
+                size={10}
+                color={isFormatMenuOpen ? colors.accent : colors.textMuted}
+              />
+            </Pressable>
+          </View>
 
-          {showFormatBar ? (
-            <>
-              {(
-                [
-                  { key: 'bold', label: 'B', style: { fontWeight: '800' as const } },
-                  { key: 'italic', label: 'I', style: { fontStyle: 'italic' as const, fontWeight: '600' as const } },
-                  { key: 'code', label: '</>', style: { fontWeight: '600' as const } },
-                  { key: 'quote', label: '❝', style: { fontWeight: '600' as const } },
-                ] as const
-              ).map((btn) => (
-                <Pressable
-                  key={btn.key}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Format ${btn.key}`}
-                  onPress={() => applyMarkdownFormat(btn.key)}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: 9,
-                    paddingVertical: 5,
-                    borderRadius: radius.full,
-                    backgroundColor: pressed ? colors.accentSoft : colors.surfaceRaised,
-                    borderWidth: 1,
-                    borderColor: colors.borderSubtle,
-                  })}
-                >
-                  <Text style={[typography.caption, { color: colors.text }, btn.style]}>
-                    {btn.label}
-                  </Text>
-                </Pressable>
-              ))}
-            </>
-          ) : null}
-
-          {/* Discuss / Plan / Build Turn Mode Drop-Up Trigger */}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Turn mode: ${activeModeSpec.label}`}
-            accessibilityState={{ expanded: showModePicker }}
-            onPress={() => {
-              if (Platform.OS === 'ios') {
-                void Haptics.selectionAsync();
-              }
-              setShowModePicker((prev) => !prev);
-            }}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: radius.full,
-              backgroundColor:
-                turnMode !== 'auto' || showModePicker || pressed
-                  ? colors.accentSoft
-                  : colors.surfaceMuted,
-              borderWidth: 1,
-              borderColor:
-                turnMode !== 'auto' || showModePicker || pressed
-                  ? colors.accentBorder
-                  : colors.borderSubtle,
-            })}
-          >
-            <Icon
-              name={turnMode === 'auto' ? 'message' : activeModeSpec.icon}
-              size={12}
-              color={turnMode !== 'auto' || showModePicker ? colors.accent : colors.textSecondary}
-            />
-            <Text
-              style={[
-                typography.caption,
-                {
-                  color:
-                    turnMode !== 'auto' || showModePicker ? colors.accent : colors.textSecondary,
-                  fontWeight: '700',
-                },
-              ]}
+          {/* Discuss / Plan / Build Turn Mode Floating Bubble Trigger */}
+          <View ref={modeButtonRef} collapsable={false}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Turn mode: ${activeModeSpec.label}`}
+              accessibilityState={{ expanded: isModeMenuOpen }}
+              onPress={handleToggleModeMenu}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: radius.full,
+                backgroundColor:
+                  turnMode !== 'auto' || isModeMenuOpen || pressed
+                    ? colors.accentSoft
+                    : colors.surfaceMuted,
+                borderWidth: 1,
+                borderColor:
+                  turnMode !== 'auto' || isModeMenuOpen || pressed
+                    ? colors.accentBorder
+                    : colors.borderSubtle,
+              })}
             >
-              {turnMode === 'auto' ? 'Mode' : activeModeSpec.label}
-            </Text>
-            <Icon
-              name={showModePicker ? 'chevron-down' : 'chevron-up'}
-              size={11}
-              color={turnMode !== 'auto' || showModePicker ? colors.accent : colors.textMuted}
-            />
-          </Pressable>
+              <Icon
+                name={turnMode === 'auto' ? 'message' : activeModeSpec.icon}
+                size={12}
+                color={
+                  turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.textSecondary
+                }
+              />
+              <Text
+                style={[
+                  typography.caption,
+                  {
+                    color:
+                      turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.textSecondary,
+                    fontWeight: '700',
+                  },
+                ]}
+              >
+                {turnMode === 'auto' ? 'Mode' : activeModeSpec.label}
+              </Text>
+              <Icon
+                name={isModeMenuOpen ? 'chevron-down' : 'chevron-up'}
+                size={11}
+                color={turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.textMuted}
+              />
+            </Pressable>
+          </View>
         </ScrollView>
 
         {/* Input Box (with Validated Mention & PR Smart Chips inside!) + Send Button */}

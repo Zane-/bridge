@@ -50,6 +50,7 @@ import { RichText } from '@/components/rich-text';
 import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
+import { formatMentionHint } from '@/lib/format';
 import type { ThreadSearchCandidate, ThreadSearchMatch } from '@/lib/fuzzy-search';
 import {
   buildChannelApprovalIndex,
@@ -74,7 +75,7 @@ const IsolatedThreadComposer = React.memo(
       onPosted: (msg: Message) => void;
     }
   >(function IsolatedThreadComposer({ threadId, bottomInset, onPosted }, ref) {
-    const { postMessage, showToast } = useBridgeStore();
+    const { agents, postMessage, showToast } = useBridgeStore();
     const [replyText, setReplyText] = useState('');
     const [sending, setSending] = useState(false);
     const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
@@ -123,7 +124,7 @@ const IsolatedThreadComposer = React.memo(
         onChangeText={setReplyText}
         onSend={handleSend}
         sending={sending}
-        placeholder="Write a reply… (@all, @neon, @tuppence)"
+        placeholder={`Write a reply… (${formatMentionHint(agents, { includeAll: true })})`}
         sendLabel="Post reply"
         sendVariant="icon"
         bottomInset={bottomInset}
@@ -1149,7 +1150,7 @@ export function ThreadDetailScreen({
               maxToRenderPerBatch={isJumpingBottom ? 48 : 8}
               windowSize={7}
               updateCellsBatchingPeriod={isJumpingBottom ? 16 : 50}
-              removeClippedSubviews={Platform.OS !== 'web'}
+              removeClippedSubviews={false}
               contentContainerStyle={{
                 padding: spacing.lg,
                 paddingBottom: spacing.xxl,

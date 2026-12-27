@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { formatRunDuration } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
@@ -461,9 +462,10 @@ export function VerificationPanel({
               })}
             >
               {triggering ? (
-                <ActivityIndicator
-                  size="small"
+                <BridgeLoader
+                  size="xs"
                   color={allVerified ? colors.accent : colors.onAccent}
+                  accessibilityLabel="Triggering verification"
                 />
               ) : (
                 <Icon

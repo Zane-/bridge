@@ -1,7 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   Switch,
@@ -11,6 +10,7 @@ import {
 } from 'react-native';
 
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -388,7 +388,7 @@ export function ProjectDetailView({
             })}
           >
             {syncingGitHub ? (
-              <ActivityIndicator size="small" color={colors.onAccent} />
+              <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Syncing GitHub" />
             ) : (
               <Icon name="refresh" size={15} color={colors.onAccent} />
             )}
@@ -449,7 +449,7 @@ export function ProjectDetailView({
             </Text>
           </View>
           {savingPerms ? (
-            <ActivityIndicator size="small" color={colors.accent} />
+            <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Saving permissions" />
           ) : hasAnyOverride ? (
             <Badge label="Live Override" tone="accent" />
           ) : (
@@ -1020,7 +1020,7 @@ export function ProjectDetailView({
             })}
           >
             {savingMeta ? (
-              <ActivityIndicator size="small" color={colors.onAccent} />
+              <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Saving settings" />
             ) : (
               <Icon name="check" size={15} color={colors.onAccent} />
             )}

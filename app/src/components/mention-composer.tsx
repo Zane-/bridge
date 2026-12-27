@@ -12,7 +12,6 @@ import React, {
   useState,
 } from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -22,6 +21,7 @@ import {
 } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Badge } from '@/components/badge';
 import {
   type BubbleAnchorRect,
@@ -1423,7 +1423,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                     </Text>
                   </View>
                   {att.uploading ? (
-                    <ActivityIndicator size="small" color={colors.accent} />
+                    <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Uploading attachment" />
                   ) : (
                     <Pressable
                       accessibilityRole="button"
@@ -1797,7 +1797,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               })}
             >
               {sending || anyUploading ? (
-                <ActivityIndicator color={colors.onAccent} />
+                <BridgeLoader size="sm" color={colors.onAccent} accessibilityLabel="Sending message" />
               ) : (
                 <Text style={[typography.headline, { color: colors.onAccent }]}>Reply</Text>
               )}
@@ -1818,7 +1818,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               })}
             >
               {sending || anyUploading ? (
-                <ActivityIndicator color={colors.accent} />
+                <BridgeLoader size="sm" color={colors.accent} accessibilityLabel="Sending message" />
               ) : (
                 <Icon name="send" size={32} color={colors.accent} />
               )}

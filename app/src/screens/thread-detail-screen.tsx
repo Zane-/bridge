@@ -10,7 +10,6 @@ import React, {
   useState,
 } from 'react';
 import {
-  ActivityIndicator,
   AppState,
   FlatList,
   Keyboard,
@@ -27,6 +26,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Badge } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
@@ -1433,7 +1433,7 @@ export function ThreadDetailScreen({
 
       {loading && !thread ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
-          <ActivityIndicator color={colors.accent} />
+          <BridgeLoader size="lg" framed label="Loading thread…" />
         </View>
       ) : error && !thread ? (
         <View

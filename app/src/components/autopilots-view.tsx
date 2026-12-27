@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -11,6 +10,7 @@ import {
 } from 'react-native';
 
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -872,7 +872,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                       {recipe.label}
                     </Text>
                     {busy ? (
-                      <ActivityIndicator size="small" color={colors.accent} />
+                      <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Enabling autopilot" />
                     ) : (
                       <Icon name="plus" size={14} color={colors.accent} />
                     )}
@@ -1059,7 +1059,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                         })}
                       >
                         {busy ? (
-                          <ActivityIndicator size="small" color={colors.accent} />
+                          <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Running autopilot" />
                         ) : (
                           <Icon name="now" size={12} color={colors.accent} />
                         )}
@@ -1177,7 +1177,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                     </View>
 
                     {loadingRunsId === rule.id ? (
-                      <ActivityIndicator size="small" color={colors.accent} />
+                      <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Loading autopilot runs" />
                     ) : ruleRuns.length === 0 ? (
                       <Text style={[typography.caption, { color: colors.textMuted }]}>
                         No recorded runs yet.

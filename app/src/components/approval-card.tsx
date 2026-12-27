@@ -1,8 +1,9 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native';
+import { Pressable, Text, TextInput, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { RichText } from '@/components/rich-text';
 import { formatRelativeTime } from '@/lib/format';
@@ -655,7 +656,7 @@ export const ApprovalCard = React.memo(function ApprovalCard({
                 })}
               >
                 {busyOption === '__confirm__' ? (
-                  <ActivityIndicator size="small" color={colors.onAccent} />
+                  <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Confirming" />
                 ) : (
                   <Icon name="check" size={14} color={colors.onAccent} />
                 )}
@@ -712,9 +713,10 @@ export const ApprovalCard = React.memo(function ApprovalCard({
                       })}
                     >
                       {isBusy ? (
-                        <ActivityIndicator
-                          size="small"
+                        <BridgeLoader
+                          size="xs"
                           color={approves ? colors.onAccent : colors.danger}
+                          accessibilityLabel="Submitting decision"
                         />
                       ) : null}
                       <Text

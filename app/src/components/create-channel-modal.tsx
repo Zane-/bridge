@@ -1,7 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -11,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -236,7 +236,7 @@ export function CreateChannelModal({
                   })}
                 >
                   {submitting ? (
-                    <ActivityIndicator size="small" color={colors.onAccent} />
+                    <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Creating channel" />
                   ) : (
                     <Icon name="plus" size={14} color={colors.onAccent} />
                   )}

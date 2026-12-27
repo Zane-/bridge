@@ -1,7 +1,6 @@
 import { requireNativeView } from 'expo';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -11,6 +10,7 @@ import {
   type ViewProps,
 } from 'react-native';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import {
   buildSandboxedHtmlDocument,
@@ -386,10 +386,7 @@ export function SandboxedHtmlAttachmentModal({
           </View>
         ) : html === null ? (
           <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: spacing.sm }}>
-            <ActivityIndicator color={colors.accent} />
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Loading sandboxed mockup…
-            </Text>
+            <BridgeLoader size="lg" framed label="Loading sandboxed mockup…" />
           </View>
         ) : showSource ? (
           <ScrollView contentContainerStyle={{ padding: spacing.lg }}>

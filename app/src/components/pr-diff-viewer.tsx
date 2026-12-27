@@ -2,7 +2,6 @@ import * as Haptics from 'expo-haptics';
 import * as Linking from 'expo-linking';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -13,6 +12,7 @@ import {
 import type { GestureType } from 'react-native-gesture-handler';
 
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { DiffHunkBlock } from '@/components/diff-hunk-block';
 import { Icon } from '@/components/icon';
 import type { DiffStaleInfo, DraftFindingItem } from '@/components/pr-review-composer';
@@ -1012,7 +1012,7 @@ export function PrDiffViewer({
             })}
           >
             {loading ? (
-              <ActivityIndicator size="small" color={colors.accent} />
+              <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Refreshing diff" />
             ) : (
               <Icon name="refresh" size={12} color={colors.accent} />
             )}
@@ -1026,16 +1026,17 @@ export function PrDiffViewer({
       {collapsed ? null : loading && !diff ? (
         <View
           style={{
-            flexDirection: 'row',
             alignItems: 'center',
-            gap: spacing.sm,
-            paddingVertical: spacing.md,
+            justifyContent: 'center',
+            paddingVertical: spacing.xl,
           }}
         >
-          <ActivityIndicator size="small" color={colors.accent} />
-          <Text style={[typography.caption, { color: colors.textMuted }]}>
-            Loading unified diff from hub…
-          </Text>
+          <BridgeLoader
+            size="md"
+            framed
+            label="Loading unified diff…"
+            sublabel={item.head_sha ? shortSha(item.head_sha, 8) : undefined}
+          />
         </View>
       ) : unavailable ? (
         <View

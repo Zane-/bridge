@@ -2,7 +2,6 @@ import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -15,6 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import {
   formatRunDuration,
@@ -443,7 +443,7 @@ export function RunInspectorModal() {
                     icon={result.ok ? 'check' : 'alert'}
                   />
                 ) : active ? (
-                  <ActivityIndicator size="small" color={colors.accent} />
+                  <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Running step" />
                 ) : null}
                 {callDurationMs != null ? (
                   <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
@@ -922,7 +922,7 @@ export function RunInspectorModal() {
                     borderColor: colors.accentBorder,
                   }}
                 >
-                  <ActivityIndicator size="small" color={colors.accent} />
+                  <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Waking session" />
                   <Text style={[typography.caption, { color: colors.accent, fontWeight: '600', flex: 1 }]}>
                     Waking session for your follow-up note…
                   </Text>
@@ -1196,10 +1196,7 @@ export function RunInspectorModal() {
 
               {loading && timelineEvents.length === 0 ? (
                 <View style={{ padding: spacing.xxl, alignItems: 'center', gap: spacing.sm }}>
-                  <ActivityIndicator color={colors.accent} />
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Loading run timeline…
-                  </Text>
+                  <BridgeLoader size="lg" framed label="Loading run timeline…" />
                 </View>
               ) : loadError && timelineEvents.length === 0 ? (
                 <View style={{ padding: spacing.xl, alignItems: 'center', gap: spacing.sm }}>
@@ -1407,7 +1404,7 @@ export function RunInspectorModal() {
                     })}
                   >
                     {steering ? (
-                      <ActivityIndicator size="small" color={colors.onAccent} />
+                      <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Sending steer note" />
                     ) : (
                       <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
                         {steerMode === 'interrupt' ? 'Interrupt' : 'Queue'}
@@ -1435,7 +1432,7 @@ export function RunInspectorModal() {
           </>
         ) : (
           <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
-            <ActivityIndicator color={colors.accent} />
+            <BridgeLoader size="lg" framed label="Loading run…" />
           </View>
         )}
       </View>

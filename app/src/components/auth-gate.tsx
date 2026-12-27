@@ -1,7 +1,6 @@
 import { Image } from 'expo-image';
 import React, { useState } from 'react';
 import {
-  ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -12,6 +11,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
@@ -213,7 +213,7 @@ export function AuthGate() {
               })}
             >
               {submitting ? (
-                <ActivityIndicator color={colors.onAccent} />
+                <BridgeLoader size="sm" color={colors.onAccent} accessibilityLabel="Signing in" />
               ) : (
                 <Text style={[typography.headline, { color: colors.onAccent }]}>
                   Unlock Bridge

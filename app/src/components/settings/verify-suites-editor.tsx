@@ -1,7 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import React, { useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   Switch,
@@ -11,6 +10,7 @@ import {
 } from 'react-native';
 
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { VerifySuite } from '@/types/bridge';
@@ -223,7 +223,7 @@ export function VerifySuitesEditor({
           </Text>
         </View>
         {saving ? (
-          <ActivityIndicator size="small" color={colors.accent} />
+          <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Saving verify suites" />
         ) : suites.length > 0 ? (
           <Badge label={`${suites.length} configured`} tone="success" icon="check" />
         ) : (

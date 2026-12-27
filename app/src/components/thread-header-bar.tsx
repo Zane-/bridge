@@ -1,7 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -13,6 +12,7 @@ import {
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import {
@@ -113,7 +113,7 @@ function OverflowMenuRow({
           }}
         >
           {busy ? (
-            <ActivityIndicator size="small" color={iconColor} />
+            <BridgeLoader size="xs" color={iconColor} accessibilityLabel="Working" />
           ) : (
             <Icon name={icon} size={15} color={iconColor} filled={iconFilled} />
           )}

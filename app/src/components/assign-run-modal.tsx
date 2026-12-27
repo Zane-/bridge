@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -14,6 +13,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { ModalHeader } from '@/components/modal-header';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -390,7 +390,7 @@ export function AssignRunModal({
               })}
             >
               {submitting ? (
-                <ActivityIndicator size="small" color={colors.onAccent} />
+                <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Starting run" />
               ) : (
                 <Icon name="terminal" size={15} color={colors.onAccent} />
               )}

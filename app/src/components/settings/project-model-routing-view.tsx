@@ -1,7 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Modal,
   Platform,
   Pressable,
@@ -12,6 +11,7 @@ import {
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -303,7 +303,7 @@ export function ProjectModelRoutingView({
         </Pressable>
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-          {saving ? <ActivityIndicator size="small" color={colors.accent} /> : null}
+          {saving ? <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Saving routing" /> : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Refresh validated models"
@@ -396,7 +396,7 @@ export function ProjectModelRoutingView({
       {loading && !catalog ? (
         <SettingsSectionCard>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingVertical: spacing.sm }}>
-            <ActivityIndicator size="small" color={colors.accent} />
+            <BridgeLoader size="sm" color={colors.accent} accessibilityLabel="Loading harness catalogs" />
             <Text style={[typography.subhead, { color: colors.textMuted }]}>
               Loading validated harness catalogs…
             </Text>

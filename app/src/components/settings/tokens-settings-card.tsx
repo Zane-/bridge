@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Pressable,
   Text,
   TextInput,
@@ -8,6 +7,7 @@ import {
 } from 'react-native';
 
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -657,7 +657,7 @@ export function TokensSettingsCard() {
             })}
           >
             {submitting ? (
-              <ActivityIndicator size="small" color={colors.onAccent} />
+              <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Creating token" />
             ) : (
               <Icon name="lock" size={15} color={colors.onAccent} />
             )}
@@ -686,7 +686,7 @@ export function TokensSettingsCard() {
       {/* Token list */}
       {loading && tokens.length === 0 ? (
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, paddingVertical: spacing.xs }}>
-          <ActivityIndicator size="small" color={colors.accent} />
+          <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Loading API tokens" />
           <Text style={[typography.caption, { color: colors.textMuted }]}>Loading API tokens…</Text>
         </View>
       ) : activeTokens.length === 0 && revokedTokens.length === 0 ? (

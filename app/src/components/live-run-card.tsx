@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
@@ -229,10 +230,33 @@ export function LiveRunCard({
               <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
                 {displayName}
               </Text>
-              <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
               {active && !run.cancel_requested_at ? (
-                <ActivityIndicator size="small" color={colors.accent} />
-              ) : null}
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius.full,
+                    backgroundColor: colors.accentSoft,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                  }}
+                >
+                  <BridgeLoader size={12} tone="accent" accessibilityLabel={badge.label} />
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: colors.accent, fontWeight: '700', fontSize: 11 },
+                    ]}
+                  >
+                    {badge.label}
+                  </Text>
+                </View>
+              ) : (
+                <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
+              )}
             </View>
             <View
               style={{
@@ -295,9 +319,13 @@ export function LiveRunCard({
                 opacity: cancelling ? 0.5 : pressed ? 0.78 : 1,
               })}
             >
-              <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
-                {cancelling ? '…' : 'Cancel'}
-              </Text>
+              {cancelling ? (
+                <BridgeLoader size={12} tone="danger" accessibilityLabel="Cancelling run" />
+              ) : (
+                <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                  Cancel
+                </Text>
+              )}
             </Pressable>
           ) : null}
           <Icon name="chevron-right" size={16} color={colors.textMuted} />
@@ -308,6 +336,9 @@ export function LiveRunCard({
       {active || latestPreview || run.error ? (
         <View
           style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 7,
             paddingHorizontal: spacing.sm,
             paddingVertical: 5,
             borderRadius: radius.sm,
@@ -316,11 +347,15 @@ export function LiveRunCard({
             borderColor: run.error ? colors.dangerBorder : colors.borderSubtle,
           }}
         >
+          {active && !run.error ? (
+            <BridgeLoader size={13} tone="accent" accessibilityLabel="Agent running" />
+          ) : null}
           <Text
             numberOfLines={1}
             style={[
               typography.mono,
               {
+                flex: 1,
                 fontSize: 11.5,
                 color: run.error ? colors.danger : colors.textSecondary,
               },

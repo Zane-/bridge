@@ -2,7 +2,6 @@ import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -14,6 +13,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { ModalHeader } from '@/components/modal-header';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -260,7 +260,7 @@ export function NewThreadScreen() {
             }}
           >
             {submitting ? (
-              <ActivityIndicator size="small" color={colors.accent} />
+              <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Creating thread" />
             ) : (
               <Text style={[typography.headline, { color: colors.accent }]}>Post</Text>
             )}

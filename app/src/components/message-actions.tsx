@@ -1,7 +1,8 @@
 import * as Haptics from 'expo-haptics';
 import React, { useState } from 'react';
-import { ActivityIndicator, Platform, Pressable, Text, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -183,7 +184,7 @@ export const MessageActions = React.memo(function MessageActions({
           })}
         >
           {pinBusy ? (
-            <ActivityIndicator size="small" color={colors.accent} />
+            <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Updating pin" />
           ) : (
             <Icon
               name="pin"

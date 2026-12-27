@@ -449,95 +449,132 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
 }
 
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns.
-/// Confines file reads/writes strictly to the isolated git worktree `cwd`, enables the
+/// Confines file reads/writes strictly to the isolated git worktree `cwd` (plus its linked
+/// `.git` common dir when provided so `git add`/`commit`/`push` succeed), enables the
 /// `bridge-dispatched-edit` MCP server, allows local build/test/branch-PR commands, and hard-denies
 /// secrets, main-branch pushes, `gh pr merge`, `launchctl`, and web fetches.
 #[must_use]
-pub fn build_agy_worktree_edit_settings_json(cwd: &Path) -> String {
+pub fn build_agy_worktree_edit_settings_json_with_git_dir(
+    cwd: &Path,
+    git_common_dir: Option<&Path>,
+) -> String {
     let cwd_str = cwd.to_string_lossy();
     let env_path = cwd.join(".env");
     let env_local_path = cwd.join(".env.local");
     let env_prod_path = cwd.join(".env.production");
+    let mut allow = vec![
+        format!("read_file({cwd_str})"),
+        format!("write_file({cwd_str})"),
+        "mcp(bridge-dispatched-edit/*)".to_string(),
+        "command(git status)".to_string(),
+        "command(git show)".to_string(),
+        "command(git log)".to_string(),
+        "command(git diff)".to_string(),
+        "command(git rev-parse)".to_string(),
+        "command(git merge-base)".to_string(),
+        "command(git branch)".to_string(),
+        "command(git grep)".to_string(),
+        "command(git ls-files)".to_string(),
+        "command(git describe)".to_string(),
+        "command(git add)".to_string(),
+        "command(git commit)".to_string(),
+        "command(git fetch)".to_string(),
+        "command(git checkout)".to_string(),
+        "command(git push -u origin bridge/)".to_string(),
+        "command(git push origin bridge/)".to_string(),
+        "command(gh pr view)".to_string(),
+        "command(gh pr diff)".to_string(),
+        "command(gh pr checks)".to_string(),
+        "command(gh pr list)".to_string(),
+        "command(gh pr create)".to_string(),
+        "command(gh pr edit)".to_string(),
+        "command(cargo)".to_string(),
+        "command(npm)".to_string(),
+        "command(npx)".to_string(),
+        "command(tsc)".to_string(),
+        "command(python3)".to_string(),
+        "command(scripts/dev.sh)".to_string(),
+        "command(scripts/presubmit.py)".to_string(),
+        "command(scripts/tasks.py)".to_string(),
+        "command(scripts/cross_review.py)".to_string(),
+        "command(cd)".to_string(),
+        "command(bash)".to_string(),
+        "command(sh)".to_string(),
+        "command(ls)".to_string(),
+        "command(rg)".to_string(),
+        "command(cat)".to_string(),
+        "command(wc)".to_string(),
+        "command(head)".to_string(),
+        "command(tail)".to_string(),
+        "command(stat)".to_string(),
+        "command(mkdir)".to_string(),
+        "command(cp)".to_string(),
+        "command(mv)".to_string(),
+        "command(rm)".to_string(),
+        "command(touch)".to_string(),
+    ];
+    let mut deny = vec![
+        "mcp(bridge/*)".to_string(),
+        "mcp(bridge-dispatched/*)".to_string(),
+        format!("read_file({})", env_path.to_string_lossy()),
+        format!("read_file({})", env_local_path.to_string_lossy()),
+        format!("read_file({})", env_prod_path.to_string_lossy()),
+        format!("write_file({})", env_path.to_string_lossy()),
+        format!("write_file({})", env_local_path.to_string_lossy()),
+        format!("write_file({})", env_prod_path.to_string_lossy()),
+        "read_file(*.token)".to_string(),
+        "read_file(**/*.token)".to_string(),
+        "write_file(*.token)".to_string(),
+        "write_file(**/*.token)".to_string(),
+        "read_file(*.local.toml)".to_string(),
+        "read_file(**/*.local.toml)".to_string(),
+        "write_file(*.local.toml)".to_string(),
+        "write_file(**/*.local.toml)".to_string(),
+        "command(gh pr merge)".to_string(),
+        "command(git push origin main)".to_string(),
+        "command(git push origin master)".to_string(),
+        "command(git push --force)".to_string(),
+        "command(git push -f)".to_string(),
+        "command(git push --no-verify)".to_string(),
+        "command(launchctl)".to_string(),
+        "command(rm -rf)".to_string(),
+        "read_url(*)".to_string(),
+        "execute_url(*)".to_string(),
+        "download_url(*)".to_string(),
+    ];
+    if let Some(git_dir) = git_common_dir {
+        let git_str = git_dir.to_string_lossy();
+        allow.push(format!("read_file({git_str})"));
+        allow.push(format!("write_file({git_str})"));
+        if let Some(repo_parent) = git_dir.parent() {
+            deny.push(format!(
+                "read_file({})",
+                repo_parent.join(".env").to_string_lossy()
+            ));
+            deny.push(format!(
+                "write_file({})",
+                repo_parent.join(".env").to_string_lossy()
+            ));
+        }
+    }
     json!({
         "agentMode": "",
         "toolPermission": "request-review",
         "allowNonWorkspaceAccess": false,
         "enableTerminalSandbox": true,
         "permissions": {
-            "allow": [
-                format!("read_file({cwd_str})"),
-                format!("write_file({cwd_str})"),
-                "mcp(bridge-dispatched-edit/*)",
-                "command(git status)",
-                "command(git show)",
-                "command(git log)",
-                "command(git diff)",
-                "command(git rev-parse)",
-                "command(git merge-base)",
-                "command(git branch)",
-                "command(git grep)",
-                "command(git ls-files)",
-                "command(git describe)",
-                "command(git add)",
-                "command(git commit)",
-                "command(git fetch)",
-                "command(git checkout)",
-                "command(git push -u origin bridge/)",
-                "command(git push origin bridge/)",
-                "command(gh pr view)",
-                "command(gh pr diff)",
-                "command(gh pr checks)",
-                "command(gh pr list)",
-                "command(gh pr create)",
-                "command(gh pr edit)",
-                "command(cargo)",
-                "command(npm)",
-                "command(npx)",
-                "command(python3)",
-                "command(scripts/dev.sh)",
-                "command(scripts/presubmit.py)",
-                "command(scripts/tasks.py)",
-                "command(scripts/cross_review.py)",
-                "command(ls)",
-                "command(rg)",
-                "command(wc)",
-                "command(head)",
-                "command(tail)",
-                "command(stat)",
-                "command(mkdir)"
-            ],
-            "deny": [
-                "mcp(bridge/*)",
-                "mcp(bridge-dispatched/*)",
-                format!("read_file({})", env_path.to_string_lossy()),
-                format!("read_file({})", env_local_path.to_string_lossy()),
-                format!("read_file({})", env_prod_path.to_string_lossy()),
-                format!("write_file({})", env_path.to_string_lossy()),
-                format!("write_file({})", env_local_path.to_string_lossy()),
-                format!("write_file({})", env_prod_path.to_string_lossy()),
-                "read_file(*.token)",
-                "read_file(**/*.token)",
-                "write_file(*.token)",
-                "write_file(**/*.token)",
-                "read_file(*.local.toml)",
-                "read_file(**/*.local.toml)",
-                "write_file(*.local.toml)",
-                "write_file(**/*.local.toml)",
-                "command(gh pr merge)",
-                "command(git push origin main)",
-                "command(git push origin master)",
-                "command(git push --force)",
-                "command(git push -f)",
-                "command(git push --no-verify)",
-                "command(launchctl)",
-                "command(rm -rf)",
-                "read_url(*)",
-                "execute_url(*)",
-                "download_url(*)"
-            ]
+            "allow": allow,
+            "deny": deny
         }
     })
     .to_string()
+}
+
+/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
+/// without an extra linked `.git` common dir.
+#[must_use]
+pub fn build_agy_worktree_edit_settings_json(cwd: &Path) -> String {
+    build_agy_worktree_edit_settings_json_with_git_dir(cwd, None)
 }
 
 #[async_trait]
@@ -614,11 +651,19 @@ impl AgyDriver {
             "--settings".to_string(),
             settings_path.to_string_lossy().to_string(),
             "--disable-slash-commands".to_string(),
-            "--print-timeout".to_string(),
-            format!("{}s", req.timeout_secs),
-            "--add-dir".to_string(),
-            req.cwd.to_string_lossy().to_string(),
         ];
+        if req.timeout_secs > 0 {
+            args.push("--print-timeout".to_string());
+            args.push(format!("{}s", req.timeout_secs));
+        }
+        args.push("--add-dir".to_string());
+        args.push(req.cwd.to_string_lossy().to_string());
+        if req.permission_profile == PermissionProfile::WorktreeEdit
+            && let Some(git_dir) = crate::worktree::resolve_git_common_dir(&req.cwd)
+        {
+            args.push("--add-dir".to_string());
+            args.push(git_dir.to_string_lossy().to_string());
+        }
 
         let sid = req.session_id.trim();
         if req.resume_existing && !sid.is_empty() {
@@ -666,9 +711,15 @@ impl AgentDriver for AgyDriver {
     }
 
     async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
+        let git_common_dir = (req.permission_profile == PermissionProfile::WorktreeEdit)
+            .then(|| crate::worktree::resolve_git_common_dir(&req.cwd))
+            .flatten();
         let settings_json = match req.permission_profile {
             PermissionProfile::ReadReviewReply => build_agy_read_only_settings_json(&req.cwd),
-            PermissionProfile::WorktreeEdit => build_agy_worktree_edit_settings_json(&req.cwd),
+            PermissionProfile::WorktreeEdit => build_agy_worktree_edit_settings_json_with_git_dir(
+                &req.cwd,
+                git_common_dir.as_deref(),
+            ),
         };
         let mcp_server_name = match req.permission_profile {
             PermissionProfile::ReadReviewReply => "bridge-dispatched",
@@ -1085,7 +1136,11 @@ pub async fn execute_command_spec(
         Ok::<_, DriverError>((status, stdout, stderr))
     };
 
-    let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), full_turn).await;
+    let outcome = if timeout_secs == 0 {
+        Ok(full_turn.await)
+    } else {
+        tokio::time::timeout(Duration::from_secs(timeout_secs), full_turn).await
+    };
     let (status, stdout, stderr) = match outcome {
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {

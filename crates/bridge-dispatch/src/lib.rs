@@ -25,8 +25,9 @@ pub use driver::{
     CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS, CLAUDE_WORKTREE_EDIT_TOOLS, ClaudeDriver, CommandSpec,
     DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver, ParsedCliOutput,
     build_agy_read_only_settings_json, build_agy_worktree_edit_settings_json,
-    build_bridge_only_mcp_json, build_bridge_only_mcp_json_for_profile, driver_for_agent,
-    execute_command_spec, parse_cli_json_output,
+    build_agy_worktree_edit_settings_json_with_git_dir, build_bridge_only_mcp_json,
+    build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
+    parse_cli_json_output,
 };
 pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
@@ -36,8 +37,12 @@ pub use router::{
     has_active_waiter, is_trusted_role, is_trusted_source, message_targets_agent, resolve_scope,
     resolve_turn_permission_profile,
 };
-pub use runner::{DispatchStats, DispatcherRunner, RunOptions};
+pub use runner::{
+    AgentMessageProgress, DispatchStats, DispatcherRunner, RunOptions,
+    classify_agent_message_progress, has_fresh_custom_typing, post_ack_typing_status,
+};
 pub use worktree::{
     WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,
-    default_worktree_root, ensure_worktree, existing_worktree, resolve_worktree_location,
+    default_worktree_root, ensure_worktree, existing_worktree, resolve_git_common_dir,
+    resolve_worktree_location,
 };

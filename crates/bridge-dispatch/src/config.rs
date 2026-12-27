@@ -17,10 +17,10 @@ pub const DEFAULT_DISPATCH_HUB_URL: &str = "http://127.0.0.1:7777";
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 15;
 /// Default interactive `bridge_wait` stand-down grace window in seconds.
 pub const DEFAULT_DISPATCH_WAITER_GRACE_SECS: u64 = 120;
-/// Default max concurrent turns per agent.
-pub const DEFAULT_MAX_CONCURRENT: usize = 2;
-/// Default hard wall-clock turn timeout in seconds (10 minutes).
-pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+/// Default max concurrent turns per agent (`0` = unlimited; each scope still serializes its own turns).
+pub const DEFAULT_MAX_CONCURRENT: usize = 0;
+/// Default hard wall-clock turn timeout in seconds (30 minutes; `0` = unlimited).
+pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 1_800;
 /// Default daily turn cap per agent.
 pub const DEFAULT_DAILY_TURN_CAP: u64 = 60;
 /// Default max turns before rotating a routed session.
@@ -111,6 +111,7 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_approval_consume",
     "mcp__bridge__bridge_approval_cancel",
     "mcp__bridge__bridge_github_sync",
+    "Bash",
     "Bash(git status:*)",
     "Bash(git log:*)",
     "Bash(git show:*)",
@@ -406,14 +407,14 @@ impl DispatchConfig {
                     "duplicate agent_id '{trimmed}' in dispatch config"
                 )));
             }
-            if agent.max_concurrent == 0 || agent.max_concurrent > 8 {
+            if agent.max_concurrent > 64 {
                 return Err(ConfigError::Validation(format!(
-                    "agent '{trimmed}' max_concurrent must be between 1 and 8"
+                    "agent '{trimmed}' max_concurrent must be 0 (unlimited) or at most 64"
                 )));
             }
-            if agent.turn_timeout_secs < 10 || agent.turn_timeout_secs > 3_600 {
+            if agent.turn_timeout_secs != 0 && !(10..=7_200).contains(&agent.turn_timeout_secs) {
                 return Err(ConfigError::Validation(format!(
-                    "agent '{trimmed}' turn_timeout_secs must be between 10 and 3600"
+                    "agent '{trimmed}' turn_timeout_secs must be 0 (unlimited) or between 10 and 7200"
                 )));
             }
             if agent.daily_turn_cap > 10_000 {
@@ -500,12 +501,12 @@ enabled = false
 token_file = "~/.local/share/bridge/opus.token"
 allowed_projects = ["bridge", "penny"]
 permission_profile = "read_review_reply"
-max_concurrent = 2
-turn_timeout_secs = 600
-daily_turn_cap = 60
+max_concurrent = 0
+turn_timeout_secs = 1800
+daily_turn_cap = 0
 rotate_after_turns = 25
 rotate_after_idle_secs = 14400
-max_agent_bounces = 4
+max_agent_bounces = 16
 
 [[agents]]
 agent_id = "neon-mac"
@@ -515,12 +516,12 @@ enabled = false
 token_file = "~/.local/share/bridge/neon.token"
 allowed_projects = ["bridge", "penny"]
 permission_profile = "read_review_reply"
-max_concurrent = 2
-turn_timeout_secs = 600
-daily_turn_cap = 60
+max_concurrent = 0
+turn_timeout_secs = 1800
+daily_turn_cap = 0
 rotate_after_turns = 25
 rotate_after_idle_secs = 14400
-max_agent_bounces = 4
+max_agent_bounces = 16
 "#
     .to_string()
 }

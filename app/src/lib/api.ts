@@ -72,13 +72,22 @@ export function createBridgeApi(config: ApiClientConfig) {
     method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
     path: string,
     body?: unknown,
-    opts?: { skipAuthCallback?: boolean; serverUrlOverride?: string; tokenOverride?: string },
+    opts?: {
+      skipAuthCallback?: boolean;
+      serverUrlOverride?: string;
+      tokenOverride?: string;
+      timeoutMs?: number;
+    },
   ): Promise<T> {
     const base = (opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
     const url = `${base}${path}`;
     const headers: Record<string, string> = {
       Accept: 'application/json',
     };
+    if (method === 'GET') {
+      headers['Cache-Control'] = 'no-cache';
+      headers.Pragma = 'no-cache';
+    }
 
     const isWeb = Platform.OS === 'web';
     const token = (opts?.tokenOverride ?? config.getToken()).trim();
@@ -88,10 +97,20 @@ export function createBridgeApi(config: ApiClientConfig) {
       headers.Authorization = `Bearer ${opts.tokenOverride.trim()}`;
     }
 
+    const timeoutMs = opts?.timeoutMs ?? 15_000;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && timeoutMs > 0
+        ? setTimeout(() => {
+            controller.abort();
+          }, timeoutMs)
+        : null;
+
     const init: RequestInit = {
       method,
       headers,
-      ...(isWeb ? { credentials: 'include' as const } : {}),
+      ...(isWeb ? { credentials: 'include' as const, cache: 'no-store' as const } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
     };
 
     if (body !== undefined) {
@@ -99,7 +118,12 @@ export function createBridgeApi(config: ApiClientConfig) {
       init.body = JSON.stringify(body);
     }
 
-    const res = await fetch(url, init);
+    let res: Response;
+    try {
+      res = await fetch(url, init);
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+    }
     if (res.status === 401) {
       if (!opts?.skipAuthCallback && config.onUnauthorized) {
         config.onUnauthorized();

@@ -301,6 +301,25 @@ pub fn ensure_worktree(
     })
 }
 
+/// Returns the absolute shared `.git` common directory for a linked git worktree when it lives
+/// outside `cwd` (e.g. `/repo/.git` for a worktree under `~/.local/share/bridge/worktrees/...`).
+#[must_use]
+pub fn resolve_git_common_dir(cwd: &Path) -> Option<PathBuf> {
+    let raw = run_git(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let path = PathBuf::from(raw.trim());
+    if path.as_os_str().is_empty() || !path.exists() {
+        return None;
+    }
+    if path == cwd.join(".git") {
+        return None;
+    }
+    Some(path)
+}
+
 /// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`
 /// and has zero uncommitted or untracked changes. Merged `bridge/*` branches are deleted with
 /// `-d` (never `-D`) so unpushed/unmerged commits are never lost.

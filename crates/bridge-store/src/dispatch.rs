@@ -307,10 +307,10 @@ pub(crate) fn list_agent_dispatch_settings(
 
 fn validate_agent_dispatch_settings(settings: &AgentDispatchSettings) -> BridgeResult<()> {
     if let Some(mc) = settings.max_concurrent
-        && !(1..=16).contains(&mc)
+        && mc > 64
     {
         return Err(BridgeError::InvalidInput(
-            "max_concurrent must be between 1 and 16".to_string(),
+            "max_concurrent must be 0 (unlimited) or at most 64".to_string(),
         ));
     }
     if let Some(cap) = settings.daily_turn_cap
@@ -321,10 +321,11 @@ fn validate_agent_dispatch_settings(settings: &AgentDispatchSettings) -> BridgeR
         ));
     }
     if let Some(secs) = settings.turn_timeout_secs
-        && !(30..=3_600).contains(&secs)
+        && secs != 0
+        && !(30..=7_200).contains(&secs)
     {
         return Err(BridgeError::InvalidInput(
-            "turn_timeout_secs must be between 30 and 3600".to_string(),
+            "turn_timeout_secs must be 0 (unlimited) or between 30 and 7200".to_string(),
         ));
     }
     if let Some(bounces) = settings.max_agent_bounces

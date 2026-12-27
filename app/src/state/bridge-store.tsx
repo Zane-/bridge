@@ -334,13 +334,46 @@ function mergeReadEvents(existing: Message[], events: MessageReadEvent[]): Messa
   return changed ? next : existing;
 }
 
+function mergeMessageReads(
+  a?: Message['reads'],
+  b?: Message['reads'],
+): Message['reads'] {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length === 0) return b;
+  if (lb.length === 0) return a;
+  const byReader = new Map<string, { reader_id: string; read_at: string }>();
+  for (const r of la) {
+    byReader.set(r.reader_id.toLowerCase(), r);
+  }
+  let changed = false;
+  for (const r of lb) {
+    const key = r.reader_id.toLowerCase();
+    const existing = byReader.get(key);
+    if (!existing || r.read_at < existing.read_at) {
+      byReader.set(key, r);
+      changed = true;
+    }
+  }
+  if (!changed) return a;
+  return Array.from(byReader.values()).sort((x, y) => x.read_at.localeCompare(y.read_at));
+}
+
+function mergeSingleMessage(prev: Message | undefined, incoming: Message): Message {
+  if (!prev) return incoming;
+  const mergedReads = mergeMessageReads(prev.reads, incoming.reads);
+  const candidate = sameReads(incoming.reads, mergedReads)
+    ? incoming
+    : { ...incoming, reads: mergedReads };
+  return sameMessage(prev, candidate) ? prev : candidate;
+}
+
 function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
   if (incoming.length === 0) return existing;
   const bySeq = new Map<number, Message>();
   for (const m of existing) bySeq.set(m.seq, m);
   for (const m of incoming) {
-    const prev = bySeq.get(m.seq);
-    bySeq.set(m.seq, prev && sameMessage(prev, m) ? prev : m);
+    bySeq.set(m.seq, mergeSingleMessage(bySeq.get(m.seq), m));
   }
   const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   return arraysIdenticalByRef(existing, merged) ? existing : merged;
@@ -358,8 +391,7 @@ function reconcileBootstrapMessages(
   let minIncomingSeq = Number.POSITIVE_INFINITY;
   for (const m of incoming) {
     if (m.seq < minIncomingSeq) minIncomingSeq = m.seq;
-    const prev = existingBySeq.get(m.seq);
-    bySeq.set(m.seq, prev && sameMessage(prev, m) ? prev : m);
+    bySeq.set(m.seq, mergeSingleMessage(existingBySeq.get(m.seq), m));
   }
 
   if (preserveOlderForProject !== null) {
@@ -515,7 +547,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const serverUrlRef = useRef(serverUrl);
   const tokenRef = useRef(token);
   const latestSeqRef = useRef(latestSeq);
-  const latestReadAtRef = useRef<string>(new Date(Date.now() - 60_000).toISOString());
+  const latestReadAtRef = useRef<string>('');
   const activeProjectRef = useRef(activeProjectSlug);
   const activeChannelRef = useRef(activeChannel);
   const viewingChatRef = useRef(viewingChatTab);
@@ -598,12 +630,25 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setLocks((prev) => reconcileByJson(prev, data.locks ?? []));
 
       const incomingMessages = data.messages ?? [];
+      if (!sameProject) {
+        latestReadAtRef.current = '';
+      }
+      let newestServerRead = latestReadAtRef.current;
+      let newestMsgCreated = '';
       for (const m of incomingMessages) {
+        if (m.created_at > newestMsgCreated) {
+          newestMsgCreated = m.created_at;
+        }
         for (const r of m.reads ?? []) {
-          if (r.read_at > latestReadAtRef.current) {
-            latestReadAtRef.current = r.read_at;
+          if (r.read_at > newestServerRead) {
+            newestServerRead = r.read_at;
           }
         }
+      }
+      if (newestServerRead) {
+        latestReadAtRef.current = newestServerRead;
+      } else if (newestMsgCreated && !latestReadAtRef.current) {
+        latestReadAtRef.current = newestMsgCreated;
       }
       setMessages((prev) =>
         reconcileBootstrapMessages(prev, incomingMessages, sameProject ? resolvedProject : null),
@@ -990,12 +1035,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
     // Native iOS / Android: AppState-aware 2.5s incremental polling + periodic bootstrap reconciliation
     let cancelled = false;
+    let inFlight = false;
     let tickCount = 0;
     let timer: ReturnType<typeof setInterval> | null = null;
-    let appState: string = AppState.currentState ?? 'active';
+    let resumeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastAppState: string = AppState.currentState ?? 'active';
 
-    const runIncrementalSync = async (forceFull = false) => {
-      if (cancelled || appState !== 'active') return;
+    const runIncrementalSync = async (forceFull = false, retryOnResumeError = false) => {
+      if (cancelled || inFlight || AppState.currentState === 'background') return;
+      inFlight = true;
       tickCount += 1;
       try {
         if (forceFull || tickCount % 12 === 0) {
@@ -1012,7 +1060,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             }),
             api.listMessageReads({
               project: activeProjectRef.current || undefined,
-              since: latestReadAtRef.current,
+              since: latestReadAtRef.current || undefined,
               limit: 200,
             }),
             api
@@ -1047,26 +1095,36 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           handleUnauthorized();
         } else {
           setConnectionState('reconnecting');
+          if (retryOnResumeError && !resumeRetryTimer) {
+            resumeRetryTimer = setTimeout(() => {
+              resumeRetryTimer = null;
+              void runIncrementalSync(true, false);
+            }, 1400);
+          }
         }
+      } finally {
+        inFlight = false;
       }
     };
 
     setConnectionState('live');
+    void runIncrementalSync(false);
     timer = setInterval(() => {
       void runIncrementalSync(false);
     }, 2500);
 
     const sub = AppState.addEventListener('change', (nextState) => {
-      const wasBg = appState !== 'active';
-      appState = nextState;
+      const wasBg = lastAppState !== 'active';
+      lastAppState = nextState;
       if (wasBg && nextState === 'active') {
-        void runIncrementalSync(true);
+        void runIncrementalSync(true, true);
       }
     });
 
     return () => {
       cancelled = true;
       if (timer) clearInterval(timer);
+      if (resumeRetryTimer) clearTimeout(resumeRetryTimer);
       sub.remove();
     };
   }, [authPhase, activeProjectSlug, api, applyBootstrap, applyHubEvent, handleUnauthorized]);
@@ -1138,6 +1196,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     async (slug: string) => {
       setActiveProjectSlug(slug);
       activeProjectRef.current = slug;
+      latestReadAtRef.current = '';
       setUnreadByChannel({});
       setHasMoreByChannel({});
       setTypingIndicators([]);

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
     DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, SessionRoute,
-    SessionState,
+    SessionState, TypingIndicator,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -365,6 +365,31 @@ impl HubClient {
             .await
             .context("decode /api/dispatch/runs/retire-stale")?;
         Ok(parsed.retired)
+    }
+
+    /// Lists active typing indicators for a project channel (`GET /api/typing`).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn list_typing(
+        &self,
+        project_slug: &str,
+        channel: &str,
+    ) -> Result<Vec<TypingIndicator>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/typing", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[("project", project_slug), ("channel", channel)])
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("GET /api/typing")?;
+        ensure_ok(resp, "GET /api/typing")
+            .await?
+            .json()
+            .await
+            .context("decode /api/typing")
     }
 
     /// Best-effort typing indicator update for an executing routed turn.

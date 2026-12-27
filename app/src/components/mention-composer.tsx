@@ -270,9 +270,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [turnMode, setTurnMode] = useState<ComposerTurnMode>('auto');
     const prevValueRef = useRef(value);
+    const attachButtonRef = useRef<React.ComponentRef<typeof View>>(null);
     const formatButtonRef = useRef<React.ComponentRef<typeof View>>(null);
     const modeButtonRef = useRef<React.ComponentRef<typeof View>>(null);
     const { activeMenuId, openMenu, updateMenuItems, closeMenu } = useComposerBubbleMenu();
+    const attachMenuId = useMemo(
+      () => `composer-attach-${channel ?? 'default'}`,
+      [channel],
+    );
     const formatMenuId = useMemo(
       () => `composer-format-${channel ?? 'default'}`,
       [channel],
@@ -281,6 +286,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       () => `composer-mode-${channel ?? 'default'}`,
       [channel],
     );
+    const isAttachMenuOpen = activeMenuId === attachMenuId;
     const isFormatMenuOpen = activeMenuId === formatMenuId;
     const isModeMenuOpen = activeMenuId === modeMenuId;
     const isFormatMenuOpenRef = useRef(isFormatMenuOpen);
@@ -1068,6 +1074,55 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       openMenu,
     ]);
 
+    const handleToggleAttachMenu = useCallback(() => {
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      if (isAttachMenuOpen) {
+        closeMenu(attachMenuId);
+        return;
+      }
+      measureAnchor(attachButtonRef, (anchor) => {
+        openMenu({
+          id: attachMenuId,
+          anchor,
+          preferredWidth: 232,
+          items: [
+            {
+              key: 'photo',
+              label: 'Photo',
+              hint: 'Choose from photo library',
+              icon: 'photo',
+              accessibilityRole: 'button',
+              accessibilityLabel: 'Attach photo',
+              onPress: () => {
+                void handlePickPhoto();
+              },
+            },
+            {
+              key: 'files',
+              label: 'Files',
+              hint: 'Attach documents, code, or logs',
+              icon: 'file',
+              accessibilityRole: 'button',
+              accessibilityLabel: 'Attach files',
+              onPress: () => {
+                void handlePickFile();
+              },
+            },
+          ],
+        });
+      });
+    }, [
+      attachMenuId,
+      closeMenu,
+      handlePickFile,
+      handlePickPhoto,
+      isAttachMenuOpen,
+      measureAnchor,
+      openMenu,
+    ]);
+
     const handleToggleModeMenu = useCallback(() => {
       if (Platform.OS === 'ios') {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -1126,7 +1181,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             return;
           }
         }
-        if (native.key === 'Escape' && (isFormatMenuOpen || isModeMenuOpen)) {
+        if (native.key === 'Escape' && (isAttachMenuOpen || isFormatMenuOpen || isModeMenuOpen)) {
           e.preventDefault?.();
           closeMenu();
           return;
@@ -1141,6 +1196,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         closeMenu,
         filteredOptions,
         handleSubmit,
+        isAttachMenuOpen,
         isFormatMenuOpen,
         isModeMenuOpen,
         safeHighlight,
@@ -1456,49 +1512,41 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             alignItems: 'center',
           }}
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Attach photo"
-            onPress={() => void handlePickPhoto()}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: radius.full,
-              backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
-              borderWidth: 1,
-              borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
-            })}
-          >
-            <Icon name="photo" size={13} color={colors.accent} />
-            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-              Photo
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Attach file"
-            onPress={() => void handlePickFile()}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: radius.full,
-              backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
-              borderWidth: 1,
-              borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
-            })}
-          >
-            <Icon name="paperclip" size={13} color={colors.textSecondary} />
-            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-              File
-            </Text>
-          </Pressable>
+          <View ref={attachButtonRef} collapsable={false}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Attach photo or files"
+              accessibilityState={{ expanded: isAttachMenuOpen }}
+              onPress={handleToggleAttachMenu}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: radius.full,
+                backgroundColor:
+                  isAttachMenuOpen || attachments.length > 0 || pressed
+                    ? colors.accentSoft
+                    : colors.surfaceMuted,
+                borderWidth: 1,
+                borderColor:
+                  isAttachMenuOpen || attachments.length > 0 || pressed
+                    ? colors.accentBorder
+                    : colors.borderSubtle,
+              })}
+            >
+              <Icon
+                name="paperclip"
+                size={14}
+                color={
+                  isAttachMenuOpen || attachments.length > 0
+                    ? colors.accent
+                    : colors.textSecondary
+                }
+              />
+            </Pressable>
+          </View>
 
           <Pressable
             accessibilityRole="button"

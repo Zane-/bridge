@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 
+import { ActiveRunPill } from '@/components/active-run-pill';
 import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -24,6 +25,8 @@ import {
   formatStatusLabel,
   PRIORITY_ORDER,
 } from '@/lib/format';
+import { isRunActiveState } from '@/lib/run-lifecycle';
+import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Milestone, SessionRoute, WorkItem } from '@/types/bridge';
@@ -63,6 +66,8 @@ export function BoardScreen() {
     agents,
     caller,
     sessionRoutes,
+    activeRuns,
+    openRunInspector,
     activeProjectSlug,
     loading,
     refreshAll,
@@ -152,7 +157,13 @@ export function BoardScreen() {
     const acDone = ac.filter((c) => c.done).length;
     const subtasksCount = subtaskCountByParent[item.id] ?? 0;
     const blockersCount = item.blocked_by?.length ?? 0;
-    const itemRoutes = routesByItemId.get(item.id) ?? [];
+    const itemLiveRuns = matchRunsForItem(item, activeRuns).filter((r) =>
+      isRunActiveState(r.state),
+    );
+    const liveAgentIds = new Set(itemLiveRuns.map((r) => r.agent_id.toLowerCase()));
+    const itemRoutes = (routesByItemId.get(item.id) ?? []).filter(
+      (r) => !liveAgentIds.has(r.agent_id.toLowerCase()),
+    );
     const canDispatchRun =
       canWrite && item.status !== 'merged' && item.status !== 'closed';
     const itemMilestone = item.milestone_id ? milestoneById.get(item.milestone_id) : undefined;
@@ -167,7 +178,7 @@ export function BoardScreen() {
           borderRadius: radius.md,
           borderCurve: 'continuous',
           borderWidth: 1,
-          borderColor: colors.border,
+          borderColor: itemLiveRuns.length > 0 ? colors.accentBorder : colors.border,
           padding: spacing.md,
           gap: spacing.sm,
           overflow: 'hidden',
@@ -241,9 +252,20 @@ export function BoardScreen() {
           </View>
         ) : null}
 
-        {/* Active Scoped Runs on this item */}
-        {itemRoutes.length > 0 ? (
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+        {/* Active live sessions + scoped routes on this item */}
+        {itemLiveRuns.length > 0 || itemRoutes.length > 0 ? (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+            {itemLiveRuns.map((run) => {
+              const runAgent = findAgent(run.agent_id);
+              return (
+                <ActiveRunPill
+                  key={run.id}
+                  run={run}
+                  agentLabel={runAgent?.display_name || run.agent_id}
+                  onPress={openRunInspector}
+                />
+              );
+            })}
             {itemRoutes.map((route) => {
               const runAgent = findAgent(route.agent_id);
               const tone: BadgeTone =

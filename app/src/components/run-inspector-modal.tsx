@@ -779,10 +779,13 @@ export function RunInspectorModal() {
                 <Badge
                   label={
                     run.streams_events
-                      ? `Live stream · ${run.runtime || 'driver'}`
+                      ? run.runtime
+                        ? `Live · ${run.runtime}`
+                        : 'Live'
                       : `Summary on completion · ${run.runtime || 'driver'}`
                   }
                   tone={run.streams_events ? 'accent' : 'muted'}
+                  icon={run.streams_events ? 'broadcast' : undefined}
                 />
                 <Badge
                   label={run.permission_profile === 'worktree_edit' ? 'Worktree Edit' : 'Read-only'}

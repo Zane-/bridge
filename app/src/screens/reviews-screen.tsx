@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 
+import { ActiveRunPill } from '@/components/active-run-pill';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
@@ -22,6 +23,8 @@ import {
   sanitizeHttpUrl,
   shortSha,
 } from '@/lib/format';
+import { isRunActiveState } from '@/lib/run-lifecycle';
+import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ReviewBucket, ReviewSummary, WorkItem } from '@/types/bridge';
@@ -118,6 +121,9 @@ export function ReviewsScreen() {
   const router = useRouter();
   const {
     items,
+    agents,
+    activeRuns,
+    openRunInspector,
     reviewSummaries,
     activeProject,
     activeProjectSlug,
@@ -468,6 +474,9 @@ export function ReviewsScreen() {
             const prUrl = sanitizeHttpUrl(item.pr_url);
             const authorInfo = classifyModel(item.author_model, item.author_id);
             const blockers = summary.gate_blockers ?? [];
+            const itemLiveRuns = matchRunsForItem(item, activeRuns).filter((r) =>
+              isRunActiveState(r.state),
+            );
 
             return (
               <Pressable
@@ -589,6 +598,19 @@ export function ReviewsScreen() {
                   </View>
 
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {itemLiveRuns.map((run) => {
+                      const runAgent = agents.find(
+                        (a) => a.agent_id.toLowerCase() === run.agent_id.toLowerCase(),
+                      );
+                      return (
+                        <ActiveRunPill
+                          key={run.id}
+                          run={run}
+                          agentLabel={runAgent?.display_name || run.agent_id}
+                          onPress={openRunInspector}
+                        />
+                      );
+                    })}
                     <VerificationBadge
                       projectSlug={item.project_slug}
                       sha={summary.head_sha ?? item.head_sha}

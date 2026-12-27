@@ -118,8 +118,11 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(git diff:*)",
     "Bash(git add:*)",
     "Bash(git commit:*)",
-    "Bash(git push -u origin bridge/:*)",
-    "Bash(git push origin bridge/:*)",
+    // Glob, not `bridge/:*`: Claude's `:*` prefix form only matches at a word boundary, so
+    // `bridge/:*` never matched a real `bridge/<agent>/<scope>` branch and blocked every push.
+    // Refspecs that target main/master or `refs/` are hard-denied in the disallowed list.
+    "Bash(git push -u origin bridge/*)",
+    "Bash(git push origin bridge/*)",
     "Bash(git branch:*)",
     "Bash(git checkout:*)",
     "Bash(git rev-parse:*)",

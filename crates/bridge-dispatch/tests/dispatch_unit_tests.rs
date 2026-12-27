@@ -1444,8 +1444,10 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
     let allowed_tools: Vec<&str> = cspec_merge.args[allow_pos + 1].split(',').collect();
     // Blanket `Bash` must never be present in worktree_edit allowlist.
     assert!(!allowed_tools.contains(&"Bash"));
-    assert!(allowed_tools.contains(&"Bash(git push origin bridge/:*)"));
-    assert!(allowed_tools.contains(&"Bash(git push -u origin bridge/:*)"));
+    assert!(allowed_tools.contains(&"Bash(git push origin bridge/*)"));
+    assert!(allowed_tools.contains(&"Bash(git push -u origin bridge/*)"));
+    // `bridge/:*` only matches at a word boundary, so it never allowed a real branch push.
+    assert!(!allowed_tools.iter().any(|t| t.contains("bridge/:*")));
 
     let dis_pos = cspec_merge
         .args
@@ -1461,6 +1463,9 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
     assert!(disallowed.contains("Bash(git push * main*)"));
     assert!(disallowed.contains("Bash(git push * master*)"));
     assert!(disallowed.contains("Bash(git push * HEAD:main*)"));
+    // `bridge/x:main` style refspecs can't ride the `bridge/*` allow glob.
+    assert!(disallowed.contains("Bash(git push *:main*)"));
+    assert!(disallowed.contains("Bash(git push *:refs/*)"));
     assert!(disallowed.contains("Bash(git push * +*)"));
     assert!(disallowed.contains("Bash(git push --force*)"));
     assert!(disallowed.contains("Bash(launchctl:*)"));

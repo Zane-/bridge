@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ApprovalCard } from '@/components/approval-card';
 import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -20,6 +21,7 @@ import { CopyIconButton } from '@/components/copy-button';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
+import { InlineApprovalAuditChip } from '@/components/message-row';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
 import { formatItemDeepLink } from '@/lib/bridge-links';
@@ -31,10 +33,16 @@ import {
   sanitizeHttpUrl,
   shortSha,
 } from '@/lib/format';
+import {
+  buildChannelApprovalIndex,
+  collectMissingApprovalIds,
+  resolveInlineApproval,
+} from '@/lib/inline-approvals';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   AcceptanceCriterion,
+  ApprovalRequest,
   FindingSeverity,
   ItemStatus,
   Message,
@@ -71,11 +79,14 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     items,
     milestones,
     agents,
+    approvals,
     reviewsByItem,
     reviewSummaries,
     messages,
     sessionRoutes,
     resetSessionRoute,
+    loadChannelApprovals,
+    loadApprovalById,
     caller,
     claimItem,
     releaseItem,
@@ -142,6 +153,12 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     [items, itemId, fetchedItem],
   );
 
+  // Hydrate all approval & decision cards (including decided/expired) for this item thread.
+  useEffect(() => {
+    if (!itemId) return;
+    void loadChannelApprovals(`item:${itemId}`, item?.project_slug);
+  }, [item?.project_slug, itemId, loadChannelApprovals]);
+
   const parentItem = useMemo(
     () => (item?.parent_id ? items.find((i) => i.id === item.parent_id) ?? null : null),
     [items, item?.parent_id],
@@ -189,6 +206,28 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     }
     return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }, [fetchedMessages, messages, itemId]);
+
+  const { itemApprovalIndex, unlinkedItemApprovals } = useMemo(() => {
+    const channel = `item:${itemId}`;
+    const index = buildChannelApprovalIndex(approvals, channel, item?.project_slug);
+    const msgSeqs = new Set<number>(itemMessages.map((m) => m.seq));
+    const unlinked: ApprovalRequest[] = [];
+    for (const apr of approvals) {
+      if (apr.channel !== channel) continue;
+      if (apr.message_seq != null && msgSeqs.has(apr.message_seq)) continue;
+      if (apr.state === 'pending') {
+        unlinked.push(apr);
+      }
+    }
+    return { itemApprovalIndex: index, unlinkedItemApprovals: unlinked };
+  }, [approvals, item?.project_slug, itemId, itemMessages]);
+
+  useEffect(() => {
+    const missingIds = collectMissingApprovalIds(itemMessages, itemApprovalIndex);
+    for (const id of missingIds) {
+      void loadApprovalById(id);
+    }
+  }, [itemApprovalIndex, itemMessages, loadApprovalById]);
 
   const summary = item ? reviewSummaries[item.id] : undefined;
   const prUrl = sanitizeHttpUrl(item?.pr_url);
@@ -1566,14 +1605,22 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
               <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
                 {`Task Thread (${itemMessages.length})`}
               </Text>
+              {unlinkedItemApprovals.length > 0 ? (
+                <View style={{ gap: spacing.sm }}>
+                  {unlinkedItemApprovals.map((apr) => (
+                    <ApprovalCard key={apr.id} approval={apr} compact />
+                  ))}
+                </View>
+              ) : null}
               {itemMessages.length === 0 ? (
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Mention @neon or @tuppence below to discuss or edit this task collaboratively.
+                  Mention an agent below to discuss or work on this task collaboratively.
                 </Text>
               ) : (
                 itemMessages.map((m) => {
                   const agent = findAgent(m.author_id);
                   const isAdmin = m.author_role === 'admin';
+                  const resolved = resolveInlineApproval(m, itemApprovalIndex);
                   return (
                     <View
                       key={m.seq}
@@ -1605,7 +1652,17 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                         </View>
                         <CopyIconButton text={m.body} label="Copy task note" />
                       </View>
-                      <RichText content={m.body} />
+                      {resolved?.mode === 'card' ? (
+                        <ApprovalCard approval={resolved.approval} compact />
+                      ) : resolved?.mode === 'audit_chip' ? (
+                        <InlineApprovalAuditChip
+                          approval={resolved.approval}
+                          rawBody={m.body}
+                          foldLong={false}
+                        />
+                      ) : (
+                        <RichText content={m.body} />
+                      )}
                     </View>
                   );
                 })

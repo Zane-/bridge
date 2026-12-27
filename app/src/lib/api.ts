@@ -302,8 +302,15 @@ export function createBridgeApi(config: ApiClientConfig) {
     setThreadFollow: (id: string, following: boolean) =>
       request<ThreadFollow>('POST', `/api/threads/${encodeURIComponent(id)}/follow`, { following }),
 
-    listApprovals: (params?: { project?: string; state?: ApprovalState; limit?: number }) =>
-      request<ApprovalRequest[]>('GET', `/api/approvals${buildQuery(params)}`),
+    listApprovals: (params?: {
+      project?: string;
+      channel?: string;
+      state?: ApprovalState;
+      limit?: number;
+    }) => request<ApprovalRequest[]>('GET', `/api/approvals${buildQuery(params)}`),
+
+    getApproval: (id: string) =>
+      request<ApprovalRequest>('GET', `/api/approvals/${encodeURIComponent(id)}`),
 
     decideApproval: (
       id: string,

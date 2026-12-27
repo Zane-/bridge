@@ -193,6 +193,8 @@ interface BridgeStoreValue {
     patch: { pinned?: boolean; locked?: boolean },
   ) => Promise<ForumThread>;
   setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
+  loadChannelApprovals: (channel: string, projectOverride?: string) => Promise<ApprovalRequest[]>;
+  loadApprovalById: (id: string) => Promise<ApprovalRequest | null>;
   decideApproval: (
     id: string,
     decisionOrInput: string | DecideApprovalInput,
@@ -866,7 +868,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
       setThreads((prev) => reconcileByJson(prev, data.threads ?? []));
       if (data.approvals) {
-        setApprovals((prev) => reconcileByJson(prev, data.approvals ?? []));
+        const incomingApprovals = data.approvals;
+        setApprovals((prev) => {
+          if (!sameProject || !resolvedProject) {
+            return reconcileByJson(prev, incomingApprovals);
+          }
+          const incomingIds = new Set(incomingApprovals.map((a) => a.id));
+          const preserved = prev.filter(
+            (a) =>
+              !incomingIds.has(a.id) &&
+              a.project_slug === resolvedProject &&
+              a.state !== 'pending',
+          );
+          const merged = [...incomingApprovals, ...preserved].slice(0, 250);
+          return reconcileByJson(prev, merged);
+        });
       }
       const incomingPending =
         data.pending_approvals ??
@@ -2075,6 +2091,60 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
+  const failedApprovalIdsRef = useRef<Set<string>>(new Set());
+  const inflightApprovalChannelsRef = useRef<Set<string>>(new Set());
+
+  const loadChannelApprovalsAction = useCallback(
+    async (channel: string, projectOverride?: string): Promise<ApprovalRequest[]> => {
+      const cleanChannel = channel.trim();
+      const slug = (projectOverride ?? activeProjectRef.current)?.trim();
+      if (!cleanChannel || !slug) return [];
+      const key = `${slug}:${cleanChannel}`;
+      if (inflightApprovalChannelsRef.current.has(key)) return [];
+      inflightApprovalChannelsRef.current.add(key);
+      try {
+        const fetched = await api.listApprovals({
+          project: slug,
+          channel: cleanChannel,
+          limit: 200,
+        });
+        if (fetched.length > 0) {
+          setApprovals((prev) => {
+            let next = prev;
+            for (const apr of fetched) {
+              next = upsertByKey(next, apr, (a) => a.id);
+            }
+            return next;
+          });
+        }
+        return fetched;
+      } catch {
+        // Older hubs without `?channel=` or transient errors fall back gracefully.
+        return [];
+      } finally {
+        inflightApprovalChannelsRef.current.delete(key);
+      }
+    },
+    [api],
+  );
+
+  const loadApprovalByIdAction = useCallback(
+    async (id: string): Promise<ApprovalRequest | null> => {
+      const normalized = id.trim().toLowerCase();
+      if (!normalized || failedApprovalIdsRef.current.has(normalized)) return null;
+      try {
+        const fetched = await api.getApproval(id.trim());
+        setApprovals((prev) => upsertByKey(prev, fetched, (a) => a.id));
+        return fetched;
+      } catch {
+        // Remember 404/403 IDs for this session so scroll re-renders never loop on them.
+        failedApprovalIdsRef.current.add(normalized);
+        return null;
+      }
+    },
+    [api],
+  );
+
   const decideApprovalAction = useCallback(
     async (
       id: string,
@@ -2554,6 +2624,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       sendTestPush: sendTestPushAction,
       updateThread,
       setThreadFollow: setThreadFollowAction,
+      loadChannelApprovals: loadChannelApprovalsAction,
+      loadApprovalById: loadApprovalByIdAction,
       decideApproval: decideApprovalAction,
       cancelApproval: cancelApprovalAction,
       syncGitHub,
@@ -2664,6 +2736,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       sendTestPushAction,
       updateThread,
       setThreadFollowAction,
+      loadChannelApprovalsAction,
+      loadApprovalByIdAction,
       decideApprovalAction,
       cancelApprovalAction,
       syncGitHub,

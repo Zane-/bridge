@@ -1,7 +1,9 @@
+import * as Haptics from 'expo-haptics';
 import * as Linking from 'expo-linking';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   Text,
@@ -12,16 +14,35 @@ import {
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import type { DiffStaleInfo, DraftFindingItem } from '@/components/pr-review-composer';
+import { RichText } from '@/components/rich-text';
 import { ApiError } from '@/lib/api';
 import {
   type AnchoredFinding,
   type FileAnchors,
   formatDraftSummaryWithRemovedLine,
-  indexDraftFindingsForFile,
+  indexDraftFindingsForFile as indexAnchoredDraftFindingsForFile,
   indexReviewFindingsOnDiff,
+  normalizeDiffPath,
+  parseFileLineReferences,
   resolveDiffLineDraftTarget,
 } from '@/lib/diff-anchors';
-import { formatVerdictLabel, sanitizeHttpUrl, shortSha } from '@/lib/format';
+import {
+  createSingleLineSelection,
+  type DiffHighlightTone,
+  type DiffSelectionRange,
+  extendSelectionInHunk,
+  extractSelectionSnippet,
+  formatSelectionRef,
+  type InlineDiffComment,
+  indexInlineCommentsForFile,
+  isLineInSelection,
+  matchLineRangeKeysInFile,
+  mergeHighlightTone,
+  selectionLineCount,
+  severityToHighlightTone,
+  stepSelectionEnd,
+} from '@/lib/diff-selection';
+import { formatRelativeTime, formatVerdictLabel, sanitizeHttpUrl, shortSha } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -31,6 +52,7 @@ import type {
   DiffLine,
   FindingSeverity,
   ItemDiffResponse,
+  Message,
   ReviewRecord,
   WorkItem,
 } from '@/types/bridge';
@@ -38,13 +60,20 @@ import type {
 export interface PrDiffViewerProps {
   item: WorkItem;
   reviews: ReviewRecord[];
-  onCommentOnLine?: (filePath: string, lineNumber: number | null) => void;
+  messages?: Message[];
+  onCommentOnLine?: (
+    filePath: string,
+    startLine: number | null,
+    endLine?: number | null,
+  ) => void;
+  onPostInlineComment?: (payload: { fileLine: string; body: string }) => Promise<void>;
   canReview?: boolean;
   draftFindings?: DraftFindingItem[];
   onAddDraftFinding?: (finding: Omit<DraftFindingItem, 'id'>) => void;
   onRemoveDraftFinding?: (id: string) => void;
   onDiffStateChange?: (info: DiffStaleInfo | null) => void;
   refreshNonce?: number;
+  onDiffSummary?: (summary: { filesCount: number; additions: number; deletions: number } | null) => void;
 }
 
 function severityTone(sev: FindingSeverity): BadgeTone {
@@ -89,13 +118,7 @@ function formatLineNumber(num?: number | null): string {
 const INITIAL_FILE_LINE_CAP = 200;
 const SHOW_MORE_LINE_STEP = 200;
 
-interface ActiveInlineDraft {
-  filePath: string;
-  lineKey: string;
-  fileLine: string;
-  lineNumber: number | null;
-  removedOldLine: number | null;
-}
+type InlineComposerMode = 'comment' | 'finding';
 
 const DRAFT_SEVERITIES: { value: FindingSeverity; label: string; tone: BadgeTone }[] = [
   { value: 'low', label: 'Low', tone: 'muted' },
@@ -108,9 +131,80 @@ interface HunkSegment {
   lines: { line: DiffLine; lineIdx: number }[];
   trailingFindings: AnchoredFinding[];
   trailingDrafts: DraftFindingItem[];
+  trailingComments: InlineDiffComment[];
   trailingComposerKey: string | null;
 }
 
+interface IndexedDraftsForFile {
+  byLineKey: Record<string, DraftFindingItem[]>;
+  highlightedTones: Record<string, DiffHighlightTone>;
+}
+
+function indexDraftFindingsWithHighlights(
+  file: DiffFile,
+  draftFindings: ReadonlyArray<DraftFindingItem>,
+): IndexedDraftsForFile {
+  const byLineKey = indexAnchoredDraftFindingsForFile(file, draftFindings);
+  const highlightedTones: Record<string, DiffHighlightTone> = {};
+  if (draftFindings.length === 0) return { byLineKey, highlightedTones };
+  const normFile = normalizeDiffPath(file.path);
+
+  for (const [key, list] of Object.entries(byLineKey)) {
+    for (const draft of list) {
+      highlightedTones[key] = mergeHighlightTone(
+        highlightedTones[key],
+        severityToHighlightTone(draft.severity),
+      );
+    }
+  }
+  for (const draft of draftFindings) {
+    const tone = severityToHighlightTone(draft.severity);
+    for (const ref of parseFileLineReferences(draft.file_line)) {
+      if (ref.startLine === null) continue;
+      if (ref.path !== normFile && !normFile.endsWith(`/${ref.path}`)) continue;
+      const matched = matchLineRangeKeysInFile(file, ref.startLine, ref.endLine);
+      for (const key of matched.keys) {
+        highlightedTones[key] = mergeHighlightTone(highlightedTones[key], tone);
+      }
+    }
+  }
+  return { byLineKey, highlightedTones };
+}
+
+function buildFileHighlightTones(
+  file: DiffFile,
+  anchors: FileAnchors | undefined,
+  draftHighlights: Record<string, DiffHighlightTone> | undefined,
+  inlineCommentHighlights: Record<string, true> | undefined,
+): Record<string, DiffHighlightTone> {
+  const tones: Record<string, DiffHighlightTone> = {};
+  if (anchors) {
+    for (const [lineKey, list] of Object.entries(anchors.byLineKey)) {
+      for (const entry of list) {
+        const tone = severityToHighlightTone(entry.finding.severity);
+        tones[lineKey] = mergeHighlightTone(tones[lineKey], tone);
+        for (const ref of parseFileLineReferences(entry.finding.file_line)) {
+          if (ref.startLine === null) continue;
+          const matched = matchLineRangeKeysInFile(file, ref.startLine, ref.endLine);
+          for (const k of matched.keys) {
+            tones[k] = mergeHighlightTone(tones[k], tone);
+          }
+        }
+      }
+    }
+  }
+  if (draftHighlights) {
+    for (const [k, tone] of Object.entries(draftHighlights)) {
+      tones[k] = mergeHighlightTone(tones[k], tone);
+    }
+  }
+  if (inlineCommentHighlights) {
+    for (const k of Object.keys(inlineCommentHighlights)) {
+      tones[k] = mergeHighlightTone(tones[k], 'accent');
+    }
+  }
+  return tones;
+}
 interface VisibleFileSlice {
   hunks: { hunk: DiffHunk; hIdx: number; visibleLines: number }[];
   renderedLines: number;
@@ -161,6 +255,7 @@ function segmentHunkByFindings(
   anchors: FileAnchors | undefined,
   maxLines = hunk.lines.length,
   draftsByLineKey?: Record<string, DraftFindingItem[]>,
+  commentsByLineKey?: Record<string, InlineDiffComment[]>,
   activeComposerKey?: string | null,
 ): HunkSegment[] {
   const segments: HunkSegment[] = [];
@@ -174,13 +269,20 @@ function segmentHunkByFindings(
     const key = `${hunkIdx}:${lIdx}`;
     const matched = anchors?.byLineKey[key] ?? [];
     const matchedDrafts = draftsByLineKey?.[key] ?? [];
+    const matchedComments = commentsByLineKey?.[key] ?? [];
     const hasComposer = activeComposerKey === key;
 
-    if (matched.length > 0 || matchedDrafts.length > 0 || hasComposer) {
+    if (
+      matched.length > 0 ||
+      matchedDrafts.length > 0 ||
+      matchedComments.length > 0 ||
+      hasComposer
+    ) {
       segments.push({
         lines: currentLines,
         trailingFindings: matched,
         trailingDrafts: matchedDrafts,
+        trailingComments: matchedComments,
         trailingComposerKey: hasComposer ? key : null,
       });
       currentLines = [];
@@ -192,6 +294,7 @@ function segmentHunkByFindings(
       lines: currentLines,
       trailingFindings: [],
       trailingDrafts: [],
+      trailingComments: [],
       trailingComposerKey: null,
     });
   }
@@ -308,13 +411,16 @@ function AnchoredFindingCard({
 export function PrDiffViewer({
   item,
   reviews,
+  messages = [],
   onCommentOnLine,
+  onPostInlineComment,
   canReview = false,
   draftFindings = [],
   onAddDraftFinding,
   onRemoveDraftFinding,
   onDiffStateChange,
   refreshNonce = 0,
+  onDiffSummary,
 }: PrDiffViewerProps) {
   const { colors } = useAppTheme();
   const { api, agents, copyText } = useBridgeStore();
@@ -330,57 +436,172 @@ export function PrDiffViewer({
   const [fileLineLimits, setFileLineLimits] = useState<Record<string, number>>({});
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
 
-  // Inline line-anchored draft finding composer state
-  const [inlineDraft, setInlineDraft] = useState<ActiveInlineDraft | null>(null);
+  // Custom single-line or multi-line diff highlight & inline composer state
+  const [selection, setSelection] = useState<DiffSelectionRange | null>(null);
+  const [pickingRangeEnd, setPickingRangeEnd] = useState(false);
+  const [inlineMode, setInlineMode] = useState<InlineComposerMode>(
+    onPostInlineComment ? 'comment' : 'finding',
+  );
+  const [inlineCommentText, setInlineCommentText] = useState('');
+  const [postingInlineComment, setPostingInlineComment] = useState(false);
   const [inlineSeverity, setInlineSeverity] = useState<FindingSeverity>('medium');
   const [inlineSummary, setInlineSummary] = useState('');
   const [inlineFix, setInlineFix] = useState('');
 
   const canDraftInline = Boolean(canReview && onAddDraftFinding);
-  const canInteractWithLine = Boolean(canDraftInline || onCommentOnLine);
+  const canPostCommentInline = Boolean(onPostInlineComment);
+  const canInteractWithLine = Boolean(canDraftInline || canPostCommentInline || onCommentOnLine);
 
-  const handleLineNumberPress = (
+  const [removedOldLine, setRemovedOldLine] = useState<number | null>(null);
+  const [singleDeletedAnchorRef, setSingleDeletedAnchorRef] = useState<string | null>(null);
+
+  const clearSelection = useCallback(() => {
+    setSelection(null);
+    setPickingRangeEnd(false);
+    setRemovedOldLine(null);
+    setSingleDeletedAnchorRef(null);
+    setInlineCommentText('');
+    setInlineSummary('');
+    setInlineFix('');
+  }, []);
+
+  const handleLinePress = (
     file: DiffFile,
+    hunk: DiffHunk,
     hunkIdx: number,
     lineIdx: number,
+    lineNumber: number | null,
+    shiftPressed = false,
   ) => {
-    const lineKey = `${hunkIdx}:${lineIdx}`;
-    const target = resolveDiffLineDraftTarget(file, hunkIdx, lineIdx);
-    if (canDraftInline) {
-      if (inlineDraft?.filePath === file.path && inlineDraft.lineKey === lineKey) {
-        setInlineDraft(null);
-      } else {
-        setInlineDraft({
-          filePath: file.path,
-          lineKey,
-          fileLine: target.fileLine,
-          lineNumber: target.lineNumber,
-          removedOldLine: target.removedOldLine,
-        });
-        setInlineSeverity('medium');
-        setInlineSummary('');
-        setInlineFix('');
-      }
+    if (!canInteractWithLine) return;
+    const preferOld = file.status === 'deleted';
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+
+    // Extend active selection into a custom multi-line range on range-pick mode or Shift+Click
+    if (
+      selection &&
+      selection.filePath === file.path &&
+      selection.hunkIdx === hunkIdx &&
+      (pickingRangeEnd || shiftPressed)
+    ) {
+      setSelection(extendSelectionInHunk(selection, hunk, lineIdx, preferOld));
+      setPickingRangeEnd(false);
+      setRemovedOldLine(null);
+      setSingleDeletedAnchorRef(null);
       return;
     }
-    onCommentOnLine?.(file.path, target.lineNumber);
+
+    // Tapping the exact single selected line again toggles it closed
+    if (
+      selection &&
+      selection.filePath === file.path &&
+      selection.hunkIdx === hunkIdx &&
+      selection.startLineIdx === lineIdx &&
+      selection.endLineIdx === lineIdx
+    ) {
+      clearSelection();
+      return;
+    }
+
+    const draftTarget = resolveDiffLineDraftTarget(file, hunkIdx, lineIdx);
+    if (canPostCommentInline || canDraftInline) {
+      setSelection(
+        createSingleLineSelection(
+          file.path,
+          hunkIdx,
+          lineIdx,
+          draftTarget.lineNumber ?? lineNumber,
+        ),
+      );
+      setPickingRangeEnd(false);
+      setRemovedOldLine(draftTarget.removedOldLine);
+      setSingleDeletedAnchorRef(
+        draftTarget.removedOldLine !== null ? draftTarget.fileLine : null,
+      );
+      setInlineMode(canPostCommentInline ? 'comment' : 'finding');
+      setInlineCommentText('');
+      setInlineSeverity('medium');
+      setInlineSummary('');
+      setInlineFix('');
+      return;
+    }
+    onCommentOnLine?.(file.path, draftTarget.lineNumber ?? lineNumber, draftTarget.lineNumber ?? lineNumber);
   };
 
+  const handleLineLongPress = (
+    file: DiffFile,
+    hunk: DiffHunk,
+    hunkIdx: number,
+    lineIdx: number,
+    lineNumber: number | null,
+  ) => {
+    if (!canInteractWithLine) return;
+    const preferOld = file.status === 'deleted';
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    }
+    if (selection && selection.filePath === file.path && selection.hunkIdx === hunkIdx) {
+      setSelection(extendSelectionInHunk(selection, hunk, lineIdx, preferOld));
+      setPickingRangeEnd(false);
+      setRemovedOldLine(null);
+      setSingleDeletedAnchorRef(null);
+      return;
+    }
+    setSelection(createSingleLineSelection(file.path, hunkIdx, lineIdx, lineNumber));
+    setPickingRangeEnd(true);
+    setRemovedOldLine(null);
+    setSingleDeletedAnchorRef(null);
+    setInlineMode(canPostCommentInline ? 'comment' : 'finding');
+  };
+
+  const handleStepSelection = (file: DiffFile, hunk: DiffHunk, delta: 1 | -1) => {
+    if (!selection) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    setSelection(stepSelectionEnd(selection, hunk, delta, file.status === 'deleted'));
+    setPickingRangeEnd(false);
+    setRemovedOldLine(null);
+    setSingleDeletedAnchorRef(null);
+  };
+
+  const activeSelectionRef = selection
+    ? selection.startLineIdx === selection.endLineIdx && singleDeletedAnchorRef
+      ? singleDeletedAnchorRef
+      : formatSelectionRef(selection)
+    : '';
+
   const handleSaveInlineDraft = () => {
-    if (!inlineDraft || !onAddDraftFinding) return;
+    if (!selection || !onAddDraftFinding) return;
     const trimmed = inlineSummary.trim();
     if (!trimmed) return;
     onAddDraftFinding({
-      file_line: inlineDraft.fileLine,
+      file_line: activeSelectionRef,
       severity: inlineSeverity,
-      summary: formatDraftSummaryWithRemovedLine(trimmed, inlineDraft.removedOldLine),
+      summary: formatDraftSummaryWithRemovedLine(trimmed, removedOldLine),
       fix: inlineFix.trim() || undefined,
-      anchorFilePath: inlineDraft.filePath,
-      anchorLineKey: inlineDraft.lineKey,
+      anchorFilePath: selection.filePath,
+      anchorLineKey: `${selection.hunkIdx}:${selection.endLineIdx}`,
     });
-    setInlineDraft(null);
-    setInlineSummary('');
-    setInlineFix('');
+    clearSelection();
+  };
+
+  const handleSubmitInlineComment = async () => {
+    if (!selection || !onPostInlineComment || postingInlineComment) return;
+    const trimmed = inlineCommentText.trim();
+    if (!trimmed) return;
+    setPostingInlineComment(true);
+    try {
+      await onPostInlineComment({
+        fileLine: formatSelectionRef(selection),
+        body: trimmed,
+      });
+      clearSelection();
+    } finally {
+      setPostingInlineComment(false);
+    }
   };
 
   const requestNonceRef = useRef(0);
@@ -439,6 +660,19 @@ export function PrDiffViewer({
     });
   }, [diff, item.id, onDiffStateChange]);
 
+  useEffect(() => {
+    if (!onDiffSummary) return;
+    if (!diff) {
+      onDiffSummary(null);
+      return;
+    }
+    onDiffSummary({
+      filesCount: diff.files.length,
+      additions: diff.total_additions,
+      deletions: diff.total_deletions,
+    });
+  }, [diff, onDiffSummary]);
+
   const anchorIndex = useMemo(() => {
     if (!diff) {
       return {
@@ -484,10 +718,10 @@ export function PrDiffViewer({
     }
     setExpandedFiles(next);
     setFileLineLimits({});
-    setInlineDraft(null);
+    clearSelection();
     setOnlyFlagged(false);
     setFocusedPath(null);
-  }, [anchorIndex.byFilePath, diff]);
+  }, [anchorIndex.byFilePath, clearSelection, diff]);
 
   if (!canLoadDiff) return null;
 
@@ -910,7 +1144,7 @@ export function PrDiffViewer({
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
               {canInteractWithLine ? (
                 <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-                  {canDraftInline ? 'Tap a line # to add finding' : 'Tap a line # to comment'}
+                  Tap a line to comment · hold to highlight range
                 </Text>
               ) : null}
               {visibleFiles.length > 0 ? (
@@ -1059,12 +1293,26 @@ export function PrDiffViewer({
                   isExpanded && !file.binary && file.hunks.length > 0
                     ? sliceFileHunksByLineLimit(file, anchors, fileLineLimit)
                     : null;
-                const fileDraftsByLine =
+                const indexedDrafts =
                   isExpanded && draftFindings.length > 0
-                    ? indexDraftFindingsForFile(file, draftFindings)
+                    ? indexDraftFindingsWithHighlights(file, draftFindings)
                     : undefined;
+                const indexedComments =
+                  isExpanded && messages.length > 0
+                    ? indexInlineCommentsForFile(file, messages)
+                    : undefined;
+                const fileHighlightTones = isExpanded
+                  ? buildFileHighlightTones(
+                      file,
+                      anchors,
+                      indexedDrafts?.highlightedTones,
+                      indexedComments?.highlightedLineKeys,
+                    )
+                  : {};
                 const activeFileComposerKey =
-                  inlineDraft?.filePath === file.path ? inlineDraft.lineKey : null;
+                  selection?.filePath === file.path
+                    ? `${selection.hunkIdx}:${selection.endLineIdx}`
+                    : null;
 
                 return (
                   <View
@@ -1196,7 +1444,8 @@ export function PrDiffViewer({
                                 hIdx,
                                 anchors,
                                 visibleLines,
-                                fileDraftsByLine,
+                                indexedDrafts?.byLineKey,
+                                indexedComments?.byLineKey,
                                 activeFileComposerKey,
                               );
                               return (
@@ -1236,61 +1485,119 @@ export function PrDiffViewer({
                                           {seg.lines.map(({ line, lineIdx }) => {
                                             const isAdd = line.kind === 'add';
                                             const isDel = line.kind === 'del';
-                                            const rowBg = isAdd
-                                              ? colors.successSoft
-                                              : isDel
-                                                ? colors.dangerSoft
-                                                : 'transparent';
-                                            const prefix = isAdd ? '+' : isDel ? '-' : ' ';
-                                            const prefixColor = isAdd
-                                              ? colors.success
-                                              : isDel
+                                            const lineKey = `${hIdx}:${lineIdx}`;
+                                            const inSelection = isLineInSelection(
+                                              selection,
+                                              file.path,
+                                              hIdx,
+                                              lineIdx,
+                                            );
+                                            const isSelStart =
+                                              inSelection && selection?.startLineIdx === lineIdx;
+                                            const isSelEnd =
+                                              inSelection && selection?.endLineIdx === lineIdx;
+                                            const persistedTone = fileHighlightTones[lineKey];
+                                            const leftBarColor = inSelection
+                                              ? colors.accent
+                                              : persistedTone === 'danger'
                                                 ? colors.danger
-                                                : colors.textMuted;
-                                            const isDeletedInModifiedFile =
-                                              file.status !== 'deleted' &&
-                                              line.new_line == null &&
-                                              line.old_line != null;
-                                            const labelLineNum =
-                                              line.new_line ?? line.old_line ?? null;
+                                                : persistedTone === 'warning'
+                                                  ? colors.warning
+                                                  : persistedTone === 'accent'
+                                                    ? colors.accent
+                                                    : 'transparent';
+                                            const rowBg = inSelection
+                                              ? colors.accentSoft
+                                              : persistedTone === 'danger'
+                                                ? colors.dangerSoft
+                                                : persistedTone === 'warning'
+                                                  ? colors.warningSoft
+                                                  : persistedTone === 'accent'
+                                                    ? colors.accentSoft
+                                                    : isAdd
+                                                      ? colors.successSoft
+                                                      : isDel
+                                                        ? colors.dangerSoft
+                                                        : 'transparent';
+                                            const prefix = isAdd ? '+' : isDel ? '-' : ' ';
+                                            const prefixColor = inSelection
+                                              ? colors.accent
+                                              : isAdd
+                                                ? colors.success
+                                                : isDel
+                                                  ? colors.danger
+                                                  : colors.textMuted;
+                                            const commentLineNum =
+                                              file.status === 'deleted'
+                                                ? (line.old_line ?? line.new_line ?? null)
+                                                : (line.new_line ?? line.old_line ?? null);
 
                                             return (
-                                              <View
-                                                key={`${hIdx}:${lineIdx}`}
-                                                style={{
+                                              <Pressable
+                                                key={lineKey}
+                                                accessibilityRole={
+                                                  canInteractWithLine ? 'button' : 'none'
+                                                }
+                                                accessibilityLabel={
+                                                  commentLineNum !== null
+                                                    ? `Highlight line ${file.path}:${commentLineNum}`
+                                                    : undefined
+                                                }
+                                                disabled={!canInteractWithLine}
+                                                delayLongPress={240}
+                                                onPress={(e) => {
+                                                  const shift = Boolean(
+                                                    (e?.nativeEvent as { shiftKey?: boolean } | undefined)
+                                                      ?.shiftKey,
+                                                  );
+                                                  handleLinePress(
+                                                    file,
+                                                    hunk,
+                                                    hIdx,
+                                                    lineIdx,
+                                                    commentLineNum,
+                                                    shift,
+                                                  );
+                                                }}
+                                                onLongPress={() =>
+                                                  handleLineLongPress(
+                                                    file,
+                                                    hunk,
+                                                    hIdx,
+                                                    lineIdx,
+                                                    commentLineNum,
+                                                  )
+                                                }
+                                                style={({ pressed }) => ({
                                                   flexDirection: 'row',
                                                   alignItems: 'flex-start',
-                                                  backgroundColor: rowBg,
+                                                  backgroundColor: pressed
+                                                    ? colors.accentSoft
+                                                    : rowBg,
+                                                  borderLeftWidth: 3,
+                                                  borderLeftColor: leftBarColor,
+                                                  borderTopWidth: isSelStart ? 1 : 0,
+                                                  borderTopColor: isSelStart
+                                                    ? colors.accentBorder
+                                                    : 'transparent',
+                                                  borderBottomWidth: isSelEnd ? 1 : 0,
+                                                  borderBottomColor: isSelEnd
+                                                    ? colors.accentBorder
+                                                    : 'transparent',
                                                   paddingRight: spacing.md,
-                                                }}
+                                                })}
                                               >
-                                                <Pressable
-                                                  accessibilityRole={
-                                                    canInteractWithLine ? 'button' : 'none'
-                                                  }
-                                                  accessibilityLabel={
-                                                    labelLineNum !== null
-                                                      ? `${canDraftInline ? 'Add finding on' : 'Comment on'} ${file.path}:${labelLineNum}${isDeletedInModifiedFile ? ' (removed line)' : ''}`
-                                                      : undefined
-                                                  }
-                                                  disabled={!canInteractWithLine}
-                                                  onPress={() =>
-                                                    handleLineNumberPress(file, hIdx, lineIdx)
-                                                  }
-                                                  style={({ pressed }) => ({
+                                                <View
+                                                  style={{
                                                     flexDirection: 'row',
                                                     alignItems: 'center',
                                                     paddingHorizontal: 6,
                                                     paddingVertical: 1,
                                                     borderRightWidth: 1,
-                                                    borderRightColor: colors.borderSubtle,
-                                                    backgroundColor:
-                                                      activeFileComposerKey === `${hIdx}:${lineIdx}`
-                                                        ? colors.accentSoft
-                                                        : pressed
-                                                          ? colors.accentSoft
-                                                          : 'transparent',
-                                                  })}
+                                                    borderRightColor: inSelection
+                                                      ? colors.accentBorder
+                                                      : colors.borderSubtle,
+                                                  }}
                                                 >
                                                   <Text
                                                     style={[
@@ -1298,7 +1605,10 @@ export function PrDiffViewer({
                                                       {
                                                         width: 34,
                                                         textAlign: 'right',
-                                                        color: colors.textMuted,
+                                                        color: inSelection
+                                                          ? colors.accent
+                                                          : colors.textMuted,
+                                                        fontWeight: inSelection ? '700' : '400',
                                                         fontSize: 11,
                                                         lineHeight: 18,
                                                         paddingRight: 5,
@@ -1313,7 +1623,10 @@ export function PrDiffViewer({
                                                       {
                                                         width: 34,
                                                         textAlign: 'right',
-                                                        color: colors.textMuted,
+                                                        color: inSelection
+                                                          ? colors.accent
+                                                          : colors.textMuted,
+                                                        fontWeight: inSelection ? '700' : '400',
                                                         fontSize: 11,
                                                         lineHeight: 18,
                                                       },
@@ -1321,7 +1634,7 @@ export function PrDiffViewer({
                                                   >
                                                     {formatLineNumber(line.new_line)}
                                                   </Text>
-                                                </Pressable>
+                                                </View>
 
                                                 <Text
                                                   style={[
@@ -1341,7 +1654,7 @@ export function PrDiffViewer({
                                                 </Text>
 
                                                 <Text
-                                                  selectable
+                                                  selectable={Platform.OS === 'web'}
                                                   style={[
                                                     typography.mono,
                                                     {
@@ -1355,7 +1668,7 @@ export function PrDiffViewer({
                                                 >
                                                   {line.text.length > 0 ? line.text : ' '}
                                                 </Text>
-                                              </View>
+                                              </Pressable>
                                             );
                                           })}
                                         </View>
@@ -1424,7 +1737,56 @@ export function PrDiffViewer({
                                         </View>
                                       ))}
 
-                                      {seg.trailingComposerKey && inlineDraft ? (
+                                      {seg.trailingComments.map((comment) => (
+                                        <View
+                                          key={`c-${comment.seq}`}
+                                          style={{
+                                            backgroundColor:
+                                              comment.authorRole === 'admin'
+                                                ? colors.humanSoft
+                                                : colors.surface,
+                                            borderTopWidth: 1,
+                                            borderBottomWidth: 1,
+                                            borderLeftWidth: 3,
+                                            borderColor:
+                                              comment.authorRole === 'admin'
+                                                ? colors.humanBorder
+                                                : colors.borderSubtle,
+                                            borderLeftColor: colors.accent,
+                                            paddingHorizontal: spacing.md,
+                                            paddingVertical: spacing.sm,
+                                            gap: 4,
+                                          }}
+                                        >
+                                          <View
+                                            style={{
+                                              flexDirection: 'row',
+                                              alignItems: 'center',
+                                              justifyContent: 'space-between',
+                                              gap: spacing.xs,
+                                              flexWrap: 'wrap',
+                                            }}
+                                          >
+                                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                              <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                                                {comment.authorDisplay || findAgentName(comment.authorId)}
+                                              </Text>
+                                              {comment.authorRole === 'admin' ? (
+                                                <Badge label="Human" tone="accent" icon="shield" />
+                                              ) : null}
+                                              <Text style={[typography.mono, { color: colors.accent, fontSize: 11 }]}>
+                                                {comment.fileLine}
+                                              </Text>
+                                            </View>
+                                            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                                              {formatRelativeTime(comment.createdAt)}
+                                            </Text>
+                                          </View>
+                                          <RichText content={comment.body} />
+                                        </View>
+                                      ))}
+
+                                      {seg.trailingComposerKey && selection ? (
                                         <View
                                           style={{
                                             backgroundColor: colors.surface,
@@ -1438,6 +1800,7 @@ export function PrDiffViewer({
                                             gap: spacing.xs + 2,
                                           }}
                                         >
+                                          {/* Highlighted Range Header & Custom Range Stepper Controls */}
                                           <View
                                             style={{
                                               flexDirection: 'row',
@@ -1447,165 +1810,412 @@ export function PrDiffViewer({
                                               flexWrap: 'wrap',
                                             }}
                                           >
-                                            <Text style={[typography.mono, { color: colors.accent, fontSize: 11.5, fontWeight: '700' }]}>
-                                              {inlineDraft.removedOldLine !== null
-                                                ? `+ Finding on ${inlineDraft.fileLine} (removed old L${inlineDraft.removedOldLine})`
-                                                : `+ Finding on ${inlineDraft.fileLine}`}
-                                            </Text>
-                                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                                              {onCommentOnLine ? (
-                                                <Pressable
-                                                  accessibilityRole="button"
-                                                  onPress={() => {
-                                                    const { filePath: fp, lineNumber: ln } = inlineDraft;
-                                                    setInlineDraft(null);
-                                                    onCommentOnLine(fp, ln);
-                                                  }}
-                                                >
-                                                  <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                                                    Quote in chat
-                                                  </Text>
-                                                </Pressable>
-                                              ) : null}
+                                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', flex: 1 }}>
+                                              <Text
+                                                numberOfLines={1}
+                                                style={[
+                                                  typography.mono,
+                                                  { color: colors.accent, fontSize: 11.5, fontWeight: '700' },
+                                                ]}
+                                              >
+                                                {removedOldLine !== null
+                                                  ? `${activeSelectionRef} (removed old L${removedOldLine})`
+                                                  : activeSelectionRef}
+                                              </Text>
+                                              <Badge
+                                                label={
+                                                  selectionLineCount(selection) === 1
+                                                    ? '1 line'
+                                                    : `${selectionLineCount(selection)} lines`
+                                                }
+                                                tone="accent"
+                                              />
+                                            </View>
+
+                                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                                               <Pressable
                                                 accessibilityRole="button"
-                                                accessibilityLabel="Close inline finding form"
-                                                onPress={() => setInlineDraft(null)}
+                                                accessibilityLabel="Shrink highlighted range"
+                                                disabled={selection.endLineIdx <= selection.startLineIdx}
+                                                onPress={() => handleStepSelection(file, hunk, -1)}
+                                                style={{
+                                                  paddingHorizontal: 6,
+                                                  paddingVertical: 2,
+                                                  borderRadius: radius.xs,
+                                                  borderWidth: 1,
+                                                  borderColor: colors.border,
+                                                  backgroundColor: colors.surfaceRaised,
+                                                  opacity:
+                                                    selection.endLineIdx <= selection.startLineIdx
+                                                      ? 0.4
+                                                      : 1,
+                                                }}
+                                              >
+                                                <Text style={[typography.mono, { fontSize: 11, color: colors.textSecondary, fontWeight: '700' }]}>
+                                                  -1
+                                                </Text>
+                                              </Pressable>
+                                              <Pressable
+                                                accessibilityRole="button"
+                                                accessibilityLabel="Extend highlighted range"
+                                                disabled={selection.endLineIdx >= hunk.lines.length - 1}
+                                                onPress={() => handleStepSelection(file, hunk, 1)}
+                                                style={{
+                                                  paddingHorizontal: 6,
+                                                  paddingVertical: 2,
+                                                  borderRadius: radius.xs,
+                                                  borderWidth: 1,
+                                                  borderColor: colors.border,
+                                                  backgroundColor: colors.surfaceRaised,
+                                                  opacity:
+                                                    selection.endLineIdx >= hunk.lines.length - 1
+                                                      ? 0.4
+                                                      : 1,
+                                                }}
+                                              >
+                                                <Text style={[typography.mono, { fontSize: 11, color: colors.textSecondary, fontWeight: '700' }]}>
+                                                  +1
+                                                </Text>
+                                              </Pressable>
+                                              <Pressable
+                                                accessibilityRole="button"
+                                                onPress={() => setPickingRangeEnd((v) => !v)}
+                                                style={{
+                                                  paddingHorizontal: 7,
+                                                  paddingVertical: 2,
+                                                  borderRadius: radius.xs,
+                                                  borderWidth: 1,
+                                                  borderColor: pickingRangeEnd
+                                                    ? colors.accentBorder
+                                                    : colors.border,
+                                                  backgroundColor: pickingRangeEnd
+                                                    ? colors.accentSoft
+                                                    : colors.surfaceRaised,
+                                                }}
+                                              >
+                                                <Text
+                                                  style={[
+                                                    typography.caption,
+                                                    {
+                                                      fontSize: 11,
+                                                      color: pickingRangeEnd
+                                                        ? colors.accent
+                                                        : colors.textSecondary,
+                                                      fontWeight: '600',
+                                                    },
+                                                  ]}
+                                                >
+                                                  {pickingRangeEnd ? 'Tap end line…' : 'Range'}
+                                                </Text>
+                                              </Pressable>
+                                              <Pressable
+                                                accessibilityRole="button"
+                                                accessibilityLabel="Copy highlighted lines"
+                                                onPress={() =>
+                                                  void copyText(
+                                                    extractSelectionSnippet(hunk, selection),
+                                                    'Copied highlighted code',
+                                                  )
+                                                }
+                                                style={{ padding: 3 }}
+                                              >
+                                                <Icon name="copy" size={13} color={colors.textMuted} />
+                                              </Pressable>
+                                              <Pressable
+                                                accessibilityRole="button"
+                                                accessibilityLabel="Close inline composer"
+                                                onPress={clearSelection}
+                                                style={{ padding: 3 }}
                                               >
                                                 <Icon name="close" size={14} color={colors.textMuted} />
                                               </Pressable>
                                             </View>
                                           </View>
 
-                                          {inlineDraft.removedOldLine !== null ? (
+                                          {removedOldLine !== null ? (
                                             <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-                                              {`Removed old L${inlineDraft.removedOldLine} — anchors to ${inlineDraft.fileLine} and notes (removed old L${inlineDraft.removedOldLine}) in the summary.`}
+                                              {`Removed old L${removedOldLine} — anchors to ${activeSelectionRef} and notes (removed old L${removedOldLine}).`}
                                             </Text>
                                           ) : null}
 
-                                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                                            {DRAFT_SEVERITIES.map((sev) => {
-                                              const selected = inlineSeverity === sev.value;
-                                              return (
-                                                <Pressable
-                                                  key={sev.value}
-                                                  accessibilityRole="button"
-                                                  onPress={() => setInlineSeverity(sev.value)}
-                                                  style={{
-                                                    paddingHorizontal: spacing.sm,
-                                                    paddingVertical: 3,
-                                                    borderRadius: radius.full,
-                                                    backgroundColor: selected
-                                                      ? sev.tone === 'danger'
-                                                        ? colors.dangerSoft
-                                                        : sev.tone === 'warning'
-                                                          ? colors.warningSoft
-                                                          : colors.accentSoft
-                                                      : colors.surfaceRaised,
+                                          {/* Mode Switcher: Inline Comment vs Review Finding */}
+                                          {canPostCommentInline && canDraftInline ? (
+                                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                              {(
+                                                [
+                                                  { key: 'comment', label: 'Inline Comment' },
+                                                  { key: 'finding', label: 'Review Finding' },
+                                                ] as const
+                                              ).map((m) => {
+                                                const active = inlineMode === m.key;
+                                                return (
+                                                  <Pressable
+                                                    key={m.key}
+                                                    accessibilityRole="button"
+                                                    onPress={() => setInlineMode(m.key)}
+                                                    style={{
+                                                      paddingHorizontal: spacing.sm,
+                                                      paddingVertical: 4,
+                                                      borderRadius: radius.sm,
+                                                      borderWidth: 1,
+                                                      borderColor: active
+                                                        ? colors.accentBorder
+                                                        : colors.border,
+                                                      backgroundColor: active
+                                                        ? colors.accentSoft
+                                                        : colors.surfaceRaised,
+                                                    }}
+                                                  >
+                                                    <Text
+                                                      style={[
+                                                        typography.caption,
+                                                        {
+                                                          color: active
+                                                            ? colors.accent
+                                                            : colors.textSecondary,
+                                                          fontWeight: active ? '700' : '500',
+                                                        },
+                                                      ]}
+                                                    >
+                                                      {m.label}
+                                                    </Text>
+                                                  </Pressable>
+                                                );
+                                              })}
+                                            </View>
+                                          ) : null}
+
+                                          {inlineMode === 'comment' && canPostCommentInline ? (
+                                            <>
+                                              <TextInput
+                                                value={inlineCommentText}
+                                                onChangeText={setInlineCommentText}
+                                                placeholder="Leave an inline comment on the highlighted lines…"
+                                                placeholderTextColor={colors.textMuted}
+                                                multiline
+                                                style={[
+                                                  typography.subhead,
+                                                  {
+                                                    color: colors.text,
+                                                    backgroundColor: colors.canvas,
                                                     borderWidth: 1,
-                                                    borderColor: selected
-                                                      ? sev.tone === 'danger'
-                                                        ? colors.dangerBorder
-                                                        : sev.tone === 'warning'
-                                                          ? colors.warningBorder
-                                                          : colors.accentBorder
-                                                      : colors.border,
+                                                    borderColor: colors.border,
+                                                    borderRadius: radius.xs,
+                                                    paddingHorizontal: spacing.sm,
+                                                    paddingVertical: 6,
+                                                    minHeight: 48,
+                                                  },
+                                                ]}
+                                              />
+                                              <View
+                                                style={{
+                                                  flexDirection: 'row',
+                                                  alignItems: 'center',
+                                                  justifyContent: 'space-between',
+                                                  gap: spacing.xs,
+                                                  flexWrap: 'wrap',
+                                                }}
+                                              >
+                                                {onCommentOnLine ? (
+                                                  <Pressable
+                                                    accessibilityRole="button"
+                                                    onPress={() => {
+                                                      const sel = selection;
+                                                      clearSelection();
+                                                      onCommentOnLine(
+                                                        sel.filePath,
+                                                        sel.startLineNumber,
+                                                        sel.endLineNumber,
+                                                      );
+                                                    }}
+                                                  >
+                                                    <Text
+                                                      style={[
+                                                        typography.caption,
+                                                        { color: colors.textSecondary, fontWeight: '600' },
+                                                      ]}
+                                                    >
+                                                      Open in Discussion →
+                                                    </Text>
+                                                  </Pressable>
+                                                ) : (
+                                                  <View />
+                                                )}
+                                                <View style={{ flexDirection: 'row', gap: spacing.xs }}>
+                                                  <Pressable
+                                                    accessibilityRole="button"
+                                                    onPress={clearSelection}
+                                                    style={{
+                                                      paddingHorizontal: spacing.sm + 2,
+                                                      paddingVertical: 5,
+                                                      borderRadius: radius.xs,
+                                                      borderWidth: 1,
+                                                      borderColor: colors.border,
+                                                      backgroundColor: colors.surfaceRaised,
+                                                    }}
+                                                  >
+                                                    <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                                                      Cancel
+                                                    </Text>
+                                                  </Pressable>
+                                                  <Pressable
+                                                    accessibilityRole="button"
+                                                    disabled={
+                                                      postingInlineComment || !inlineCommentText.trim()
+                                                    }
+                                                    onPress={() => void handleSubmitInlineComment()}
+                                                    style={{
+                                                      paddingHorizontal: spacing.sm + 2,
+                                                      paddingVertical: 5,
+                                                      borderRadius: radius.xs,
+                                                      backgroundColor: colors.accent,
+                                                      opacity:
+                                                        postingInlineComment || !inlineCommentText.trim()
+                                                          ? 0.45
+                                                          : 1,
+                                                    }}
+                                                  >
+                                                    <Text
+                                                      style={[
+                                                        typography.caption,
+                                                        { color: colors.onAccent, fontWeight: '700' },
+                                                      ]}
+                                                    >
+                                                      {postingInlineComment
+                                                        ? 'Posting…'
+                                                        : 'Post Comment'}
+                                                    </Text>
+                                                  </Pressable>
+                                                </View>
+                                              </View>
+                                            </>
+                                          ) : (
+                                            <>
+                                              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                                                {DRAFT_SEVERITIES.map((sev) => {
+                                                  const selected = inlineSeverity === sev.value;
+                                                  return (
+                                                    <Pressable
+                                                      key={sev.value}
+                                                      accessibilityRole="button"
+                                                      onPress={() => setInlineSeverity(sev.value)}
+                                                      style={{
+                                                        paddingHorizontal: spacing.sm,
+                                                        paddingVertical: 3,
+                                                        borderRadius: radius.full,
+                                                        backgroundColor: selected
+                                                          ? sev.tone === 'danger'
+                                                            ? colors.dangerSoft
+                                                            : sev.tone === 'warning'
+                                                              ? colors.warningSoft
+                                                              : colors.accentSoft
+                                                          : colors.surfaceRaised,
+                                                        borderWidth: 1,
+                                                        borderColor: selected
+                                                          ? sev.tone === 'danger'
+                                                            ? colors.dangerBorder
+                                                            : sev.tone === 'warning'
+                                                              ? colors.warningBorder
+                                                              : colors.accentBorder
+                                                          : colors.border,
+                                                      }}
+                                                    >
+                                                      <Text
+                                                        style={[
+                                                          typography.caption,
+                                                          {
+                                                            color: selected
+                                                              ? sev.tone === 'danger'
+                                                                ? colors.danger
+                                                                : sev.tone === 'warning'
+                                                                  ? colors.warning
+                                                                  : colors.accent
+                                                              : colors.textSecondary,
+                                                            fontWeight: selected ? '700' : '500',
+                                                          },
+                                                        ]}
+                                                      >
+                                                        {sev.label}
+                                                      </Text>
+                                                    </Pressable>
+                                                  );
+                                                })}
+                                              </View>
+
+                                              <TextInput
+                                                value={inlineSummary}
+                                                onChangeText={setInlineSummary}
+                                                placeholder="Describe the finding on the highlighted lines…"
+                                                placeholderTextColor={colors.textMuted}
+                                                multiline
+                                                style={[
+                                                  typography.subhead,
+                                                  {
+                                                    color: colors.text,
+                                                    backgroundColor: colors.canvas,
+                                                    borderWidth: 1,
+                                                    borderColor: colors.border,
+                                                    borderRadius: radius.xs,
+                                                    paddingHorizontal: spacing.sm,
+                                                    paddingVertical: 6,
+                                                    minHeight: 48,
+                                                  },
+                                                ]}
+                                              />
+                                              <TextInput
+                                                value={inlineFix}
+                                                onChangeText={setInlineFix}
+                                                placeholder="Optional suggested fix…"
+                                                placeholderTextColor={colors.textMuted}
+                                                style={[
+                                                  typography.caption,
+                                                  {
+                                                    color: colors.text,
+                                                    backgroundColor: colors.canvas,
+                                                    borderWidth: 1,
+                                                    borderColor: colors.border,
+                                                    borderRadius: radius.xs,
+                                                    paddingHorizontal: spacing.sm,
+                                                    paddingVertical: 5,
+                                                  },
+                                                ]}
+                                              />
+                                              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.xs }}>
+                                                <Pressable
+                                                  accessibilityRole="button"
+                                                  onPress={clearSelection}
+                                                  style={{
+                                                    paddingHorizontal: spacing.sm + 2,
+                                                    paddingVertical: 5,
+                                                    borderRadius: radius.xs,
+                                                    borderWidth: 1,
+                                                    borderColor: colors.border,
+                                                    backgroundColor: colors.surfaceRaised,
                                                   }}
                                                 >
-                                                  <Text
-                                                    style={[
-                                                      typography.caption,
-                                                      {
-                                                        color: selected
-                                                          ? sev.tone === 'danger'
-                                                            ? colors.danger
-                                                            : sev.tone === 'warning'
-                                                              ? colors.warning
-                                                              : colors.accent
-                                                          : colors.textSecondary,
-                                                        fontWeight: selected ? '700' : '500',
-                                                      },
-                                                    ]}
-                                                  >
-                                                    {sev.label}
+                                                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                                                    Cancel
                                                   </Text>
                                                 </Pressable>
-                                              );
-                                            })}
-                                          </View>
-
-                                          <TextInput
-                                            value={inlineSummary}
-                                            onChangeText={setInlineSummary}
-                                            placeholder="Describe the finding on this line…"
-                                            placeholderTextColor={colors.textMuted}
-                                            multiline
-                                            style={[
-                                              typography.subhead,
-                                              {
-                                                color: colors.text,
-                                                backgroundColor: colors.canvas,
-                                                borderWidth: 1,
-                                                borderColor: colors.border,
-                                                borderRadius: radius.xs,
-                                                paddingHorizontal: spacing.sm,
-                                                paddingVertical: 6,
-                                                minHeight: 48,
-                                              },
-                                            ]}
-                                          />
-                                          <TextInput
-                                            value={inlineFix}
-                                            onChangeText={setInlineFix}
-                                            placeholder="Optional suggested fix…"
-                                            placeholderTextColor={colors.textMuted}
-                                            style={[
-                                              typography.caption,
-                                              {
-                                                color: colors.text,
-                                                backgroundColor: colors.canvas,
-                                                borderWidth: 1,
-                                                borderColor: colors.border,
-                                                borderRadius: radius.xs,
-                                                paddingHorizontal: spacing.sm,
-                                                paddingVertical: 5,
-                                              },
-                                            ]}
-                                          />
-                                          <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.xs }}>
-                                            <Pressable
-                                              accessibilityRole="button"
-                                              onPress={() => setInlineDraft(null)}
-                                              style={{
-                                                paddingHorizontal: spacing.sm + 2,
-                                                paddingVertical: 5,
-                                                borderRadius: radius.xs,
-                                                borderWidth: 1,
-                                                borderColor: colors.border,
-                                                backgroundColor: colors.surfaceRaised,
-                                              }}
-                                            >
-                                              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                                                Cancel
-                                              </Text>
-                                            </Pressable>
-                                            <Pressable
-                                              accessibilityRole="button"
-                                              disabled={!inlineSummary.trim()}
-                                              onPress={handleSaveInlineDraft}
-                                              style={{
-                                                paddingHorizontal: spacing.sm + 2,
-                                                paddingVertical: 5,
-                                                borderRadius: radius.xs,
-                                                backgroundColor: colors.accent,
-                                                opacity: inlineSummary.trim() ? 1 : 0.45,
-                                              }}
-                                            >
-                                              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                                                Add to Draft Review
-                                              </Text>
-                                            </Pressable>
-                                          </View>
+                                                <Pressable
+                                                  accessibilityRole="button"
+                                                  disabled={!inlineSummary.trim()}
+                                                  onPress={handleSaveInlineDraft}
+                                                  style={{
+                                                    paddingHorizontal: spacing.sm + 2,
+                                                    paddingVertical: 5,
+                                                    borderRadius: radius.xs,
+                                                    backgroundColor: colors.accent,
+                                                    opacity: inlineSummary.trim() ? 1 : 0.45,
+                                                  }}
+                                                >
+                                                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                                                    Add to Draft Review
+                                                  </Text>
+                                                </Pressable>
+                                              </View>
+                                            </>
+                                          )}
                                         </View>
                                       ) : null}
                                     </View>

@@ -60,7 +60,9 @@ export function RunInspectorModal() {
     connectionState,
     activeRuns,
     inspectedRunId,
+    openRunInspector,
     closeRunInspector,
+    listRuns,
     fetchRunDetail,
     cancelRun,
     steerRun,
@@ -80,13 +82,37 @@ export function RunInspectorModal() {
   const [steerText, setSteerText] = useState('');
   const [steerMode, setSteerMode] = useState<SteerMode>('queue');
   const [steering, setSteering] = useState(false);
+  const [awaitingFollowUp, setAwaitingFollowUp] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const prevConnRef = useRef(connectionState);
+  const timelineScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const followUpTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  const clearFollowUpTimers = useCallback(() => {
+    for (const t of followUpTimersRef.current) clearTimeout(t);
+    followUpTimersRef.current = [];
+    setAwaitingFollowUp(false);
+  }, []);
 
   const run = useMemo(
     () => (inspectedRunId ? activeRuns.find((r) => r.id === inspectedRunId) ?? null : null),
     [activeRuns, inspectedRunId],
   );
+
+  const newerRunForScope = useMemo(() => {
+    if (!run) return null;
+    const candidates = activeRuns.filter(
+      (r) =>
+        r.id !== run.id &&
+        r.agent_id.toLowerCase() === run.agent_id.toLowerCase() &&
+        r.project_slug.toLowerCase() === run.project_slug.toLowerCase() &&
+        r.scope_key === run.scope_key &&
+        r.started_at > run.started_at,
+    );
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.started_at.localeCompare(a.started_at));
+    return candidates[0] ?? null;
+  }, [activeRuns, run]);
   const lastSeqRef = useRef(0);
   lastSeqRef.current = events.length > 0 ? events[events.length - 1]!.seq : 0;
 
@@ -119,12 +145,25 @@ export function RunInspectorModal() {
 
   // Initial replay on open
   useEffect(() => {
+    clearFollowUpTimers();
     if (!inspectedRunId) return;
     setSteerText('');
     setSteerMode('queue');
     setTimelineFilter('all');
     void loadEvents(0, false);
-  }, [inspectedRunId, loadEvents]);
+    return () => clearFollowUpTimers();
+  }, [clearFollowUpTimers, inspectedRunId, loadEvents]);
+
+  // Hydrate sibling runs for this same agent + scope so "Newer turn" banner stays accurate
+  useEffect(() => {
+    if (!run) return;
+    void listRuns({
+      project: run.project_slug,
+      scope_key: run.scope_key,
+      agent_id: run.agent_id,
+      limit: 5,
+    }).catch(() => {});
+  }, [listRuns, run?.agent_id, run?.id, run?.project_slug, run?.scope_key]);
 
   // Catch up missed events after SSE reconnect
   useEffect(() => {
@@ -244,10 +283,67 @@ export function RunInspectorModal() {
 
   const handleSteer = async () => {
     if (!run || !steerText.trim() || steering) return;
+    const currentRun = run;
+    const wasTerminal = !isRunActive(currentRun.state);
+    const steeredAtIso = new Date(Date.now() - 2000).toISOString();
     setSteering(true);
     try {
-      await steerRun(run.id, steerText.trim(), canInterrupt ? steerMode : 'queue');
+      await steerRun(currentRun.id, steerText.trim(), canInterrupt ? steerMode : 'queue');
       setSteerText('');
+      if (timelineFilter !== 'all') {
+        setTimelineFilter('all');
+      }
+      await fetchRunDetail(currentRun.id, {
+        after_seq: lastSeqRef.current,
+        limit: 500,
+      }).catch(() => {});
+      setTimeout(() => {
+        timelineScrollRef.current?.scrollToEnd({ animated: true });
+      }, 60);
+
+      // When steering a finished/failed run, watch briefly for the newly spawned follow-up run
+      // and jump straight to it so the operator immediately sees the woken session live.
+      if (wasTerminal) {
+        clearFollowUpTimers();
+        setAwaitingFollowUp(true);
+        const delays = [600, 1600, 3200, 5500];
+        let switched = false;
+        for (let idx = 0; idx < delays.length; idx += 1) {
+          const isLast = idx === delays.length - 1;
+          const timer = setTimeout(() => {
+            if (switched) return;
+            void listRuns({
+              project: currentRun.project_slug,
+              scope_key: currentRun.scope_key,
+              agent_id: currentRun.agent_id,
+              limit: 5,
+            })
+              .then((fetched) => {
+                if (switched) return;
+                const followUp = fetched
+                  .filter(
+                    (r) =>
+                      r.id !== currentRun.id &&
+                      r.started_at >= steeredAtIso &&
+                      r.started_at > currentRun.started_at,
+                  )
+                  .sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
+                if (followUp) {
+                  switched = true;
+                  clearFollowUpTimers();
+                  openRunInspector(followUp.id);
+                  showToast('Session woken — viewing live turn', 'success');
+                } else if (isLast) {
+                  setAwaitingFollowUp(false);
+                }
+              })
+              .catch(() => {
+                if (isLast) setAwaitingFollowUp(false);
+              });
+          }, delays[idx]);
+          followUpTimersRef.current.push(timer);
+        }
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Steering not available yet', 'warning');
     } finally {
@@ -800,6 +896,7 @@ export function RunInspectorModal() {
 
             {/* Chronological Event Timeline */}
             <ScrollView
+              ref={timelineScrollRef}
               style={{ flex: 1 }}
               contentContainerStyle={{
                 padding: spacing.lg,
@@ -810,6 +907,69 @@ export function RunInspectorModal() {
                 alignSelf: 'center',
               }}
             >
+              {/* Newer Turn Available / Waking Session Banner */}
+              {awaitingFollowUp ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.sm,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.sm,
+                    borderRadius: radius.md,
+                    backgroundColor: colors.accentSoft,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                  }}
+                >
+                  <ActivityIndicator size="small" color={colors.accent} />
+                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '600', flex: 1 }]}>
+                    Waking session for your follow-up note…
+                  </Text>
+                </View>
+              ) : newerRunForScope ? (
+                (() => {
+                  const newerBadge = runStateBadge(newerRunForScope);
+                  const newerActive = isRunActive(newerRunForScope.state);
+                  return (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => openRunInspector(newerRunForScope.id)}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: spacing.sm,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: spacing.sm,
+                        borderRadius: radius.md,
+                        backgroundColor: newerActive ? colors.accentSoft : colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: newerActive ? colors.accentBorder : colors.border,
+                        opacity: pressed ? 0.8 : 1,
+                      })}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 0 }}>
+                        <Badge
+                          label={newerActive ? 'Newer turn · Live' : `Newer turn · ${newerBadge.label}`}
+                          tone={newerBadge.tone}
+                        />
+                        <RelativeTime
+                          iso={newerRunForScope.started_at}
+                          style={[typography.caption, { color: colors.textSecondary }]}
+                        />
+                      </View>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+                        <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                          View latest
+                        </Text>
+                        <Icon name="chevron-right" size={13} color={colors.accent} />
+                      </View>
+                    </Pressable>
+                  );
+                })()
+              ) : null}
+
               {/* Session Activity Summary: Files Touched, Commands Run, Test Results */}
               {summary.toolCallCount > 0 || summary.errorCount > 0 ? (
                 <View

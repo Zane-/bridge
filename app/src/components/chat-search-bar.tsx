@@ -2,7 +2,6 @@ import * as Haptics from 'expo-haptics';
 import { usePathname, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Keyboard,
   Modal,
   Platform,
@@ -16,6 +15,7 @@ import {
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import {
@@ -533,7 +533,7 @@ function ScopeFilterRow({
       </View>
 
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-        {searching ? <ActivityIndicator size="small" color={colors.accent} /> : null}
+        {searching ? <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Searching" /> : null}
         {hasQuery ? (
           <Text
             style={[

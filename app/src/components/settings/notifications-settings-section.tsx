@@ -1,9 +1,10 @@
 import * as Haptics from 'expo-haptics';
 import * as Linking from 'expo-linking';
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Platform, Pressable, Switch, Text, View } from 'react-native';
+import { Platform, Pressable, Switch, Text, View } from 'react-native';
 
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import {
   SettingsGroup,
@@ -328,7 +329,7 @@ export function NotificationsSettingsSection() {
                 })}
               >
                 {busyEnable ? (
-                  <ActivityIndicator size="small" color={colors.onAccent} />
+                  <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Enabling notifications" />
                 ) : (
                   <Icon name="bell" size={14} color={colors.onAccent} filled />
                 )}
@@ -356,7 +357,7 @@ export function NotificationsSettingsSection() {
               })}
             >
               {busyLocalTest ? (
-                <ActivityIndicator size="small" color={colors.accent} />
+                <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Sending local test" />
               ) : (
                 <Icon name="sparkles" size={14} color={colors.accent} />
               )}
@@ -384,7 +385,7 @@ export function NotificationsSettingsSection() {
                 })}
               >
                 {busyTestPush ? (
-                  <ActivityIndicator size="small" color={colors.accent} />
+                  <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Sending test push" />
                 ) : (
                   <Icon name="send" size={14} color={colors.accent} />
                 )}

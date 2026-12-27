@@ -4,12 +4,13 @@ import { DarkTheme, DefaultTheme, Stack, ThemeProvider, useRouter } from 'expo-r
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect } from 'react';
-import { ActivityIndicator, Platform, View } from 'react-native';
+import { Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate } from '@/components/auth-gate';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { ComposerBubbleMenuProvider } from '@/components/composer-bubble-menu';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { RunInspectorModal } from '@/components/run-inspector-modal';
@@ -119,7 +120,7 @@ function AppNavigator() {
             style={{ width: 56, height: 56, borderRadius: 14 }}
             contentFit="cover"
           />
-          <ActivityIndicator color={colors.accent} />
+          <BridgeLoader size="md" accessibilityLabel="Connecting to Bridge" />
         </View>
       ) : authPhase === 'unauthenticated' ? (
         <AuthGate />

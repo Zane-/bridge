@@ -3,7 +3,6 @@ import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -26,6 +25,7 @@ import { ApprovalCard } from '@/components/approval-card';
 import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { CopyIconButton } from '@/components/copy-button';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { DiffViewSettingsModal } from '@/components/diff-view-settings-modal';
@@ -875,7 +875,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                       })}
                     >
                       {copyingHandoff ? (
-                        <ActivityIndicator size="small" color={colors.accent} />
+                        <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Copying handoff" />
                       ) : handoffCopied ? (
                         <Animated.View
                           style={[
@@ -1222,7 +1222,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
 
       {loading && !item ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
-          <ActivityIndicator color={colors.accent} />
+          <BridgeLoader size="lg" framed label="Loading task…" />
         </View>
       ) : !item ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl }}>

@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -11,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -353,7 +353,11 @@ export function MilestoneEditorModal({
                   })}
                 >
                   {deleting ? (
-                    <ActivityIndicator size="small" color={confirmDelete ? '#fff' : colors.danger} />
+                    <BridgeLoader
+                      size="xs"
+                      color={confirmDelete ? '#fff' : colors.danger}
+                      accessibilityLabel="Deleting milestone"
+                    />
                   ) : (
                     <Icon
                       name="x-circle"
@@ -428,7 +432,7 @@ export function MilestoneEditorModal({
               })}
             >
               {submitting ? (
-                <ActivityIndicator size="small" color={colors.onAccent} />
+                <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Saving milestone" />
               ) : null}
               <Text
                 style={[

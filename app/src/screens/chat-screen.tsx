@@ -10,7 +10,6 @@ import React, {
   useState,
 } from 'react';
 import {
-  ActivityIndicator,
   FlatList,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -26,6 +25,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { CreateChannelModal } from '@/components/create-channel-modal';
 import { Icon } from '@/components/icon';
 import { KeyboardSpacer } from '@/components/keyboard-spacer';
@@ -886,7 +886,7 @@ export function ChatScreen() {
             gap: spacing.sm,
           }}
         >
-          <ActivityIndicator size="small" color={colors.accent} />
+          <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Loading earlier messages" />
           <Text style={[typography.caption, { color: colors.textMuted }]}>
             Loading earlier messages…
           </Text>

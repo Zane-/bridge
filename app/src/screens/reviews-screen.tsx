@@ -2,7 +2,6 @@ import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -11,6 +10,7 @@ import {
 } from 'react-native';
 
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
@@ -350,7 +350,7 @@ export function ReviewsScreen() {
               })}
             >
               {syncingGitHub ? (
-                <ActivityIndicator size="small" color={colors.accent} />
+                <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Syncing GitHub" />
               ) : (
                 <Icon name="refresh" size={15} color={colors.accent} />
               )}

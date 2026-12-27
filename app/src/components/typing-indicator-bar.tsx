@@ -6,82 +6,18 @@ import Animated, {
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
-  withDelay,
   withRepeat,
   withSequence,
   withTiming,
 } from 'react-native-reanimated';
 
 import { Avatar } from '@/components/avatar';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { useChannelTyping } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, TypingIndicator } from '@/types/bridge';
 
 const DOT_EASE = Easing.inOut(Easing.ease);
-
-const PulsingDot = React.memo(function PulsingDot({
-  color,
-  delay,
-}: {
-  color: string;
-  delay: number;
-}) {
-  const reducedMotion = useReducedMotion();
-  const level = useSharedValue(0);
-
-  useEffect(() => {
-    if (reducedMotion) {
-      level.set(0.5);
-      return;
-    }
-    level.set(
-      withDelay(
-        delay,
-        withRepeat(
-          withSequence(
-            withTiming(1, { duration: 320, easing: DOT_EASE, reduceMotion: ReduceMotion.System }),
-            withTiming(0, { duration: 360, easing: DOT_EASE, reduceMotion: ReduceMotion.System }),
-            withDelay(360, withTiming(0, { duration: 1 })),
-          ),
-          -1,
-          false,
-        ),
-      ),
-    );
-  }, [delay, level, reducedMotion]);
-
-  const animStyle = useAnimatedStyle(() => {
-    const v = level.get();
-    return {
-      opacity: 0.32 + 0.68 * v,
-      transform: [{ translateY: reducedMotion ? 0 : -2.5 * v }],
-    };
-  });
-
-  return (
-    <Animated.View
-      style={[
-        {
-          width: 4.5,
-          height: 4.5,
-          borderRadius: 2.25,
-          backgroundColor: color,
-        },
-        animStyle,
-      ]}
-    />
-  );
-});
-
-const PulsingDots = React.memo(function PulsingDots({ color }: { color: string }) {
-  return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 14 }}>
-      <PulsingDot color={color} delay={0} />
-      <PulsingDot color={color} delay={140} />
-      <PulsingDot color={color} delay={280} />
-    </View>
-  );
-});
 
 function normalizeTypingStatus(raw?: string | null): string | null {
   const trimmed = raw?.trim();
@@ -218,7 +154,7 @@ export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
         })}
       </View>
 
-      <PulsingDots color={colors.accent} />
+      <BridgeLoader size={13} tone="accent" accessibilityLabel="Agent working" />
 
       <Text
         numberOfLines={1}

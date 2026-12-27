@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -11,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -491,7 +491,7 @@ export function CreateTaskModal({
                 opacity: submitting || !title.trim() ? 0.45 : pressed ? 0.8 : 1,
               })}
             >
-              {submitting ? <ActivityIndicator size="small" color={colors.onAccent} /> : null}
+              {submitting ? <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Creating task" /> : null}
               <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
                 {initialParentId ? 'Create Subtask' : 'Create Task'}
               </Text>

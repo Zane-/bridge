@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -10,6 +9,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -77,7 +77,9 @@ export function McpSettingsSection() {
     <View style={{ gap: spacing.md, minWidth: 0, width: '100%' }}>
       <SettingsSectionCard>
         {loadingSnippets ? (
-          <ActivityIndicator color={colors.accent} />
+          <View style={{ paddingVertical: spacing.md, alignItems: 'center' }}>
+            <BridgeLoader size="md" accessibilityLabel="Loading MCP config" />
+          </View>
         ) : snippets.length > 0 ? (
           <>
             <ScrollView

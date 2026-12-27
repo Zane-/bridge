@@ -1,7 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Platform,
   Pressable,
   Switch,
@@ -11,6 +10,7 @@ import {
 } from 'react-native';
 
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -502,7 +502,7 @@ export function ProjectCreateForm({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 .gitignore template
               </Text>
-              {loadingOptions ? <ActivityIndicator size="small" color={colors.accent} /> : null}
+              {loadingOptions ? <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Loading options" /> : null}
             </View>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
               <SelectPill
@@ -743,7 +743,7 @@ export function ProjectCreateForm({
             })}
           >
             {submitting ? (
-              <ActivityIndicator size="small" color={colors.onAccent} />
+              <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Creating project" />
             ) : (
               <Icon name={createGithubRepo ? 'code-branch' : 'plus'} size={15} color={colors.onAccent} />
             )}

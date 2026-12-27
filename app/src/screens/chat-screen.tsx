@@ -984,6 +984,10 @@ export function ChatScreen() {
           <View style={{ flex: 1, flexDirection: isDesktop ? 'row' : 'column' }}>
             {/* Thread List */}
             <ScrollView
+              contentInsetAdjustmentBehavior="automatic"
+              scrollIndicatorInsets={
+                Platform.OS === 'ios' ? { bottom: channelClosedBottomHeight } : undefined
+              }
               style={{
                 flex: isDesktop ? 0 : 1,
                 width: isDesktop ? 370 : '100%',
@@ -993,7 +997,10 @@ export function ChatScreen() {
               contentContainerStyle={{
                 padding: spacing.lg,
                 gap: spacing.sm,
-                paddingBottom: spacing.xxl,
+                paddingBottom:
+                  Platform.OS === 'ios'
+                    ? Math.max(channelClosedBottomHeight + spacing.xxl, 112)
+                    : spacing.xxl,
               }}
             >
               {filteredThreads.length === 0 ? (

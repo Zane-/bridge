@@ -370,6 +370,42 @@ pub fn resolve_git_common_dir(cwd: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Resolves canonical target directories for symlinked `node_modules` directories inside `cwd`
+/// (root `node_modules`, `app/node_modules`, `web/node_modules`) that point outside `cwd`.
+///
+/// Used by `AgyDriver` in `WorktreeEdit` mode to pass `--add-dir` and read-only `read_file(...)`
+/// rules so `npm run typecheck`, `tsc`, and `node --test` can execute binaries inside shared
+/// `node_modules` symlinks without violating the OS terminal sandbox.
+#[must_use]
+pub fn resolve_symlinked_node_modules_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let canon_cwd = std::fs::canonicalize(cwd).ok();
+    let mut out = Vec::new();
+    for rel in ["node_modules", "app/node_modules", "web/node_modules"] {
+        let candidate = cwd.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !target.is_dir() {
+            continue;
+        }
+        if let Some(ref root) = canon_cwd
+            && target.starts_with(root)
+        {
+            continue;
+        }
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
 /// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`
 /// and has zero uncommitted or untracked changes. Merged `bridge/*` branches are deleted with
 /// `-d` (never `-D`) so unpushed/unmerged commits are never lost.

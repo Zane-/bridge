@@ -58,5 +58,5 @@ pub use runner::{
 pub use worktree::{
     WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,
     default_worktree_root, ensure_worktree, existing_worktree, resolve_git_common_dir,
-    resolve_worktree_location,
+    resolve_symlinked_node_modules_dirs, resolve_worktree_location,
 };

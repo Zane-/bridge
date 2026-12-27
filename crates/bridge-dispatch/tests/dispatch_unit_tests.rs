@@ -1956,3 +1956,84 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
     assert_eq!(aspec.args[apos + 1], "high");
     assert!(aspec.args.contains(&"--verbose".to_string()));
 }
+
+#[test]
+fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
+    use bridge_dispatch::{
+        build_agy_worktree_edit_settings_json, parse_cli_json_output,
+        resolve_symlinked_node_modules_dirs,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("bridge-agy-nm-test-{}", uuid::Uuid::new_v4()));
+    let main_nm = tmp.join("main-repo/app/node_modules");
+    let wt = tmp.join("wt");
+    std::fs::create_dir_all(&main_nm).expect("create main node_modules");
+    std::fs::create_dir_all(wt.join("app")).expect("create wt/app");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&main_nm, wt.join("app/node_modules")).expect("symlink nm");
+
+    let resolved = resolve_symlinked_node_modules_dirs(&wt);
+    let canon_nm = std::fs::canonicalize(&main_nm).expect("canon nm");
+    assert_eq!(resolved, vec![canon_nm.clone()]);
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&build_agy_worktree_edit_settings_json(&wt)).expect("settings json");
+    let allow: Vec<&str> = settings["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let deny: Vec<&str> = settings["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+
+    assert!(allow.contains(&"command(node)"));
+    assert!(allow.contains(&"command(pnpm)"));
+    assert!(allow.contains(&"command(tsc)"));
+    let read_rule = format!("read_file({})", canon_nm.to_string_lossy());
+    let write_rule = format!("write_file({})", canon_nm.to_string_lossy());
+    assert!(allow.contains(&read_rule.as_str()));
+    assert!(!allow.contains(&write_rule.as_str()));
+    // Hard denies stay intact.
+    assert!(deny.contains(&"command(bash)"));
+    assert!(deny.contains(&"command(sh)"));
+    assert!(deny.contains(&"command(cat)"));
+    assert!(deny.contains(&"command(gh pr merge)"));
+
+    let agy = AgyDriver::new(None);
+    let req = DriverTurnRequest {
+        agent_id: "neon-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "item:test".to_string(),
+        reply_channel: "item:test".to_string(),
+        cwd: wt.clone(),
+        permission_profile: PermissionProfile::WorktreeEdit,
+        allow_approval_gated_merge: false,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "tok".to_string(),
+        session_id: String::new(),
+        resume_existing: false,
+        prompt: "run typecheck".to_string(),
+        timeout_secs: 60,
+        model: None,
+        effort: None,
+        allowed_tools: vec![],
+        extra_args: vec![],
+        hooks: TurnHooks::default(),
+    };
+    let spec = agy
+        .build_command_spec(&req, Path::new("/tmp/agy.json"))
+        .expect("agy worktree spec");
+    assert!(spec.args.contains(&canon_nm.to_string_lossy().to_string()));
+
+    // `denied_actions` objects emitted by `agy` carry `display_name` + `action`.
+    let parsed = parse_cli_json_output(
+        r#"{"conversation_id":"c1","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}"#,
+    );
+    assert_eq!(parsed.denied_actions, vec!["Bash: command".to_string()]);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

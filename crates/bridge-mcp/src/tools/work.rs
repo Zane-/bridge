@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::state::{McpCaller, McpState};
-use crate::tools::{parse_args, require_non_empty, resolve_actor};
+use crate::tools::{parse_args, require_non_empty, resolve_actor, resolve_self_actor};
 
 #[derive(Debug, Deserialize)]
 struct RegisterArgs {
@@ -266,7 +266,7 @@ pub(crate) async fn handle_item_create(
     let args: ItemCreateArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let title = require_non_empty("title", &args.title)?;
-    let author_id = resolve_actor(args.author_id, caller, "author_id")?;
+    let author_id = resolve_self_actor(args.author_id, caller, "author_id")?;
 
     let item = state
         .store

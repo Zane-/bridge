@@ -262,6 +262,21 @@ pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<String, Brid
     Ok(trimmed.to_string())
 }
 
+/// Like [`resolve_actor`], but only an admin may act as someone else. Used for identities that
+/// gate privileged flows (review `reviewer_id`, item `author_id` feed the auto-merge policy), so
+/// an agent can never forge a peer's approval or authorship.
+pub(crate) fn resolve_self_actor(
+    explicit: Option<String>,
+    caller: &McpCaller,
+    field: &str,
+) -> Result<String, BridgeError> {
+    let actor = resolve_actor(explicit, caller, field)?;
+    if !caller.role.is_admin() && !actor.trim().eq_ignore_ascii_case(caller.agent_id.trim()) {
+        return Err(BridgeError::Forbidden);
+    }
+    Ok(actor)
+}
+
 /// Resolves an optional caller-overridable handle, defaulting to `caller.agent_id`.
 pub(crate) fn resolve_actor(
     explicit: Option<String>,

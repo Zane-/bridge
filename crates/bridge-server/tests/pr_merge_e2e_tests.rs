@@ -347,6 +347,36 @@ async fn auto_merge_is_admin_opt_in_and_requires_cross_model_approval_at_head() 
     let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
     assert!(err, "unreviewed PR must not auto-merge: {body}");
 
+    // An agent cannot forge a peer's approval (MCP or REST) or a peer's authorship.
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_review_submit",
+        json!({ "item_id": item_id, "head_sha": SHA, "verdict": "approved", "summary": "lgtm",
+                "reviewer_id": "opus-mac", "reviewer_model": "claude-opus-5-5" }),
+    )
+    .await?;
+    assert!(err, "spoofed reviewer_id must be refused: {body}");
+    let forged = srv
+        .post_json(
+            &format!("/api/items/{item_id}/reviews"),
+            Some(&neon),
+            json!({ "head_sha": SHA, "verdict": "approved", "summary": "lgtm",
+                    "reviewer_id": "opus-mac", "reviewer_model": "claude-opus-5-5" }),
+        )
+        .await?;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_item_create",
+        json!({ "project_slug": "penny", "title": "x", "kind": "task", "author_id": "opus-mac" }),
+    )
+    .await?;
+    assert!(err, "spoofed author_id must be refused: {body}");
+
     // Same-model approval does not count.
     let (_, gem) = srv.mint_token("gem-2", AgentRole::Agent).await?;
     let gem_sid = srv.mcp_initialize(&gem).await?;

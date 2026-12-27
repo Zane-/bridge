@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
 use crate::review_summary::{ReviewSummary, compute_review_summary};
-use crate::routes::{clean_opt, extract_caller, resolve_actor};
+use crate::routes::{clean_opt, extract_caller, resolve_actor, resolve_self_actor};
 use crate::state::AppState;
 
 #[derive(Debug, Default, Deserialize)]
@@ -119,7 +119,7 @@ pub async fn create_item(
 ) -> ApiResult<(StatusCode, Json<WorkItem>)> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
-    let author_id = resolve_actor(body.author_id, &caller)?;
+    let author_id = resolve_self_actor(body.author_id, &caller)?;
 
     let item = state
         .store
@@ -300,7 +300,7 @@ pub async fn submit_review(
         ));
     }
 
-    let reviewer_id = resolve_actor(body.reviewer_id, &caller)?;
+    let reviewer_id = resolve_self_actor(body.reviewer_id, &caller)?;
     let item = state
         .store
         .get_item(&item_id)

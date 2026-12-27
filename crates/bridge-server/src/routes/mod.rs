@@ -213,6 +213,19 @@ pub(crate) fn clean_opt(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Like [`resolve_actor`], but only an admin may act as someone else (review `reviewer_id` and
+/// item `author_id` feed the auto-merge policy, so agents must not forge them).
+pub(crate) fn resolve_self_actor(
+    explicit: Option<String>,
+    caller: &McpCaller,
+) -> ApiResult<String> {
+    let actor = resolve_actor(explicit, caller)?;
+    if !caller.role.is_admin() && !actor.eq_ignore_ascii_case(caller.agent_id.trim()) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    Ok(actor)
+}
+
 /// Resolves an optional actor override, falling back to `caller.agent_id`.
 pub(crate) fn resolve_actor(explicit: Option<String>, caller: &McpCaller) -> ApiResult<String> {
     let actor = clean_opt(explicit).unwrap_or_else(|| caller.agent_id.trim().to_string());

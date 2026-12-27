@@ -234,9 +234,11 @@ pub(crate) fn check_auto_merge_policy(
 
     // Latest verdict per reviewer at exactly this head (reviews arrive chronologically).
     let mut latest: BTreeMap<String, &ReviewRecord> = BTreeMap::new();
+    // GitHub-synced reviews carry a GitHub login, not a token-bound Bridge identity, so they
+    // never count toward (or against) the card-less policy.
     for review in reviews
         .iter()
-        .filter(|r| r.head_sha.trim().eq_ignore_ascii_case(head_sha))
+        .filter(|r| !r.from_github_sync && r.head_sha.trim().eq_ignore_ascii_case(head_sha))
     {
         latest.insert(review.reviewer_id.trim().to_ascii_lowercase(), review);
     }

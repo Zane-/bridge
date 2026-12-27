@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::state::{McpCaller, McpState};
-use crate::tools::{parse_args, require_non_empty, resolve_actor};
+use crate::tools::{parse_args, require_non_empty, resolve_actor, resolve_self_actor};
 
 const fn default_true() -> bool {
     true
@@ -39,7 +39,7 @@ pub(crate) async fn handle_review_submit(
     let item_id = require_non_empty("item_id", &args.item_id)?;
     let head_sha = require_non_empty("head_sha", &args.head_sha)?;
     let summary = require_non_empty("summary", &args.summary)?;
-    let reviewer_id = resolve_actor(args.reviewer_id, caller, "reviewer_id")?;
+    let reviewer_id = resolve_self_actor(args.reviewer_id, caller, "reviewer_id")?;
 
     let item = state
         .store

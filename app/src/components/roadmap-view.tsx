@@ -733,24 +733,54 @@ export function RoadmapView({
                     </Pressable>
 
                     {canWrite ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`Edit ${m.title}`}
-                        onPress={() => onEditMilestone(m)}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 5,
-                          borderRadius: radius.sm,
-                          backgroundColor: colors.surfaceRaised,
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          opacity: pressed ? 0.75 : 1,
-                        })}
-                      >
-                        <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                          Edit
-                        </Text>
-                      </Pressable>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        {m.status !== 'archived' ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Add new task to ${m.title}`}
+                            onPress={() => onAddTaskToMilestone(m.id)}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: radius.full,
+                              backgroundColor: colors.accentSoft,
+                              borderWidth: 1,
+                              borderColor: colors.accentBorder,
+                              opacity: pressed ? 0.75 : 1,
+                            })}
+                          >
+                            <Icon name="plus" size={12} color={colors.accent} />
+                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                              Task
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Edit ${m.title}`}
+                          onPress={() => onEditMilestone(m)}
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingHorizontal: 10,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.surfaceRaised,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            opacity: pressed ? 0.75 : 1,
+                          })}
+                        >
+                          <Icon name="edit" size={12} color={colors.textSecondary} />
+                          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                            Edit
+                          </Text>
+                        </Pressable>
+                      </View>
                     ) : null}
                   </View>
 
@@ -815,23 +845,6 @@ export function RoadmapView({
                           </Text>
                         ) : null}
                       </View>
-                      {canWrite && m.status !== 'archived' ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() => onAddTaskToMilestone(m.id)}
-                          style={({ pressed }) => ({
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 4,
-                            opacity: pressed ? 0.72 : 1,
-                          })}
-                        >
-                          <Icon name="plus" size={13} color={colors.accent} />
-                          <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                            Add task
-                          </Text>
-                        </Pressable>
-                      ) : null}
                     </View>
                   </View>
 

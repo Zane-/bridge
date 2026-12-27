@@ -12,6 +12,7 @@ import {
 import { FilesViewModal } from '@/components/files-view-modal';
 import { Icon, type IconName } from '@/components/icon';
 import { NotificationBellButton } from '@/components/notification-bell';
+import { ProjectIcon } from '@/components/project-icon';
 import { ProjectPickerModal } from '@/components/project-picker-modal';
 import { TopBar } from '@/components/top-bar';
 import { formatClockTime } from '@/lib/format';
@@ -33,7 +34,7 @@ const PRIMARY_TABS: { key: string; href: PrimaryHref; label: string; icon: IconN
   { key: 'now', href: '/', label: 'Now', icon: 'now' },
   { key: 'chat', href: '/chat', label: 'Chat', icon: 'chat' },
   { key: 'reviews', href: '/reviews', label: 'Reviews', icon: 'reviews' },
-  { key: 'board', href: '/board', label: 'Plan', icon: 'board' },
+  { key: 'board', href: '/board', label: 'Work', icon: 'board' },
 ];
 
 function isTabActive(pathname: string, href: PrimaryHref): boolean {
@@ -369,6 +370,11 @@ export default function WebTabLayout() {
                   gap: spacing.sm,
                 })}
               >
+                <ProjectIcon
+                  slug={activeProject?.slug || 'bridge'}
+                  name={activeProject?.name || 'Bridge'}
+                  size={28}
+                />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                     {activeProject?.name || activeProject?.slug || 'Select Project'}

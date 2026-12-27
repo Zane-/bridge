@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bridge_core::{RunEventData, RunUsage};
 use serde_json::Value;
@@ -24,7 +24,9 @@ use tracing::debug;
 const SUMMARY_CHARS: usize = 300;
 const TAIL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_LINE_BYTES: usize = 512 * 1024;
+const MAX_POLL_READ_BYTES: u64 = 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const COLD_START_MTIME_SLACK: Duration = Duration::from_secs(1);
 
 /// Returns the default Antigravity CLI brain directory (`$AGY_BRAIN_DIR` or
 /// `$HOME/.gemini/antigravity-cli/brain`).
@@ -106,6 +108,7 @@ impl AgyUsageAccumulator {
 pub struct AgyTranscriptParser {
     cwd: Option<PathBuf>,
     pending_calls: VecDeque<String>,
+    skip_results_until_next_planner: bool,
     usage: AgyUsageAccumulator,
     synthetic_step: u64,
 }
@@ -117,8 +120,19 @@ impl AgyTranscriptParser {
         Self {
             cwd,
             pending_calls: VecDeque::new(),
+            skip_results_until_next_planner: false,
             usage: AgyUsageAccumulator::default(),
             synthetic_step: 0,
+        }
+    }
+
+    /// Notes that a transcript line exceeded [`MAX_LINE_BYTES`] and was truncated before parsing.
+    /// Clears pending FIFO pairings and skips orphaned tool results until the next clean
+    /// `PLANNER_RESPONSE` arrives so subsequent results never mis-pair.
+    pub fn note_truncated_line(&mut self, prefix: &str) {
+        if prefix.contains("\"PLANNER_RESPONSE\"") || !self.pending_calls.is_empty() {
+            self.pending_calls.clear();
+            self.skip_results_until_next_planner = true;
         }
     }
 
@@ -156,6 +170,8 @@ impl AgyTranscriptParser {
     }
 
     fn parse_planner_response(&mut self, val: &Value, step_index: u64) -> Vec<RunEventData> {
+        self.skip_results_until_next_planner = false;
+        self.pending_calls.clear();
         self.usage.record_step(val);
         let mut out = Vec::new();
         if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
@@ -192,6 +208,9 @@ impl AgyTranscriptParser {
     }
 
     fn parse_tool_result(&mut self, val: &Value) -> Vec<RunEventData> {
+        if self.skip_results_until_next_planner {
+            return Vec::new();
+        }
         let Some(call_id) = self.pending_calls.pop_front() else {
             return Vec::new();
         };
@@ -329,8 +348,10 @@ struct TranscriptReader {
     path: Option<PathBuf>,
     offset: u64,
     partial: Vec<u8>,
+    partial_truncated: bool,
     known_dirs: BTreeSet<String>,
     prompt_fingerprint: String,
+    started_at: SystemTime,
     brain_dir: PathBuf,
     parser: AgyTranscriptParser,
     tx: Option<mpsc::UnboundedSender<RunEventData>>,
@@ -358,8 +379,10 @@ impl TranscriptReader {
             path,
             offset,
             partial: Vec::new(),
+            partial_truncated: false,
             known_dirs,
             prompt_fingerprint,
+            started_at: SystemTime::now(),
             brain_dir,
             parser: AgyTranscriptParser::new(Some(cwd)),
             tx,
@@ -373,58 +396,87 @@ impl TranscriptReader {
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             self.path = Some(transcript_path_for_session(&self.brain_dir, sid));
             self.offset = 0;
+            self.partial.clear();
+            self.partial_truncated = false;
         }
     }
 
-    fn poll_once(&mut self) {
+    /// Reads up to `max_bytes` (or until EOF when `None`) from the bound transcript.
+    /// Returns `true` when additional unread bytes may remain in the file.
+    fn poll_once(&mut self, max_bytes: Option<u64>) -> bool {
         if self.path.is_none() {
             self.discover_cold_start_transcript();
         }
         let Some(ref path) = self.path else {
-            return;
+            return false;
         };
         let Ok(mut file) = File::open(path) else {
-            return;
+            return false;
         };
         let Ok(meta) = file.metadata() else {
-            return;
+            return false;
         };
         if meta.len() < self.offset {
             // File was truncated/rotated; reset cleanly.
             self.offset = 0;
             self.partial.clear();
+            self.partial_truncated = false;
         }
         if meta.len() == self.offset {
-            return;
+            return false;
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return;
+            return false;
         }
         let mut buf = Vec::new();
-        let Ok(read_bytes) = file.read_to_end(&mut buf) else {
-            return;
+        let read_res = match max_bytes {
+            Some(limit) => file.take(limit).read_to_end(&mut buf),
+            None => file.read_to_end(&mut buf),
+        };
+        let Ok(read_bytes) = read_res else {
+            return false;
         };
         if read_bytes == 0 {
-            return;
+            return false;
         }
         self.offset = self.offset.saturating_add(read_bytes as u64);
 
         for &b in &buf {
             if b == b'\n' {
                 let line = String::from_utf8_lossy(&self.partial).into_owned();
+                let was_truncated = self.partial_truncated;
                 self.partial.clear();
-                self.emit_line(&line);
+                self.partial_truncated = false;
+                if was_truncated {
+                    self.parser.note_truncated_line(&line);
+                } else {
+                    self.emit_line(&line);
+                }
             } else if self.partial.len() < MAX_LINE_BYTES {
                 self.partial.push(b);
+            } else {
+                self.partial_truncated = true;
             }
         }
+        self.offset < meta.len()
+    }
+
+    fn drain_all(&mut self) {
+        let _ = self.poll_once(None);
+        self.flush_partial();
     }
 
     fn flush_partial(&mut self) {
         if !self.partial.is_empty() {
             let line = String::from_utf8_lossy(&self.partial).into_owned();
+            let was_truncated = self.partial_truncated;
             self.partial.clear();
-            self.emit_line(&line);
+            self.partial_truncated = false;
+            if was_truncated {
+                self.parser.note_truncated_line(&line);
+            } else {
+                self.emit_line(&line);
+            }
         }
     }
 
@@ -438,6 +490,15 @@ impl TranscriptReader {
     }
 
     fn discover_cold_start_transcript(&mut self) {
+        // Without a non-empty prompt fingerprint, wait for `confirmed_sid` at turn completion
+        // rather than guessing and attaching to an unrelated interactive Agy session.
+        if self.prompt_fingerprint.is_empty() {
+            return;
+        }
+        let min_mtime = self
+            .started_at
+            .checked_sub(COLD_START_MTIME_SLACK)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let Ok(entries) = fs::read_dir(&self.brain_dir) else {
             return;
         };
@@ -450,6 +511,12 @@ impl TranscriptReader {
             let Ok(mut file) = File::open(&candidate) else {
                 continue;
             };
+            if let Ok(meta) = file.metadata()
+                && let Ok(modified) = meta.modified()
+                && modified < min_mtime
+            {
+                continue;
+            }
             let mut head = vec![0_u8; 4096];
             let Ok(n) = file.read(&mut head) else {
                 continue;
@@ -458,7 +525,7 @@ impl TranscriptReader {
                 continue;
             }
             let snippet = String::from_utf8_lossy(&head[..n]);
-            if self.prompt_fingerprint.is_empty() || snippet.contains(&self.prompt_fingerprint) {
+            if snippet.contains(&self.prompt_fingerprint) {
                 debug!(
                     transcript = %candidate.display(),
                     "locked onto cold-start Agy transcript"
@@ -511,26 +578,41 @@ impl AgyTranscriptTailer {
         cwd: PathBuf,
         tx: Option<mpsc::UnboundedSender<RunEventData>>,
     ) -> Self {
-        let mut reader =
+        let reader =
             TranscriptReader::new(brain_dir, known_session_id, prompt_fingerprint, cwd, tx);
         let (stop_tx, mut stop_rx) = oneshot::channel::<Option<String>>();
         let task = tokio::spawn(async move {
+            let mut reader_opt = Some(reader);
             let mut tick = tokio::time::interval(TAIL_POLL_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let confirmed_sid = loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        reader.poll_once();
+                        let Some(mut r) = reader_opt.take() else {
+                            break None;
+                        };
+                        match tokio::task::spawn_blocking(move || {
+                            let _ = r.poll_once(Some(MAX_POLL_READ_BYTES));
+                            r
+                        }).await {
+                            Ok(r) => reader_opt = Some(r),
+                            Err(_) => break None,
+                        }
                     }
                     sid = &mut stop_rx => {
                         break sid.ok().flatten();
                     }
                 }
             };
-            reader.bind_session_if_unset(confirmed_sid.as_deref());
-            reader.poll_once();
-            reader.flush_partial();
-            reader.parser.usage()
+            let mut r = reader_opt?;
+            tokio::task::spawn_blocking(move || {
+                r.bind_session_if_unset(confirmed_sid.as_deref());
+                r.drain_all();
+                r.parser.usage()
+            })
+            .await
+            .ok()
+            .flatten()
         });
         Self {
             stop_tx: Some(stop_tx),
@@ -855,6 +937,138 @@ mod tests {
                 ok: true,
                 exit_code: None,
                 summary: Some("Applied edit".into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_planner_line_skips_orphaned_result_without_mispairing_later_steps() {
+        let tmp = TempDirGuard::new("oversized");
+        let brain = tmp.path().to_path_buf();
+        let sid = "conv-big";
+        let path = transcript_path_for_session(&brain, sid);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tailer = AgyTranscriptTailer::start(
+            brain,
+            Some(sid),
+            String::new(),
+            PathBuf::from("/wt"),
+            Some(tx),
+        );
+
+        let huge_payload = "x".repeat(MAX_LINE_BYTES + 2048);
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // Step 1: oversized PLANNER_RESPONSE (>512 KiB) followed by its GENERIC result
+        writeln!(
+            f,
+            "{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{{\"name\":\"write_file\",\"args\":{{\"Path\":\"\\\"/wt/huge.txt\\\"\",\"Content\":\"\\\"{huge_payload}\\\"\"}}}}]}}"
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Wrote huge.txt\"}}"
+        )
+        .unwrap();
+        // Step 3 + 4: subsequent normal PLANNER_RESPONSE + GENERIC result must pair accurately
+        writeln!(
+            f,
+            "{{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":77,\"output_tokens\":12,\"tool_calls\":[{{\"name\":\"read_file\",\"args\":{{\"Path\":\"\\\"/wt/ok.rs\\\"\"}}}}]}}"
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Read ok.rs\"}}"
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let usage = tailer.finish(Some(sid)).await.expect("usage from step 3");
+        assert_eq!(usage.input_tokens, Some(77));
+        assert_eq!(usage.output_tokens, Some(12));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            RunEventData::ToolCall {
+                call_id: "agy-s3-t0".into(),
+                tool: "Read".into(),
+                summary: "Read ok.rs".into(),
+                files: vec!["ok.rs".into()],
+            }
+        );
+        assert_eq!(
+            events[1],
+            RunEventData::ToolResult {
+                call_id: "agy-s3-t0".into(),
+                ok: true,
+                exit_code: None,
+                summary: Some("Read ok.rs".into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_fingerprint_does_not_guess_unrelated_cold_start_session() {
+        let tmp = TempDirGuard::new("empty-fp");
+        let brain = tmp.path().to_path_buf();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tailer = AgyTranscriptTailer::start(
+            brain.clone(),
+            None,
+            String::new(),
+            PathBuf::from("/wt"),
+            Some(tx),
+        );
+
+        // An unrelated interactive session starts while our turn is running.
+        let interactive = transcript_path_for_session(&brain, "conv-interactive");
+        fs::create_dir_all(interactive.parent().unwrap()).unwrap();
+        fs::write(
+            &interactive,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":999,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/wt/private.rs\\\"\"}}]}\n",
+        )
+        .unwrap();
+
+        // Give the 200ms poll tick a chance to run and verify it did NOT attach.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(rx.try_recv().is_err());
+
+        // Now write the confirmed session and finish.
+        let confirmed = transcript_path_for_session(&brain, "conv-confirmed");
+        fs::create_dir_all(confirmed.parent().unwrap()).unwrap();
+        fs::write(
+            &confirmed,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":55,\"output_tokens\":9,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/wt/mine.rs\\\"\"}}]}\n",
+        )
+        .unwrap();
+
+        let usage = tailer
+            .finish(Some("conv-confirmed"))
+            .await
+            .expect("confirmed usage");
+        assert_eq!(usage.input_tokens, Some(55));
+        assert_eq!(usage.output_tokens, Some(9));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            RunEventData::ToolCall {
+                call_id: "agy-s1-t0".into(),
+                tool: "Read".into(),
+                summary: "Read mine.rs".into(),
+                files: vec!["mine.rs".into()],
             }
         );
     }

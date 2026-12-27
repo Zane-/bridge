@@ -1522,6 +1522,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'center',
+                gap: 4,
                 paddingHorizontal: 9,
                 paddingVertical: 5,
                 borderRadius: radius.full,
@@ -1538,11 +1539,18 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             >
               <Icon
                 name="paperclip"
-                size={14}
+                size={13}
                 color={
                   isAttachMenuOpen || attachments.length > 0
                     ? colors.accent
                     : colors.textSecondary
+                }
+              />
+              <Icon
+                name={isAttachMenuOpen ? 'chevron-down' : 'chevron-up'}
+                size={10}
+                color={
+                  isAttachMenuOpen || attachments.length > 0 ? colors.accent : colors.textMuted
                 }
               />
             </Pressable>

@@ -1,4 +1,12 @@
 //! Structured "What's New" release manifest loader and integrity validation.
+//!
+//! # Authoring Rules (enforced by tests)
+//! Every release note in `crates/bridge-server/releases.json` (and its app fallback
+//! `app/src/data/releases.ts` + scene illustrations in `app/src/components/whats-new-scenes.tsx`)
+//! must follow `CONTRIBUTING.md` -> **What's New Changelog Guidelines**:
+//! 1. Generic, customer-facing copy — no personal names, private repo slugs, or local agent handles.
+//! 2. Major user-facing features only — no visual polish, animation tweaks, or frame-rate claims.
+//! 3. Clear product language — avoid low-level implementation internals.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -275,5 +283,93 @@ mod tests {
         let mut bad_scene = release_manifest().unwrap().clone();
         bad_scene.releases[0].slides[0].scene = "nonexistent-scene".to_string();
         assert!(validate_manifest(&bad_scene).is_err());
+    }
+
+    fn contains_forbidden_word(haystack: &str, word: &str) -> bool {
+        let lower = haystack.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let wlen = word.len();
+        lower.match_indices(word).any(|(start, _)| {
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let end = start + wlen;
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            before_ok && after_ok
+        })
+    }
+
+    fn check_customer_facing_copy(source_name: &str, text: &str) -> Result<(), String> {
+        const FORBIDDEN_PERSONAL_WORDS: &[&str] = &[
+            "zane", "neon", "tuppence", "teppence", "opus-mac", "neon-mac", "penny",
+        ];
+        const FORBIDDEN_POLISH_PHRASES: &[&str] = &[
+            "120fps",
+            "120 fps",
+            "60fps",
+            "60 fps",
+            "keyboard tracking",
+            "keyboard dismissal",
+            "silky",
+            "visual polish",
+            "ios polish",
+            "native polish",
+        ];
+
+        for word in FORBIDDEN_PERSONAL_WORDS {
+            if contains_forbidden_word(text, word) {
+                return Err(format!(
+                    "{source_name} must stay generic & customer-facing (found personal/instance term '{word}')"
+                ));
+            }
+        }
+        let lower = text.to_ascii_lowercase();
+        for phrase in FORBIDDEN_POLISH_PHRASES {
+            if lower.contains(phrase) {
+                return Err(format!(
+                    "{source_name} must list user-facing features only, not visual polish (found '{phrase}')"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changelog_linter_rejects_personal_handles_and_visual_polish() {
+        assert!(check_customer_facing_copy("test", "Built by Neon and Tuppence for Zane").is_err());
+        assert!(check_customer_facing_copy("test", "Silky 120 FPS keyboard tracking").is_err());
+        assert!(check_customer_facing_copy("test", "Native iOS polish and animations").is_err());
+        assert!(
+            check_customer_facing_copy("test", "Global search across channels and threads").is_ok()
+        );
+    }
+
+    #[test]
+    fn embedded_releases_follow_customer_facing_changelog_rules() {
+        // 1. Embedded server manifest (crates/bridge-server/releases.json)
+        check_customer_facing_copy("crates/bridge-server/releases.json", EMBEDDED_RELEASES_JSON)
+            .expect("releases.json must pass customer-facing changelog rules");
+
+        // 2. Bundled Expo app fallback & animated scenes stay generic and synced
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let app_releases_path = repo_root.join("app/src/data/releases.ts");
+        let app_releases = std::fs::read_to_string(&app_releases_path)
+            .expect("app/src/data/releases.ts must exist");
+        // Strip leading doc-comment so the rule summary examples don't trip the content check.
+        let app_releases_code = app_releases
+            .split_once("export const BUNDLED_RELEASES")
+            .map_or(app_releases.as_str(), |(_, body)| body);
+        check_customer_facing_copy("app/src/data/releases.ts", app_releases_code)
+            .expect("app/src/data/releases.ts must pass customer-facing changelog rules");
+
+        let latest = &release_manifest().unwrap().latest_version;
+        assert!(
+            app_releases.contains(&format!("BUNDLED_LATEST_VERSION = '{latest}'")),
+            "app/src/data/releases.ts BUNDLED_LATEST_VERSION must match releases.json latest_version '{latest}'"
+        );
+
+        let scenes_path = repo_root.join("app/src/components/whats-new-scenes.tsx");
+        let scenes = std::fs::read_to_string(&scenes_path)
+            .expect("app/src/components/whats-new-scenes.tsx must exist");
+        check_customer_facing_copy("app/src/components/whats-new-scenes.tsx", &scenes)
+            .expect("app/src/components/whats-new-scenes.tsx must pass customer-facing rules");
     }
 }

@@ -84,6 +84,17 @@ cargo build --release -p bridge-server
 
 ---
 
+## What's New Changelog Guidelines
+
+When adding or editing entries in `crates/bridge-server/releases.json`, `app/src/data/releases.ts`, or animated preview scenes in `app/src/components/whats-new-scenes.tsx`, follow these rules so every release tour reads like a clean, professional product announcement:
+
+- **Generic & customer-facing:** Write for any Bridge user or organization. Never mention personal names, private repository slugs, or local agent handles (e.g., no `Zane`, `Neon`, `Tuppence`, `opus-mac`, `neon-mac`, `Zane-/bridge`, or `penny`). Use generic examples like `Agent A`, `Agent B`, `You`, or `acme/web`.
+- **Major user-facing features only:** Include only net-new capabilities and workflows that users can discover and use (such as search, milestones, auto-merge, live run timelines, project management, decision cards, or push notifications). Do **not** include visual polish, layout tweaks, animation smoothness, or frame-rate claims (e.g., no "120fps", "keyboard tracking", "silky animations", or "iOS polish").
+- **Product language, not internals:** Describe what users can do and why it matters in plain English. Avoid low-level implementation details such as SQLite transactions, CSP flags, WKWebView internals, `SIGTERM`, `dispatch.toml`, or internal tool/schema identifiers.
+- **Keep server, app fallback, and scenes in sync:** Mirror changes between `crates/bridge-server/releases.json` and `app/src/data/releases.ts`, keep `app/src/components/whats-new-scenes.tsx` equally generic, and run `cargo test -p bridge-server releases` (which enforces these guidelines automatically).
+
+---
+
 ## Pull Request Guidelines
 
 - Keep PRs small, focused, and tied to a single feature, bug fix, or refactor.

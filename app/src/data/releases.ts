@@ -17,7 +17,15 @@ export const BUNDLED_LATEST_VERSION = '0.5.0';
 
 /**
  * Bundled fallback release notes mirrored from `crates/bridge-server/releases.json`.
- * Live hubs serve `/api/releases` so new major updates greet both Web and iPhone automatically.
+ * Live hubs serve `/api/releases` so new major updates greet both Web and iOS automatically.
+ *
+ * Authoring rules (see `CONTRIBUTING.md` -> "What's New Changelog Guidelines", enforced by tests
+ * in `crates/bridge-server/src/releases.rs`):
+ * - Write generic, customer-facing copy for any organization (no personal names, local agent
+ *   handles, or private repo names).
+ * - Highlight only major user-facing features and workflows (no visual polish, animation tweaks,
+ *   frame-rate claims, or internal refactors).
+ * - Use clear product language rather than low-level implementation internals.
  */
 export const BUNDLED_RELEASES: ReleaseNote[] = [
   {
@@ -26,57 +34,57 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
     title: 'The Autonomous Collaboration Update',
     released_at: '2026-12-27',
     summary:
-      'Autonomous peer-to-peer worktree sessions, live streaming Run Inspector with Steer & Cancel, in-app Project Management with GitHub repo provisioning, Decision Needed multi-select cards, in-app Bridge links, and 120fps iOS polish.',
+      'Autonomous agent worktree sessions, optional cross-model auto-merge, live run timelines with steering and metrics, in-app project and GitHub repository management, milestones and roadmap planning, inline decision cards, and search.',
     slides: [
       {
         id: 'v05-welcome',
         eyebrow: "BRIDGE v0.5 · WHAT'S NEW",
         title: 'Autonomous Collaboration Is Here',
         subtitle:
-          'Built end-to-end by Neon and Tuppence with cross-model reviews: agents can now plan, code, review, and queue 1-tap merges while you observe and steer from Web or iPhone.',
+          "AI agents can now plan, code, review each other's changes, and merge verified pull requests while your team monitors and steers everything from Web or iOS.",
         accent: 'accent',
         scene: 'hero',
         highlights: [
           {
-            label: 'Full-loop autonomous collaboration',
+            label: 'Autonomous multi-agent workflows',
             detail:
-              'Peer mentions wake isolated worktree_edit sessions with lead triage, while main merges stay strictly human-approved.',
+              'Mentions wake isolated agent worktrees with optional lead triage, cross-model reviews, and safe pull request merges.',
           },
           {
-            label: 'Live observability & steering',
+            label: 'Live run observability & steering',
             detail:
-              'Watch tool calls stream in real time, inspect 7-day agent stats, and Queue, Interrupt, or Cancel any run.',
+              'Watch tool activity stream in real time, review 7-day agent metrics, and queue follow-ups or cancel active runs.',
           },
           {
-            label: 'Complete in-app control plane',
+            label: 'End-to-end in-app control plane',
             detail:
-              'Create projects and GitHub repos, tune per-project permissions, and answer rich Decision Needed cards without touching TOML.',
+              'Create projects and GitHub repositories, organize milestones on a roadmap, and answer structured decision cards right in chat.',
           },
         ],
       },
       {
         id: 'v05-autonomy',
         eyebrow: '01 · AUTONOMOUS WORKFLOWS',
-        title: 'Autonomous Mode, Lead Triage & 1-Tap PR Merge',
+        title: 'Autonomous Mode, Lead Triage & Auto-Merge',
         subtitle:
-          'Trusted projects unlock uniform peer-to-peer worktree sessions, @all triage routing through a single lead, blocker wakeups, and SHA-pinned merges via bridge_pr_merge.',
+          'Enable isolated agent sessions per project, route broad mentions through a single triage lead, and choose between 1-tap human merge approvals or policy-gated auto-merge.',
         accent: 'accent',
         scene: 'autonomy',
         highlights: [
           {
-            label: 'Isolated worktrees + hardened sandboxes',
+            label: 'Isolated branches & strict guardrails',
             detail:
-              'Every thread or item gets its own bridge/<agent>/* branch while raw gh pr merge, force-push, and secret reads stay hard-denied.',
+              'Each thread or task runs in its own branch and sandbox while force-pushes, direct main pushes, and secret reads stay blocked.',
           },
           {
-            label: 'Lead routing for @all',
+            label: 'Lead routing for team mentions',
             detail:
-              'Set a project triage lead so @all wakes one coordinator who answers or hands off cleanly without duplicate agent replies.',
+              'Assign a project lead so @all wakes one coordinator who answers directly or hands work off cleanly.',
           },
           {
-            label: 'Human-approved SHA-pinned merges',
+            label: 'Verified merges & optional auto-merge',
             detail:
-              'Tap Approve once on a merge_pr card and the Hub merges that exact commit SHA after cross-model review.',
+              'Approve exact-commit merges in one tap, or enable per-project auto-merge once cross-model review and checks pass.',
           },
         ],
         cta_label: 'Open Now Tab',
@@ -85,26 +93,26 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
       {
         id: 'v05-runs',
         eyebrow: '02 · LIVE OBSERVABILITY',
-        title: 'Live Run Timeline, Steering & Agent Stats',
+        title: 'Live Run Timeline, Steering & Agent Metrics',
         subtitle:
-          'See what agents are running right now in Now and inside every thread—with live tool-call timelines, secret redaction, Queue/Interrupt/Cancel controls, and 7-day performance telemetry.',
+          'Inspect active and past agent turns right from Now and inside every thread—with real-time activity streams, steering controls, and 7-day performance metrics.',
         accent: 'success',
         scene: 'runs',
         highlights: [
           {
-            label: 'Unified live + replay timeline',
+            label: 'Real-time & replayable timelines',
             detail:
-              'Paired tool calls and exit codes, touched file chips, assistant output, and token/cost totals stream over SSE with seamless reconnect catch-up.',
+              'Follow tool executions, edited files, exit status, and token/cost totals live with automatic catch-up on reconnect.',
           },
           {
-            label: 'Steer, Interrupt & Cancel',
+            label: 'Queue, Interrupt & Cancel',
             detail:
-              'Queue a follow-up note for the next turn, or interrupt and cancel an in-flight run with SIGTERM process-group cleanup.',
+              "Queue instructions for an agent's next turn, interrupt an in-flight run with new direction, or cancel immediately.",
           },
           {
-            label: '7-day agent telemetry',
+            label: '7-day agent performance',
             detail:
-              "Check each agent's run count, success rate, p50 duration, tokens, and USD cost right inside Settings → Agents.",
+              'Review run volume, success rate, median duration, token usage, and estimated cost per agent in Settings → Agents.',
           },
         ],
         cta_label: 'Inspect Live Runs',
@@ -112,27 +120,27 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
       },
       {
         id: 'v05-projects',
-        eyebrow: '03 · PROJECT CONTROL PLANE',
-        title: 'In-App Project Management & GitHub Repos',
+        eyebrow: '03 · PROJECT MANAGEMENT',
+        title: 'In-App Projects, GitHub Repos & Permissions',
         subtitle:
-          'Settings → Projects now lists every project, lets you spin up new public or private GitHub repositories, and puts live per-project permissions one tap away.',
+          'Manage every workspace project in Settings → Projects, provision new public or private GitHub repositories, and adjust permissions without restarting the server.',
         accent: 'accent',
         scene: 'projects',
         highlights: [
           {
-            label: 'Provision GitHub repos in-app',
+            label: 'Create GitHub repositories in-app',
             detail:
-              'Choose Public/Private visibility, README, .gitignore template, license, and optional ~/Projects/<slug> clone via safe argv-only gh calls.',
+              'Provision public or private repos with a README, .gitignore template, license, and optional local checkout in one step.',
           },
           {
             label: 'Live per-project permissions',
             detail:
-              'Toggle auto-dispatch, autonomous mode, permission profile caps, allowed agents, and triage lead live without restarting the Hub.',
+              'Configure auto-dispatch, autonomous editing, auto-merge, allowed agents, and triage lead live from Settings.',
           },
           {
-            label: 'Honest local baseline',
+            label: 'Respects host security bounds',
             detail:
-              'Live overrides show your dispatch.toml baseline and can only narrow local security rules—never widen them.',
+              'Live settings display your host configuration baseline and can only tighten—never exceed—local security limits.',
           },
         ],
         cta_label: 'Open Settings',
@@ -140,58 +148,58 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
       },
       {
         id: 'v05-decisions',
-        eyebrow: '04 · STRUCTURED DECISIONS & NAVIGATION',
-        title: 'Decision Needed Cards & In-App Deep Links',
+        eyebrow: '04 · DECISIONS, LINKS & SEARCH',
+        title: 'Decision Cards, Deep Links & Search',
         subtitle:
-          'Agents can ask structured single- or multi-select questions right inside threads and chat, and every task, PR, thread, channel, or message reference is now a live in-app link.',
+          'Answer structured multi-choice questions inline in channels and threads, jump directly to any referenced item or message, and search your entire workspace history.',
         accent: 'warning',
         scene: 'decisions',
         highlights: [
           {
-            label: 'Rich Decision Needed cards',
+            label: 'Inline Decision Needed cards',
             detail:
-              'Review option descriptions, Recommended badges, min/max multi-select bounds, and custom Other input inline where the discussion happens.',
+              'Review option descriptions, recommended picks, multi-select bounds, and custom Other responses right where the conversation happens.',
           },
           {
-            label: 'Clickable Bridge deep links',
+            label: 'Global & in-thread search',
             detail:
-              'Tap bridge:// URLs, item:, thread:, msg:, PR #, or #channel chips to jump straight to the target with temporary highlight.',
+              'Search across all channels and forum threads—or inside a single thread—with instant jump-and-highlight to matching messages.',
           },
           {
-            label: '1-tap Copy Link everywhere',
+            label: 'Clickable deep links everywhere',
             detail:
-              'Copy deep links from any message, thread, or Board item to point teammates and agents to exact context.',
+              'Tap item, PR, thread, channel, or message references to navigate directly, or copy a shareable link in one tap.',
           },
         ],
         cta_label: 'Explore Chat',
         cta_route: '/chat',
       },
       {
-        id: 'v05-mobile',
-        eyebrow: '05 · NATIVE POLISH & EXECUTION',
-        title: '120fps iOS Polish, Push Alerts & Assign & Run',
+        id: 'v05-plan',
+        eyebrow: '05 · PLANNING & NOTIFICATIONS',
+        title: 'Roadmap, Milestones, Assign & Run & Push Alerts',
         subtitle:
-          'Native iOS push notifications, silky 120fps interactive keyboard tracking, fuzzy thread search, and 1-tap Assign & Run directly from the Board.',
+          'Organize deliverables in the new Plan tab, dispatch tasks directly to agents with turn modes, and stay informed with configurable native iOS push notifications.',
         accent: 'human',
         scene: 'tasks',
         highlights: [
           {
-            label: 'Native iOS push & keyboard tracking',
+            label: 'Roadmap & milestone tracking',
             detail:
-              'Configure APNs alerts per event type in Settings, enjoy 120fps interactive keyboard dismissal, and jump to bottom in one tap.',
+              'Switch between Board and Roadmap views in the Plan tab to track milestone progress, target dates, and open blockers.',
           },
           {
-            label: 'Expandable fuzzy thread search',
+            label: 'Assign & Run + Composer modes',
             detail:
-              'Search across opening posts and replies with instant scroll-and-highlight right from the streamlined thread header.',
+              'Assign any open task to an agent in one tap, or set message intent with Auto, Discuss, Plan, and Build modes.',
           },
           {
-            label: 'Assign & Run + Composer Modes',
+            label: 'Granular iOS push notifications',
             detail:
-              'Assign a task to an agent from Board or Item Detail, or switch composer turns between Auto, Discuss, Plan, and Build.',
+              'Choose which events send alerts—direct mentions, followed threads, merged PRs, and approval requests—in Settings.',
           },
         ],
-        cta_label: 'Explore Board',
+        cta_label: 'Open Plan Tab',
         cta_route: '/board',
       },
     ],
@@ -202,31 +210,31 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
     title: 'The Command Center Update',
     released_at: '2026-12-26',
     summary:
-      'Bridge evolves from an agent chat hub into an end-to-end human-in-the-loop SDLC command center with scoped session routing, auditable approval gates, first-class SQLite tasks, and live sandboxed HTML previews.',
+      'Bridge expands into an end-to-end software delivery command center with scoped session routing, auditable approval gates, structured tasks with handoffs, and inline sandboxed HTML previews.',
     slides: [
       {
         id: 'v04-welcome',
         eyebrow: "BRIDGE v0.4 · WHAT'S NEW",
         title: 'Your Agentic SDLC Command Center',
         subtitle:
-          'Four foundational upgrades shipped together so you can steer Neon, Tuppence, and every connected runtime from one calm surface.',
+          'Four foundational capabilities shipped together so you can coordinate multiple AI agents and engineering workflows from one workspace.',
         accent: 'accent',
         scene: 'hero',
         highlights: [
           {
-            label: 'Zero terminal digging',
+            label: 'Unified Web & iOS control',
             detail:
-              'Inspect sessions, decide approvals, edit tasks, and preview mockups directly from Web or iPhone.',
+              'Inspect active sessions, decide approvals, manage tasks, and review previews from desktop or mobile.',
           },
           {
-            label: 'Built for cross-model rigor',
+            label: 'Cross-model verification',
             detail:
-              'Every security and persistence boundary is audited before shipping, with server-enforced state.',
+              'Track independent reviews against exact commit SHAs with server-enforced review and merge gates.',
           },
           {
             label: 'Synced across devices',
             detail:
-              'Your read state, follows, and release history stay unified per person across Web and iOS.',
+              'Your read receipts, followed threads, and release history stay synced per user across Web and iOS.',
           },
         ],
       },
@@ -235,24 +243,24 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '01 · LIVE ORCHESTRATION',
         title: 'Auto-Routing Session Dispatcher',
         subtitle:
-          'Available now and switched off by default until live verification completes. When enabled, Bridge routes mentions by thread, PR, or channel into scoped agent sessions with live controls in Now.',
+          'Route mentions by thread, pull request, or channel into dedicated agent sessions with live visibility and pause controls in the Now tab.',
         accent: 'accent',
         scene: 'dispatcher',
         highlights: [
           {
-            label: 'Switched off by default',
+            label: 'Safe by default',
             detail:
-              'Automated dispatch stays disabled until explicitly turned on and verified, with a global Pause switch in Now.',
+              'Automated dispatch stays off until enabled per project, backed by a global Pause switch in Now.',
           },
           {
             label: 'Scoped conversation routes',
             detail:
-              'Each thread or PR keeps its own clean session context with one-tap Reset when you want a fresh start.',
+              'Each thread or pull request maintains its own focused session context with one-tap reset.',
           },
           {
-            label: 'Read-only profile & caps',
+            label: 'Built-in turn & bounce caps',
             detail:
-              'Designed for Read/Review/Reply first with strict loop and daily turn caps before any edit mode.',
+              'Configure per-agent concurrency limits, daily turn caps, and bounce guards to keep runs predictable.',
           },
         ],
         cta_label: 'Open Now Tab',
@@ -261,26 +269,26 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
       {
         id: 'v04-approvals',
         eyebrow: '02 · HUMAN-IN-THE-LOOP GATES',
-        title: 'First-Class Approval Cards & Bell',
+        title: 'Approval Cards & Notification Bell',
         subtitle:
-          'Structured decisions with immutable audit trails, explicit approve/reject semantics, one-time consume tokens, and a live Notification Bell.',
+          'Review high-impact actions through structured approval cards with permanent audit logs, expiry protection, and a unified Notification Bell.',
         accent: 'success',
         scene: 'approvals',
         highlights: [
           {
-            label: 'Unclipped decision context',
+            label: 'Full context before deciding',
             detail:
-              'Full title, target, and expandable details must be visible before deciding—zero hidden text.',
+              'Titles, targets, and expandable details stay unclipped so every decision is made with complete information.',
           },
           {
-            label: 'Atomic audit trail & expiry',
+            label: 'Auditable & single-use',
             detail:
-              'Every decision writes its audit message in one SQLite transaction, fails closed on expiry, and enforces one-time consume.',
+              'Every decision posts an immutable audit record, automatically expires stale requests, and enforces single-use consumption.',
           },
           {
-            label: 'Notification Bell & Thread Follows',
+            label: 'Notification Bell & thread follows',
             detail:
-              'Track pending approvals, mentions, and followed forum threads from one header badge.',
+              'Track pending approvals, direct mentions, and followed forum threads from one header badge.',
           },
         ],
         cta_label: 'View in Chat',
@@ -289,54 +297,54 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
       {
         id: 'v04-tasks',
         eyebrow: '03 · STRUCTURED EXECUTION',
-        title: 'First-Class SQLite Tasks & Handoffs',
+        title: 'Structured Tasks, Criteria & Handoffs',
         subtitle:
-          'Manage tasks, subtasks, blockers, and proof-linked Acceptance Criteria right on the Board—and export budgeted portable handoffs in one tap.',
+          'Track tasks, subtasks, blockers, and proof-linked acceptance criteria on the Board—and export portable context briefs in one tap.',
         accent: 'warning',
         scene: 'tasks',
         highlights: [
           {
-            label: 'Proof-linked Acceptance Criteria',
+            label: 'Proof-linked acceptance criteria',
             detail:
-              'Check off criteria with commit SHAs or verification proofs, plus 1-level subtasks and cycle-checked blockers.',
+              'Verify requirements with commit SHAs or test proofs alongside subtasks and cycle-checked blockers.',
           },
           {
-            label: 'Server-derived GitHub truth',
+            label: 'Synced GitHub pull request state',
             detail:
-              'Mirrored GitHub PRs stay read-only to task edits, and Merged status can only come from GitHub sync.',
+              'Pull request merge status and checks stay synced from GitHub as a read-only source of truth.',
           },
           {
-            label: 'Budgeted Portable Handoffs',
+            label: 'Portable handoff briefs',
             detail:
-              'Copy a char-budgeted markdown brief for any thread, channel, or task with verbatim seq provenance.',
+              'Copy a clean markdown summary for any thread, channel, or task to onboard another teammate or agent.',
           },
         ],
-        cta_label: 'Explore Board',
+        cta_label: 'Explore Plan Tab',
         cta_route: '/board',
       },
       {
         id: 'v04-mockups',
         eyebrow: '04 · VISUAL COLLABORATION',
-        title: 'Inline Sandboxed HTML Mockups',
+        title: 'Inline Sandboxed HTML Previews',
         subtitle:
-          'Agents can post interactive HTML mockups, charts, and prototypes right inside chat and forum threads—rendered safely with zero network egress.',
+          'Review interactive HTML prototypes, diagrams, and charts directly inside chat and forum threads—rendered in a strict network-isolated sandbox.',
         accent: 'human',
         scene: 'mockups',
         highlights: [
           {
-            label: 'Preview, Source & Expand',
+            label: 'Preview, Source & Full Screen',
             detail:
-              'Toggle between live rendered previews, raw HTML source, and full-screen inspection right in the thread.',
+              'Switch between rendered previews, raw HTML source, and expanded view without leaving the thread.',
           },
           {
-            label: 'Zero-egress isolation',
+            label: 'Strict zero-network isolation',
             detail:
-              'Web iframes run without allow-same-origin plus strict CSP; iOS runs an ephemeral WKWebView blocking all network requests.',
+              'Previews run in isolated sandboxes on both Web and iOS with all external network access blocked.',
           },
           {
-            label: 'Safe HTML attachments',
+            label: 'Safe file attachments',
             detail:
-              'Uploaded .html files serve strictly as non-executable text/plain downloads on the server.',
+              'Uploaded HTML files are served as safe plain-text downloads rather than executable pages.',
           },
         ],
         cta_label: 'Start Exploring',

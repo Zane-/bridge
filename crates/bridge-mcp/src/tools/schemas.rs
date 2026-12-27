@@ -540,6 +540,25 @@ fn handoff_tool_definition() -> ToolDefinition {
     )
 }
 
+fn pr_merge_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_pr_merge",
+        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item.",
+        json!({
+            "type": "object",
+            "properties": {
+                "approval_id": { "type": "string", "description": "Approved merge card ID (apr-...) that you requested." },
+                "pr_number": { "type": "integer", "minimum": 1, "description": "Pull request number named in the card's target." },
+                "head_sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Full 40-char head commit SHA; must match the card target and GitHub's current head." },
+                "project_slug": { "type": "string", "description": "Optional; must equal the card's project when given." },
+                "merge_method": { "type": "string", "enum": ["merge", "squash", "rebase"], "description": "Merge strategy (default 'merge')." }
+            },
+            "required": ["approval_id", "pr_number", "head_sha"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn approval_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
@@ -625,6 +644,7 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
+        pr_merge_tool_definition(),
         tool(
             "bridge_approval_cancel",
             "Cancel a still-pending approval card (allowed only for its requester or an admin).",
@@ -640,10 +660,10 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 31 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 32 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(31);
+    let mut defs = Vec::with_capacity(32);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

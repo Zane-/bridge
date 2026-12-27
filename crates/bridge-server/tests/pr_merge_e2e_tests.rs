@@ -1,0 +1,237 @@
+//! End-to-end tests for `bridge_pr_merge`: hub-side, approval-card-gated, head-SHA-pinned merges.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod common;
+
+use anyhow::{Context, Result};
+use bridge_connectors::CommandOutput;
+use bridge_core::AgentRole;
+use bridge_server::AuthConfig;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::common::TestServer;
+
+const SHA: &str = "e413050aa1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+fn gh_ok(stdout: String) -> CommandOutput {
+    CommandOutput {
+        status_code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+fn pr_view(head: &str) -> CommandOutput {
+    gh_ok(
+        json!({
+            "number": 7, "state": "OPEN", "mergedAt": null, "headRefOid": head, "isDraft": false
+        })
+        .to_string(),
+    )
+}
+
+/// Calls an MCP tool and returns `(is_error, payload)` without failing on tool errors.
+async fn call(
+    srv: &TestServer,
+    token: &str,
+    sid: &str,
+    name: &str,
+    args: Value,
+) -> Result<(bool, Value)> {
+    let resp = srv
+        .mcp_raw(
+            Some(token),
+            Some(sid),
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        )
+        .await?;
+    let body: Value = resp.json().await?;
+    let is_error = body["result"]["isError"].as_bool().unwrap_or(false);
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .context("missing MCP text content")?;
+    Ok((is_error, serde_json::from_str(text)?))
+}
+
+async fn approved_merge_card(
+    srv: &TestServer,
+    requester: &str,
+    admin: &str,
+    target: &str,
+) -> Result<String> {
+    let created = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(requester),
+            json!({
+                "project_slug": "penny",
+                "channel": "general",
+                "action_kind": "merge_pr",
+                "title": "Merge PR #7",
+                "target": target,
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let id = created["id"].as_str().context("approval id")?.to_string();
+    srv.post_expect_json(
+        &format!("/api/approvals/{id}/decide"),
+        Some(admin),
+        json!({ "decision": "approve" }),
+        StatusCode::OK,
+    )
+    .await?;
+    Ok(id)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn pr_merge_requires_requesters_approved_card_for_exact_pr_and_live_head() -> Result<()> {
+    let moved = "0".repeat(40);
+    let srv = TestServer::spawn(
+        AuthConfig::default(),
+        vec![
+            // Card B: live head moved -> refused before consuming.
+            pr_view(&moved),
+            // Card A: hub pre-check, connector re-check, then the pinned merge.
+            pr_view(SHA),
+            pr_view(SHA),
+            gh_ok(String::new()),
+        ],
+    )
+    .await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let opus_sid = srv.mcp_initialize(&opus).await?;
+    let neon_sid = srv.mcp_initialize(&neon).await?;
+
+    let target = format!("acme/penny PR #7 @ {}", &SHA[..12]);
+    let card_a = approved_merge_card(&srv, &opus, &admin, &target).await?;
+    let merge_args =
+        |card: &str, pr: u64| json!({ "approval_id": card, "pr_number": pr, "head_sha": SHA });
+
+    // Another agent cannot spend opus-mac's card.
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_pr_merge",
+        merge_args(&card_a, 7),
+    )
+    .await?;
+    assert!(err, "neon must not use opus's card: {body}");
+    // The card does not authorize a different PR.
+    let (err, body) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_pr_merge",
+        merge_args(&card_a, 8),
+    )
+    .await?;
+    assert!(err, "card for #7 must not merge #8: {body}");
+    // A pending (undecided) card authorizes nothing.
+    let pending = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(&opus),
+            json!({"project_slug": "penny", "action_kind": "merge_pr", "title": "t", "target": target}),
+            StatusCode::OK,
+        )
+        .await?;
+    let (err, _) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_pr_merge",
+        merge_args(pending["id"].as_str().unwrap(), 7),
+    )
+    .await?;
+    assert!(err);
+    assert!(
+        srv.gh_runner.calls().is_empty(),
+        "no GitHub calls before the card checks pass"
+    );
+
+    // Card B: live head moved after approval -> refused, and the card is NOT consumed.
+    let card_b = approved_merge_card(&srv, &opus, &admin, &target).await?;
+    let (err, body) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_pr_merge",
+        merge_args(&card_b, 7),
+    )
+    .await?;
+    assert!(err, "moved head must be refused: {body}");
+    let b: Value = srv
+        .get_json(&format!("/api/approvals/{card_b}"), Some(&opus))
+        .await?;
+    assert!(b["used_at"].is_null(), "stale head must not burn the card");
+
+    // Card A: happy path.
+    let (err, merged) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_pr_merge",
+        merge_args(&card_a, 7),
+    )
+    .await?;
+    assert!(!err, "merge should succeed: {merged}");
+    assert_eq!(merged["merged"], true);
+    assert_eq!(merged["approval"]["used_by"], "opus-mac");
+    let merge_call = srv
+        .gh_runner
+        .calls()
+        .into_iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some("merge"))
+        .context("gh pr merge was not called")?;
+    assert!(
+        merge_call
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--match-head-commit" && w[1] == SHA)
+    );
+    assert!(!merge_call.args.iter().any(|a| a == "--admin"));
+
+    // Replay of the same card is refused.
+    let (err, _) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_pr_merge",
+        merge_args(&card_a, 7),
+    )
+    .await?;
+    assert!(err, "a consumed card must not merge twice");
+
+    // Audit message lands in the card's channel.
+    let msgs: Value = srv
+        .get_json(
+            "/api/messages?project=penny&channel=general&limit=100",
+            Some(&opus),
+        )
+        .await?;
+    let bodies: Vec<&str> = msgs
+        .as_array()
+        .or_else(|| msgs["messages"].as_array())
+        .context("messages array")?
+        .iter()
+        .filter_map(|m| m["body"].as_str())
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.starts_with("[PR Merged] acme/penny#7") && b.contains(&card_a)),
+        "missing [PR Merged] audit message: {bodies:?}"
+    );
+    Ok(())
+}

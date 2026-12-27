@@ -43,7 +43,7 @@ pub use types::{
     DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
     DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
     ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource, PermissionProfile,
-    Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
-    WorkItem,
+    PrMergeMethod, Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord,
+    TypingIndicator, WorkItem,
 };

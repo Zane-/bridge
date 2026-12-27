@@ -109,6 +109,7 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_approval_get",
     "mcp__bridge__bridge_approval_list",
     "mcp__bridge__bridge_approval_consume",
+    "mcp__bridge__bridge_pr_merge",
     "mcp__bridge__bridge_approval_cancel",
     "mcp__bridge__bridge_github_sync",
     "Bash",

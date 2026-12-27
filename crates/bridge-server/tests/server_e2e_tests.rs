@@ -490,7 +490,7 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 31);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 32);
 
     let proj = srv
         .mcp_tool_call(

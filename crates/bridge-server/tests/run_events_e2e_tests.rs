@@ -165,6 +165,7 @@ async fn run_events_ingest_stream_replay_cancel_and_stats() -> Result<()> {
         .get_json("/api/bootstrap?project=penny", Some(&admin))
         .await?;
     assert_eq!(boot["dispatch"]["active_runs"][0]["id"], run_id.as_str());
+    assert_eq!(boot["dispatch"]["recent_runs"][0]["id"], run_id.as_str());
 
     // Cancel: other agents and read-only are refused; the triggering human (admin here) succeeds.
     let cancel_path = format!("/api/runs/{run_id}/cancel");
@@ -203,6 +204,26 @@ async fn run_events_ingest_stream_replay_cancel_and_stats() -> Result<()> {
     assert_eq!(done["run"]["output_tokens"], 410);
     assert!(done["run"]["duration_ms"].is_i64());
     assert_eq!(done["run"]["event_count"], 7);
+
+    // Bootstrap immediately drops the completed run from active_runs while surfacing it in recent_runs.
+    let boot_after = srv
+        .get_json("/api/bootstrap?project=penny", Some(&admin))
+        .await?;
+    assert_eq!(
+        boot_after["dispatch"]["active_runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        boot_after["dispatch"]["recent_runs"][0]["id"],
+        run_id.as_str()
+    );
+    assert_eq!(
+        boot_after["dispatch"]["recent_runs"][0]["state"],
+        "cancelled"
+    );
 
     // Finished runs reject more events and further cancels.
     assert_eq!(

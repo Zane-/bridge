@@ -17,7 +17,6 @@ import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import {
   formatRunDuration,
-  formatRunScope,
   formatTokenCount,
   formatUsd,
   isRunActive,
@@ -25,6 +24,7 @@ import {
 } from '@/components/live-run-card';
 import { ModalHeader } from '@/components/modal-header';
 import { RelativeTime } from '@/components/relative-time';
+import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
 import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { RunEvent, SteerMode } from '@/types/bridge';
@@ -46,6 +46,8 @@ export function RunInspectorModal() {
   const {
     agents,
     caller,
+    threads,
+    items,
     connectionState,
     activeRuns,
     inspectedRunId,
@@ -175,6 +177,10 @@ export function RunInspectorModal() {
     [agents, run],
   );
   const displayName = agent?.display_name || run?.agent_id || 'Agent';
+  const scopeLabel = useMemo(
+    () => (run ? resolveRunScopeLabel(run.scope_key, threads, items) : ''),
+    [items, run, threads],
+  );
   const active = run ? isRunActive(run.state) : false;
   const canInterrupt = run ? run.state === 'claimed' || run.state === 'running' : false;
 
@@ -571,7 +577,7 @@ export function RunInspectorModal() {
                   />
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
-                      {`${displayName} · ${formatRunScope(run.scope_key)}`}
+                      {`${displayName} · ${scopeLabel}`}
                     </Text>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <RelativeTime

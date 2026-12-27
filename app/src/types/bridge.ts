@@ -416,6 +416,80 @@ export interface TriggerVerificationsResponse {
   hint?: string;
 }
 
+export type AutopilotTrigger =
+  | 'pr_head_updated'
+  | 'verification_failed'
+  | 'verification_passed'
+  | 'changes_requested'
+  | 'schedule';
+
+export type AutopilotAction = 'run_verify' | 'post_wakeup';
+
+export type AutopilotRunOutcome =
+  | 'fired'
+  | 'skipped_cooldown'
+  | 'skipped_paused'
+  | 'skipped_unconfigured'
+  | 'error';
+
+export interface AutopilotRule {
+  id: string;
+  project_slug: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  trigger: AutopilotTrigger;
+  schedule_interval_mins?: number | null;
+  action: AutopilotAction;
+  target_agent?: string | null;
+  channel: string;
+  prompt_template: string;
+  cooldown_secs: number;
+  created_by: string;
+  last_fired_at?: string | null;
+  last_fire_summary?: string | null;
+  fire_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateAutopilotRuleInput {
+  project_slug: string;
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  trigger: AutopilotTrigger;
+  schedule_interval_mins?: number | null;
+  action: AutopilotAction;
+  target_agent?: string | null;
+  channel?: string;
+  prompt_template?: string;
+  cooldown_secs?: number;
+}
+
+export interface UpdateAutopilotRuleInput {
+  name?: string;
+  description?: string;
+  enabled?: boolean;
+  trigger?: AutopilotTrigger;
+  schedule_interval_mins?: number | null;
+  action?: AutopilotAction;
+  target_agent?: string | null;
+  channel?: string;
+  prompt_template?: string;
+  cooldown_secs?: number;
+}
+
+export interface AutopilotRun {
+  id: string;
+  rule_id: string;
+  project_slug: string;
+  trigger_ref: string;
+  outcome: AutopilotRunOutcome;
+  summary: string;
+  created_at: string;
+}
+
 export interface ProjectDispatchLocalBaseline {
   enabled: boolean;
   allow_agent_worktree_edit: boolean;
@@ -950,6 +1024,14 @@ export type HubEvent =
         milestone_id: string;
       };
     }
-  | { type: 'verification_updated'; data: VerificationRun };
+  | { type: 'verification_updated'; data: VerificationRun }
+  | { type: 'autopilot_updated'; data: AutopilotRule }
+  | {
+      type: 'autopilot_deleted';
+      data: {
+        project_slug: string;
+        rule_id: string;
+      };
+    };
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

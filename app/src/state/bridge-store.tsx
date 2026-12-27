@@ -40,10 +40,13 @@ import type {
   ApnsStatus,
   ApprovalRequest,
   AttachmentMeta,
+  AutopilotRule,
+  AutopilotRun,
   BootstrapResponse,
   BridgesStatusResponse,
   CallerInfo,
   ConnectionState,
+  CreateAutopilotRuleInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
   DecideApprovalInput,
@@ -80,6 +83,7 @@ import type {
   TestPushReport,
   TriggerVerificationsResponse,
   TypingIndicator,
+  UpdateAutopilotRuleInput,
   UpsertProjectInput,
   VerificationRun,
   WorkItem,
@@ -133,6 +137,7 @@ interface BridgeStoreValue {
   activeRuns: DispatchRun[];
   inspectedRunId: string | null;
   verifications: VerificationRun[];
+  autopilots: AutopilotRule[];
   agentTelemetry: AgentTelemetry[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
@@ -340,6 +345,14 @@ interface BridgeStoreValue {
     suites?: string[];
     force?: boolean;
   }) => Promise<TriggerVerificationsResponse>;
+  loadAutopilots: (projectOverride?: string) => Promise<AutopilotRule[]>;
+  createAutopilot: (
+    payload: Omit<CreateAutopilotRuleInput, 'project_slug'> & { project_slug?: string },
+  ) => Promise<AutopilotRule>;
+  updateAutopilot: (id: string, patch: UpdateAutopilotRuleInput) => Promise<AutopilotRule>;
+  deleteAutopilot: (id: string) => Promise<void>;
+  runAutopilotNow: (id: string) => Promise<{ run: AutopilotRun; rule: AutopilotRule }>;
+  listAutopilotRuns: (id: string, limit?: number) => Promise<AutopilotRun[]>;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -741,6 +754,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
   const [verifications, setVerifications] = useState<VerificationRun[]>([]);
+  const [autopilots, setAutopilots] = useState<AutopilotRule[]>([]);
   const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
   activeRunsRef.current = activeRuns;
   const inspectedRunIdRef = useRef<string | null>(inspectedRunId);
@@ -870,6 +884,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
       if (!sameProject) {
         setVerifications([]);
+        setAutopilots([]);
       }
       setReviewsByItem((prev) => reconcileByJson(prev, groupReviewsByItem(data.reviews ?? [])));
       setReviewSummaries((prev) => reconcileByJson(prev, data.review_summaries ?? {}));
@@ -1339,6 +1354,22 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           }
           break;
         }
+        case 'autopilot_updated': {
+          const rule = event.data;
+          if (!rule?.id) return;
+          if (!activeProjectRef.current || rule.project_slug === activeProjectRef.current) {
+            setAutopilots((prev) => upsertByKey(prev, rule, (r) => r.id));
+          }
+          break;
+        }
+        case 'autopilot_deleted': {
+          const { project_slug, rule_id } = event.data;
+          if (!rule_id) return;
+          if (!activeProjectRef.current || project_slug === activeProjectRef.current) {
+            setAutopilots((prev) => prev.filter((r) => r.id !== rule_id));
+          }
+          break;
+        }
       }
     },
     [api, refreshReviewSummaries],
@@ -1543,6 +1574,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setHasMoreByChannel({});
       setTypingIndicators([]);
       setVerifications([]);
+      setAutopilots([]);
       setLoadingOlderChannel(null);
       await writePref(PROJECT_PREF_KEY, slug);
       await refreshAll(slug);
@@ -2426,6 +2458,87 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
+  const loadAutopilotsAction = useCallback(
+    async (projectOverride?: string): Promise<AutopilotRule[]> => {
+      const slug = (projectOverride ?? activeProjectRef.current)?.trim();
+      if (!slug) return [];
+      try {
+        const fetched = await api.listAutopilots(slug);
+        setAutopilots((prev) => reconcileByJson(prev, fetched));
+        return fetched;
+      } catch {
+        // Older hub without /api/autopilots falls back cleanly.
+        return [];
+      }
+    },
+    [api],
+  );
+
+  const createAutopilotAction = useCallback(
+    async (
+      payload: Omit<CreateAutopilotRuleInput, 'project_slug'> & { project_slug?: string },
+    ): Promise<AutopilotRule> => {
+      const slug = (payload.project_slug ?? activeProjectRef.current)?.trim();
+      if (!slug) throw new Error('No active project selected');
+      const created = await api.createAutopilot({ ...payload, project_slug: slug });
+      setAutopilots((prev) => upsertByKey(prev, created, (r) => r.id));
+      if (Platform.OS === 'ios') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
+      showToast(`Created autopilot "${created.name}"`, 'success');
+      return created;
+    },
+    [api, showToast],
+  );
+
+  const updateAutopilotAction = useCallback(
+    async (id: string, patch: UpdateAutopilotRuleInput): Promise<AutopilotRule> => {
+      const updated = await api.updateAutopilot(id, patch);
+      setAutopilots((prev) => upsertByKey(prev, updated, (r) => r.id));
+      if (Platform.OS === 'ios') {
+        void Haptics.selectionAsync();
+      }
+      return updated;
+    },
+    [api],
+  );
+
+  const deleteAutopilotAction = useCallback(
+    async (id: string): Promise<void> => {
+      await api.deleteAutopilot(id);
+      setAutopilots((prev) => prev.filter((r) => r.id !== id));
+      showToast('Deleted autopilot rule', 'info');
+    },
+    [api, showToast],
+  );
+
+  const runAutopilotNowAction = useCallback(
+    async (id: string): Promise<{ run: AutopilotRun; rule: AutopilotRule }> => {
+      const res = await api.runAutopilotNow(id);
+      setAutopilots((prev) => upsertByKey(prev, res.rule, (r) => r.id));
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      showToast(
+        res.run.summary || `Autopilot finished (${res.run.outcome})`,
+        res.run.outcome === 'fired'
+          ? 'success'
+          : res.run.outcome === 'error'
+            ? 'danger'
+            : 'warning',
+      );
+      return res;
+    },
+    [api, showToast],
+  );
+
+  const listAutopilotRunsAction = useCallback(
+    async (id: string, limit = 25): Promise<AutopilotRun[]> => {
+      return api.listAutopilotRuns(id, limit);
+    },
+    [api],
+  );
+
   const updateAgentDispatchSettingsAction = useCallback(
     async (
       agentId: string,
@@ -2711,6 +2824,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeRuns,
       inspectedRunId,
       verifications,
+      autopilots,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2794,6 +2908,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       getAgentStats: getAgentStatsAction,
       loadVerifications: loadVerificationsAction,
       triggerVerifications: triggerVerificationsAction,
+      loadAutopilots: loadAutopilotsAction,
+      createAutopilot: createAutopilotAction,
+      updateAutopilot: updateAutopilotAction,
+      deleteAutopilot: deleteAutopilotAction,
+      runAutopilotNow: runAutopilotNowAction,
+      listAutopilotRuns: listAutopilotRunsAction,
     }),
     [
       api,
@@ -2828,6 +2948,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeRuns,
       inspectedRunId,
       verifications,
+      autopilots,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2909,6 +3030,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       getAgentStatsAction,
       loadVerificationsAction,
       triggerVerificationsAction,
+      loadAutopilotsAction,
+      createAutopilotAction,
+      updateAutopilotAction,
+      deleteAutopilotAction,
+      runAutopilotNowAction,
+      listAutopilotRunsAction,
     ],
   );
 

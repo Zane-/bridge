@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 
 import { AssignRunModal } from '@/components/assign-run-modal';
+import { AutopilotsView } from '@/components/autopilots-view';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { CreateTaskModal } from '@/components/create-task-modal';
@@ -57,10 +58,20 @@ export function BoardScreen() {
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
-  const { items, milestones, agents, caller, sessionRoutes, activeProjectSlug, loading, refreshAll } =
-    useBridgeStore();
+  const {
+    items,
+    milestones,
+    autopilots,
+    loadAutopilots,
+    agents,
+    caller,
+    sessionRoutes,
+    activeProjectSlug,
+    loading,
+    refreshAll,
+  } = useBridgeStore();
 
-  const [viewMode, setViewMode] = useState<'board' | 'roadmap'>('board');
+  const [viewMode, setViewMode] = useState<'board' | 'roadmap' | 'autopilots'>('board');
   const [manualSegment, setManualSegment] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [assignRunItem, setAssignRunItem] = useState<WorkItem | null>(null);
@@ -70,7 +81,19 @@ export function BoardScreen() {
 
   useEffect(() => {
     setManualSegment(null);
-  }, [activeProjectSlug]);
+    if (activeProjectSlug) {
+      void loadAutopilots(activeProjectSlug);
+    }
+  }, [activeProjectSlug, loadAutopilots]);
+
+  const activeAutopilotsCount = useMemo(
+    () =>
+      autopilots.filter(
+        (r) =>
+          (!activeProjectSlug || r.project_slug === activeProjectSlug) && r.enabled,
+      ).length,
+    [activeProjectSlug, autopilots],
+  );
 
   const milestoneById = useMemo(() => {
     const map = new Map<string, Milestone>();
@@ -344,6 +367,13 @@ export function BoardScreen() {
             key: 'roadmap',
             label: activeMilestonesCount > 0 ? `Roadmap (${activeMilestonesCount})` : 'Roadmap',
           },
+          {
+            key: 'autopilots',
+            label:
+              activeAutopilotsCount > 0
+                ? `Autopilots (${activeAutopilotsCount})`
+                : 'Autopilots',
+          },
         ] as const
       ).map((tab) => {
         const active = viewMode === tab.key;
@@ -460,6 +490,8 @@ export function BoardScreen() {
             onEditMilestone={openEditMilestone}
             onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
           />
+        ) : viewMode === 'autopilots' ? (
+          <AutopilotsView />
         ) : (
         <ScrollView
           horizontal
@@ -547,7 +579,7 @@ export function BoardScreen() {
             justifyContent: 'space-between',
             paddingHorizontal: spacing.lg,
             paddingTop: spacing.sm,
-            paddingBottom: viewMode === 'roadmap' ? spacing.sm : 0,
+            paddingBottom: viewMode !== 'board' ? spacing.sm : 0,
             gap: spacing.sm,
           }}
         >
@@ -622,6 +654,8 @@ export function BoardScreen() {
           onEditMilestone={openEditMilestone}
           onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
         />
+      ) : viewMode === 'autopilots' ? (
+        <AutopilotsView />
       ) : (
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"

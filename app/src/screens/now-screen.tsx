@@ -527,10 +527,11 @@ export function NowScreen() {
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      gap: spacing.sm,
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
                     }}
                   >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 140 }}>
                       <Avatar
                         name={agent?.display_name || route.agent_id}
                         agentId={route.agent_id}
@@ -541,7 +542,7 @@ export function NowScreen() {
                         {scopeTitleForRoute(route)}
                       </Text>
                     </View>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
                       <Badge label="Needs input" tone="warning" icon="alert" />
                       {canReset ? (
                         <Pressable

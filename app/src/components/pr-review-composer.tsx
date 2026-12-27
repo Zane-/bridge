@@ -286,7 +286,14 @@ export function PrReviewComposer({
         <Pressable
           accessibilityRole="button"
           onPress={() => setExpanded((v) => !v)}
-          style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1 }}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: spacing.xs,
+            flex: 1,
+            minWidth: 0,
+          }}
         >
           <Icon name="check" size={14} color={colors.accent} />
           <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>

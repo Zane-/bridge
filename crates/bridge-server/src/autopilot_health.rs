@@ -113,7 +113,12 @@ pub(crate) async fn execute_health_check(
 
         if item.is_draft {
             if age_secs >= DRAFT_STALE_SECS {
-                let ping = mention_if_agent(&registered_agent_ids, &item.author_id, &mut mentions);
+                let author = resolve_item_author_handle(&agents, item);
+                let ping = mention_if_agent(
+                    &registered_agent_ids,
+                    author.as_deref().unwrap_or(&item.author_id),
+                    &mut mentions,
+                );
                 needs_author.push(format!("- {item_label} — stale draft ({age_label}){ping}"));
             }
             continue;
@@ -121,7 +126,12 @@ pub(crate) async fn execute_health_check(
 
         match summary.review_bucket {
             ReviewBucket::NeedsAuthor => {
-                let ping = mention_if_agent(&registered_agent_ids, &item.author_id, &mut mentions);
+                let author = resolve_item_author_handle(&agents, item);
+                let ping = mention_if_agent(
+                    &registered_agent_ids,
+                    author.as_deref().unwrap_or(&item.author_id),
+                    &mut mentions,
+                );
                 needs_author.push(format!(
                     "- {item_label} — {} ({age_label}){ping}",
                     summary.review_status
@@ -144,7 +154,12 @@ pub(crate) async fn execute_health_check(
                     .as_deref()
                     .map_or("head", |s| &s[..7.min(s.len())]);
                 let ping = if age_secs >= READY_STALE_SECS {
-                    mention_if_agent(&registered_agent_ids, &item.author_id, &mut mentions)
+                    let author = resolve_item_author_handle(&agents, item);
+                    mention_if_agent(
+                        &registered_agent_ids,
+                        author.as_deref().unwrap_or(&item.author_id),
+                        &mut mentions,
+                    )
                 } else {
                     String::new()
                 };
@@ -296,12 +311,74 @@ fn mention_if_agent(
     }
 }
 
+/// Extracts `<agent_id>` from a `bridge/<agent_id>/<slug>` branch name.
+fn parse_bridge_branch_owner(branch: &str) -> Option<&str> {
+    let rest = branch.trim().strip_prefix("bridge/")?;
+    let (owner, slug) = rest.split_once('/')?;
+    let owner = owner.trim();
+    if owner.is_empty() || slug.trim().is_empty() {
+        return None;
+    }
+    Some(owner)
+}
+
+fn is_placeholder_author(handle: &str) -> bool {
+    let lower = handle.trim().to_ascii_lowercase();
+    lower.is_empty() || lower == "github" || lower == SYSTEM_AUTHOR_ID
+}
+
+/// Resolves the best actionable author handle for a work item (never returning `"github"` or
+/// `"bridge"`). Prefers a registered agent matching `author_id`, then `bridge/<agent_id>/...`
+/// branch ownership, then registered `assignee_id`, then any non-placeholder `author_id`.
+pub(crate) fn resolve_item_author_handle(
+    agents: &[AgentPresence],
+    item: &WorkItem,
+) -> Option<String> {
+    let find_registered = |candidate: &str| -> Option<String> {
+        let trimmed = candidate.trim();
+        if is_placeholder_author(trimmed) {
+            return None;
+        }
+        agents
+            .iter()
+            .find(|a| a.agent_id.trim().eq_ignore_ascii_case(trimmed))
+            .map(|a| a.agent_id.clone())
+    };
+
+    if let Some(reg) = find_registered(&item.author_id) {
+        return Some(reg);
+    }
+    if let Some(branch) = item.branch.as_deref()
+        && let Some(owner) = parse_bridge_branch_owner(branch)
+        && let Some(reg) = find_registered(owner)
+    {
+        return Some(reg);
+    }
+    if let Some(assignee) = item.assignee_id.as_deref()
+        && let Some(reg) = find_registered(assignee)
+    {
+        return Some(reg);
+    }
+    let raw = item.author_id.trim();
+    if !is_placeholder_author(raw) {
+        return Some(raw.to_string());
+    }
+    if let Some(branch) = item.branch.as_deref()
+        && let Some(owner) = parse_bridge_branch_owner(branch)
+    {
+        return Some(owner.to_string());
+    }
+    None
+}
+
 /// Resolves the best opposite-model-family reviewer from a preloaded agent presence slice.
 pub(crate) fn resolve_opposite_reviewer_from_agents(
     agents: &[AgentPresence],
     item: &WorkItem,
 ) -> Option<String> {
-    let author_id = item.author_id.trim().to_ascii_lowercase();
+    let resolved_author = resolve_item_author_handle(agents, item)
+        .unwrap_or_else(|| item.author_id.trim().to_string());
+    let author_id = resolved_author.trim().to_ascii_lowercase();
     let author_family = model_family(item.author_model.as_deref()).or_else(|| {
         agents
             .iter()

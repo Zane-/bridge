@@ -489,10 +489,11 @@ export function ReviewsScreen() {
                     flexDirection: 'row',
                     alignItems: 'flex-start',
                     justifyContent: 'space-between',
-                    gap: spacing.sm,
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
                   }}
                 >
-                  <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                  <View style={{ flex: 1, minWidth: 180, gap: 4 }}>
                     <Text
                       numberOfLines={2}
                       style={[typography.headline, { color: colors.text }]}
@@ -630,10 +631,16 @@ export function ReviewsScreen() {
                       borderWidth: 1,
                       borderColor: colors.successBorder,
                       alignSelf: 'flex-start',
+                      maxWidth: '100%',
                     }}
                   >
                     <Icon name="check-circle" size={13} color={colors.success} />
-                    <Text style={[typography.caption, { color: colors.success, fontWeight: '600' }]}>
+                    <Text
+                      style={[
+                        typography.caption,
+                        { color: colors.success, fontWeight: '600', flexShrink: 1 },
+                      ]}
+                    >
                       {`Merge gate green on ${sha8} (cross-model approved + checks passing)`}
                     </Text>
                   </View>

@@ -166,16 +166,17 @@ const ThreadLiveStatusSection = React.memo(function ThreadLiveStatusSection({
                     flexDirection: 'row',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    gap: spacing.sm,
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
                   }}
                 >
                   <Text
                     numberOfLines={1}
-                    style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}
+                    style={[typography.caption, { color: colors.textSecondary, flex: 1, minWidth: 120 }]}
                   >
                     {`${agent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
                   </Text>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
                     <Badge
                       label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
                       tone={isWorktreeEdit ? 'accent' : 'muted'}

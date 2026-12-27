@@ -43,23 +43,6 @@ pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_post",
     "mcp__bridge__bridge_ack",
     "mcp__bridge__bridge_typing",
-    "Bash(git status:*)",
-    "Bash(git log:*)",
-    "Bash(git show:*)",
-    "Bash(gh pr view:*)",
-    "Bash(gh pr diff:*)",
-    "Bash(gh pr checks:*)",
-];
-
-/// Strict allow-list of tool entries permitted in `allowed_tools` during `read_review_reply`.
-pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = &[
-    "Read",
-    "Grep",
-    "Glob",
-    "mcp__bridge__bridge_read",
-    "mcp__bridge__bridge_post",
-    "mcp__bridge__bridge_ack",
-    "mcp__bridge__bridge_typing",
     "mcp__bridge__bridge_who",
     "mcp__bridge__bridge_project_get",
     "mcp__bridge__bridge_thread_get",
@@ -72,10 +55,26 @@ pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = &[
     "Bash(git status:*)",
     "Bash(git log:*)",
     "Bash(git show:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(git merge-base:*)",
+    "Bash(git branch -a:*)",
+    "Bash(git branch -r:*)",
+    "Bash(git branch -l:*)",
+    "Bash(git branch --list:*)",
+    "Bash(git branch --show-current:*)",
+    "Bash(git worktree list:*)",
+    "Bash(git grep:*)",
+    "Bash(git ls-files:*)",
+    "Bash(git ls-tree:*)",
+    "Bash(git describe:*)",
     "Bash(gh pr view:*)",
     "Bash(gh pr diff:*)",
     "Bash(gh pr checks:*)",
+    "Bash(gh pr list:*)",
 ];
+
+/// Strict allow-list of tool entries permitted in `allowed_tools` during `read_review_reply`.
+pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = DEFAULT_CLAUDE_READ_REVIEW_TOOLS;
 
 /// Default tool allow-list for `ClaudeDriver` in `worktree_edit` mode (isolated git worktree).
 pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
@@ -133,11 +132,19 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(git push -u origin bridge/*)",
     "Bash(git push origin bridge/*)",
     "Bash(git branch:*)",
+    "Bash(git worktree list:*)",
+    "Bash(git grep:*)",
+    "Bash(git ls-files:*)",
+    "Bash(git ls-tree:*)",
+    "Bash(git rev-list:*)",
+    "Bash(git describe:*)",
     "Bash(git checkout:*)",
     "Bash(git switch:*)",
     "Bash(git restore:*)",
     "Bash(git stash:*)",
     "Bash(git rebase:*)",
+    "Bash(git merge:*)",
+    "Bash(git cherry-pick:*)",
     "Bash(git mv:*)",
     "Bash(git rm:*)",
     "Bash(git rev-parse:*)",

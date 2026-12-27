@@ -979,7 +979,7 @@ export function PrDiffViewer({
           />
         </Pressable>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
           {diff ? (
             <Badge
               label={`${diff.base_ref}…${shortSha(diff.head_sha, 7)}`}
@@ -1646,7 +1646,7 @@ export function PrDiffViewer({
                                         flexWrap: 'wrap',
                                       }}
                                     >
-                                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, flex: 1, minWidth: 0 }}>
                                         <Badge label="DRAFT" tone="accent" />
                                         <Badge
                                           label={draft.severity.toUpperCase()}

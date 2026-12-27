@@ -199,9 +199,22 @@ pub(crate) fn short_sha(sha: &str) -> String {
     trimmed.chars().take(SHORT_SHA_LEN).collect()
 }
 
+/// Extracts `<agent_id>` from a Bridge-managed branch name (`bridge/<agent_id>/<slug>`).
+#[must_use]
+pub fn parse_bridge_branch_agent(branch: &str) -> Option<&str> {
+    let trimmed = branch.trim();
+    let rest = trimmed.strip_prefix("bridge/")?;
+    let (agent, slug) = rest.split_once('/')?;
+    let agent = agent.trim();
+    if agent.is_empty() || slug.trim().is_empty() {
+        return None;
+    }
+    Some(agent)
+}
+
 /// Detects the author model family (`"Claude"`, `"Antigravity"`, or `"Unknown"`)
 /// from the PR body (`Author: ...` lines, `claude-projects-attribution` markers)
-/// or branch naming conventions (`claude/...` vs `task/...` / `chore/...`).
+/// or branch naming conventions (`bridge/<agent>/*`, `claude/*`, `neon/*`, `opus/*`).
 #[must_use]
 pub fn detect_author_model(body: &str, branch: &str) -> &'static str {
     // 1. Explicit `Author:` metadata line in the PR body takes precedence.
@@ -234,15 +247,26 @@ pub fn detect_author_model(body: &str, branch: &str) -> &'static str {
         return "Antigravity";
     }
 
-    // 3. Branch prefix heuristic.
+    // 3. Branch prefix heuristic (including `bridge/<agent_id>/<slug>` branches).
+    if let Some(agent) = parse_bridge_branch_agent(branch)
+        && let Some(model) = classify_model_hint(&agent.to_ascii_lowercase())
+    {
+        return model;
+    }
     let lower_branch = branch.trim().to_ascii_lowercase();
-    if lower_branch.starts_with("claude/") || lower_branch.starts_with("claude-") {
+    if lower_branch.starts_with("claude/")
+        || lower_branch.starts_with("claude-")
+        || lower_branch.starts_with("opus/")
+        || lower_branch.starts_with("opus-")
+    {
         return "Claude";
     }
     if lower_branch.starts_with("task/")
         || lower_branch.starts_with("chore/")
         || lower_branch.starts_with("antigravity/")
         || lower_branch.starts_with("agy/")
+        || lower_branch.starts_with("neon/")
+        || lower_branch.starts_with("neon-")
     {
         return "Antigravity";
     }
@@ -609,4 +633,42 @@ fn parse_shorthand_meta(after_at: &str) -> Option<(Option<String>, Option<String
     }
 
     Some((Some(reviewer.to_string()), Some(sha_raw.to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_author_model, parse_bridge_branch_agent};
+
+    #[test]
+    fn bridge_branch_agent_and_model_detection() {
+        assert_eq!(
+            parse_bridge_branch_agent("bridge/neon-mac/project-skills-v2"),
+            Some("neon-mac")
+        );
+        assert_eq!(
+            parse_bridge_branch_agent("bridge/opus-mac/item-diff"),
+            Some("opus-mac")
+        );
+        assert_eq!(parse_bridge_branch_agent("main"), None);
+        assert_eq!(parse_bridge_branch_agent("bridge/neon-mac/"), None);
+
+        assert_eq!(
+            detect_author_model(
+                "Plain PR body without author header",
+                "bridge/neon-mac/skills"
+            ),
+            "Antigravity"
+        );
+        assert_eq!(
+            detect_author_model(
+                "Plain PR body without author header",
+                "bridge/opus-mac/item-diff"
+            ),
+            "Claude"
+        );
+        assert_eq!(
+            detect_author_model("", "neon/tabbed-item-review"),
+            "Antigravity"
+        );
+    }
 }

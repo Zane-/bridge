@@ -40,7 +40,9 @@ export function Badge({ label, tone = 'neutral', icon, mono = false, style }: Ba
           backgroundColor: palette.bg,
           borderWidth: 1,
           borderColor: palette.border,
-          flexShrink: 0,
+          flexShrink: 1,
+          maxWidth: '100%',
+          minWidth: 0,
         },
         style,
       ]}
@@ -55,6 +57,7 @@ export function Badge({ label, tone = 'neutral', icon, mono = false, style }: Ba
             fontSize: 12,
             lineHeight: 16,
             fontWeight: '600',
+            flexShrink: 1,
           },
         ]}
       >

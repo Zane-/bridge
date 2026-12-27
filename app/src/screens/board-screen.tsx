@@ -170,6 +170,7 @@ export function BoardScreen() {
           borderColor: colors.border,
           padding: spacing.md,
           gap: spacing.sm,
+          overflow: 'hidden',
           opacity: pressed ? 0.78 : 1,
         })}
       >
@@ -178,10 +179,20 @@ export function BoardScreen() {
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'space-between',
+            flexWrap: 'wrap',
             gap: spacing.xs,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.xs,
+              flexWrap: 'wrap',
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
             <Badge label={item.priority} tone={priorityTone(item.priority)} mono />
             {item.pr_number ? (
               <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />

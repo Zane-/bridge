@@ -9,11 +9,13 @@
 //! - Pushes are always non-force, non-`--no-verify`, explicit `refs/heads/<b>:refs/heads/<b>`.
 //! - `read_review_reply` dispatched sessions are blocked at the MCP permission gate.
 
-use bridge_core::{BridgeError, BridgeResult, ItemStatus, UpdateItem};
+use bridge_core::{
+    BridgeError, BridgeResult, CreateItem, ItemKind, ItemStatus, Priority, UpdateItem, WorkItem,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::hooks::CreatePullRequestSpec;
+use crate::hooks::{CreatePullRequestSpec, CreatedPullRequest};
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty};
 
@@ -206,16 +208,53 @@ pub(crate) async fn handle_pr_create(
         .create_github_pr(
             &project.slug,
             CreatePullRequestSpec {
-                head,
+                head: head.clone(),
                 base,
-                title,
-                body: args.body,
+                title: title.clone(),
+                body: args.body.clone(),
                 draft: args.draft,
             },
         )
         .await?;
 
-    let mut item_updated = false;
+    let item_updated = link_or_seed_pr_item(
+        state,
+        caller,
+        &project.slug,
+        item_to_link,
+        &pr,
+        title,
+        args.body,
+    )
+    .await?;
+
+    let _ = state
+        .hooks
+        .sync_github(&project.slug, Some(vec![pr.pr_number]))
+        .await;
+
+    Ok(json!({
+        "repo": pr.repo,
+        "pr_number": pr.pr_number,
+        "pr_url": pr.url,
+        "head": pr.head,
+        "base": pr.base,
+        "head_sha": pr.head_sha,
+        "is_draft": pr.is_draft,
+        "created": pr.created,
+        "item_updated": item_updated,
+    }))
+}
+
+async fn link_or_seed_pr_item(
+    state: &McpState,
+    caller: &McpCaller,
+    project_slug: &str,
+    item_to_link: Option<WorkItem>,
+    pr: &CreatedPullRequest,
+    title: String,
+    body: String,
+) -> BridgeResult<bool> {
     if let Some(item) = item_to_link {
         let next_status = if !pr.is_draft
             && matches!(
@@ -236,23 +275,52 @@ pub(crate) async fn handle_pr_create(
             ..Default::default()
         };
         let _ = state.store.update_item(&item.id, patch).await?;
-        item_updated = true;
+        return Ok(true);
     }
 
-    let _ = state
-        .hooks
-        .sync_github(&project.slug, Some(vec![pr.pr_number]))
-        .await;
+    if state
+        .store
+        .find_item_by_pr(project_slug, pr.pr_number)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
 
-    Ok(json!({
-        "repo": pr.repo,
-        "pr_number": pr.pr_number,
-        "pr_url": pr.url,
-        "head": pr.head,
-        "base": pr.base,
-        "head_sha": pr.head_sha,
-        "is_draft": pr.is_draft,
-        "created": pr.created,
-        "item_updated": item_updated,
-    }))
+    // Pre-seed the PR work item with the verified token-bound caller identity so GitHub sync
+    // updates it in place instead of creating a placeholder `"github"` / `"Unknown"` author.
+    let author_id = caller.agent_id.clone();
+    let author_model = caller.effective_model(&author_id, None);
+    let initial_status = if pr.is_draft {
+        ItemStatus::InProgress
+    } else {
+        ItemStatus::InReview
+    };
+    let _ = state
+        .store
+        .create_item(CreateItem {
+            project_slug: project_slug.to_string(),
+            external_id: Some(format!("GH-{}", pr.pr_number)),
+            title,
+            kind: ItemKind::Pr,
+            status: Some(initial_status),
+            priority: Priority::P2,
+            description: body,
+            author_id,
+            author_model,
+            pr_number: Some(pr.pr_number),
+            pr_url: (!pr.url.is_empty()).then(|| pr.url.clone()),
+            branch: Some(pr.head.clone()),
+            head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
+            checks_status: None,
+            is_draft: pr.is_draft,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+        })
+        .await?;
+    Ok(true)
 }

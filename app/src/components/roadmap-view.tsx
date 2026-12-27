@@ -674,7 +674,7 @@ export function RoadmapView({
                     <Pressable
                       accessibilityRole="button"
                       onPress={() => toggleCollapsed(m)}
-                      style={{ flex: 1, gap: 6 }}
+                      style={{ flex: 1, minWidth: 0, gap: 6 }}
                     >
                       <View
                         style={{

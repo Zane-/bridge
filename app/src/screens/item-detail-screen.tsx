@@ -1976,7 +1976,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                                 </View>
                               </View>
 
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
                                 {isStale ? <Badge label="Old head" tone="muted" icon="alert" /> : null}
                                 <Badge label={formatVerdictLabel(rev.verdict)} tone={revTone} />
                               </View>
@@ -2498,6 +2498,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                                 flexDirection: 'row',
                                 alignItems: 'center',
                                 justifyContent: 'space-between',
+                                flexWrap: 'wrap',
                                 gap: spacing.xs,
                               }}
                             >
@@ -2505,12 +2506,12 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                                 numberOfLines={1}
                                 style={[
                                   typography.caption,
-                                  { color: colors.text, fontWeight: '600', flex: 1 },
+                                  { color: colors.text, fontWeight: '600', flex: 1, minWidth: 120 },
                                 ]}
                               >
                                 {`${routeAgent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
                               </Text>
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
                                 <Badge
                                   label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
                                   tone={isWorktreeEdit ? 'accent' : 'muted'}

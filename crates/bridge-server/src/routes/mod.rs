@@ -1,6 +1,7 @@
 //! Protected REST and SSE route handlers mounted under `/api/*`.
 
 mod approvals;
+mod assign;
 mod attachments;
 mod board;
 mod dispatch;
@@ -67,6 +68,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/items/{id}/claim", post(items::claim_item))
         .route("/api/items/{id}/release", post(items::release_item))
+        .route("/api/items/{id}/assign", post(assign::assign_item))
         .route(
             "/api/items/{id}/reviews",
             get(items::list_reviews).post(items::submit_review),

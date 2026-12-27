@@ -4,11 +4,13 @@ import { useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
 import { Modal, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 
+import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
 import {
   SandboxedHtmlAttachmentModal,
   SandboxedHtmlPreview,
 } from '@/components/sandboxed-html-preview';
+import { useSelectText } from '@/components/select-text-modal';
 import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import {
   type InlineRun,
@@ -39,6 +41,9 @@ export const RichText = React.memo(function RichText({
 }: RichTextProps) {
   const { colors } = useAppTheme();
   const router = useRouter();
+  const { openSelectText } = useSelectText();
+  const webSelectable = Platform.OS === 'web' && selectable;
+  const nativeLongPressSelect = Platform.OS !== 'web' && selectable;
   const {
     setQuickRef,
     serverUrl,
@@ -145,7 +150,7 @@ export const RichText = React.memo(function RichText({
   );
 
   const renderRuns = (runs: InlineRun[], baseStyle: object, keyPrefix: string) => (
-    <Text selectable={selectable} style={[typography.body, { color: colors.text }, baseStyle]}>
+    <Text selectable={webSelectable} style={[typography.body, { color: colors.text }, baseStyle]}>
       {runs.map((run, idx) => {
         const key = `${keyPrefix}-${idx}`;
         switch (run.kind) {
@@ -352,7 +357,7 @@ export const RichText = React.memo(function RichText({
 
   if (blocks.length === 0) return null;
 
-  return (
+  const contentBody = (
     <View style={{ gap: spacing.sm, minWidth: 0, maxWidth: '100%' }}>
       {visibleBlocks.map((block, bIdx) => {
         const key = `blk-${bIdx}`;
@@ -484,21 +489,22 @@ export const RichText = React.memo(function RichText({
                   maxWidth: '100%',
                 }}
               >
-                {block.lang || canOptInPreview ? (
-                  <View
-                    style={{
-                      paddingHorizontal: spacing.md,
-                      paddingVertical: spacing.xs,
-                      borderBottomWidth: 1,
-                      borderBottomColor: colors.borderSubtle,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                    }}
-                  >
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      {block.lang || 'html'}
-                    </Text>
+                <View
+                  style={{
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.xs,
+                    borderBottomWidth: 1,
+                    borderBottomColor: colors.borderSubtle,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>
+                    {block.lang || 'code'}
+                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
                     {canOptInPreview ? (
                       <Pressable
                         accessibilityRole="button"
@@ -524,19 +530,36 @@ export const RichText = React.memo(function RichText({
                         </Text>
                       </Pressable>
                     ) : null}
+                    <CopyIconButton text={block.content} label="Copy code block" />
                   </View>
-                ) : null}
+                </View>
                 <ScrollView
                   horizontal
                   showsHorizontalScrollIndicator
                   contentContainerStyle={{ padding: spacing.md }}
                 >
-                  <Text
-                    selectable={selectable}
-                    style={[typography.mono, { color: colors.textSecondary }]}
-                  >
-                    {block.content}
-                  </Text>
+                  {nativeLongPressSelect ? (
+                    <Pressable
+                      delayLongPress={320}
+                      onLongPress={() =>
+                        openSelectText(block.content, {
+                          title: block.lang ? `Select ${block.lang}` : 'Select Code',
+                          isCode: true,
+                        })
+                      }
+                    >
+                      <Text selectable={false} style={[typography.mono, { color: colors.textSecondary }]}>
+                        {block.content}
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Text
+                      selectable={webSelectable}
+                      style={[typography.mono, { color: colors.textSecondary }]}
+                    >
+                      {block.content}
+                    </Text>
+                  )}
                 </ScrollView>
               </View>
             );
@@ -704,4 +727,17 @@ export const RichText = React.memo(function RichText({
       ) : null}
     </View>
   );
+
+  if (nativeLongPressSelect) {
+    return (
+      <Pressable
+        delayLongPress={320}
+        onLongPress={() => openSelectText(content)}
+      >
+        {contentBody}
+      </Pressable>
+    );
+  }
+
+  return contentBody;
 });

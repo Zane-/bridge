@@ -58,7 +58,9 @@ pub async fn get_dispatch_status(
         )
         .await?;
     let agent_settings = state.store.list_agent_dispatch_settings().await?;
-    let project_settings = state.store.list_project_dispatch_settings().await?;
+    let project_settings = state
+        .dispatch_baseline
+        .annotate(state.store.list_project_dispatch_settings().await?);
 
     Ok(Json(json!({
         "control": control,
@@ -76,7 +78,9 @@ pub async fn list_project_settings(
     caller_ext: Option<Extension<McpCaller>>,
 ) -> ApiResult<Json<Vec<ProjectDispatchSettings>>> {
     let _caller = extract_caller(caller_ext)?;
-    Ok(Json(state.store.list_project_dispatch_settings().await?))
+    Ok(Json(state.dispatch_baseline.annotate(
+        state.store.list_project_dispatch_settings().await?,
+    )))
 }
 
 /// `PATCH /api/dispatch/projects/{slug}` (admin only). Merge-patch: an omitted field is left
@@ -98,7 +102,7 @@ pub async fn update_project_settings(
         .store
         .patch_project_dispatch_settings(&slug, body, &caller.agent_id)
         .await?;
-    Ok(Json(updated))
+    Ok(Json(state.dispatch_baseline.annotate_one(updated)))
 }
 
 /// `GET /api/dispatch/agents`

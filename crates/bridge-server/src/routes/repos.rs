@@ -179,6 +179,20 @@ async fn plan_create(
     })
 }
 
+/// Creates the projects root (e.g. `~/Projects` on a fresh host) and clones into `dest`.
+async fn clone_into(
+    state: &AppState,
+    full_name: &str,
+    dest: &std::path::Path,
+) -> Result<(), BridgeError> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|err| {
+            BridgeError::Connector(format!("could not create {}: {err}", parent.display()))
+        })?;
+    }
+    state.hooks.clone_github_repo(full_name, dest).await
+}
+
 /// `POST /api/projects/github-repo` (admin only): creates the GitHub repository, optionally
 /// clones it into `~/Projects/<slug>`, then registers the Bridge project pointing at it.
 pub async fn create_github_repo_project(
@@ -200,7 +214,7 @@ pub async fn create_github_repo_project(
 
     let (local_path, clone_error) = match clone_dest {
         None => (None, None),
-        Some(dest) => match state.hooks.clone_github_repo(&repo.full_name, &dest).await {
+        Some(dest) => match clone_into(&state, &repo.full_name, &dest).await {
             Ok(()) => (Some(dest.display().to_string()), None),
             Err(err) => {
                 warn!(repo = %repo.full_name, error = %err, "clone after repo create failed");

@@ -89,6 +89,23 @@ pub struct ProjectDispatchSettings {
     /// Admin handle who last modified these settings.
     #[serde(default)]
     pub updated_by: Option<String>,
+    /// Read-only `dispatch.toml` baseline for this project as loaded by the running hub's
+    /// embedded dispatcher (`None` when the hub dispatches nothing for it). Filled in by the
+    /// server on read; never stored and never accepted as input.
+    #[serde(default)]
+    pub local: Option<LocalProjectDispatch>,
+}
+
+/// The local `dispatch.toml` values a project's live settings narrow (display only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProjectDispatch {
+    /// `[projects.<slug>] enabled`.
+    pub enabled: bool,
+    /// `[projects.<slug>] allow_agent_worktree_edit`.
+    pub allow_agent_worktree_edit: bool,
+    /// `[projects.<slug>] lead_agent`.
+    #[serde(default)]
+    pub lead_agent: Option<String>,
 }
 
 /// Registered agent presence and capability metadata.

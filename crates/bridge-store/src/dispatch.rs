@@ -526,6 +526,7 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
         updated_by: row
             .get(7)
             .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_by", &err))?,
+        local: None,
     })
 }
 

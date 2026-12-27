@@ -127,15 +127,15 @@ pub struct GitHubRepoInfo {
     pub visibility: RepoVisibility,
 }
 
-/// Returns `true` for a valid GitHub owner login (1–39 alphanumerics or single hyphens, not
-/// starting or ending with a hyphen).
+/// Returns `true` for a GitHub owner login: 1–39 of `[A-Za-z0-9-]`, not starting with `-`.
+///
+/// Trailing and doubled hyphens are accepted because legacy accounts have them (e.g. `Zane-`);
+/// the leading-hyphen rule is what keeps an owner from being read as a CLI flag.
 #[must_use]
 pub fn is_valid_github_owner(owner: &str) -> bool {
     (1..=39).contains(&owner.len())
         && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         && !owner.starts_with('-')
-        && !owner.ends_with('-')
-        && !owner.contains("--")
 }
 
 /// Returns `true` for a valid GitHub repository name (1–100 of `[A-Za-z0-9._-]`, not starting
@@ -291,11 +291,23 @@ mod tests {
 
     #[test]
     fn validation_rejects_flag_like_and_unknown_values() {
-        let ok = CreateGitHubRepo {
+        // Legacy logins with trailing/doubled hyphens are real accounts (e.g. `Zane-`).
+        let legacy = CreateGitHubRepo {
             owner: " Zane- ".to_string(),
+            name: "bridge".to_string(),
             ..Default::default()
-        };
-        assert!(ok.normalized().is_err(), "trailing hyphen owner");
+        }
+        .normalized()
+        .expect("legacy trailing-hyphen owner is valid");
+        assert_eq!(legacy.full_name(), "Zane-/bridge");
+        for bad_owner in ["-acme", "", "a b", "acme/x", &"a".repeat(40)] {
+            let spec = CreateGitHubRepo {
+                owner: bad_owner.to_string(),
+                name: "widget".to_string(),
+                ..Default::default()
+            };
+            assert!(spec.normalized().is_err(), "{bad_owner:?}");
+        }
 
         for bad_name in ["-rf", ".hidden", "a b", "x.git", "a/b", ""] {
             let spec = CreateGitHubRepo {

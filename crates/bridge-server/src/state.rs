@@ -1,8 +1,9 @@
 //! Shared Axum application state for `bridge-server`.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
-use bridge_core::BridgeStore;
+use bridge_core::{BridgeStore, LocalProjectDispatch, ProjectDispatchSettings};
 use bridge_mcp::{BridgeHooks, McpState};
 use tokio::sync::watch;
 
@@ -27,6 +28,57 @@ pub struct AppState {
     pub hub_public_url: String,
     /// Graceful server shutdown signal used to close open SSE streams immediately on exit.
     pub shutdown_rx: watch::Receiver<bool>,
+    /// Per-project `dispatch.toml` baseline loaded by the embedded dispatcher (display only).
+    pub dispatch_baseline: DispatchBaseline,
+}
+
+/// Shared, read-mostly map of project slug → local `dispatch.toml` values.
+#[derive(Debug, Clone, Default)]
+pub struct DispatchBaseline(Arc<RwLock<BTreeMap<String, LocalProjectDispatch>>>);
+
+impl DispatchBaseline {
+    /// Replaces the whole baseline (called once the embedded dispatcher's config is loaded).
+    pub fn set(&self, projects: BTreeMap<String, LocalProjectDispatch>) {
+        if let Ok(mut guard) = self.0.write() {
+            *guard = projects;
+        }
+    }
+
+    fn snapshot(&self) -> BTreeMap<String, LocalProjectDispatch> {
+        self.0.read().map_or_default(|g| g.clone())
+    }
+
+    /// Attaches `local` to every stored row and adds an override-free row for every baseline
+    /// project without one, so clients always see what is actually in effect.
+    #[must_use]
+    pub fn annotate(&self, rows: Vec<ProjectDispatchSettings>) -> Vec<ProjectDispatchSettings> {
+        let mut baseline = self.snapshot();
+        let mut out: Vec<ProjectDispatchSettings> = rows
+            .into_iter()
+            .map(|mut row| {
+                row.local = baseline.remove(&row.project_slug);
+                row
+            })
+            .collect();
+        out.extend(
+            baseline
+                .into_iter()
+                .map(|(slug, local)| ProjectDispatchSettings {
+                    project_slug: slug,
+                    local: Some(local),
+                    ..Default::default()
+                }),
+        );
+        out.sort_by(|a, b| a.project_slug.cmp(&b.project_slug));
+        out
+    }
+
+    /// Attaches `local` to a single row.
+    #[must_use]
+    pub fn annotate_one(&self, mut row: ProjectDispatchSettings) -> ProjectDispatchSettings {
+        row.local = self.snapshot().remove(&row.project_slug);
+        row
+    }
 }
 
 impl AppState {
@@ -48,7 +100,15 @@ impl AppState {
             push: Arc::new(PushService::disabled()),
             hub_public_url: hub_public_url.into(),
             shutdown_rx,
+            dispatch_baseline: DispatchBaseline::default(),
         }
+    }
+
+    /// Shares a [`DispatchBaseline`] that the embedded dispatcher fills once its config loads.
+    #[must_use]
+    pub fn with_dispatch_baseline(mut self, baseline: DispatchBaseline) -> Self {
+        self.dispatch_baseline = baseline;
+        self
     }
 
     /// Attaches a configured [`PushService`] for direct APNs delivery.
@@ -81,5 +141,49 @@ impl std::fmt::Debug for AppState {
             .field("auth", &self.auth)
             .field("hub_public_url", &self.hub_public_url)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_annotates_rows_and_adds_override_free_toml_projects() {
+        let baseline = DispatchBaseline::default();
+        let local = |edit: bool| LocalProjectDispatch {
+            enabled: true,
+            allow_agent_worktree_edit: edit,
+            lead_agent: None,
+        };
+        baseline.set(BTreeMap::from([
+            ("bridge".to_string(), local(true)),
+            ("penny".to_string(), local(false)),
+        ]));
+        let stored = vec![
+            ProjectDispatchSettings {
+                project_slug: "bridge".to_string(),
+                enabled: Some(false),
+                ..Default::default()
+            },
+            ProjectDispatchSettings {
+                project_slug: "notoml".to_string(),
+                ..Default::default()
+            },
+        ];
+        let rows = baseline.annotate(stored);
+        let slugs: Vec<_> = rows.iter().map(|r| r.project_slug.as_str()).collect();
+        assert_eq!(slugs, ["bridge", "notoml", "penny"]);
+        assert_eq!(rows[0].enabled, Some(false));
+        assert_eq!(rows[0].local, Some(local(true)));
+        assert_eq!(rows[1].local, None);
+        assert_eq!(rows[2].enabled, None, "toml-only rows carry no override");
+        assert_eq!(rows[2].local, Some(local(false)));
+
+        let one = baseline.annotate_one(ProjectDispatchSettings {
+            project_slug: "penny".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(one.local, Some(local(false)));
     }
 }

@@ -181,7 +181,9 @@ pub async fn get_bootstrap(
         })
         .collect();
     let agent_settings = state.store.list_agent_dispatch_settings().await?;
-    let project_settings = state.store.list_project_dispatch_settings().await?;
+    let project_settings = state
+        .dispatch_baseline
+        .annotate(state.store.list_project_dispatch_settings().await?);
     let dispatch = json!({
         "control": control,
         "routes": routes,

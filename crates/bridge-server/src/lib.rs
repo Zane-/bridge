@@ -24,4 +24,4 @@ pub use hooks::{
 };
 pub use http::build_router;
 pub use snippets::{ConfigSnippet, ConfigSnippetsResponse, build_config_snippets};
-pub use state::AppState;
+pub use state::{AppState, DispatchBaseline};

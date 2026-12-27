@@ -24,7 +24,11 @@ import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { InlineApprovalAuditChip } from '@/components/message-row';
 import { PrDiffViewer } from '@/components/pr-diff-viewer';
-import { type DraftFindingItem, PrReviewComposer } from '@/components/pr-review-composer';
+import {
+  type DiffStaleInfo,
+  type DraftFindingItem,
+  PrReviewComposer,
+} from '@/components/pr-review-composer';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
 import { VerificationPanel } from '@/components/verification-panel';
@@ -134,9 +138,13 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [editingProofId, setEditingProofId] = useState<string | null>(null);
   const [editingProofText, setEditingProofText] = useState('');
 
-  // In-app PR Review Composer batched draft findings
+  // In-app PR Review Composer batched draft findings & stale diff awareness
   const [draftFindings, setDraftFindings] = useState<DraftFindingItem[]>([]);
+  const [diffStaleInfo, setDiffStaleInfo] = useState<DiffStaleInfo | null>(null);
+  const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
   const draftIdRef = useRef(0);
+  const draftCountRef = useRef(0);
+  draftCountRef.current = draftFindings.length;
 
   const loadItem = useCallback(async () => {
     setLoading(true);
@@ -445,10 +453,46 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     [showToast],
   );
 
-  // Clear batched draft findings when switching items or PR heads
+  const prevHeadContextRef = useRef<{ itemId?: string; headSha?: string | null }>({
+    itemId: item?.id,
+    headSha: item?.head_sha,
+  });
+
+  // Clear batched draft findings when switching items or when PR head advances
   useEffect(() => {
-    setDraftFindings([]);
-  }, [item?.id, item?.head_sha]);
+    const prev = prevHeadContextRef.current;
+    const nextItemId = item?.id;
+    const nextHeadSha = item?.head_sha;
+    prevHeadContextRef.current = { itemId: nextItemId, headSha: nextHeadSha };
+
+    const itemChanged = Boolean(prev.itemId && nextItemId && prev.itemId !== nextItemId);
+    const headChangedOnSameItem = Boolean(
+      prev.itemId &&
+        nextItemId &&
+        prev.itemId === nextItemId &&
+        prev.headSha &&
+        prev.headSha !== nextHeadSha,
+    );
+
+    if (itemChanged || headChangedOnSameItem) {
+      const clearedCount = draftCountRef.current;
+      setDraftFindings([]);
+      setDiffStaleInfo(null);
+      if (headChangedOnSameItem && clearedCount > 0) {
+        showToast(
+          nextHeadSha
+            ? `PR head moved to ${shortSha(nextHeadSha, 7)} — cleared ${clearedCount} draft ${clearedCount === 1 ? 'finding' : 'findings'}`
+            : `PR head changed — cleared ${clearedCount} draft ${clearedCount === 1 ? 'finding' : 'findings'}`,
+          'warning',
+        );
+      }
+    }
+  }, [item?.id, item?.head_sha, showToast]);
+
+  const handleRefreshDiff = useCallback(() => {
+    setDiffRefreshNonce((n) => n + 1);
+    void loadItem();
+  }, [loadItem]);
 
   const handleAddDraftFinding = useCallback((finding: Omit<DraftFindingItem, 'id'>) => {
     draftIdRef.current += 1;
@@ -471,8 +515,10 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   }, []);
 
   const handleReviewSubmitted = useCallback(
-    (review: ReviewRecord) => {
-      setFetchedReviews((prev) => [review, ...prev.filter((r) => r.id !== review.id)]);
+    (review?: ReviewRecord) => {
+      if (review) {
+        setFetchedReviews((prev) => [review, ...prev.filter((r) => r.id !== review.id)]);
+      }
       void loadItem();
     },
     [loadItem],
@@ -1504,6 +1550,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 draftFindings={draftFindings}
                 onAddDraftFinding={handleAddDraftFinding}
                 onRemoveDraftFinding={handleRemoveDraftFinding}
+                onDiffStateChange={setDiffStaleInfo}
+                refreshNonce={diffRefreshNonce}
               />
             ) : null}
 
@@ -1517,6 +1565,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 onRemoveDraftFinding={handleRemoveDraftFinding}
                 onClearDrafts={handleClearDrafts}
                 onReviewSubmitted={handleReviewSubmitted}
+                diffStaleInfo={diffStaleInfo}
+                onRefreshDiff={handleRefreshDiff}
               />
             ) : null}
 

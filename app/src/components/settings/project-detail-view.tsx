@@ -477,7 +477,7 @@ export function ProjectDetailView({
             borderTopColor: colors.borderSubtle,
           }}
         >
-          <View style={{ flex: 1, gap: 2 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
               <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                 Auto-dispatch enabled
@@ -526,7 +526,7 @@ export function ProjectDetailView({
             borderTopColor: colors.borderSubtle,
           }}
         >
-          <View style={{ flex: 1, gap: 2 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
               <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                 Autonomous mode (agent-to-agent edits)

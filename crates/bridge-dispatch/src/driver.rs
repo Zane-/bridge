@@ -484,8 +484,10 @@ pub fn build_agy_read_only_settings_json_with_git_dir(
         "command(git branch -l)".to_string(),
         "command(git branch --list)".to_string(),
         "command(git branch --show-current)".to_string(),
+        "command(git worktree list)".to_string(),
         "command(git grep)".to_string(),
         "command(git ls-files)".to_string(),
+        "command(git ls-tree)".to_string(),
         "command(git describe)".to_string(),
         "command(gh pr view)".to_string(),
         "command(gh pr diff)".to_string(),
@@ -574,8 +576,11 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         "command(git rev-parse)".to_string(),
         "command(git merge-base)".to_string(),
         "command(git branch)".to_string(),
+        "command(git worktree list)".to_string(),
         "command(git grep)".to_string(),
         "command(git ls-files)".to_string(),
+        "command(git ls-tree)".to_string(),
+        "command(git rev-list)".to_string(),
         "command(git describe)".to_string(),
         "command(git add)".to_string(),
         "command(git commit)".to_string(),
@@ -585,6 +590,8 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         "command(git restore)".to_string(),
         "command(git stash)".to_string(),
         "command(git rebase)".to_string(),
+        "command(git merge)".to_string(),
+        "command(git cherry-pick)".to_string(),
         "command(git mv)".to_string(),
         "command(git rm)".to_string(),
         "command(git push -u origin bridge/)".to_string(),
@@ -1582,4 +1589,35 @@ pub async fn execute_command_spec_with_hooks(
     }
 
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod allowlist_tests {
+    use std::path::Path;
+
+    use crate::config::{DEFAULT_CLAUDE_READ_REVIEW_TOOLS, DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS};
+
+    use super::{build_agy_read_only_settings_json, build_agy_worktree_edit_settings_json};
+
+    #[test]
+    fn safe_git_inspection_and_merge_allowed_while_dangers_stay_denied() {
+        let ro_json = build_agy_read_only_settings_json(Path::new("/tmp/wt"));
+        assert!(ro_json.contains("command(git worktree list)"));
+        assert!(ro_json.contains("command(git ls-tree)"));
+        assert!(!ro_json.contains("command(git merge)"));
+
+        let edit_json = build_agy_worktree_edit_settings_json(Path::new("/tmp/wt"));
+        assert!(edit_json.contains("command(git worktree list)"));
+        assert!(edit_json.contains("command(git merge)"));
+        assert!(edit_json.contains("command(git ls-tree)"));
+        assert!(edit_json.contains("command(git cherry-pick)"));
+        assert!(edit_json.contains("command(gh pr merge)"));
+        assert!(edit_json.contains("command(bash)"));
+
+        assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_item_get"));
+        assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"Bash(git worktree list:*)"));
+        assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git worktree list:*)"));
+        assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git merge:*)"));
+        assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git grep:*)"));
+    }
 }

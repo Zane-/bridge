@@ -22,7 +22,9 @@ use bridge_mcp::{VerifyRequest, start_verifications};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
-use crate::autopilot_health::{execute_health_check, resolve_opposite_reviewer_from_agents};
+use crate::autopilot_health::{
+    execute_health_check, resolve_item_author_handle, resolve_opposite_reviewer_from_agents,
+};
 use crate::state::AppState;
 
 const SCHEDULE_TICK_INTERVAL: Duration = Duration::from_secs(30);
@@ -617,11 +619,11 @@ async fn resolve_target_agent(
         return None;
     }
     match raw.as_str() {
-        "author" => ctx
-            .item
-            .as_ref()
-            .map(|it| it.author_id.trim().to_string())
-            .filter(|a| !a.is_empty()),
+        "author" => {
+            let item = ctx.item.as_ref()?;
+            let agents = state.store.list_agents().await.unwrap_or_default();
+            resolve_item_author_handle(&agents, item)
+        }
         "opposite_reviewer" => resolve_opposite_reviewer(state, ctx.item.as_ref()).await,
         explicit => Some(explicit.to_string()),
     }
@@ -1419,5 +1421,103 @@ mod tests {
         assert!(report.body.contains("BR-99"));
         assert!(report.mentions.contains(&"opus-mac".to_string()));
         assert!(report.mentions.contains(&"neon-mac".to_string()));
+    }
+
+    #[tokio::test]
+    async fn changes_requested_resolves_bridge_branch_author_instead_of_github_placeholder() {
+        let state = test_state().await;
+
+        let pr_item = state
+            .store
+            .create_item(CreateItem {
+                project_slug: "bridge".to_string(),
+                external_id: Some("GH-56".to_string()),
+                title: "Session branch rotation".to_string(),
+                description: String::new(),
+                kind: ItemKind::Pr,
+                status: Some(ItemStatus::InReview),
+                priority: Priority::P1,
+                author_id: "github".to_string(),
+                author_model: Some("Unknown".to_string()),
+                pr_number: Some(56),
+                pr_url: Some("https://github.com/Zane-/bridge/pull/56".to_string()),
+                is_draft: false,
+                branch: Some("bridge/neon-mac/session-branch-rotation".to_string()),
+                head_sha: Some("c".repeat(40)),
+                checks_status: None,
+                parent_id: None,
+                blocked_by: vec![],
+                acceptance_criteria: vec![],
+                external_readonly: false,
+                from_github_sync: true,
+                milestone_id: None,
+            })
+            .await
+            .unwrap();
+
+        let agents = state.store.list_agents().await.unwrap();
+        assert_eq!(
+            resolve_item_author_handle(&agents, &pr_item).as_deref(),
+            Some("neon-mac")
+        );
+        assert_eq!(
+            resolve_opposite_reviewer_from_agents(&agents, &pr_item).as_deref(),
+            Some("opus-mac")
+        );
+
+        let rule = state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Wake Author on Changes Requested".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChangesRequested,
+                action: AutopilotAction::PostWakeup,
+                channel: Some("item".to_string()),
+                target_agent: Some("author".to_string()),
+                prompt_template: String::new(),
+                schedule_interval_mins: None,
+                cooldown_secs: Some(60),
+                created_by: "zane".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let review = state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr_item.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-5".to_string()),
+                head_sha: "c".repeat(40),
+                verdict: ReviewVerdict::ChangesRequested,
+                summary: "Please fix claim ordering".to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(review)).await;
+
+        let msgs = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_item.id)),
+                since: None,
+                before: None,
+                limit: Some(10),
+                mention: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].body.starts_with("@neon-mac "));
+        assert!(!msgs[0].body.contains("@github"));
+        assert_eq!(msgs[0].mentions, vec!["neon-mac".to_string()]);
+        let _ = rule;
     }
 }

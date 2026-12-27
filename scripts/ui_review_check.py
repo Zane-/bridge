@@ -65,10 +65,53 @@ def check_modal_screens(errors: list[str]) -> None:
             )
 
 
+def check_badge_and_container_wrapping(errors: list[str]) -> None:
+    badge = APP_SRC / "components" / "badge.tsx"
+    if not badge.exists():
+        errors.append("Missing shared Badge primitive: app/src/components/badge.tsx")
+    else:
+        text = badge.read_text()
+        if "maxWidth: '100%'" not in text and 'maxWidth: "100%"' not in text:
+            errors.append("badge.tsx: Badge container must set maxWidth: '100%' so long labels never overflow cards")
+        if "flexShrink: 1" not in text:
+            errors.append("badge.tsx: Badge container and label must set flexShrink: 1 so pills shrink inside narrow cards")
+
+    # Guard against the Yoga flexbox overflow trap: a horizontal space-between row without
+    # `flexWrap: 'wrap'` containing a wrapping badge group without `flex: 1` / `flexShrink: 1`.
+    for path in sorted(APP_SRC.rglob("*.tsx")):
+        lines = path.read_text().splitlines()
+        for i, line in enumerate(lines):
+            if "justifyContent: 'space-between'" not in line and 'justifyContent: "space-between"' not in line:
+                continue
+            outer_style = "\n".join(lines[max(0, i - 4) : min(len(lines), i + 7)])
+            if "flexWrap" in outer_style:
+                continue
+            window = lines[i : min(len(lines), i + 18)]
+            for k in range(1, len(window)):
+                inner = window[k]
+                if "flexDirection: 'row'" not in inner and 'flexDirection: "row"' not in inner:
+                    continue
+                inner_style = "\n".join(window[k : min(len(window), k + 7)])
+                if "flexWrap" not in inner_style:
+                    continue
+                if "flex: 1" in inner_style or "flexShrink: 1" in inner_style:
+                    continue
+                between = "\n".join(window[1:k])
+                if "flex: 1" in between:
+                    continue
+                body = "\n".join(window[k : min(len(window), k + 14)])
+                if "<Badge" in body:
+                    rel = path.relative_to(ROOT)
+                    errors.append(
+                        f"{rel}:{i + k + 1}: flexWrap badge row inside non-wrapping space-between row must set flex: 1 + minWidth: 0 (or add flexWrap: 'wrap' to outer row)"
+                    )
+
+
 def main() -> int:
     errors: list[str] = []
     check_modal_header_primitive(errors)
     check_modal_screens(errors)
+    check_badge_and_container_wrapping(errors)
 
     if errors:
         print("UI alignment & layout check FAILED:")
@@ -76,7 +119,9 @@ def main() -> int:
             print(f"  - {err}")
         return 1
 
-    print("UI alignment & layout check passed (ModalHeader geometric centering + modal inset guards verified).")
+    print(
+        "UI alignment & layout check passed (ModalHeader centering, modal insets, and container badge-wrap guards verified)."
+    )
     return 0
 
 

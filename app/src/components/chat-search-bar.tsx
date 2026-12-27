@@ -316,6 +316,7 @@ const SearchHitRow = React.memo(function SearchHitRow({
           style={{
             flexDirection: 'row',
             alignItems: 'center',
+            flexWrap: 'wrap',
             gap: 6,
             flex: 1,
             minWidth: 0,

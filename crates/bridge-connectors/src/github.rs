@@ -18,7 +18,8 @@ use tracing::{debug, warn};
 use self::parse::{GhPrLifecycle, GhPullRequest};
 pub use self::parse::{
     GhStatusCheck, ParsedCrossReview, detect_author_model, format_cross_review_comment,
-    normalize_reviewer_identity, parse_cross_review_comment, summarize_checks_status,
+    normalize_reviewer_identity, parse_bridge_branch_agent, parse_cross_review_comment,
+    summarize_checks_status,
 };
 pub use self::runner::{CommandOutput, CommandRunner, SystemGhRunner};
 
@@ -1337,20 +1338,21 @@ fn build_pr_create_input(
     } else {
         ItemStatus::InReview
     };
-    let author_id = pr
-        .author
-        .as_ref()
-        .and_then(|actor| non_empty(&actor.login))
-        .map_or_else(
-            || {
-                if author_model == "Unknown" {
-                    "github".to_string()
-                } else {
-                    author_model.to_ascii_lowercase()
-                }
-            },
-            str::to_string,
-        );
+    let author_id = parse_bridge_branch_agent(&pr.head_ref_name)
+        .map(str::to_string)
+        .or_else(|| {
+            pr.author
+                .as_ref()
+                .and_then(|actor| non_empty(&actor.login))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            if author_model == "Unknown" {
+                "github".to_string()
+            } else {
+                author_model.to_ascii_lowercase()
+            }
+        });
 
     CreateItem {
         project_slug: project_slug.to_string(),

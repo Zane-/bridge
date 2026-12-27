@@ -543,7 +543,7 @@ export function ProjectDetailView({
                 />
               </View>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Let agents merge via hub-enforced cross-model review without waiting on a human approval card. Requires exact-head cross-model approval, green checks, and no open change requests; audits every merge to #merges.
+                Let agents merge via hub-enforced cross-model review without waiting on a human approval card. Requires an exact-head approval from a different model family, no open change requests, and checks not failing/pending. Pausing dispatch suspends auto-merge; every merge is audited to #merges.
               </Text>
             </View>
             <Switch
@@ -582,7 +582,7 @@ export function ProjectDetailView({
                 </Text>
               </View>
               <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
-                Agents will be able to merge PRs pinned to the exact reviewed head SHA without a human approval card once an opposite-model reviewer approves and checks pass. Branch protection still applies and you can turn this off anytime.
+                Agents will be able to merge PRs pinned to the exact reviewed head SHA without a human approval card once an opposite-model reviewer approves and checks are not failing/pending. Branch protection still applies, pausing dispatch suspends auto-merge, and you can turn this off anytime.
               </Text>
               <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
                 <Pressable

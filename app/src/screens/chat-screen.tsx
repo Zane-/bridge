@@ -1115,12 +1115,6 @@ export function ChatScreen() {
               keyExtractor={keyExtractor}
               renderItem={renderMessageRow}
               keyboardShouldPersistTaps="handled"
-              onScrollToIndexFailed={(info) => {
-                listRef.current?.scrollToOffset({
-                  offset: Math.max(0, info.averageItemLength * info.index),
-                  animated: true,
-                });
-              }}
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
               initialNumToRender={isNative ? 12 : 20}
               maxToRenderPerBatch={8}
@@ -1138,7 +1132,10 @@ export function ChatScreen() {
                 const approxOffset = Math.max(0, info.averageItemLength * info.index);
                 listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
                 setTimeout(() => {
-                  if (pendingChannelScrollIndexRef.current === info.index) {
+                  if (
+                    pendingChannelScrollIndexRef.current === null ||
+                    pendingChannelScrollIndexRef.current === info.index
+                  ) {
                     listRef.current?.scrollToIndex({
                       index: info.index,
                       animated: true,

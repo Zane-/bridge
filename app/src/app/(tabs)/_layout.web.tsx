@@ -32,7 +32,7 @@ const PRIMARY_TABS: { key: string; href: PrimaryHref; label: string; icon: IconN
   { key: 'now', href: '/', label: 'Now', icon: 'now' },
   { key: 'chat', href: '/chat', label: 'Chat', icon: 'chat' },
   { key: 'reviews', href: '/reviews', label: 'Reviews', icon: 'reviews' },
-  { key: 'board', href: '/board', label: 'Board', icon: 'board' },
+  { key: 'board', href: '/board', label: 'Plan', icon: 'board' },
 ];
 
 function isTabActive(pathname: string, href: PrimaryHref): boolean {

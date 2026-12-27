@@ -233,7 +233,7 @@ export function RoadmapView({
     const owner = findAgent(ownerId);
     const openBlockers = (item.blocked_by ?? []).filter((bid) => {
       const st = itemStatusById.get(bid);
-      return st ? !isDoneStatus(st) : true;
+      return st ? !isDoneStatus(st) : false;
     }).length;
     const done = isDoneStatus(item.status);
     const pickerOpen = schedulingItemId === item.id;

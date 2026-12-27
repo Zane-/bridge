@@ -51,7 +51,7 @@ export default function NativeTabLayout() {
           sf={{ default: 'rectangle.split.3x1', selected: 'rectangle.split.3x1.fill' }}
           md="view_kanban"
         />
-        <NativeTabs.Trigger.Label>Board</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Label>Plan</NativeTabs.Trigger.Label>
       </NativeTabs.Trigger>
     </NativeTabs>
   );

@@ -6,7 +6,7 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import { RichText } from '@/components/rich-text';
 import { formatRelativeTime } from '@/lib/format';
-import { useBridgeStore } from '@/state/bridge-store';
+import { useBridgeMedia } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ApprovalOption, ApprovalRequest } from '@/types/bridge';
 
@@ -89,7 +89,7 @@ function selectionLimitHint(
   return 'Select one or more options';
 }
 
-export function ApprovalCard({
+export const ApprovalCard = React.memo(function ApprovalCard({
   approval,
   compact = false,
   onNavigate,
@@ -99,7 +99,7 @@ export function ApprovalCard({
   onNavigate?: () => void;
 }) {
   const { colors } = useAppTheme();
-  const { agents, caller, decideApproval, cancelApproval, showToast } = useBridgeStore();
+  const { agentProfilesById, caller, decideApproval, cancelApproval, showToast } = useBridgeMedia();
   const [note, setNote] = useState('');
   const [busyOption, setBusyOption] = useState<string | null>(null);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
@@ -110,9 +110,7 @@ export function ApprovalCard({
   const [otherSelected, setOtherSelected] = useState(false);
   const [otherText, setOtherText] = useState('');
 
-  const requester = agents.find(
-    (a) => a.agent_id.toLowerCase() === approval.requester_id.toLowerCase(),
-  );
+  const requester = agentProfilesById.get(approval.requester_id.toLowerCase());
   const isDecision = approval.kind === 'decision';
   const isMultiSelect = isDecision && Boolean(approval.multi_select);
   const allowOther = isDecision && Boolean(approval.allow_other);
@@ -828,4 +826,4 @@ export function ApprovalCard({
       )}
     </View>
   );
-}
+});

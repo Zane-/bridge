@@ -464,16 +464,24 @@ export function VerifySuitesEditor({
                   flexDirection: 'row',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  gap: spacing.md,
                 }}
               >
-                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                <Text
+                  style={[
+                    typography.caption,
+                    { flex: 1, minWidth: 0, color: colors.textSecondary, fontWeight: '600' },
+                  ]}
+                >
                   Required for auto-merge
                 </Text>
-                <Switch
-                  value={required}
-                  onValueChange={setRequired}
-                  trackColor={{ false: colors.border, true: colors.accent }}
-                />
+                <View style={{ flexShrink: 0 }}>
+                  <Switch
+                    value={required}
+                    onValueChange={setRequired}
+                    trackColor={{ false: colors.border, true: colors.accent }}
+                  />
+                </View>
               </View>
 
               {formError ? (

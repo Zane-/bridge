@@ -4,6 +4,11 @@ import {
   parseBridgeRefToken,
   parseBridgeUrl,
 } from '@/lib/bridge-links';
+import {
+  extractFirstBlockSlice,
+  hasRichEmbedHint,
+  shouldFoldRawMarkdown,
+} from '@/lib/thread-window';
 import type {
   ItemStatus,
   MessageSource,
@@ -611,7 +616,43 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
 }
 
 export function shouldFoldBlocks(_blocks: MarkdownBlock[], rawText: string): boolean {
-  const trimmed = rawText.trim();
-  if (trimmed.length > 240) return true;
-  return trimmed.split('\n').length > 4;
+  return shouldFoldRawMarkdown(rawText);
+}
+
+const FOLDED_PREVIEW_CACHE_MAX = 400;
+const foldedPreviewCache = new Map<string, { blocks: MarkdownBlock[]; foldable: boolean }>();
+
+/**
+ * Fast-path markdown parser for collapsed `foldLong` message cards.
+ * When a long message has no embedded image or HTML preview fence, parses ONLY the first block
+ * instead of scanning multi-kilobyte agent reports on scroll mount.
+ */
+export function parseFoldedPreviewBlocks(raw: string): {
+  blocks: MarkdownBlock[];
+  foldable: boolean;
+} {
+  if (!raw) return { blocks: [], foldable: false };
+  const cached = foldedPreviewCache.get(raw);
+  if (cached) return cached;
+
+  let result: { blocks: MarkdownBlock[]; foldable: boolean };
+  if (hasRichEmbedHint(raw) || !shouldFoldRawMarkdown(raw)) {
+    const full = parseMarkdownBlocks(raw);
+    result = { blocks: full, foldable: false };
+  } else {
+    const slice = extractFirstBlockSlice(raw);
+    const parsed = parseMarkdownBlocks(slice);
+    const first = parsed[0];
+    result = {
+      blocks: first ? [first] : parseMarkdownBlocks(raw).slice(0, 1),
+      foldable: true,
+    };
+  }
+
+  if (foldedPreviewCache.size >= FOLDED_PREVIEW_CACHE_MAX) {
+    const oldestKey = foldedPreviewCache.keys().next().value;
+    if (oldestKey !== undefined) foldedPreviewCache.delete(oldestKey);
+  }
+  foldedPreviewCache.set(raw, result);
+  return result;
 }

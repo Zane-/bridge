@@ -18,7 +18,6 @@ import { Icon } from '@/components/icon';
 import {
   formatRunDuration,
   formatTokenCount,
-  formatUsd,
   isRunActive,
   runStateBadge,
 } from '@/components/live-run-card';
@@ -470,7 +469,7 @@ export function RunInspectorModal() {
             }}
           >
             <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-              {`Usage · in ${formatTokenCount(ev.data.input_tokens) || '0'} · out ${formatTokenCount(ev.data.output_tokens) || '0'}${ev.data.cost_usd != null ? ` · ${formatUsd(ev.data.cost_usd)}` : ''}`}
+              {`Usage · in ${formatTokenCount(ev.data.input_tokens) || '0'} · out ${formatTokenCount(ev.data.output_tokens) || '0'}`}
             </Text>
             <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
               {clock}
@@ -588,11 +587,6 @@ export function RunInspectorModal() {
                       {run.duration_ms != null ? (
                         <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
                           {`· ${formatRunDuration(run.duration_ms)}`}
-                        </Text>
-                      ) : null}
-                      {run.cost_usd != null ? (
-                        <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
-                          {`· ${formatUsd(run.cost_usd)}`}
                         </Text>
                       ) : null}
                     </View>

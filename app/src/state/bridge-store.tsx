@@ -43,9 +43,12 @@ import type {
   BridgesStatusResponse,
   CallerInfo,
   ConnectionState,
+  CreateGithubRepoProjectInput,
+  CreateGithubRepoProjectResponse,
   DecideApprovalInput,
   DispatchControl,
   ForumThread,
+  GithubRepoOptionsResponse,
   HubEvent,
   ItemKind,
   ItemStatus,
@@ -56,6 +59,8 @@ import type {
   Priority,
   Project,
   ProjectChannel,
+  ProjectDispatchSettings,
+  ProjectDispatchSettingsPatch,
   RedactedPushDevice,
   ReleaseNote,
   ResourceLock,
@@ -66,6 +71,7 @@ import type {
   SessionRoute,
   TestPushReport,
   TypingIndicator,
+  UpsertProjectInput,
   WorkItem,
 } from '@/types/bridge';
 
@@ -112,6 +118,7 @@ interface BridgeStoreValue {
   sessionRoutes: SessionRoute[];
   activeWaiters: ActiveWaiter[];
   agentDispatchSettings: AgentDispatchSettings[];
+  projectDispatchSettings: ProjectDispatchSettings[];
   agentTelemetry: AgentTelemetry[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
@@ -181,7 +188,12 @@ interface BridgeStoreValue {
     note?: string,
   ) => Promise<ApprovalRequest>;
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
-  syncGitHub: () => Promise<void>;
+  syncGitHub: (projectSlug?: string) => Promise<void>;
+  upsertProject: (payload: UpsertProjectInput) => Promise<Project>;
+  getGithubRepoOptions: () => Promise<GithubRepoOptionsResponse>;
+  createProjectWithGithubRepo: (
+    payload: CreateGithubRepoProjectInput,
+  ) => Promise<CreateGithubRepoProjectResponse>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
   updateAgentDispatchSettings: (
@@ -199,6 +211,10 @@ interface BridgeStoreValue {
       >
     >,
   ) => Promise<AgentDispatchSettings>;
+  updateProjectDispatchSettings: (
+    slug: string,
+    patch: ProjectDispatchSettingsPatch,
+  ) => Promise<ProjectDispatchSettings>;
   createItem: (payload: {
     title: string;
     kind: ItemKind;
@@ -561,6 +577,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [sessionRoutes, setSessionRoutes] = useState<SessionRoute[]>([]);
   const [activeWaiters, setActiveWaiters] = useState<ActiveWaiter[]>([]);
   const [agentDispatchSettings, setAgentDispatchSettings] = useState<AgentDispatchSettings[]>([]);
+  const [projectDispatchSettings, setProjectDispatchSettings] = useState<ProjectDispatchSettings[]>(
+    [],
+  );
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
@@ -747,6 +766,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         if (data.dispatch.agent_settings) {
           setAgentDispatchSettings((prev) =>
             reconcileByJson(prev, data.dispatch!.agent_settings ?? []),
+          );
+        }
+        if (data.dispatch.project_settings) {
+          setProjectDispatchSettings((prev) =>
+            reconcileByJson(prev, data.dispatch!.project_settings ?? []),
           );
         }
       }
@@ -1646,24 +1670,51 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, applyHubEvent],
   );
 
-  const syncGitHub = useCallback(async () => {
-    const slug = activeProjectRef.current;
-    if (!slug) return;
-    setSyncingGitHub(true);
-    try {
-      const report = await api.syncGitHub(slug);
-      const syncedCount = Number(report?.synced ?? 0);
-      await refreshAll(slug);
-      showToast(
-        syncedCount > 0 ? `Synced ${syncedCount} GitHub PRs` : 'GitHub PRs up to date',
-        'success',
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'GitHub sync failed', 'danger');
-    } finally {
-      setSyncingGitHub(false);
-    }
-  }, [api, refreshAll, showToast]);
+  const syncGitHub = useCallback(
+    async (projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current)?.trim();
+      if (!slug) return;
+      setSyncingGitHub(true);
+      try {
+        const report = await api.syncGitHub(slug);
+        const syncedCount = Number(report?.synced ?? 0);
+        await refreshAll(activeProjectRef.current || slug);
+        showToast(
+          syncedCount > 0 ? `Synced ${syncedCount} GitHub PRs` : 'GitHub PRs up to date',
+          'success',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'GitHub sync failed', 'danger');
+      } finally {
+        setSyncingGitHub(false);
+      }
+    },
+    [api, refreshAll, showToast],
+  );
+
+  const upsertProjectAction = useCallback(
+    async (payload: UpsertProjectInput) => {
+      const saved = await api.upsertProject(payload);
+      setProjects((prev) => upsertByKey(prev, saved, (p) => p.slug.toLowerCase()));
+      showToast(`Saved project "${saved.name}"`, 'success');
+      return saved;
+    },
+    [api, showToast],
+  );
+
+  const getGithubRepoOptionsAction = useCallback(async () => {
+    return api.getGithubRepoOptions();
+  }, [api]);
+
+  const createProjectWithGithubRepoAction = useCallback(
+    async (payload: CreateGithubRepoProjectInput) => {
+      const res = await api.createProjectWithGithubRepo(payload);
+      setProjects((prev) => upsertByKey(prev, res.project, (p) => p.slug.toLowerCase()));
+      showToast(`Created ${res.repo.full_name} & project "${res.project.name}"`, 'success');
+      return res;
+    },
+    [api, showToast],
+  );
 
   const createItemAction = useCallback(
     async (payload: {
@@ -1862,6 +1913,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         upsertByKey(prev, updated, (x) => x.agent_id.toLowerCase()),
       );
       showToast('Saved agent limits (applied live)', 'success');
+      return updated;
+    },
+    [api, showToast],
+  );
+
+  const updateProjectDispatchSettingsAction = useCallback(
+    async (slug: string, patch: ProjectDispatchSettingsPatch) => {
+      const updated = await api.updateProjectDispatchSettings(slug, patch);
+      setProjectDispatchSettings((prev) =>
+        upsertByKey(prev, updated, (x) => x.project_slug.toLowerCase()),
+      );
+      showToast('Saved project permissions (applied live)', 'success');
       return updated;
     },
     [api, showToast],
@@ -2109,6 +2172,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       sessionRoutes,
       activeWaiters,
       agentDispatchSettings,
+      projectDispatchSettings,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2151,9 +2215,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       decideApproval: decideApprovalAction,
       cancelApproval: cancelApprovalAction,
       syncGitHub,
+      upsertProject: upsertProjectAction,
+      getGithubRepoOptions: getGithubRepoOptionsAction,
+      createProjectWithGithubRepo: createProjectWithGithubRepoAction,
       setDispatchPaused: setDispatchPausedAction,
       resetSessionRoute: resetSessionRouteAction,
       updateAgentDispatchSettings: updateAgentDispatchSettingsAction,
+      updateProjectDispatchSettings: updateProjectDispatchSettingsAction,
       createItem: createItemAction,
       updateItem: updateItemAction,
       copyHandoff: copyHandoffAction,
@@ -2203,6 +2271,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       sessionRoutes,
       activeWaiters,
       agentDispatchSettings,
+      projectDispatchSettings,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2243,9 +2312,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       decideApprovalAction,
       cancelApprovalAction,
       syncGitHub,
+      upsertProjectAction,
+      getGithubRepoOptionsAction,
+      createProjectWithGithubRepoAction,
       setDispatchPausedAction,
       resetSessionRouteAction,
       updateAgentDispatchSettingsAction,
+      updateProjectDispatchSettingsAction,
       createItemAction,
       updateItemAction,
       copyHandoffAction,

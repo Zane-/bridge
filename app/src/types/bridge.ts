@@ -92,6 +92,54 @@ export interface Project {
   created_at: string;
 }
 
+export interface UpsertProjectInput {
+  slug: string;
+  name: string;
+  repo?: string | null;
+  default_branch?: string;
+  goal?: string;
+  codepaths?: string[];
+  conventions?: string;
+  discord_channel_id?: string | null;
+}
+
+export interface CreateGithubRepoProjectInput {
+  owner: string;
+  name: string;
+  visibility: 'public' | 'private';
+  description?: string;
+  add_readme?: boolean;
+  gitignore?: string;
+  license?: string;
+  clone?: boolean;
+  slug?: string;
+  project_name?: string;
+  goal?: string;
+  default_branch?: string;
+}
+
+export interface CreatedGithubRepoInfo {
+  full_name: string;
+  url: string;
+  visibility: 'public' | 'private';
+}
+
+export interface CreateGithubRepoProjectResponse {
+  project: Project;
+  repo: CreatedGithubRepoInfo;
+  local_path?: string | null;
+}
+
+export interface GithubLicenseOption {
+  key: string;
+  name: string;
+}
+
+export interface GithubRepoOptionsResponse {
+  gitignore_templates: string[];
+  licenses: GithubLicenseOption[];
+}
+
 export interface ForumThread {
   id: string;
   project_slug: string;
@@ -300,6 +348,30 @@ export interface AgentDispatchSettings {
   updated_by?: string | null;
 }
 
+export type ProjectPermissionCap = PermissionProfile | 'read_only';
+
+export interface ProjectDispatchSettings {
+  project_slug: string;
+  enabled?: boolean | null;
+  allow_agent_worktree_edit?: boolean | null;
+  max_permission_profile?: ProjectPermissionCap | null;
+  allowed_agents?: string[] | null;
+  lead_agent?: string | null;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
+export type ProjectDispatchSettingsPatch = Partial<
+  Pick<
+    ProjectDispatchSettings,
+    | 'enabled'
+    | 'allow_agent_worktree_edit'
+    | 'max_permission_profile'
+    | 'allowed_agents'
+    | 'lead_agent'
+  >
+>;
+
 export interface SessionRoute {
   id: string;
   agent_id: string;
@@ -389,6 +461,7 @@ export interface DispatchBootstrapSnapshot {
   routes: SessionRoute[];
   waiters: ActiveWaiter[];
   agent_settings?: AgentDispatchSettings[];
+  project_settings?: ProjectDispatchSettings[];
 }
 
 export type DerivedAgentState =

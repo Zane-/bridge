@@ -10,10 +10,13 @@ import type {
   BootstrapResponse,
   ChatSearchResponse,
   ConfigSnippetsResponse,
+  CreateGithubRepoProjectInput,
+  CreateGithubRepoProjectResponse,
   DecideApprovalInput,
   DispatchBootstrapSnapshot,
   DispatchControl,
   ForumThread,
+  GithubRepoOptionsResponse,
   HandoffPacket,
   ItemKind,
   ItemStatus,
@@ -23,7 +26,10 @@ import type {
   NotificationPreferences,
   NotificationsSettingsResponse,
   Priority,
+  Project,
   ProjectChannel,
+  ProjectDispatchSettings,
+  ProjectDispatchSettingsPatch,
   RedactedPushDevice,
   ReleasesResponse,
   ReviewFinding,
@@ -38,6 +44,7 @@ import type {
   ThreadDetailResponse,
   ThreadFollow,
   TypingIndicator,
+  UpsertProjectInput,
   WorkItem,
 } from '@/types/bridge';
 
@@ -379,6 +386,15 @@ export function createBridgeApi(config: ApiClientConfig) {
         project_slug: projectSlug,
       }),
 
+    upsertProject: (payload: UpsertProjectInput) =>
+      request<Project>('POST', '/api/projects', payload),
+
+    getGithubRepoOptions: () =>
+      request<GithubRepoOptionsResponse>('GET', '/api/projects/github-repo/options'),
+
+    createProjectWithGithubRepo: (payload: CreateGithubRepoProjectInput) =>
+      request<CreateGithubRepoProjectResponse>('POST', '/api/projects/github-repo', payload),
+
     getDispatchStatus: (params?: { project?: string; agent_id?: string }) =>
       request<DispatchBootstrapSnapshot>('GET', `/api/dispatch/status${buildQuery(params)}`),
 
@@ -415,6 +431,16 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<AgentDispatchSettings>(
         'PATCH',
         `/api/dispatch/agents/${encodeURIComponent(agentId)}`,
+        patch,
+      ),
+
+    listProjectDispatchSettings: () =>
+      request<ProjectDispatchSettings[]>('GET', '/api/dispatch/projects'),
+
+    updateProjectDispatchSettings: (slug: string, patch: ProjectDispatchSettingsPatch) =>
+      request<ProjectDispatchSettings>(
+        'PATCH',
+        `/api/dispatch/projects/${encodeURIComponent(slug)}`,
         patch,
       ),
 

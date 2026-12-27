@@ -43,8 +43,8 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
   {
     id: 'project',
     category: 'workspace',
-    title: 'Project & Integrations',
-    subtitle: 'Active workspace, repo sync, codepaths, and bridge status',
+    title: 'Projects',
+    subtitle: 'Manage projects, create GitHub repos, and configure per-project permissions',
     icon: 'code-branch',
     iconTone: 'accent',
   },

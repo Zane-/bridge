@@ -427,7 +427,8 @@ function mergeRunList(existing: DispatchRun[], incoming: DispatchRun[]): Dispatc
   const all = Array.from(byId.values()).sort((a, b) => b.started_at.localeCompare(a.started_at));
   const active = all.filter((r) => isRunActiveState(r.state));
   const terminal = all.filter((r) => !isRunActiveState(r.state)).slice(0, MAX_CACHED_RUNS);
-  return [...active, ...terminal];
+  const next = [...active, ...terminal];
+  return reconcileByJson(existing, next);
 }
 
 function mergeRunEvents(existing: RunEvent[], incoming: RunEvent[]): RunEvent[] {
@@ -1203,7 +1204,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'agent_updated': {
           const agent = event.data;
           if (!agent?.agent_id) return;
-          setAgents((prev) => upsertByKey(prev, agent, (x) => x.agent_id));
+          setAgents((prev) => {
+            const existing = prev.find((x) => x.agent_id === agent.agent_id);
+            if (existing && sameAgent(existing, agent)) return prev;
+            return upsertByKey(prev, agent, (x) => x.agent_id);
+          });
           break;
         }
         case 'thread_updated': {

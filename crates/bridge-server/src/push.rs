@@ -783,25 +783,18 @@ pub fn classify_item_transition_push(
             approval_id: None,
             badge,
         }),
-        ItemStatus::Blocked | ItemStatus::ChangesRequested if prefs.needs_you => {
-            let reason = if item.status == ItemStatus::Blocked {
-                "Blocked — needs you"
-            } else {
-                "Changes requested"
-            };
-            Some(PushPayload {
-                category: PushCategory::NeedsYou,
-                title: reason.to_string(),
-                subtitle: Some(item.project_slug.clone()),
-                body: truncate_push_body(&label, 180),
-                project_slug: item.project_slug.clone(),
-                channel: None,
-                thread_id: None,
-                item_id: Some(item.id.clone()),
-                approval_id: None,
-                badge,
-            })
-        }
+        ItemStatus::Blocked if prefs.needs_you => Some(PushPayload {
+            category: PushCategory::NeedsYou,
+            title: "Blocked — needs you".to_string(),
+            subtitle: Some(item.project_slug.clone()),
+            body: truncate_push_body(&label, 180),
+            project_slug: item.project_slug.clone(),
+            channel: None,
+            thread_id: None,
+            item_id: Some(item.id.clone()),
+            approval_id: None,
+            badge,
+        }),
         _ => None,
     }
 }

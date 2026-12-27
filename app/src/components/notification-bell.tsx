@@ -48,12 +48,7 @@ export function NotificationBellButton() {
       items.filter((item) => {
         if (item.status === 'merged' || item.status === 'closed') return false;
         const summary = reviewSummaries[item.id];
-        return (
-          item.status === 'blocked' ||
-          item.status === 'changes_requested' ||
-          summary?.review_bucket === 'needs_zane' ||
-          summary?.review_status === 'Changes requested'
-        );
+        return item.status === 'blocked' || summary?.review_bucket === 'needs_zane';
       }),
     [items, reviewSummaries],
   );

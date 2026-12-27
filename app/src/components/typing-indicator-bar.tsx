@@ -14,7 +14,7 @@ import Animated, {
 
 import { Avatar } from '@/components/avatar';
 import { useChannelTyping } from '@/state/bridge-store';
-import { spacing, typography, useAppTheme } from '@/theme';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, TypingIndicator } from '@/types/bridge';
 
 const DOT_EASE = Easing.inOut(Easing.ease);
@@ -128,6 +128,11 @@ export interface TypingIndicatorBarProps {
   channel: string;
   projectSlug?: string;
   agentsById: Map<string, AgentPresence>;
+  /**
+   * When true, renders as an absolute-positioned floating pill over the bottom of the
+   * surrounding list container so typing start/stop causes 0px layout shift in threads & chat.
+   */
+  floating?: boolean;
 }
 
 /**
@@ -139,6 +144,7 @@ export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
   channel,
   projectSlug,
   agentsById,
+  floating = false,
 }: TypingIndicatorBarProps) {
   const { colors } = useAppTheme();
   const typers = useChannelTyping(channel, projectSlug);
@@ -151,21 +157,39 @@ export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
   if (typers.length === 0) return null;
 
   const visibleAvatars = typers.slice(0, 3);
+  const avatarRingColor = floating ? colors.surfaceRaised : colors.surfaceMuted;
 
-  return (
+  const inner = (
     <View
       accessibilityRole="text"
       accessibilityLiveRegion="polite"
-      style={{
-        height: 32,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: spacing.xs + 2,
-        paddingHorizontal: spacing.md,
-        backgroundColor: colors.surfaceMuted,
-        borderTopWidth: 1,
-        borderTopColor: colors.borderSubtle,
-      }}
+      style={
+        floating
+          ? {
+              alignSelf: 'flex-start',
+              maxWidth: '100%',
+              height: 30,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.xs + 2,
+              paddingHorizontal: spacing.sm + 2,
+              borderRadius: radius.full,
+              backgroundColor: colors.surfaceRaised,
+              borderWidth: 1,
+              borderColor: colors.border,
+              boxShadow: colors.shadowCard,
+            }
+          : {
+              height: 32,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.xs + 2,
+              paddingHorizontal: spacing.md,
+              backgroundColor: colors.surfaceMuted,
+              borderTopWidth: 1,
+              borderTopColor: colors.borderSubtle,
+            }
+      }
     >
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
         {visibleAvatars.map((ind, idx) => {
@@ -178,8 +202,8 @@ export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
                 marginLeft: idx === 0 ? 0 : -5,
                 borderRadius: 11,
                 borderWidth: 1.5,
-                borderColor: colors.surfaceMuted,
-                backgroundColor: colors.surfaceMuted,
+                borderColor: avatarRingColor,
+                backgroundColor: avatarRingColor,
                 zIndex: visibleAvatars.length - idx,
               }}
             >
@@ -203,15 +227,35 @@ export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
           {
             color: colors.textSecondary,
             fontWeight: '600',
-            flex: 1,
+            flexShrink: 1,
             minWidth: 0,
           },
+          !floating ? { flex: 1 } : null,
         ]}
       >
         {label}
       </Text>
     </View>
   );
+
+  if (floating) {
+    return (
+      <View
+        pointerEvents="none"
+        style={{
+          position: 'absolute',
+          left: spacing.md,
+          right: 68,
+          bottom: spacing.xs + 4,
+          zIndex: 15,
+        }}
+      >
+        {inner}
+      </View>
+    );
+  }
+
+  return inner;
 });
 
 /**

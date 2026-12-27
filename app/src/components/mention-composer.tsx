@@ -28,8 +28,22 @@ import {
   useComposerBubbleMenu,
 } from '@/components/composer-bubble-menu';
 import { Icon, type IconName } from '@/components/icon';
-import { classifyModel, formatBytes, splitMentionPreviewRuns } from '@/lib/format';
+import { WebRichInput, type WebRichInputHandle } from '@/components/web-rich-input';
+import { classifyModel, formatBytes } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
+import {
+  applyPlainTextEdit,
+  buildRichRenderRuns,
+  emptyRichDoc,
+  getActiveFormatState,
+  parseMarkdownToRichDoc,
+  type RichDoc,
+  type RichMark,
+  serializeRichDocToMarkdown,
+  syncActiveMarksForSelection,
+  toggleLineQuote,
+  toggleRichMark,
+} from '@/lib/rich-composer';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AttachmentMeta } from '@/types/bridge';
@@ -173,6 +187,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       authToken,
     } = useBridgeStore();
     const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+    const webInputRef = useRef<WebRichInputHandle>(null);
     const isTypingSentRef = useRef(false);
     const lastTypingSentAtRef = useRef(0);
     const typingIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -229,15 +244,17 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         clearTypingState(true, channel);
       };
     }, [channel, clearTypingState]);
-    const [selection, setSelection] = useState<{ start: number; end: number }>({
-      start: value.length,
-      end: value.length,
+    const [richDoc, setRichDoc] = useState<RichDoc>(() => parseMarkdownToRichDoc(value));
+    const [activeMarks, setActiveMarks] = useState<Set<RichMark>>(() => new Set());
+    const lastEmittedMarkdownRef = useRef<string>(value);
+    const [selection, setSelection] = useState<{ start: number; end: number }>(() => {
+      const len = parseMarkdownToRichDoc(value).text.length;
+      return { start: len, end: len };
     });
     const [highlightIndex, setHighlightIndex] = useState(0);
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [turnMode, setTurnMode] = useState<ComposerTurnMode>('auto');
-    const [webScrollY, setWebScrollY] = useState(0);
     const prevValueRef = useRef(value);
     const formatButtonRef = useRef<React.ComponentRef<typeof View>>(null);
     const modeButtonRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -255,23 +272,58 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
     useEffect(() => () => closeMenu(), [closeMenu]);
 
-    // Ensure native UITextView/EditText clears immediately when the controlled value resets to empty.
+    const commitRichDoc = useCallback(
+      (nextDoc: RichDoc) => {
+        setRichDoc(nextDoc);
+        const serialized = serializeRichDocToMarkdown(nextDoc);
+        lastEmittedMarkdownRef.current = serialized;
+        onChangeText(serialized);
+      },
+      [onChangeText],
+    );
+
+    // Sync external controlled `value` updates (reset on send, Quote from message, etc.).
     useEffect(() => {
       const prev = prevValueRef.current;
       prevValueRef.current = value;
-      if (Platform.OS !== 'web' && prev.length > 0 && value.length === 0) {
-        inputRef.current?.clear();
+      if (value === lastEmittedMarkdownRef.current) return;
+      lastEmittedMarkdownRef.current = value;
+      if (value.length === 0) {
+        setRichDoc(emptyRichDoc());
+        setActiveMarks(new Set());
+        setSelection({ start: 0, end: 0 });
+        if (Platform.OS !== 'web' && prev.length > 0) {
+          inputRef.current?.clear();
+        }
+        return;
       }
-      if (value.length === 0 && webScrollY !== 0) {
-        setWebScrollY(0);
-      }
-    }, [value, webScrollY]);
+      const parsed = parseMarkdownToRichDoc(value);
+      setRichDoc(parsed);
+      setActiveMarks(new Set());
+      const endPos = parsed.text.length;
+      setSelection({ start: endPos, end: endPos });
+    }, [value]);
 
-    const mentionSegments = useMemo(() => splitMentionPreviewRuns(value), [value]);
-    const hasInlineMentions = useMemo(
-      () => mentionSegments.some((seg) => seg.kind === 'mention'),
-      [mentionSegments],
+    const richRuns = useMemo(() => buildRichRenderRuns(richDoc), [richDoc]);
+    const activeFormatState = useMemo(
+      () => getActiveFormatState(richDoc, selection.start, selection.end, activeMarks),
+      [activeMarks, richDoc, selection.end, selection.start],
     );
+    const activeFormatBadge = useMemo(() => {
+      const parts: string[] = [];
+      if (activeFormatState.bold) parts.push('B');
+      if (activeFormatState.italic) parts.push('I');
+      if (activeFormatState.code) parts.push('</>');
+      if (activeFormatState.quote) parts.push('❝');
+      return parts.join(' ');
+    }, [activeFormatState]);
+    const focusComposer = useCallback(() => {
+      if (Platform.OS === 'web') {
+        webInputRef.current?.focus();
+      } else {
+        inputRef.current?.focus();
+      }
+    }, []);
 
     const mentionOptions = useMemo<MentionOption[]>(() => {
       const seen = new Set<string>(['all']);
@@ -354,35 +406,34 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         const resolved = optionByHandle.get(normalized)?.handle ?? normalized;
         const tag = `@${resolved}`;
         const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`(^|[\\s([{\\u2014-])${escaped}(?=$|[\\s.,!?;:)])`, 'i').test(value)) {
+        if (new RegExp(`(^|[\\s([{\\u2014-])${escaped}(?=$|[\\s.,!?;:)])`, 'i').test(richDoc.text)) {
           return;
         }
-        const nextText = value.trim().length === 0 ? `${tag} ` : `${tag} ${value}`;
-        onChangeText(nextText);
+        const nextText = richDoc.text.trim().length === 0 ? `${tag} ` : `${tag} ${richDoc.text}`;
+        const nextDoc = applyPlainTextEdit(richDoc, nextText, new Set());
+        commitRichDoc(nextDoc);
         pulseTyping(true);
         setSelection({ start: nextText.length, end: nextText.length });
         setHighlightIndex(0);
         setDismissedAt(null);
       },
-      [onChangeText, optionByHandle, pulseTyping, value],
+      [commitRichDoc, optionByHandle, pulseTyping, richDoc],
     );
 
     useImperativeHandle(
       ref,
       () => ({
-        focus: () => {
-          inputRef.current?.focus();
-        },
+        focus: focusComposer,
         addMention: (handle: string) => {
           insertInlineMention(handle);
         },
       }),
-      [insertInlineMention],
+      [focusComposer, insertInlineMention],
     );
 
     const activeMention = useMemo(
-      () => findActiveMention(value, selection.end),
-      [value, selection.end],
+      () => findActiveMention(richDoc.text, selection.end),
+      [richDoc.text, selection.end],
     );
 
     const filteredOptions = useMemo(() => {
@@ -398,41 +449,62 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       );
     }, [activeMention, dismissedAt, mentionOptions]);
 
-    const prChips = useMemo(() => extractPrNumbers(value), [value]);
+    const prChips = useMemo(() => extractPrNumbers(richDoc.text), [richDoc.text]);
     const showPopover = filteredOptions.length > 0;
     const safeHighlight =
       filteredOptions.length > 0 ? Math.min(highlightIndex, filteredOptions.length - 1) : 0;
 
-    // Keep @mentions inline where typed instead of extracting them into a top chip tray.
-    const handleChangeText = useCallback(
-      (next: string) => {
-        const delta = next.length - value.length;
-        onChangeText(next);
-        pulseTyping(Boolean(next.trim()));
-        setSelection((prev) => {
-          const pos =
-            prev.end < value.length
-              ? Math.max(0, Math.min(next.length, prev.end + delta))
-              : next.length;
-          return { start: pos, end: pos };
-        });
+    // Keep @mentions and rich formatting inline without showing raw Markdown markers.
+    const handlePlainTextEdit = useCallback(
+      (nextText: string, explicitSelection?: { start: number; end: number }) => {
+        const delta = nextText.length - richDoc.text.length;
+        const nextDoc = applyPlainTextEdit(richDoc, nextText, activeMarks);
+        commitRichDoc(nextDoc);
+        pulseTyping(Boolean(nextText.trim()));
+        if (explicitSelection) {
+          setSelection(explicitSelection);
+        } else {
+          setSelection((prev) => {
+            const pos =
+              prev.end < richDoc.text.length
+                ? Math.max(0, Math.min(nextText.length, prev.end + delta))
+                : nextText.length;
+            return { start: pos, end: pos };
+          });
+        }
         setHighlightIndex(0);
         setDismissedAt(null);
       },
-      [onChangeText, pulseTyping, value.length],
+      [activeMarks, commitRichDoc, pulseTyping, richDoc],
+    );
+
+    const handleChangeText = useCallback(
+      (next: string) => {
+        handlePlainTextEdit(next);
+      },
+      [handlePlainTextEdit],
+    );
+
+    const handleSelectionUpdate = useCallback(
+      (sel: { start: number; end: number }) => {
+        setSelection(sel);
+        setActiveMarks(syncActiveMarksForSelection(richDoc, sel.start, sel.end));
+      },
+      [richDoc],
     );
 
     const selectMentionOption = useCallback(
       (option: MentionOption) => {
         if (!activeMention) return;
-        const prefix = value.slice(0, activeMention.start);
-        const suffix = value.slice(activeMention.end);
+        const prefix = richDoc.text.slice(0, activeMention.start);
+        const suffix = richDoc.text.slice(activeMention.end);
         const needsLeadingSpace = prefix.length > 0 && !/[\s([{\u2014-]$/.test(prefix);
         const hasTrailingSpace = /^\s/.test(suffix);
         const inserted = `${needsLeadingSpace ? ' ' : ''}@${option.handle}${hasTrailingSpace ? '' : ' '}`;
         const nextText = `${prefix}${inserted}${suffix}`;
         const nextCursor = prefix.length + inserted.length;
-        onChangeText(nextText);
+        const nextDoc = applyPlainTextEdit(richDoc, nextText, new Set());
+        commitRichDoc(nextDoc);
         pulseTyping(true);
         setSelection({ start: nextCursor, end: nextCursor });
         setHighlightIndex(0);
@@ -441,10 +513,13 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           void Haptics.selectionAsync();
         }
         requestAnimationFrame(() => {
-          inputRef.current?.focus();
+          focusComposer();
+          if (Platform.OS === 'web') {
+            webInputRef.current?.setSelection(nextCursor, nextCursor);
+          }
         });
       },
-      [activeMention, onChangeText, pulseTyping, value],
+      [activeMention, commitRichDoc, focusComposer, pulseTyping, richDoc],
     );
 
     const queueAndUpload = useCallback(
@@ -648,56 +723,59 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       });
     }, [queueAndUpload]);
 
-    const applyMarkdownFormat = useCallback(
+    const applyRichFormat = useCallback(
       (kind: 'bold' | 'italic' | 'code' | 'quote' | 'mention') => {
         if (Platform.OS === 'ios') {
           void Haptics.selectionAsync();
         }
-        const start = Math.max(0, Math.min(selection.start, value.length));
-        const end = Math.max(start, Math.min(selection.end, value.length));
-        const selected = value.slice(start, end);
-        const before = value.slice(0, start);
-        const after = value.slice(end);
+        const textLen = richDoc.text.length;
+        const start = Math.max(0, Math.min(selection.start, textLen));
+        const end = Math.max(start, Math.min(selection.end, textLen));
 
         if (kind === 'mention') {
+          const before = richDoc.text.slice(0, start);
+          const after = richDoc.text.slice(end);
           const spacer = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
-          const next = `${before}${spacer}@${after}`;
+          const nextText = `${before}${spacer}@${after}`;
           const pos = before.length + spacer.length + 1;
-          onChangeText(next);
+          const nextDoc = applyPlainTextEdit(richDoc, nextText, new Set());
+          commitRichDoc(nextDoc);
           setSelection({ start: pos, end: pos });
           setDismissedAt(null);
-          requestAnimationFrame(() => inputRef.current?.focus());
+          requestAnimationFrame(() => {
+            focusComposer();
+            if (Platform.OS === 'web') {
+              webInputRef.current?.setSelection(pos, pos);
+            }
+          });
           return;
         }
 
-        let insert = '';
-        let cursorOffset = 0;
-        if (kind === 'bold') {
-          insert = selected ? `**${selected}**` : '**bold**';
-          cursorOffset = selected ? insert.length : 2;
-        } else if (kind === 'italic') {
-          insert = selected ? `*${selected}*` : '*italic*';
-          cursorOffset = selected ? insert.length : 1;
-        } else if (kind === 'code') {
-          insert = selected
-            ? selected.includes('\n')
-              ? `\`\`\`\n${selected}\n\`\`\``
-              : `\`${selected}\``
-            : '`code`';
-          cursorOffset = selected ? insert.length : 1;
-        } else if (kind === 'quote') {
-          const nl = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
-          insert = selected ? `${nl}> ${selected}\n` : `${nl}> `;
-          cursorOffset = insert.length;
+        if (kind === 'quote') {
+          const nextDoc = toggleLineQuote(richDoc, start, end);
+          commitRichDoc(nextDoc);
+          requestAnimationFrame(() => {
+            focusComposer();
+            if (Platform.OS === 'web') {
+              webInputRef.current?.setSelection(start, end);
+            }
+          });
+          return;
         }
 
-        const next = `${before}${insert}${after}`;
-        const pos = before.length + cursorOffset;
-        onChangeText(next);
-        setSelection({ start: pos, end: pos });
-        requestAnimationFrame(() => inputRef.current?.focus());
+        const result = toggleRichMark(richDoc, start, end, activeMarks, kind);
+        setActiveMarks(result.activeMarks);
+        if (result.doc !== richDoc) {
+          commitRichDoc(result.doc);
+        }
+        requestAnimationFrame(() => {
+          focusComposer();
+          if (Platform.OS === 'web') {
+            webInputRef.current?.setSelection(start, end);
+          }
+        });
       },
-      [onChangeText, selection.end, selection.start, value],
+      [activeMarks, commitRichDoc, focusComposer, richDoc, selection.end, selection.start],
     );
 
     const anyUploading = attachments.some((a) => a.uploading);
@@ -706,14 +784,15 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       [attachments],
     );
     const canSend =
-      !sending && !anyUploading && (Boolean(value.trim()) || readyAttachments.length > 0);
+      !sending && !anyUploading && (Boolean(richDoc.text.trim()) || readyAttachments.length > 0);
 
     const handleSubmit = useCallback(async () => {
       if (!canSend) return;
       const parts: string[] = [];
 
       const modePrefix = turnMode !== 'auto' ? `[mode: ${turnMode}] ` : '';
-      const textPart = `${modePrefix}${value.trim()}`.trim();
+      const serializedBody = serializeRichDocToMarkdown(richDoc).trim();
+      const textPart = `${modePrefix}${serializedBody}`.trim();
       if (textPart) parts.push(textPart);
 
       for (const att of readyAttachments) {
@@ -731,10 +810,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
       clearTypingState(false);
       await onSend(finalBody);
+      setRichDoc(emptyRichDoc());
+      setActiveMarks(new Set());
+      setSelection({ start: 0, end: 0 });
+      lastEmittedMarkdownRef.current = '';
       setAttachments([]);
       setTurnMode('auto');
       closeMenu();
-    }, [canSend, clearTypingState, closeMenu, onSend, readyAttachments, turnMode, value]);
+    }, [canSend, clearTypingState, closeMenu, onSend, readyAttachments, richDoc, turnMode]);
 
     useEffect(() => {
       if (showPopover) {
@@ -781,48 +864,65 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         openMenu({
           id: formatMenuId,
           anchor,
-          preferredWidth: 184,
+          preferredWidth: 214,
           items: [
             {
               key: 'bold',
               label: 'Bold',
+              labelStyle: { fontWeight: '800' },
               glyph: 'B',
               glyphStyle: { fontWeight: '800' },
-              rightTag: '**bold**',
-              accessibilityLabel: 'Format bold',
-              onPress: () => applyMarkdownFormat('bold'),
+              previewKind: 'bold',
+              active: activeFormatState.bold,
+              accessibilityLabel: 'Toggle bold formatting',
+              onPress: () => applyRichFormat('bold'),
             },
             {
               key: 'italic',
               label: 'Italic',
+              labelStyle: { fontStyle: 'italic' },
               glyph: 'I',
               glyphStyle: { fontStyle: 'italic', fontWeight: '600' },
-              rightTag: '*italic*',
-              accessibilityLabel: 'Format italic',
-              onPress: () => applyMarkdownFormat('italic'),
+              previewKind: 'italic',
+              active: activeFormatState.italic,
+              accessibilityLabel: 'Toggle italic formatting',
+              onPress: () => applyRichFormat('italic'),
             },
             {
               key: 'code',
               label: 'Code',
               glyph: '</>',
               glyphStyle: { fontWeight: '700' },
-              rightTag: '`code`',
-              accessibilityLabel: 'Format code',
-              onPress: () => applyMarkdownFormat('code'),
+              previewKind: 'code',
+              active: activeFormatState.code,
+              accessibilityLabel: 'Toggle inline code formatting',
+              onPress: () => applyRichFormat('code'),
             },
             {
               key: 'quote',
               label: 'Quote',
               glyph: '❝',
               glyphStyle: { fontWeight: '700' },
-              rightTag: '> quote',
-              accessibilityLabel: 'Format quote',
-              onPress: () => applyMarkdownFormat('quote'),
+              previewKind: 'quote',
+              active: activeFormatState.quote,
+              accessibilityLabel: 'Toggle quote formatting',
+              onPress: () => applyRichFormat('quote'),
             },
           ],
         });
       });
-    }, [applyMarkdownFormat, closeMenu, formatMenuId, isFormatMenuOpen, measureAnchor, openMenu]);
+    }, [
+      activeFormatState.bold,
+      activeFormatState.code,
+      activeFormatState.italic,
+      activeFormatState.quote,
+      applyRichFormat,
+      closeMenu,
+      formatMenuId,
+      isFormatMenuOpen,
+      measureAnchor,
+      openMenu,
+    ]);
 
     const handleToggleModeMenu = useCallback(() => {
       if (Platform.OS === 'ios') {
@@ -1259,7 +1359,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Insert @mention"
-            onPress={() => applyMarkdownFormat('mention')}
+            onPress={() => applyRichFormat('mention')}
             style={({ pressed }) => ({
               paddingHorizontal: 9,
               paddingVertical: 5,
@@ -1283,32 +1383,37 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: 3,
+                gap: 4,
                 paddingHorizontal: 9,
                 paddingVertical: 5,
                 borderRadius: radius.full,
                 backgroundColor:
-                  isFormatMenuOpen || pressed ? colors.accentSoft : colors.surfaceMuted,
+                  isFormatMenuOpen || activeFormatBadge || pressed
+                    ? colors.accentSoft
+                    : colors.surfaceMuted,
                 borderWidth: 1,
                 borderColor:
-                  isFormatMenuOpen || pressed ? colors.accentBorder : colors.borderSubtle,
+                  isFormatMenuOpen || activeFormatBadge || pressed
+                    ? colors.accentBorder
+                    : colors.borderSubtle,
               })}
             >
               <Text
                 style={[
                   typography.caption,
                   {
-                    color: isFormatMenuOpen ? colors.accent : colors.textSecondary,
+                    color:
+                      isFormatMenuOpen || activeFormatBadge ? colors.accent : colors.textSecondary,
                     fontWeight: '700',
                   },
                 ]}
               >
-                Aa
+                {activeFormatBadge ? `Aa · ${activeFormatBadge}` : 'Aa'}
               </Text>
               <Icon
                 name={isFormatMenuOpen ? 'chevron-down' : 'chevron-up'}
                 size={10}
-                color={isFormatMenuOpen ? colors.accent : colors.textMuted}
+                color={isFormatMenuOpen || activeFormatBadge ? colors.accent : colors.textMuted}
               />
             </Pressable>
           </View>
@@ -1426,55 +1531,37 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             ) : null}
 
             {Platform.OS === 'web' ? (
-              <View style={{ position: 'relative', minHeight: 32, maxHeight: 120 }}>
-                {hasInlineMentions ? (
-                  <View
-                    pointerEvents="none"
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      overflow: 'hidden',
-                      paddingHorizontal: 2,
-                      paddingVertical: 4,
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.body,
-                        {
-                          color: colors.text,
-                          transform: [{ translateY: -webScrollY }],
-                        },
-                      ]}
-                    >
-                      {mentionSegments.map((seg, idx) =>
-                        seg.kind === 'mention' ? (
-                          <Text
-                            key={`${idx}-m`}
-                            style={{
-                              color: colors.accent,
-                              backgroundColor: colors.accentSoft,
-                              borderRadius: 4,
-                            }}
-                          >
-                            {seg.text}
-                          </Text>
-                        ) : (
-                          <Text key={`${idx}-t`} style={{ color: colors.text }}>
-                            {seg.text}
-                          </Text>
-                        ),
-                      )}
-                      {value.endsWith('\n') ? '\n ' : null}
-                    </Text>
-                  </View>
-                ) : null}
+              <WebRichInput
+                ref={webInputRef}
+                doc={richDoc}
+                selection={selection}
+                placeholder={placeholder}
+                onPlainTextChange={(nextText, nextSel) => handlePlainTextEdit(nextText, nextSel)}
+                onSelectionChange={handleSelectionUpdate}
+                onShortcutFormat={(mark) => applyRichFormat(mark)}
+                onKeyPress={handleKeyPress}
+                onFocus={() => {
+                  inputFocusedRef.current = true;
+                }}
+                onBlur={() => {
+                  inputFocusedRef.current = false;
+                  clearTypingState(true);
+                }}
+              />
+            ) : (
+              <View
+                style={
+                  activeFormatState.quote
+                    ? {
+                        borderLeftWidth: 3,
+                        borderLeftColor: colors.accent,
+                        paddingLeft: 8,
+                      }
+                    : undefined
+                }
+              >
                 <TextInput
                   ref={inputRef}
-                  value={value}
                   onChangeText={handleChangeText}
                   onFocus={() => {
                     inputFocusedRef.current = true;
@@ -1483,112 +1570,67 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                     inputFocusedRef.current = false;
                     clearTypingState(true);
                   }}
-                  onScroll={(e) => {
-                    const nextY = e.nativeEvent.contentOffset?.y ?? 0;
-                    if (nextY !== webScrollY) setWebScrollY(nextY);
-                  }}
                   onSelectionChange={(e) => {
                     const sel = e.nativeEvent.selection;
                     if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
-                      setSelection({ start: sel.start, end: sel.end });
+                      handleSelectionUpdate({ start: sel.start, end: sel.end });
                     }
                   }}
                   placeholder={placeholder}
                   placeholderTextColor={colors.textMuted}
+                  selectionColor={colors.accent}
                   multiline
                   maxLength={4000}
                   onKeyPress={handleKeyPress}
                   style={[
                     typography.body,
                     {
-                      ...(value.length === 0 ? { height: 32 } : null),
+                      ...(richDoc.text.length === 0 ? { height: 32 } : null),
                       minHeight: 32,
                       maxHeight: 120,
-                      color: hasInlineMentions ? 'transparent' : colors.text,
-                      backgroundColor: 'transparent',
+                      color: colors.text,
                       paddingHorizontal: 2,
                       paddingVertical: 4,
                     },
-                    hasInlineMentions
-                      ? ({ caretColor: colors.accent } as unknown as object)
-                      : null,
                   ]}
-                />
+                >
+                  {richDoc.text.length > 0 ? (
+                    <Text
+                      style={[
+                        typography.body,
+                        {
+                          color: colors.text,
+                          fontWeight: '400',
+                          backgroundColor: 'transparent',
+                        },
+                      ]}
+                    >
+                      {richRuns.map((run, idx) => (
+                        <Text
+                          key={idx}
+                          style={{
+                            color: run.mention || run.code
+                              ? colors.accent
+                              : run.quoted
+                                ? colors.textSecondary
+                                : colors.text,
+                            fontWeight: run.bold ? '700' : run.mention ? '600' : '400',
+                            fontStyle: run.italic ? 'italic' : 'normal',
+                            fontFamily: run.code
+                              ? Platform.select({ ios: 'Menlo', default: 'monospace' })
+                              : undefined,
+                            fontSize: run.code ? 13.5 : undefined,
+                            backgroundColor:
+                              run.mention || run.code ? colors.accentSoft : 'transparent',
+                          }}
+                        >
+                          {run.text}
+                        </Text>
+                      ))}
+                    </Text>
+                  ) : null}
+                </TextInput>
               </View>
-            ) : (
-              <TextInput
-                ref={inputRef}
-                onChangeText={handleChangeText}
-                onFocus={() => {
-                  inputFocusedRef.current = true;
-                }}
-                onBlur={() => {
-                  inputFocusedRef.current = false;
-                  clearTypingState(true);
-                }}
-                onSelectionChange={(e) => {
-                  const sel = e.nativeEvent.selection;
-                  if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
-                    setSelection({ start: sel.start, end: sel.end });
-                  }
-                }}
-                placeholder={placeholder}
-                placeholderTextColor={colors.textMuted}
-                selectionColor={colors.accent}
-                multiline
-                maxLength={4000}
-                onKeyPress={handleKeyPress}
-                style={[
-                  typography.body,
-                  {
-                    ...(value.length === 0 ? { height: 32 } : null),
-                    minHeight: 32,
-                    maxHeight: 120,
-                    color: colors.text,
-                    paddingHorizontal: 2,
-                    paddingVertical: 4,
-                  },
-                ]}
-              >
-                {value.length > 0 ? (
-                  <Text
-                    style={[
-                      typography.body,
-                      {
-                        color: colors.text,
-                        fontWeight: '400',
-                        backgroundColor: 'transparent',
-                      },
-                    ]}
-                  >
-                    {mentionSegments.map((seg, idx) =>
-                      seg.kind === 'mention' ? (
-                        <Text
-                          key={`${idx}-m`}
-                          style={{
-                            color: colors.accent,
-                            fontWeight: '600',
-                            backgroundColor: colors.accentSoft,
-                          }}
-                        >
-                          {seg.text}
-                        </Text>
-                      ) : (
-                        <Text
-                          key={`${idx}-t`}
-                          style={{
-                            color: colors.text,
-                            fontWeight: '400',
-                            backgroundColor: 'transparent',
-                          }}
-                        >
-                          {seg.text}
-                        </Text>
-                      ),
-                    )}
-                  </Text>
-                ) : null}
-              </TextInput>
             )}
           </View>
 

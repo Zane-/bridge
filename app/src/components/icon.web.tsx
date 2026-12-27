@@ -85,7 +85,10 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
       );
     case 'sparkles':
       return (
-        <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" />
+        <path
+          d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"
+          fill={filled ? 'currentColor' : 'none'}
+        />
       );
     case 'code-branch':
       return (
@@ -169,14 +172,30 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
     case 'terminal':
       return (
         <>
-          <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
-          <path d="M7.5 10l3 2.5-3 2.5M12.5 15h4" />
+          <rect
+            x="3"
+            y="4.5"
+            width="18"
+            height="15"
+            rx="2.5"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+          <path
+            d="M7.5 10l3 2.5-3 2.5M12.5 15h4"
+            stroke={filled ? '#0b1220' : 'currentColor'}
+            strokeWidth={filled ? 2.1 : 1.85}
+          />
         </>
       );
     case 'hash':
       return <path d="M9.5 4.5L7.5 19.5M16.5 4.5L14.5 19.5M4.5 9.5h15M3.5 14.5h15" />;
     case 'message':
-      return <path d="M4.5 6.5A2 2 0 0 1 6.5 4.5h11a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H10l-4 3v-3h-.5a1 1 0 0 1-1-1v-9Z" />;
+      return (
+        <path
+          d="M4.5 6.5A2 2 0 0 1 6.5 4.5h11a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H10l-4 3v-3h-.5a1 1 0 0 1-1-1v-9Z"
+          fill={filled ? 'currentColor' : 'none'}
+        />
+      );
     case 'user':
       return (
         <>
@@ -220,8 +239,18 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
     case 'clipboard':
       return (
         <>
-          <rect x="6" y="5" width="12" height="15.5" rx="2" />
+          <rect
+            x="6"
+            y="5"
+            width="12"
+            height="15.5"
+            rx="2"
+            fill={filled ? 'currentColor' : 'none'}
+          />
           <path d="M9 5V3.5h6V5" />
+          {filled ? (
+            <path d="M9.5 11h5M9.5 14.5h3.5" stroke="#0b1220" strokeWidth={1.8} />
+          ) : null}
         </>
       );
     case 'file':

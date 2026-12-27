@@ -259,8 +259,8 @@ export function LiveRunCard({
         </View>
       </View>
 
-      {/* Latest Live Event Preview or Error */}
-      {latestPreview || run.error ? (
+      {/* Latest Live Event Preview or Error — always reserve the 1-line slot while active so card height never jumps mid-run */}
+      {active || latestPreview || run.error ? (
         <View
           style={{
             paddingHorizontal: spacing.sm,
@@ -281,7 +281,13 @@ export function LiveRunCard({
               },
             ]}
           >
-            {latestPreview || run.error}
+            {latestPreview ||
+              run.error ||
+              (run.state === 'queued'
+                ? 'Queued…'
+                : run.state === 'claimed'
+                  ? 'Starting…'
+                  : 'Running…')}
           </Text>
         </View>
       ) : null}

@@ -56,7 +56,7 @@ export interface BubbleMenuItem {
   /** Visual rich-text preview shown on the right instead of raw Markdown syntax. */
   previewKind?: BubblePreviewKind;
   active?: boolean;
-  accessibilityRole?: 'button' | 'radio';
+  accessibilityRole?: 'button' | 'radio' | 'checkbox';
   accessibilityLabel: string;
   onPress: () => void;
 }
@@ -66,18 +66,22 @@ export interface BubbleMenuSpec {
   anchor: BubbleAnchorRect;
   /** Preferred compact popover width (clamped to viewport minus margin). */
   preferredWidth: number;
+  /** Keep popover open when tapping items so multi-toggle options (e.g. Bold/Italic/Code) update live. */
+  keepOpenOnSelect?: boolean;
   items: BubbleMenuItem[];
 }
 
 interface ComposerBubbleMenuContextValue {
   activeMenuId: string | null;
   openMenu: (spec: BubbleMenuSpec) => void;
+  updateMenuItems: (id: string, items: BubbleMenuItem[]) => void;
   closeMenu: (id?: string) => void;
 }
 
 const ComposerBubbleMenuContext = createContext<ComposerBubbleMenuContextValue>({
   activeMenuId: null,
   openMenu: () => {},
+  updateMenuItems: () => {},
   closeMenu: () => {},
 });
 
@@ -100,6 +104,19 @@ export function ComposerBubbleMenuProvider({ children }: { children: React.React
     setState({ spec, closing: false, nonce: nonceRef.current });
   }, []);
 
+  const updateMenuItems = useCallback((id: string, items: BubbleMenuItem[]) => {
+    setState((prev) => {
+      if (!prev || prev.closing || prev.spec.id !== id) return prev;
+      return {
+        ...prev,
+        spec: {
+          ...prev.spec,
+          items,
+        },
+      };
+    });
+  }, []);
+
   const closeMenu = useCallback((id?: string) => {
     setState((prev) => {
       if (!prev) return null;
@@ -117,9 +134,10 @@ export function ComposerBubbleMenuProvider({ children }: { children: React.React
     () => ({
       activeMenuId: state && !state.closing ? state.spec.id : null,
       openMenu,
+      updateMenuItems,
       closeMenu,
     }),
-    [closeMenu, openMenu, state],
+    [closeMenu, openMenu, state, updateMenuItems],
   );
 
   return (
@@ -188,6 +206,7 @@ interface PopoverRowProps {
   index: number;
   total: number;
   closing: boolean;
+  showCheckSlot: boolean;
   dividerColor: string;
   onSelect: (item: BubbleMenuItem) => void;
 }
@@ -197,6 +216,7 @@ function PopoverRow({
   index,
   total,
   closing,
+  showCheckSlot,
   dividerColor,
   onSelect,
 }: PopoverRowProps) {
@@ -240,7 +260,9 @@ function PopoverRow({
       <Pressable
         accessibilityRole={item.accessibilityRole ?? 'button'}
         accessibilityState={
-          item.accessibilityRole === 'radio' ? { checked: active } : undefined
+          item.accessibilityRole === 'radio' || item.accessibilityRole === 'checkbox'
+            ? { checked: active }
+            : undefined
         }
         accessibilityLabel={item.accessibilityLabel}
         pressRetentionOffset={10}
@@ -338,11 +360,41 @@ function PopoverRow({
             ) : null}
           </View>
         </View>
-        {active ? (
-          <Icon name="check" size={14} color={colors.accent} />
-        ) : item.previewKind ? (
-          <RichPreviewPill kind={item.previewKind} />
-        ) : null}
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          {item.previewKind ? <RichPreviewPill kind={item.previewKind} /> : null}
+          {active ? (
+            <View
+              style={{
+                width: 20,
+                height: 20,
+                borderRadius: 10,
+                backgroundColor: colors.accent,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="check" size={11.5} filled color={colors.onAccent} />
+            </View>
+          ) : showCheckSlot ? (
+            <View
+              style={{
+                width: 20,
+                height: 20,
+                borderRadius: 10,
+                borderWidth: 1.5,
+                borderColor: colors.border,
+                backgroundColor: 'transparent',
+              }}
+            />
+          ) : null}
+        </View>
       </Pressable>
     </Animated.View>
   );
@@ -452,9 +504,11 @@ function ConnectedPopoverOverlay({
         void Haptics.selectionAsync();
       }
       item.onPress();
-      onRequestClose();
+      if (!spec.keepOpenOnSelect) {
+        onRequestClose();
+      }
     },
-    [closing, onRequestClose],
+    [closing, onRequestClose, spec.keepOpenOnSelect],
   );
 
   const safeMargin = 12;
@@ -555,6 +609,7 @@ function ConnectedPopoverOverlay({
               index={idx}
               total={spec.items.length}
               closing={closing}
+              showCheckSlot={Boolean(spec.keepOpenOnSelect)}
               dividerColor={dividerColor}
               onSelect={handleSelect}
             />

@@ -126,7 +126,13 @@ const IsolatedThreadComposer = React.memo(
   }),
 );
 
-export function ThreadDetailScreen({ threadId }: { threadId: string }) {
+export function ThreadDetailScreen({
+  threadId,
+  initialHighlightSeq,
+}: {
+  threadId: string;
+  initialHighlightSeq?: number;
+}) {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -165,12 +171,14 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const composerRef = useRef<ThreadComposerHandle>(null);
   const listRef = useRef<FlatList<Message>>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const initialScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpHardStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const jumpingToBottomRef = useRef(false);
   const lastReplyRenderedRef = useRef(false);
   const pendingScrollIndexRef = useRef<number | null>(null);
+  const consumedInitialSeqRef = useRef<string | null>(null);
   const scrollOffsetRef = useRef(0);
   const contentHeightRef = useRef(0);
   const viewportHeightRef = useRef(0);
@@ -198,6 +206,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (initialScrollTimerRef.current) clearTimeout(initialScrollTimerRef.current);
       stopJumpingToBottom();
     };
   }, [stopJumpingToBottom]);
@@ -475,6 +484,37 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     },
     [flashHighlight],
   );
+
+  // Jump straight to & highlight a searched reply when opened via `?highlightSeq=<seq>`.
+  useEffect(() => {
+    if (!initialHighlightSeq) return undefined;
+    const key = `${threadId}:${initialHighlightSeq}`;
+    if (consumedInitialSeqRef.current === key) return undefined;
+
+    if (opMessage && opMessage.seq === initialHighlightSeq) {
+      consumedInitialSeqRef.current = key;
+      flashHighlight(initialHighlightSeq);
+      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+      return undefined;
+    }
+
+    const idx = replies.findIndex((r) => r.seq === initialHighlightSeq);
+    if (idx === -1) return undefined;
+
+    consumedInitialSeqRef.current = key;
+    flashHighlight(initialHighlightSeq);
+    pendingScrollIndexRef.current = idx;
+    if (initialScrollTimerRef.current) clearTimeout(initialScrollTimerRef.current);
+    initialScrollTimerRef.current = setTimeout(() => {
+      initialScrollTimerRef.current = null;
+      listRef.current?.scrollToIndex({
+        index: idx,
+        animated: true,
+        viewPosition: 0.25,
+      });
+    }, 140);
+    return undefined;
+  }, [flashHighlight, initialHighlightSeq, opMessage, replies, threadId]);
 
   const lastReplySeq = replies.length > 0 ? replies[replies.length - 1].seq : null;
 

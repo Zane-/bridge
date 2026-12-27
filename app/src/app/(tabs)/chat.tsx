@@ -5,7 +5,7 @@ import { ChatScreen } from '@/screens/chat-screen';
 
 export default function ChatRoute() {
   return (
-    <TabScreenFrame>
+    <TabScreenFrame showChatSearch>
       <ChatScreen />
     </TabScreenFrame>
   );

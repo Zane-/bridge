@@ -9,6 +9,7 @@ mod handoff;
 mod items;
 mod notifications;
 mod releases;
+mod search;
 mod telemetry;
 mod workspace;
 
@@ -113,6 +114,8 @@ pub fn api_router() -> Router<AppState> {
             "/api/channels",
             get(notifications::list_channels).post(notifications::create_channel),
         )
+        // Scalable cross-channel & cross-thread FTS5 + fuzzy search
+        .route("/api/search", get(search::search_chat))
         // Push notifications & per-user notification preferences
         .route(
             "/api/notifications/prefs",

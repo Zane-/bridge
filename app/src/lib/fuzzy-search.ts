@@ -277,3 +277,228 @@ export function fuzzySearchThread(
 
   return results.slice(0, limit);
 }
+
+/**
+ * Highlights query matches inside a short title or body excerpt using the same
+ * boundary-aware substring + fuzzy subsequence matcher.
+ */
+export function highlightQuerySnippet(
+  text: string,
+  rawQuery: string,
+  maxChars = 116,
+): FuzzySnippetSegment[] {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (!flat) return [];
+  const tokens = rawQuery
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.replace(/^[#@]+/, ''))
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return [{ text: flat.length > maxChars ? `${flat.slice(0, maxChars)}…` : flat, matched: false }];
+  }
+
+  const flatLower = flat.toLowerCase();
+  const matchedIndices: number[] = [];
+  for (const token of tokens) {
+    const hit = scoreTokenInText(token, flat, flatLower);
+    if (hit) {
+      matchedIndices.push(...hit.indices);
+    }
+  }
+  return buildHighlightedSnippet(flat, matchedIndices, maxChars);
+}
+
+export interface LocalWorkspaceSearchInput {
+  threads: {
+    id: string;
+    project_slug: string;
+    title: string;
+    category: string;
+    body: string;
+    author_id: string;
+    pinned?: boolean;
+    tags?: string[];
+    reply_count?: number;
+    last_activity_at?: string;
+    created_at: string;
+  }[];
+  messages: {
+    seq: number;
+    project_slug: string;
+    channel: string;
+    author_id: string;
+    author_display?: string | null;
+    body: string;
+    pinned?: boolean;
+    external_ref?: string | null;
+    created_at: string;
+  }[];
+  agentsById: Map<string, { display_name?: string | null }>;
+  projectSlug?: string;
+  rawQuery: string;
+  scope: 'all' | 'channels' | 'threads';
+  limit?: number;
+}
+
+export interface LocalWorkspaceSearchHit {
+  kind: 'thread' | 'thread_reply' | 'channel_message';
+  project_slug: string;
+  score: number;
+  channel?: string | null;
+  seq?: number | null;
+  thread_id?: string | null;
+  thread_title?: string | null;
+  category?: string | null;
+  tags?: string[];
+  author_id: string;
+  author_display?: string | null;
+  body: string;
+  created_at: string;
+  reply_count?: number | null;
+  pinned?: boolean;
+}
+
+/**
+ * Zero-latency client-side fuzzy pass over hydrated threads and messages so the search
+ * dropdown populates on keystroke 1 while the scalable server FTS5 query is in flight.
+ */
+export function fuzzySearchWorkspaceLocal({
+  threads,
+  messages,
+  agentsById,
+  projectSlug,
+  rawQuery,
+  scope,
+  limit = 25,
+}: LocalWorkspaceSearchInput): LocalWorkspaceSearchHit[] {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return [];
+
+  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  const threadById = new Map<string, LocalWorkspaceSearchInput['threads'][number]>();
+  for (const t of threads) {
+    threadById.set(t.id, t);
+  }
+
+  const hits: LocalWorkspaceSearchHit[] = [];
+
+  if (scope === 'all' || scope === 'threads') {
+    for (const t of threads) {
+      if (projectSlug && t.project_slug !== projectSlug) continue;
+      const authorDisplay = agentsById.get(t.author_id.toLowerCase())?.display_name ?? null;
+      const titleFlat = t.title.replace(/\s+/g, ' ').trim();
+      const bodyFlat = t.body.replace(/\s+/g, ' ').trim();
+      const meta = `${t.category} ${(t.tags ?? []).join(' ')} ${authorDisplay ?? ''} ${t.author_id}`.trim();
+      const titleLower = titleFlat.toLowerCase();
+      const bodyLower = bodyFlat.toLowerCase();
+      const metaLower = meta.toLowerCase();
+
+      let score = 0;
+      let ok = true;
+      for (const rawTok of tokens) {
+        const tok = rawTok.replace(/^[#@]+/, '');
+        if (!tok) continue;
+        const th = scoreTokenInText(tok, titleFlat, titleLower);
+        const mh = scoreTokenInText(tok, meta, metaLower);
+        const bh = scoreTokenInText(tok, bodyFlat, bodyLower);
+        const best = Math.max(
+          th ? th.score + 45 : -1,
+          mh ? mh.score + 20 : -1,
+          bh ? bh.score : -1,
+        );
+        if (best < 0) {
+          ok = false;
+          break;
+        }
+        score += best;
+      }
+      if (!ok || score <= 0) continue;
+      hits.push({
+        kind: 'thread',
+        project_slug: t.project_slug,
+        score,
+        channel: `thread:${t.id}`,
+        seq: null,
+        thread_id: t.id,
+        thread_title: t.title,
+        category: t.category,
+        tags: t.tags ?? [],
+        author_id: t.author_id,
+        author_display: authorDisplay,
+        body: bodyFlat.slice(0, 600),
+        created_at: t.last_activity_at || t.created_at,
+        reply_count: t.reply_count ?? 0,
+        pinned: Boolean(t.pinned),
+      });
+    }
+  }
+
+  for (const m of messages) {
+    if (projectSlug && m.project_slug !== projectSlug) continue;
+    if (!m.channel || m.channel.startsWith('item:')) continue;
+    if (m.external_ref && m.external_ref.startsWith('thread_op:')) continue;
+    const isThreadReply = m.channel.startsWith('thread:');
+    if (scope === 'channels' && isThreadReply) continue;
+    if (scope === 'threads' && !isThreadReply) continue;
+
+    const threadId = isThreadReply ? m.channel.slice('thread:'.length) : null;
+    const parentThread = threadId ? threadById.get(threadId) : undefined;
+    const authorDisplay =
+      m.author_display || agentsById.get(m.author_id.toLowerCase())?.display_name || null;
+    const bodyFlat = m.body.replace(/\s+/g, ' ').trim();
+    const meta = `${isThreadReply ? parentThread?.title ?? '' : m.channel} ${authorDisplay ?? ''} ${m.author_id}`.trim();
+    const bodyLower = bodyFlat.toLowerCase();
+    const metaLower = meta.toLowerCase();
+    const seqStr = String(m.seq);
+
+    let score = 0;
+    let ok = true;
+    for (const rawTok of tokens) {
+      const bare = rawTok.replace(/^[#@]+/, '');
+      if (!bare) continue;
+      let best = -1;
+      if (/^\d+$/.test(bare)) {
+        if (seqStr === bare) best = Math.max(best, 400);
+        else if (seqStr.startsWith(bare)) best = Math.max(best, 140);
+      }
+      const mh = scoreTokenInText(bare, meta, metaLower);
+      if (mh) best = Math.max(best, mh.score + 20);
+      const bh = scoreTokenInText(bare, bodyFlat, bodyLower);
+      if (bh) best = Math.max(best, bh.score);
+      if (best < 0) {
+        ok = false;
+        break;
+      }
+      score += best;
+    }
+    if (!ok || score <= 0) continue;
+
+    hits.push({
+      kind: isThreadReply ? 'thread_reply' : 'channel_message',
+      project_slug: m.project_slug,
+      score,
+      channel: m.channel,
+      seq: m.seq,
+      thread_id: threadId,
+      thread_title: parentThread?.title ?? null,
+      category: null,
+      tags: [],
+      author_id: m.author_id,
+      author_display: authorDisplay,
+      body: bodyFlat.slice(0, 600),
+      created_at: m.created_at,
+      reply_count: null,
+      pinned: Boolean(m.pinned),
+    });
+  }
+
+  hits.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return (b.created_at || '').localeCompare(a.created_at || '');
+  });
+  return hits.slice(0, limit);
+}

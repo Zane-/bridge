@@ -8,17 +8,18 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalFilter,
-    ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ClaimDispatch,
-    ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun, CreateApproval, CreateAttachment,
-    CreateItem, CreateThread, CreateToken, CreatedToken, DEFAULT_TYPING_TTL_SECS,
-    DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchControl, DispatchRouteFilter, DispatchRun,
-    ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message,
-    MessageReadEvent, MessageSource, NotificationPreferences, PostMessage, Project, ProjectChannel,
-    PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState,
-    SetTyping, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateItem, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    WorkItem, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ChatSearchHit,
+    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
+    CreateApproval, CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken,
+    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchControl,
+    DispatchRouteFilter, DispatchRun, ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
+    MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource, NotificationPreferences,
+    PostMessage, Project, ProjectChannel, PushDevice, ReadMessagesFilter, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
+    ReviewRecord, SessionRoute, SessionState, SetTyping, StoredAttachment, SubmitReview,
+    ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateItem,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -28,7 +29,7 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, dispatch, items, locks, messages, notifications, projects, releases,
-    reviews, schema, threads, tokens,
+    reviews, schema, search, threads, tokens,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -971,6 +972,11 @@ impl BridgeStore for SqliteStore {
         let name = name.to_string();
         let actor = created_by.to_string();
         self.with_conn(move |conn| notifications::create_channel(conn, &slug, &name, &actor))
+            .await
+    }
+
+    async fn search_chat(&self, query: ChatSearchQuery) -> BridgeResult<Vec<ChatSearchHit>> {
+        self.with_conn(move |conn| search::search_chat(conn, &query))
             .await
     }
 

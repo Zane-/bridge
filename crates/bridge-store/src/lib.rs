@@ -14,6 +14,7 @@ mod projects;
 mod releases;
 mod reviews;
 mod schema;
+mod search;
 mod store;
 mod threads;
 mod tokens;

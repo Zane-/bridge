@@ -565,6 +565,41 @@ export interface ProjectChannel {
   created_at: string;
 }
 
+export type SearchScope = 'all' | 'channels' | 'threads';
+export type SearchHitKind = 'thread' | 'thread_reply' | 'channel_message';
+
+export interface ChatSearchHit {
+  kind: SearchHitKind;
+  project_slug: string;
+  score: number;
+  channel?: string | null;
+  seq?: number | null;
+  thread_id?: string | null;
+  thread_title?: string | null;
+  category?: string | null;
+  tags?: string[];
+  author_id: string;
+  author_display?: string | null;
+  body: string;
+  created_at: string;
+  reply_count?: number | null;
+  pinned?: boolean;
+}
+
+export interface ChatSearchResponse {
+  query: string;
+  scope: SearchScope;
+  hits: ChatSearchHit[];
+}
+
+export interface PendingChatJump {
+  mode: 'channels' | 'forum';
+  channel?: string;
+  seq?: number;
+  threadId?: string;
+  nonce: number;
+}
+
 export type HubEvent =
   | { type: 'message_posted'; data: Message }
   | { type: 'message_updated'; data: Message }

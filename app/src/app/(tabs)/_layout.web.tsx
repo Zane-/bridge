@@ -1,10 +1,14 @@
 import { Image } from 'expo-image';
 import { Slot, usePathname, useRouter } from 'expo-router';
-import React, { useState } from 'react';
-import { Pressable, Text, useWindowDimensions, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Platform, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
+import {
+  ChatSearchPaletteModal,
+  ChatSearchTriggerButton,
+} from '@/components/chat-search-bar';
 import { Icon, type IconName } from '@/components/icon';
 import { NotificationBellButton } from '@/components/notification-bell';
 import { ProjectPickerModal } from '@/components/project-picker-modal';
@@ -211,6 +215,30 @@ export default function WebTabLayout() {
     totalUnread,
   } = useBridgeStore();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  const isChatTab = isTabActive(pathname, '/chat');
+
+  useEffect(() => {
+    if (!isChatTab && searchOpen) {
+      setSearchOpen(false);
+    }
+  }, [isChatTab, searchOpen]);
+
+  // Desktop Web Cmd+K / Ctrl+K shortcut while on Chat
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !isDesktop || !isChatTab) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setSearchOpen((prev) => !prev);
+      } else if (event.key === 'Escape' && searchOpen) {
+        setSearchOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isChatTab, isDesktop, searchOpen]);
 
   const isLive = connectionState === 'live';
   const onlineAgents = agents.filter((a) => a.online);
@@ -238,13 +266,13 @@ export default function WebTabLayout() {
       }}
     >
       {/* Mobile Top Bar (< 900px) */}
-      {!isDesktop ? <TopBar /> : null}
+      {!isDesktop ? <TopBar showChatSearch={isChatTab} /> : null}
 
       {/* Desktop Left Navigation Rail (>= 900px) */}
       {isDesktop ? (
         <View
           style={{
-            width: 252,
+            width: 276,
             flexShrink: 0,
             backgroundColor: colors.surface,
             borderRightWidth: 1,
@@ -298,6 +326,13 @@ export default function WebTabLayout() {
                     {freshnessText}
                   </Text>
                 </View>
+                {isChatTab ? (
+                  <ChatSearchTriggerButton
+                    compact
+                    active={searchOpen}
+                    onPress={() => setSearchOpen(true)}
+                  />
+                ) : null}
                 <NotificationBellButton />
               </View>
             </View>
@@ -488,6 +523,7 @@ export default function WebTabLayout() {
       ) : null}
 
       <ProjectPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
+      <ChatSearchPaletteModal visible={searchOpen} onClose={() => setSearchOpen(false)} />
     </View>
   );
 }

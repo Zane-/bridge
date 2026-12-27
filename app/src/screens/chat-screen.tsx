@@ -189,6 +189,9 @@ export function ChatScreen() {
     loadingOlderChannel,
     hasMoreMessages,
     loadOlderMessages,
+    loadMessagesAroundSeq,
+    pendingChatJump,
+    setPendingChatJump,
     setActiveChannel,
     setViewingChatTab,
     pinMessage,
@@ -199,7 +202,18 @@ export function ChatScreen() {
   const [mode, setMode] = useState<'channels' | 'forum'>('channels');
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
+  const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
+  const [pendingChannelScroll, setPendingChannelScroll] = useState<{
+    channel: string;
+    seq: number;
+    nonce: number;
+  } | null>(null);
+  const [pendingDesktopReplyScroll, setPendingDesktopReplyScroll] = useState<{
+    threadId: string;
+    seq: number;
+    nonce: number;
+  } | null>(null);
 
   // Web windowed lazy-load count (renders newest N items first, expands smoothly on demand)
   const [webVisibleCount, setWebVisibleCount] = useState(WEB_PAGE_SIZE);
@@ -211,10 +225,39 @@ export function ChatScreen() {
   const channelComposerRef = useRef<IsolatedComposerHandle>(null);
   const threadComposerRef = useRef<IsolatedComposerHandle>(null);
   const listRef = useRef<FlatList<Message>>(null);
+  const desktopThreadListRef = useRef<FlatList<Message>>(null);
   const webScrolledKeyRef = useRef<string>('');
   const webShouldPinRef = useRef<boolean>(true);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const channelScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const desktopScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingChannelScrollRef = useRef<{ channel: string; seq: number; nonce: number } | null>(
+    null,
+  );
+  pendingChannelScrollRef.current = pendingChannelScroll;
+  const pendingChannelScrollIndexRef = useRef<number | null>(null);
+  const pendingDesktopScrollIndexRef = useRef<number | null>(null);
   const pinningSeqRef = useRef<number | null>(null);
   pinningSeqRef.current = pinningSeq;
+
+  const flashHighlight = useCallback((seq: number | null) => {
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    setHighlightedSeq(seq);
+    if (seq !== null) {
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightedSeq(null);
+      }, 2400);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (channelScrollTimerRef.current) clearTimeout(channelScrollTimerRef.current);
+      if (desktopScrollTimerRef.current) clearTimeout(desktopScrollTimerRef.current);
+    };
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
@@ -236,10 +279,15 @@ export function ChatScreen() {
 
   // Reset web window & jump pill when switching channels or project
   useEffect(() => {
-    setWebVisibleCount(WEB_PAGE_SIZE);
+    const jumpingHere =
+      pendingChannelScrollRef.current &&
+      pendingChannelScrollRef.current.channel === activeChannel;
+    if (!jumpingHere) {
+      setWebVisibleCount(WEB_PAGE_SIZE);
+      webShouldPinRef.current = true;
+    }
     setShowJumpLatest(false);
     webScrolledKeyRef.current = '';
-    webShouldPinRef.current = true;
   }, [activeProjectSlug, activeChannel]);
 
   // O(1) author lookup map instead of per-row linear `agents.find`
@@ -346,6 +394,7 @@ export function ChatScreen() {
   // FlatList naturally starts at index 0 = bottom with zero manual scroll needed!).
   useEffect(() => {
     if (isNative || mode !== 'channels' || listData.length === 0) return undefined;
+    if (pendingChannelScrollRef.current?.channel === activeChannel) return undefined;
     const lastSeq = listData[listData.length - 1]?.seq ?? 0;
     const key = `${activeChannelKey}:${lastSeq}`;
     if (webScrolledKeyRef.current === key) return undefined;
@@ -360,7 +409,7 @@ export function ChatScreen() {
       return () => clearTimeout(t);
     }
     return undefined;
-  }, [activeChannelKey, isNative, listData, mode]);
+  }, [activeChannel, activeChannelKey, isNative, listData, mode]);
 
   const handleLoadOlder = useCallback(() => {
     if (!isNative && channelMessages.length > webVisibleCount) {
@@ -448,6 +497,124 @@ export function ChatScreen() {
     [desktopThreadReplies],
   );
 
+  // Consume cross-channel / cross-thread search jump targets from TopBar / Desktop Search Palette
+  useEffect(() => {
+    if (!pendingChatJump) return;
+    const jump = pendingChatJump;
+    setPendingChatJump(null);
+
+    if (jump.mode === 'forum') {
+      setMode('forum');
+      if (jump.threadId) {
+        setForumCategory('all');
+        setSelectedThreadId(jump.threadId);
+        if (typeof jump.seq === 'number') {
+          setPendingDesktopReplyScroll({
+            threadId: jump.threadId,
+            seq: jump.seq,
+            nonce: jump.nonce,
+          });
+          void loadMessagesAroundSeq(`thread:${jump.threadId}`, jump.seq);
+        }
+      }
+      return;
+    }
+
+    const targetChannel = jump.channel || activeChannel;
+    if (typeof jump.seq === 'number') {
+      const target = { channel: targetChannel, seq: jump.seq, nonce: jump.nonce };
+      pendingChannelScrollRef.current = target;
+      setPendingChannelScroll(target);
+      webShouldPinRef.current = false;
+      void loadMessagesAroundSeq(targetChannel, jump.seq);
+    }
+    setMode('channels');
+    if (targetChannel !== activeChannel) {
+      setActiveChannel(targetChannel);
+    }
+  }, [activeChannel, loadMessagesAroundSeq, pendingChatJump, setActiveChannel, setPendingChatJump]);
+
+  // Execute pending channel message scroll once the target seq is present in `channelMessages`
+  useEffect(() => {
+    if (!pendingChannelScroll || mode !== 'channels' || pendingChannelScroll.channel !== activeChannel) {
+      return undefined;
+    }
+
+    const fullIdx = channelMessages.findIndex((m) => m.seq === pendingChannelScroll.seq);
+    if (fullIdx === -1) return undefined;
+
+    // On Web, expand the visible slice if the target message is older than `webVisibleCount`.
+    if (!isNative) {
+      const neededFromEnd = channelMessages.length - fullIdx;
+      if (neededFromEnd > webVisibleCount) {
+        setWebVisibleCount(neededFromEnd + 10);
+        return undefined;
+      }
+    }
+
+    const listIdx = listData.findIndex((m) => m.seq === pendingChannelScroll.seq);
+    if (listIdx === -1) return undefined;
+
+    const targetSeq = pendingChannelScroll.seq;
+    pendingChannelScrollRef.current = null;
+    setPendingChannelScroll(null);
+    pendingChannelScrollIndexRef.current = listIdx;
+    flashHighlight(targetSeq);
+    webShouldPinRef.current = false;
+    if (channelScrollTimerRef.current) clearTimeout(channelScrollTimerRef.current);
+    channelScrollTimerRef.current = setTimeout(() => {
+      channelScrollTimerRef.current = null;
+      listRef.current?.scrollToIndex({
+        index: listIdx,
+        animated: true,
+        viewPosition: 0.35,
+      });
+    }, 100);
+    return undefined;
+  }, [
+    activeChannel,
+    channelMessages,
+    flashHighlight,
+    isNative,
+    listData,
+    mode,
+    pendingChannelScroll,
+    webVisibleCount,
+  ]);
+
+  // Execute pending desktop split-pane thread reply scroll once loaded
+  useEffect(() => {
+    if (!pendingDesktopReplyScroll || !isDesktop || mode !== 'forum') return undefined;
+    if (!activeDesktopThread || activeDesktopThread.id !== pendingDesktopReplyScroll.threadId) {
+      return undefined;
+    }
+
+    const replyIdx = desktopThreadReplies.findIndex((m) => m.seq === pendingDesktopReplyScroll.seq);
+    if (replyIdx === -1) return undefined;
+
+    const targetSeq = pendingDesktopReplyScroll.seq;
+    setPendingDesktopReplyScroll(null);
+    pendingDesktopScrollIndexRef.current = replyIdx;
+    flashHighlight(targetSeq);
+    if (desktopScrollTimerRef.current) clearTimeout(desktopScrollTimerRef.current);
+    desktopScrollTimerRef.current = setTimeout(() => {
+      desktopScrollTimerRef.current = null;
+      desktopThreadListRef.current?.scrollToIndex({
+        index: replyIdx,
+        animated: true,
+        viewPosition: 0.3,
+      });
+    }, 120);
+    return undefined;
+  }, [
+    activeDesktopThread,
+    desktopThreadReplies,
+    flashHighlight,
+    isDesktop,
+    mode,
+    pendingDesktopReplyScroll,
+  ]);
+
   const resolveMessageAuthorName = useCallback(
     (msg: Message) => {
       const agent = findAgent(msg.author_id);
@@ -529,6 +696,7 @@ export function ChatScreen() {
           pinBusy={pinningSeq === item.seq}
           variant="stream"
           foldLong
+          highlighted={highlightedSeq === item.seq}
           onQuote={handleQuoteChannelMessage}
           onReply={handleReplyChannelMessage}
           onTogglePin={handleTogglePinMessage}
@@ -541,6 +709,7 @@ export function ChatScreen() {
       handleQuoteChannelMessage,
       handleReplyChannelMessage,
       handleTogglePinMessage,
+      highlightedSeq,
       pinningSeq,
     ],
   );
@@ -841,6 +1010,19 @@ export function ChatScreen() {
               onEndReachedThreshold={0.45}
               onScroll={handleScroll}
               scrollEventThrottle={120}
+              onScrollToIndexFailed={(info) => {
+                const approxOffset = Math.max(0, info.averageItemLength * info.index);
+                listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
+                setTimeout(() => {
+                  if (pendingChannelScrollIndexRef.current === info.index) {
+                    listRef.current?.scrollToIndex({
+                      index: info.index,
+                      animated: true,
+                      viewPosition: 0.35,
+                    });
+                  }
+                }, 120);
+              }}
               contentContainerStyle={
                 isNative
                   ? { flexGrow: 1, paddingTop: spacing.sm, paddingBottom: spacing.md }
@@ -1133,11 +1315,28 @@ export function ChatScreen() {
                       onUnpin={(msg) => void handleTogglePinMessage(msg)}
                     />
                     <FlatList
+                      ref={desktopThreadListRef}
                       data={desktopThreadReplies}
                       keyExtractor={keyExtractor}
                       initialNumToRender={16}
                       maxToRenderPerBatch={8}
                       windowSize={9}
+                      onScrollToIndexFailed={(info) => {
+                        const approxOffset = Math.max(0, info.averageItemLength * info.index);
+                        desktopThreadListRef.current?.scrollToOffset({
+                          offset: approxOffset,
+                          animated: false,
+                        });
+                        setTimeout(() => {
+                          if (pendingDesktopScrollIndexRef.current === info.index) {
+                            desktopThreadListRef.current?.scrollToIndex({
+                              index: info.index,
+                              animated: true,
+                              viewPosition: 0.3,
+                            });
+                          }
+                        }, 120);
+                      }}
                       contentContainerStyle={{
                         padding: spacing.xl,
                         gap: spacing.sm,
@@ -1206,6 +1405,7 @@ export function ChatScreen() {
                             pinBusy={pinningSeq === reply.seq}
                             variant="card"
                             foldLong={false}
+                            highlighted={highlightedSeq === reply.seq}
                             onQuote={handleQuoteDesktopReply}
                             onReply={handleReplyDesktopReply}
                             onTogglePin={handleTogglePinMessage}

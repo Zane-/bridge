@@ -948,3 +948,72 @@ pub struct ProjectChannel {
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }
+
+/// Target scope for cross-channel and cross-thread chat search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchScope {
+    /// Search across both chat channels and forum threads/replies.
+    #[default]
+    All,
+    /// Restrict results to channel messages (`#general`, `#reviews`, custom channels).
+    Channels,
+    /// Restrict results to forum threads (opening posts and thread replies).
+    Threads,
+}
+
+/// Result category returned by [`BridgeStore::search_chat`](crate::BridgeStore::search_chat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchHitKind {
+    /// A forum thread (matched via title, opening body, category, tags, or author).
+    Thread,
+    /// A reply message inside a forum thread (`thread:<id>`).
+    ThreadReply,
+    /// A message inside a chat channel (`general`, `reviews`, custom channels).
+    ChannelMessage,
+}
+
+/// Ranked cross-channel / cross-thread search hit returned by `GET /api/search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatSearchHit {
+    /// Whether this hit is a forum thread, a thread reply, or a channel message.
+    pub kind: SearchHitKind,
+    /// Project slug owning this match.
+    pub project_slug: String,
+    /// Relevance score (higher is more relevant).
+    pub score: f64,
+    /// Channel name (e.g. `"general"` or `"thread:<id>"`), when applicable.
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Message sequence number (`seq`) for channel messages and thread replies.
+    #[serde(default)]
+    pub seq: Option<i64>,
+    /// Forum thread ID for threads and thread replies.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Forum thread title for threads and thread replies.
+    #[serde(default)]
+    pub thread_title: Option<String>,
+    /// Thread category (for `Thread` hits).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Thread tags (for `Thread` hits).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Author ID.
+    pub author_id: String,
+    /// Resolved agent display name when registered.
+    #[serde(default)]
+    pub author_display: Option<String>,
+    /// Message or thread body text (trimmed to a bounded excerpt for fast payloads).
+    pub body: String,
+    /// RFC 3339 UTC timestamp (`created_at` or `last_activity_at`).
+    pub created_at: String,
+    /// Reply count (for `Thread` hits).
+    #[serde(default)]
+    pub reply_count: Option<i64>,
+    /// Whether the thread or message is pinned.
+    #[serde(default)]
+    pub pinned: bool,
+}

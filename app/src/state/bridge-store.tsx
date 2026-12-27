@@ -50,6 +50,7 @@ import type {
   Message,
   MessageReadEvent,
   NotificationPreferences,
+  PendingChatJump,
   Priority,
   Project,
   ProjectChannel,
@@ -125,6 +126,9 @@ interface BridgeStoreValue {
   loadingOlderChannel: string | null;
   hasMoreMessages: (channel: string) => boolean;
   loadOlderMessages: (channel: string) => Promise<number>;
+  loadMessagesAroundSeq: (channel: string, targetSeq: number) => Promise<boolean>;
+  pendingChatJump: PendingChatJump | null;
+  setPendingChatJump: (jump: PendingChatJump | null) => void;
   setQuickRef: (target: QuickRefTarget) => void;
   setViewingChatTab: (viewing: boolean) => void;
   setActiveChannel: (channel: string) => void;
@@ -553,6 +557,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [activeChannel, setActiveChannelState] = useState<string>('general');
   const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
   const [viewingChatTab, setViewingChatTabState] = useState(false);
+  const [pendingChatJump, setPendingChatJump] = useState<PendingChatJump | null>(null);
   const [quickRef, setQuickRef] = useState<QuickRefTarget>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [hasMoreByChannel, setHasMoreByChannel] = useState<Record<string, boolean>>({});
@@ -1310,6 +1315,45 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, hasMoreByChannel, projectHistoryExhausted, projects],
   );
 
+  const loadMessagesAroundSeq = useCallback(
+    async (channel: string, targetSeq: number): Promise<boolean> => {
+      const slug = activeProjectRef.current || projects[0]?.slug || '';
+      if (!slug || !channel || !Number.isFinite(targetSeq) || targetSeq <= 0) return false;
+
+      const alreadyLoaded = messagesRef.current.some(
+        (m) => m.project_slug === slug && m.channel === channel && m.seq === targetSeq,
+      );
+      if (alreadyLoaded) return true;
+
+      try {
+        const [atAndBefore, after] = await Promise.all([
+          api.listMessages({
+            project: slug,
+            channel,
+            before_seq: targetSeq + 1,
+            limit: OLDER_MESSAGES_PAGE_SIZE,
+          }),
+          api
+            .listMessages({
+              project: slug,
+              channel,
+              since_seq: targetSeq,
+              limit: 20,
+            })
+            .catch(() => [] as Message[]),
+        ]);
+        const combined = [...atAndBefore, ...after];
+        if (combined.length > 0) {
+          setMessages((prev) => mergeMessages(prev, combined));
+        }
+        return combined.some((m) => m.seq === targetSeq);
+      } catch {
+        return false;
+      }
+    },
+    [api, projects],
+  );
+
   const setActiveChannel = useCallback((channel: string) => {
     setActiveChannelState(channel);
     activeChannelRef.current = channel;
@@ -2057,6 +2101,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       loadingOlderChannel,
       hasMoreMessages,
       loadOlderMessages,
+      loadMessagesAroundSeq,
+      pendingChatJump,
+      setPendingChatJump,
       setQuickRef,
       setViewingChatTab,
       setActiveChannel,
@@ -2148,6 +2195,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       loadingOlderChannel,
       hasMoreMessages,
       loadOlderMessages,
+      loadMessagesAroundSeq,
+      pendingChatJump,
       setViewingChatTab,
       setActiveChannel,
       signIn,

@@ -30,7 +30,10 @@ export interface ThreadHeaderBarProps {
   isFollowing: boolean;
   togglingFollow: boolean;
   copyingHandoff: boolean;
-  searchCandidates: ThreadSearchCandidate[];
+  searchCandidates?: ThreadSearchCandidate[];
+  /** Optional lazy builder invoked only while search is open to avoid indexing closed threads. */
+  getSearchCandidates?: () => ThreadSearchCandidate[];
+  searchVersion?: number;
   onBack: () => void;
   onCopyHandoff: () => void;
   onToggleFollow: () => void;
@@ -131,7 +134,7 @@ function OverflowMenuRow({
   );
 }
 
-export function ThreadHeaderBar({
+export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
   topInset,
   thread,
   connectionState,
@@ -139,6 +142,8 @@ export function ThreadHeaderBar({
   togglingFollow,
   copyingHandoff,
   searchCandidates,
+  getSearchCandidates,
+  searchVersion = 0,
   onBack,
   onCopyHandoff,
   onToggleFollow,
@@ -161,10 +166,18 @@ export function ThreadHeaderBar({
     return () => clearTimeout(timer);
   }, [searchOpen]);
 
+  const activeCandidates = useMemo(() => {
+    if (!searchOpen) return [];
+    if (getSearchCandidates) return getSearchCandidates();
+    return searchCandidates ?? [];
+    // searchVersion invalidates cached candidates while search is open as new replies arrive.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [getSearchCandidates, searchCandidates, searchOpen, searchVersion]);
+
   const trimmedQuery = searchQuery.trim();
   const matches = useMemo(
-    () => (searchOpen && trimmedQuery ? fuzzySearchThread(searchCandidates, trimmedQuery, 25) : []),
-    [searchCandidates, searchOpen, trimmedQuery],
+    () => (searchOpen && trimmedQuery ? fuzzySearchThread(activeCandidates, trimmedQuery, 25) : []),
+    [activeCandidates, searchOpen, trimmedQuery],
   );
 
   const openSearch = () => {
@@ -621,4 +634,4 @@ export function ThreadHeaderBar({
       ) : null}
     </View>
   );
-}
+});

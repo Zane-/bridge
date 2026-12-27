@@ -58,9 +58,182 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
-import { useBridgeStore } from '@/state/bridge-store';
+import {
+  computeInitialVisibleStart,
+  expandEarlierWindow,
+  revealReplyIndex,
+  THREAD_LOAD_OLDER_STEP,
+  toVisibleReplyIndex,
+} from '@/lib/thread-window';
+import { useBridgeMedia, useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { AgentPresence, ApprovalRequest, ForumThread, Message } from '@/types/bridge';
+import type { ApprovalRequest, ForumThread, Message } from '@/types/bridge';
+
+const THREAD_LIST_FOOTER = <View style={{ height: 48 }} />;
+
+/**
+ * Isolated live-run & scoped-session header section so 2.5s active-run polling and session-route
+ * transitions never re-render `ThreadDetailScreen`, `threadHeader`, or the virtualized reply list.
+ */
+const ThreadLiveStatusSection = React.memo(function ThreadLiveStatusSection({
+  threadId,
+}: {
+  threadId: string;
+}) {
+  const { colors } = useAppTheme();
+  const { activeRuns, sessionRoutes, listRuns, resetSessionRoute, showToast } = useBridgeStore();
+  const { agentProfilesById, caller } = useBridgeMedia();
+  const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!threadId) return;
+    void listRuns({ scope_key: `thread:${threadId}`, limit: 4 }).catch(() => {});
+  }, [listRuns, threadId]);
+
+  const threadRoutes = useMemo(() => {
+    const scope = `thread:${threadId}`;
+    return sessionRoutes.filter((r) => r.scope_key === scope);
+  }, [sessionRoutes, threadId]);
+
+  const threadLiveRuns = useMemo(() => {
+    const scope = `thread:${threadId}`;
+    const matching = activeRuns.filter((r) => r.scope_key === scope);
+    const active = matching.filter((r) => isRunActive(r.state));
+    if (active.length > 0) return active;
+    return matching.slice(0, 1);
+  }, [activeRuns, threadId]);
+
+  const handleResetThreadRoute = useCallback(
+    async (routeId: string) => {
+      if (resettingRouteId) return;
+      setResettingRouteId(routeId);
+      try {
+        await resetSessionRoute(routeId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to reset session', 'danger');
+      } finally {
+        setResettingRouteId(null);
+      }
+    },
+    [resetSessionRoute, resettingRouteId, showToast],
+  );
+
+  if (threadLiveRuns.length === 0 && threadRoutes.length === 0) {
+    return null;
+  }
+
+  return (
+    <>
+      {threadLiveRuns.length > 0 ? (
+        <View style={{ gap: spacing.xs }}>
+          {threadLiveRuns.map((run) => (
+            <LiveRunCard key={run.id} run={run} compact />
+          ))}
+        </View>
+      ) : null}
+
+      {threadRoutes.length > 0 ? (
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: radius.md,
+            borderCurve: 'continuous',
+            borderWidth: 1,
+            borderColor: colors.border,
+            paddingHorizontal: spacing.md,
+            paddingVertical: spacing.sm,
+            gap: spacing.xs,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <Icon name="terminal" size={13} color={colors.accent} />
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Scoped Sessions
+            </Text>
+          </View>
+          {threadRoutes.map((route) => {
+            const agent = agentProfilesById.get(route.agent_id.toLowerCase());
+            const canReset =
+              caller?.role === 'admin' ||
+              (caller?.agent_id &&
+                caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+            const isWorktreeEdit = route.permission_profile === 'worktree_edit';
+            return (
+              <View key={route.id} style={{ gap: 4, paddingTop: 2 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: spacing.sm,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}
+                  >
+                    {`${agent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
+                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                    <Badge
+                      label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
+                      tone={isWorktreeEdit ? 'accent' : 'muted'}
+                      icon={isWorktreeEdit ? 'code-branch' : undefined}
+                    />
+                    <Badge
+                      label={route.state.replace('_', ' ')}
+                      tone={
+                        route.state === 'working'
+                          ? 'accent'
+                          : route.state === 'failed'
+                            ? 'danger'
+                            : route.state === 'needs_input'
+                              ? 'warning'
+                              : 'neutral'
+                      }
+                    />
+                    {canReset ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={resettingRouteId === route.id}
+                        onPress={() => void handleResetThreadRoute(route.id)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 3,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                          opacity: resettingRouteId === route.id ? 0.5 : 1,
+                        })}
+                      >
+                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                          Reset
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+                {route.worktree_branch ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                    <Icon name="code-branch" size={11} color={colors.accent} />
+                    <Text
+                      numberOfLines={1}
+                      selectable={Platform.OS === 'web'}
+                      style={[typography.mono, { fontSize: 11, color: colors.textMuted, flex: 1 }]}
+                    >
+                      {route.worktree_branch}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+    </>
+  );
+});
 
 interface ThreadComposerHandle {
   insertQuote: (markdown: string) => void;
@@ -172,11 +345,10 @@ export function ThreadDetailScreen({
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { agentProfilesById, caller } = useBridgeMedia();
   const {
     api,
-    agents,
     approvals,
-    caller,
     connectionState,
     refreshAll,
     threads,
@@ -185,10 +357,6 @@ export function ThreadDetailScreen({
     loadChannelApprovals,
     loadApprovalById,
     messages,
-    sessionRoutes,
-    activeRuns,
-    listRuns,
-    resetSessionRoute,
     pinMessage,
     ackMessages,
     updateThread,
@@ -196,13 +364,13 @@ export function ThreadDetailScreen({
     copyText,
     showToast,
   } = useBridgeStore();
-  const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const [togglingFollow, setTogglingFollow] = useState(false);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
   const isFollowing = followedThreadIds.includes(threadId);
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
+  const [visibleStart, setVisibleStart] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -213,8 +381,14 @@ export function ThreadDetailScreen({
   const listRef = useRef<FlatList<Message>>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revealScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpDeadlineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpingToBottomRef = useRef(false);
   const lastReplyRenderedRef = useRef(false);
   const pendingScrollIndexRef = useRef<number | null>(null);
+  const pendingRevealTargetRef = useRef<{ allIndex: number; seq: number | null } | null>(null);
+  const visibleStartInitializedRef = useRef(false);
   const consumedInitialSeqRef = useRef<string | null>(null);
   const scrollOffsetRef = useRef(0);
   const contentHeightRef = useRef(0);
@@ -230,6 +404,9 @@ export function ThreadDetailScreen({
   const requestedApprovalIdsRef = useRef<Set<string>>(new Set());
   const opMessageRef = useRef<Message | null>(null);
   const repliesRef = useRef<Message[]>([]);
+  const visibleRepliesRef = useRef<Message[]>([]);
+  const effectiveVisibleStartRef = useRef(0);
+  const threadRef = useRef<ForumThread | null>(null);
 
   useEffect(() => {
     prevReplyCacheRef.current = new Map();
@@ -238,12 +415,19 @@ export function ThreadDetailScreen({
     prevThreadApprovalsRef.current = [];
     prevUnlinkedApprovalsRef.current = [];
     requestedApprovalIdsRef.current = new Set();
+    visibleStartInitializedRef.current = false;
+    pendingRevealTargetRef.current = null;
+    jumpingToBottomRef.current = false;
+    setVisibleStart(null);
   }, [threadId]);
 
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (initialScrollTimerRef.current) clearTimeout(initialScrollTimerRef.current);
+      if (revealScrollTimerRef.current) clearTimeout(revealScrollTimerRef.current);
+      if (jumpSettleTimerRef.current) clearTimeout(jumpSettleTimerRef.current);
+      if (jumpDeadlineTimerRef.current) clearTimeout(jumpDeadlineTimerRef.current);
     };
   }, []);
 
@@ -255,8 +439,17 @@ export function ThreadDetailScreen({
       }
       try {
         const detail = await api.getThread(threadId);
+        const rawReplies = detail.replies ?? [];
         setFetchedThread(detail.thread);
-        setFetchedReplies(detail.replies ?? []);
+        setFetchedReplies(rawReplies);
+        if (!visibleStartInitializedRef.current) {
+          visibleStartInitializedRef.current = true;
+          const opRef = `thread_op:${threadId}`;
+          const nonOpCount = rawReplies.filter((m) => m.external_ref !== opRef).length;
+          setVisibleStart((prev) =>
+            prev !== null ? prev : computeInitialVisibleStart(nonOpCount),
+          );
+        }
       } catch (err) {
         if (!opts?.silent) {
           setError(err instanceof Error ? err.message : 'Failed to load thread');
@@ -373,18 +566,23 @@ export function ThreadDetailScreen({
 
   opMessageRef.current = opMessage;
   repliesRef.current = replies;
+  threadRef.current = thread;
 
-  const agentsById = useMemo(() => {
-    const map = new Map<string, AgentPresence>();
-    for (const a of agents) {
-      map.set(a.agent_id.toLowerCase(), a);
-    }
-    return map;
-  }, [agents]);
+  const effectiveVisibleStart =
+    visibleStart === null
+      ? computeInitialVisibleStart(replies.length)
+      : Math.min(visibleStart, replies.length);
+  const visibleReplies = useMemo(
+    () => (effectiveVisibleStart > 0 ? replies.slice(effectiveVisibleStart) : replies),
+    [effectiveVisibleStart, replies],
+  );
+  visibleRepliesRef.current = visibleReplies;
+  effectiveVisibleStartRef.current = effectiveVisibleStart;
+  const hiddenReplyCount = effectiveVisibleStart;
 
   const findAgent = useCallback(
-    (id: string) => agentsById.get(id.toLowerCase()),
-    [agentsById],
+    (id: string) => agentProfilesById.get(id.toLowerCase()),
+    [agentProfilesById],
   );
 
   const resolveReplyName = useCallback(
@@ -479,25 +677,28 @@ export function ThreadDetailScreen({
 
   const keyExtractor = useCallback((item: Message) => String(item.seq), []);
 
-  const searchCandidates = useMemo<ThreadSearchCandidate[]>(() => {
+  const getSearchCandidates = useCallback((): ThreadSearchCandidate[] => {
     const out: ThreadSearchCandidate[] = [];
-    if (thread) {
-      const opAuthor = findAgent(thread.author_id);
-      const opName = opMessage?.author_display || opAuthor?.display_name || thread.author_id;
+    const curThread = threadRef.current;
+    const curOp = opMessageRef.current;
+    const curReplies = repliesRef.current;
+    if (curThread) {
+      const opAuthor = findAgent(curThread.author_id);
+      const opName = curOp?.author_display || opAuthor?.display_name || curThread.author_id;
       out.push({
-        key: `op-${thread.id}`,
-        seq: opMessage?.seq ?? null,
+        key: `op-${curThread.id}`,
+        seq: curOp?.seq ?? null,
         replyIndex: -1,
         isOpeningPost: true,
-        authorId: thread.author_id,
+        authorId: curThread.author_id,
         authorName: opName,
         avatarUrl: opAuthor?.avatar_url,
-        createdAt: opMessage?.created_at || thread.created_at,
-        body: `${thread.title}\n${thread.body}`,
+        createdAt: curOp?.created_at || curThread.created_at,
+        body: `${curThread.title}\n${curThread.body}`,
       });
     }
-    for (let i = 0; i < replies.length; i += 1) {
-      const r = replies[i];
+    for (let i = 0; i < curReplies.length; i += 1) {
+      const r = curReplies[i];
       const agent = findAgent(r.author_id);
       out.push({
         key: `seq-${r.seq}`,
@@ -512,7 +713,7 @@ export function ThreadDetailScreen({
       });
     }
     return out;
-  }, [findAgent, opMessage, replies, thread]);
+  }, [findAgent]);
 
   const flashHighlight = useCallback((seq: number | null) => {
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
@@ -525,24 +726,75 @@ export function ThreadDetailScreen({
     }
   }, []);
 
-  const handleSelectSearchMatch = useCallback(
-    (match: ThreadSearchMatch) => {
-      Keyboard.dismiss();
-      const { candidate } = match;
-      flashHighlight(candidate.seq);
-      if (candidate.isOpeningPost || candidate.replyIndex < 0) {
-        pendingScrollIndexRef.current = null;
-        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+  const cancelJumpToBottom = useCallback(() => {
+    jumpingToBottomRef.current = false;
+    if (jumpSettleTimerRef.current) {
+      clearTimeout(jumpSettleTimerRef.current);
+      jumpSettleTimerRef.current = null;
+    }
+    if (jumpDeadlineTimerRef.current) {
+      clearTimeout(jumpDeadlineTimerRef.current);
+      jumpDeadlineTimerRef.current = null;
+    }
+  }, []);
+
+  const scrollToAllReplyIndex = useCallback(
+    (allIndex: number, seq: number | null) => {
+      cancelJumpToBottom();
+      flashHighlight(seq);
+      const curStart = effectiveVisibleStartRef.current;
+      if (allIndex < curStart) {
+        const nextStart = revealReplyIndex(curStart, allIndex);
+        pendingRevealTargetRef.current = { allIndex, seq };
+        setVisibleStart(nextStart);
         return;
       }
-      pendingScrollIndexRef.current = candidate.replyIndex;
+      const visIdx = toVisibleReplyIndex(allIndex, curStart);
+      pendingScrollIndexRef.current = visIdx;
       listRef.current?.scrollToIndex({
-        index: candidate.replyIndex,
+        index: visIdx,
         animated: true,
         viewPosition: 0.25,
       });
     },
-    [flashHighlight],
+    [cancelJumpToBottom, flashHighlight],
+  );
+
+  // Execute deferred scroll right after expanding `visibleStart` to reveal an earlier reply.
+  useEffect(() => {
+    const pending = pendingRevealTargetRef.current;
+    if (!pending) return undefined;
+    if (pending.allIndex < effectiveVisibleStart) return undefined;
+    pendingRevealTargetRef.current = null;
+    const visIdx = toVisibleReplyIndex(pending.allIndex, effectiveVisibleStart);
+    if (visIdx < 0 || visIdx >= visibleReplies.length) return undefined;
+    pendingScrollIndexRef.current = visIdx;
+    if (revealScrollTimerRef.current) clearTimeout(revealScrollTimerRef.current);
+    revealScrollTimerRef.current = setTimeout(() => {
+      revealScrollTimerRef.current = null;
+      listRef.current?.scrollToIndex({
+        index: visIdx,
+        animated: true,
+        viewPosition: 0.25,
+      });
+    }, 90);
+    return undefined;
+  }, [effectiveVisibleStart, visibleReplies.length]);
+
+  const handleSelectSearchMatch = useCallback(
+    (match: ThreadSearchMatch) => {
+      Keyboard.dismiss();
+      const { candidate } = match;
+      if (candidate.isOpeningPost || candidate.replyIndex < 0) {
+        cancelJumpToBottom();
+        flashHighlight(candidate.seq);
+        pendingScrollIndexRef.current = null;
+        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        return;
+      }
+      scrollToAllReplyIndex(candidate.replyIndex, candidate.seq);
+    },
+    [cancelJumpToBottom, flashHighlight, scrollToAllReplyIndex],
   );
 
   // Jump straight to & highlight a searched reply when opened via `?highlightSeq=<seq>`.
@@ -562,27 +814,42 @@ export function ThreadDetailScreen({
     if (idx === -1) return undefined;
 
     consumedInitialSeqRef.current = key;
+    if (idx < effectiveVisibleStart) {
+      scrollToAllReplyIndex(idx, initialHighlightSeq);
+      return undefined;
+    }
+
+    const visIdx = toVisibleReplyIndex(idx, effectiveVisibleStart);
     flashHighlight(initialHighlightSeq);
-    pendingScrollIndexRef.current = idx;
+    pendingScrollIndexRef.current = visIdx;
     if (initialScrollTimerRef.current) clearTimeout(initialScrollTimerRef.current);
     initialScrollTimerRef.current = setTimeout(() => {
       initialScrollTimerRef.current = null;
       listRef.current?.scrollToIndex({
-        index: idx,
+        index: visIdx,
         animated: true,
         viewPosition: 0.25,
       });
     }, 140);
     return undefined;
-  }, [flashHighlight, initialHighlightSeq, opMessage, replies, threadId]);
+  }, [
+    effectiveVisibleStart,
+    flashHighlight,
+    initialHighlightSeq,
+    opMessage,
+    replies,
+    scrollToAllReplyIndex,
+    threadId,
+  ]);
 
-  const lastReplySeq = replies.length > 0 ? replies[replies.length - 1].seq : null;
+  const lastReplySeq = visibleReplies.length > 0 ? visibleReplies[visibleReplies.length - 1].seq : null;
 
   useEffect(() => {
     lastReplyRenderedRef.current = false;
   }, [lastReplySeq, threadId]);
 
   const updateJumpBottomVisibility = useCallback(() => {
+    if (jumpingToBottomRef.current) return;
     const contentH = contentHeightRef.current;
     const viewportH = viewportHeightRef.current;
     if (contentH <= 0 || viewportH <= 0) return;
@@ -597,17 +864,37 @@ export function ThreadDetailScreen({
       scrollOffsetRef.current = contentOffset.y;
       contentHeightRef.current = contentSize.height;
       viewportHeightRef.current = layoutMeasurement.height;
+      if (jumpingToBottomRef.current) {
+        const dist = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+        if (lastReplyRenderedRef.current && dist <= 24) {
+          cancelJumpToBottom();
+        }
+        return;
+      }
       updateJumpBottomVisibility();
     },
-    [updateJumpBottomVisibility],
+    [cancelJumpToBottom, updateJumpBottomVisibility],
   );
 
   const handleListContentSizeChange = useCallback(
     (_w: number, h: number) => {
       contentHeightRef.current = h;
+      if (jumpingToBottomRef.current) {
+        listRef.current?.scrollToEnd({ animated: false });
+        if (jumpSettleTimerRef.current) {
+          clearTimeout(jumpSettleTimerRef.current);
+        }
+        jumpSettleTimerRef.current = setTimeout(() => {
+          if (jumpingToBottomRef.current && lastReplyRenderedRef.current) {
+            listRef.current?.scrollToEnd({ animated: false });
+            cancelJumpToBottom();
+          }
+        }, 180);
+        return;
+      }
       updateJumpBottomVisibility();
     },
-    [updateJumpBottomVisibility],
+    [cancelJumpToBottom, updateJumpBottomVisibility],
   );
 
   const handleListLayout = useCallback(
@@ -620,34 +907,71 @@ export function ThreadDetailScreen({
 
   const handleScrollBeginDrag = useCallback(() => {
     pendingScrollIndexRef.current = null;
-  }, []);
+    cancelJumpToBottom();
+  }, [cancelJumpToBottom]);
 
   const handleScrollToTop = useCallback(() => {
     pendingScrollIndexRef.current = null;
+    cancelJumpToBottom();
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
-  }, []);
+  }, [cancelJumpToBottom]);
 
   const handleScrollToLatest = useCallback(() => {
     pendingScrollIndexRef.current = null;
     if (Platform.OS === 'ios') {
       void Haptics.selectionAsync();
     }
+    cancelJumpToBottom();
     setShowJumpBottom(false);
 
-    const count = repliesRef.current.length;
+    const count = visibleRepliesRef.current.length;
     if (count === 0) {
       listRef.current?.scrollToEnd({ animated: true });
       return;
     }
 
+    jumpingToBottomRef.current = true;
+    jumpDeadlineTimerRef.current = setTimeout(() => {
+      cancelJumpToBottom();
+      updateJumpBottomVisibility();
+    }, 1000);
+
     if (lastReplyRenderedRef.current || count <= 24) {
       listRef.current?.scrollToEnd({ animated: true });
+      jumpSettleTimerRef.current = setTimeout(() => {
+        if (jumpingToBottomRef.current) {
+          listRef.current?.scrollToEnd({ animated: false });
+          cancelJumpToBottom();
+        }
+      }, 280);
       return;
     }
 
     const lastIdx = count - 1;
     pendingScrollIndexRef.current = lastIdx;
-    listRef.current?.scrollToIndex({ index: lastIdx, animated: true, viewPosition: 1 });
+    listRef.current?.scrollToIndex({ index: lastIdx, animated: false, viewPosition: 1 });
+    requestAnimationFrame(() => {
+      if (jumpingToBottomRef.current) {
+        listRef.current?.scrollToEnd({ animated: true });
+      }
+    });
+  }, [cancelJumpToBottom, updateJumpBottomVisibility]);
+
+  const handleLoadEarlierReplies = useCallback(() => {
+    if (Platform.OS === 'ios') {
+      void Haptics.selectionAsync();
+    }
+    setVisibleStart((prev) => {
+      const cur = prev === null ? computeInitialVisibleStart(repliesRef.current.length) : prev;
+      return expandEarlierWindow(cur, THREAD_LOAD_OLDER_STEP);
+    });
+  }, []);
+
+  const handleLoadAllReplies = useCallback(() => {
+    if (Platform.OS === 'ios') {
+      void Haptics.selectionAsync();
+    }
+    setVisibleStart(0);
   }, []);
 
   const handleCopyHandoff = useCallback(() => {
@@ -711,18 +1035,17 @@ export function ThreadDetailScreen({
     (targetSeq: number) => {
       const currentOp = opMessageRef.current;
       if (currentOp && currentOp.seq === targetSeq) {
+        cancelJumpToBottom();
         flashHighlight(targetSeq);
         listRef.current?.scrollToOffset({ offset: 0, animated: true });
         return;
       }
       const idx = repliesRef.current.findIndex((r) => r.seq === targetSeq);
       if (idx >= 0) {
-        flashHighlight(targetSeq);
-        pendingScrollIndexRef.current = idx;
-        listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.25 });
+        scrollToAllReplyIndex(idx, targetSeq);
       }
     },
-    [flashHighlight],
+    [cancelJumpToBottom, flashHighlight, scrollToAllReplyIndex],
   );
 
   const renderReply = useCallback(
@@ -742,7 +1065,7 @@ export function ThreadDetailScreen({
           item={reply}
           displayName={displayName}
           avatarUrl={agent?.avatar_url}
-          agentsById={agentsById}
+          agentsById={agentProfilesById}
           pinBusy={pinningSeq === reply.seq}
           variant="card"
           foldLong
@@ -757,7 +1080,7 @@ export function ThreadDetailScreen({
       );
     },
     [
-      agentsById,
+      agentProfilesById,
       findAgent,
       handleJumpToApprovalSeq,
       handleQuoteReply,
@@ -782,37 +1105,32 @@ export function ThreadDetailScreen({
     }
   }, [isFollowing, setThreadFollow, showToast, threadId, togglingFollow]);
 
-  const threadRoutes = useMemo(() => {
-    const scope = `thread:${threadId}`;
-    return sessionRoutes.filter((r) => r.scope_key === scope);
-  }, [sessionRoutes, threadId]);
+  const handleBack = useCallback(() => {
+    router.back();
+  }, [router]);
 
-  useEffect(() => {
-    if (!threadId) return;
-    void listRuns({ scope_key: `thread:${threadId}`, limit: 4 }).catch(() => {});
-  }, [listRuns, threadId]);
+  const handleToggleFollowPress = useCallback(() => {
+    void handleToggleFollow();
+  }, [handleToggleFollow]);
 
-  const threadLiveRuns = useMemo(() => {
-    const scope = `thread:${threadId}`;
-    const matching = activeRuns.filter((r) => r.scope_key === scope);
-    const active = matching.filter((r) => isRunActive(r.state));
-    if (active.length > 0) return active;
-    return matching.slice(0, 1);
-  }, [activeRuns, threadId]);
+  const handleTogglePinPress = useCallback(() => {
+    void handleTogglePin();
+  }, [handleTogglePin]);
 
-  const handleResetThreadRoute = useCallback(
-    async (routeId: string) => {
-      if (resettingRouteId) return;
-      setResettingRouteId(routeId);
-      try {
-        await resetSessionRoute(routeId);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to reset session', 'danger');
-      } finally {
-        setResettingRouteId(null);
-      }
-    },
-    [resetSessionRoute, resettingRouteId, showToast],
+  const handleToggleLockPress = useCallback(() => {
+    void handleToggleLock();
+  }, [handleToggleLock]);
+
+  const listContentContainerStyle = useMemo(
+    () => ({
+      padding: spacing.lg,
+      paddingBottom: 64,
+      gap: spacing.sm,
+      maxWidth: 820,
+      width: '100%' as const,
+      alignSelf: 'center' as const,
+    }),
+    [],
   );
 
   const threadHeader = useMemo(() => {
@@ -886,7 +1204,7 @@ export function ThreadDetailScreen({
             <ReadReceiptsStack
               reads={opMessage?.reads}
               authorId={thread.author_id}
-              agentsById={agentsById}
+              agentsById={agentProfilesById}
               ringColor={colors.surface}
             />
             <MessageActions
@@ -912,115 +1230,8 @@ export function ThreadDetailScreen({
           </View>
         </View>
 
-        {/* Live or Latest Run for this Thread */}
-        {threadLiveRuns.length > 0 ? (
-          <View style={{ gap: spacing.xs }}>
-            {threadLiveRuns.map((run) => (
-              <LiveRunCard key={run.id} run={run} compact />
-            ))}
-          </View>
-        ) : null}
-
-        {/* Bound Scoped Sessions (if any) */}
-        {threadRoutes.length > 0 ? (
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.border,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-              gap: spacing.xs,
-            }}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-              <Icon name="terminal" size={13} color={colors.accent} />
-              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                Scoped Sessions
-              </Text>
-            </View>
-            {threadRoutes.map((route) => {
-              const agent = findAgent(route.agent_id);
-              const canReset =
-                caller?.role === 'admin' ||
-                (caller?.agent_id &&
-                  caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
-              const isWorktreeEdit = route.permission_profile === 'worktree_edit';
-              return (
-                <View
-                  key={route.id}
-                  style={{ gap: 4, paddingTop: 2 }}
-                >
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: spacing.sm,
-                    }}
-                  >
-                    <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
-                      {`${agent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
-                    </Text>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                      <Badge
-                        label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
-                        tone={isWorktreeEdit ? 'accent' : 'muted'}
-                        icon={isWorktreeEdit ? 'code-branch' : undefined}
-                      />
-                      <Badge
-                        label={route.state.replace('_', ' ')}
-                        tone={
-                          route.state === 'working'
-                            ? 'accent'
-                            : route.state === 'failed'
-                              ? 'danger'
-                              : route.state === 'needs_input'
-                                ? 'warning'
-                                : 'neutral'
-                        }
-                      />
-                      {canReset ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={resettingRouteId === route.id}
-                          onPress={() => void handleResetThreadRoute(route.id)}
-                          style={({ pressed }) => ({
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 3,
-                            borderRadius: radius.sm,
-                            borderWidth: 1,
-                            borderColor: colors.border,
-                            backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
-                            opacity: resettingRouteId === route.id ? 0.5 : 1,
-                          })}
-                        >
-                          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                            Reset
-                          </Text>
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  </View>
-                  {route.worktree_branch ? (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                      <Icon name="code-branch" size={11} color={colors.accent} />
-                      <Text
-                        numberOfLines={1}
-                        selectable={Platform.OS === 'web'}
-                        style={[typography.mono, { fontSize: 11, color: colors.textMuted, flex: 1 }]}
-                      >
-                        {route.worktree_branch}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })}
-          </View>
-        ) : null}
+        {/* Live Runs & Bound Scoped Sessions — isolated so 2.5s polling never re-renders the list */}
+        <ThreadLiveStatusSection threadId={thread.id} />
 
         {/* Pending Decisions & Approvals not yet tied to a reply message */}
         {unlinkedThreadApprovals.length > 0 ? (
@@ -1031,17 +1242,81 @@ export function ThreadDetailScreen({
           </View>
         ) : null}
 
-        {/* Replies Heading */}
-        <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-          {`Replies (${replies.length})`}
-        </Text>
+        {/* Replies Heading + Collapsible Earlier-History Window Control */}
+        <View style={{ gap: spacing.sm }}>
+          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+            {`Replies (${replies.length})`}
+          </Text>
+          {hiddenReplyCount > 0 ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: spacing.sm,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.surface,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                {`${hiddenReplyCount} earlier ${hiddenReplyCount === 1 ? 'reply' : 'replies'} hidden`}
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Load ${Math.min(THREAD_LOAD_OLDER_STEP, hiddenReplyCount)} earlier replies`}
+                  onPress={handleLoadEarlierReplies}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: spacing.sm + 2,
+                    paddingVertical: 5,
+                    borderRadius: radius.full,
+                    backgroundColor: pressed ? colors.accent : colors.accentSoft,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                    {`Load ${Math.min(THREAD_LOAD_OLDER_STEP, hiddenReplyCount)} earlier`}
+                  </Text>
+                </Pressable>
+                {hiddenReplyCount > THREAD_LOAD_OLDER_STEP ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Load all replies"
+                    onPress={handleLoadAllReplies}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: spacing.sm,
+                      paddingVertical: 5,
+                      borderRadius: radius.full,
+                      backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    })}
+                  >
+                    <Text
+                      style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}
+                    >
+                      Load all
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
+        </View>
       </View>
     );
   }, [
-    agentsById,
-    caller?.agent_id,
-    caller?.role,
+    agentProfilesById,
     colors.accent,
+    colors.accentBorder,
+    colors.accentSoft,
     colors.border,
     colors.surface,
     colors.surfaceRaised,
@@ -1050,14 +1325,13 @@ export function ThreadDetailScreen({
     colors.textSecondary,
     copyText,
     findAgent,
-    handleResetThreadRoute,
+    handleLoadAllReplies,
+    handleLoadEarlierReplies,
     handleTogglePin,
+    hiddenReplyCount,
     opMessage,
     replies.length,
-    resettingRouteId,
     thread,
-    threadLiveRuns,
-    threadRoutes,
     unlinkedThreadApprovals,
   ]);
 
@@ -1071,12 +1345,13 @@ export function ThreadDetailScreen({
         isFollowing={isFollowing}
         togglingFollow={togglingFollow}
         copyingHandoff={copyingHandoff}
-        searchCandidates={searchCandidates}
-        onBack={() => router.back()}
+        getSearchCandidates={getSearchCandidates}
+        searchVersion={replies.length}
+        onBack={handleBack}
         onCopyHandoff={handleCopyHandoff}
-        onToggleFollow={() => void handleToggleFollow()}
-        onTogglePin={() => void handleTogglePin()}
-        onToggleLock={() => void handleToggleLock()}
+        onToggleFollow={handleToggleFollowPress}
+        onTogglePin={handleTogglePinPress}
+        onToggleLock={handleToggleLockPress}
         onScrollToTop={handleScrollToTop}
         onSelectSearchMatch={handleSelectSearchMatch}
       />
@@ -1119,7 +1394,7 @@ export function ThreadDetailScreen({
             <FlatList
               ref={listRef}
               style={{ flex: 1, minHeight: 0 }}
-              data={replies}
+              data={visibleReplies}
               keyExtractor={keyExtractor}
               renderItem={renderReply}
               ListHeaderComponent={threadHeader}
@@ -1127,13 +1402,17 @@ export function ThreadDetailScreen({
               onContentSizeChange={handleListContentSizeChange}
               onLayout={handleListLayout}
               onScrollBeginDrag={handleScrollBeginDrag}
-              scrollEventThrottle={100}
+              scrollEventThrottle={120}
               onScrollToIndexFailed={(info) => {
                 const approxOffset = Math.max(0, info.averageItemLength * info.index);
                 listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
                 setTimeout(() => {
+                  if (jumpingToBottomRef.current) {
+                    listRef.current?.scrollToEnd({ animated: false });
+                    return;
+                  }
                   if (pendingScrollIndexRef.current === info.index) {
-                    if (info.index >= repliesRef.current.length - 1) {
+                    if (info.index >= visibleRepliesRef.current.length - 1) {
                       listRef.current?.scrollToEnd({ animated: true });
                     } else {
                       listRef.current?.scrollToIndex({
@@ -1143,7 +1422,7 @@ export function ThreadDetailScreen({
                       });
                     }
                   }
-                }, 120);
+                }, 80);
               }}
               refreshControl={
                 <RefreshControl
@@ -1159,20 +1438,13 @@ export function ThreadDetailScreen({
               }
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-              initialNumToRender={30}
-              maxToRenderPerBatch={24}
-              windowSize={41}
-              updateCellsBatchingPeriod={50}
+              initialNumToRender={10}
+              maxToRenderPerBatch={6}
+              windowSize={7}
+              updateCellsBatchingPeriod={40}
               removeClippedSubviews={false}
-              ListFooterComponent={<View style={{ height: 48 }} />}
-              contentContainerStyle={{
-                padding: spacing.lg,
-                paddingBottom: 64,
-                gap: spacing.sm,
-                maxWidth: 820,
-                width: '100%',
-                alignSelf: 'center',
-              }}
+              ListFooterComponent={THREAD_LIST_FOOTER}
+              contentContainerStyle={listContentContainerStyle}
             />
 
             {/* Floating Live Typing Indicator Pill — 0px layout shift on FlatList */}
@@ -1180,7 +1452,7 @@ export function ThreadDetailScreen({
               floating
               channel={`thread:${thread.id}`}
               projectSlug={thread.project_slug}
-              agentsById={agentsById}
+              agentsById={agentProfilesById}
             />
 
             {showJumpBottom && replies.length > 0 ? (

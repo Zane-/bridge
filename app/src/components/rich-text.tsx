@@ -15,6 +15,7 @@ import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import {
   type InlineRun,
   type MarkdownBlock,
+  parseFoldedPreviewBlocks,
   parseInlineRuns,
   parseMarkdownBlocks,
   shortSha,
@@ -88,15 +89,25 @@ export const RichText = React.memo(function RichText({
   } | null>(null);
   const [previewedCodeIndices, setPreviewedCodeIndices] = useState<Record<number, boolean>>({});
 
-  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
-  const hasRichEmbed = useMemo(
-    () =>
-      blocks.some(
-        (b) => b.kind === 'image' || (b.kind === 'code' && isHtmlPreviewFenceLang(b.lang)),
-      ),
-    [blocks],
-  );
-  const foldable = foldLong && !hasRichEmbed && shouldFoldBlocks(blocks, content);
+  const useFastFolded = foldLong && !expanded;
+  const { blocks, foldable } = useMemo(() => {
+    if (useFastFolded) {
+      return parseFoldedPreviewBlocks(content);
+    }
+    const parsed = parseMarkdownBlocks(content);
+    const hasEmbed = parsed.some(
+      (b) => b.kind === 'image' || (b.kind === 'code' && isHtmlPreviewFenceLang(b.lang)),
+    );
+    return {
+      blocks: parsed,
+      foldable: foldLong && !hasEmbed && shouldFoldBlocks(parsed, content),
+    };
+  }, [content, foldLong, useFastFolded]);
+
+  const handleLongPress = useCallback(() => {
+    openSelectText(content);
+  }, [content, openSelectText]);
+
   const visibleBlocks = useMemo<MarkdownBlock[]>(() => {
     if (!foldable || expanded) return blocks;
     const first = blocks[0];
@@ -732,7 +743,7 @@ export const RichText = React.memo(function RichText({
     return (
       <Pressable
         delayLongPress={320}
-        onLongPress={() => openSelectText(content)}
+        onLongPress={handleLongPress}
       >
         {contentBody}
       </Pressable>

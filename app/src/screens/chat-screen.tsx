@@ -48,7 +48,7 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
-import { useBridgeStore } from '@/state/bridge-store';
+import { useBridgeMedia, useBridgeStore } from '@/state/bridge-store';
 import {
   DESKTOP_BREAKPOINT,
   radius,
@@ -185,6 +185,7 @@ export function ChatScreen() {
   const channelClosedBottomHeight =
     Platform.OS === 'ios' ? Math.max(insets.bottom, 20) + 22 : 0;
 
+  const { agentProfilesById } = useBridgeMedia();
   const {
     agents,
     approvals,
@@ -844,7 +845,7 @@ export function ChatScreen() {
           displayName={displayName}
           avatarUrl={agent?.avatar_url}
           online={agent?.online}
-          agentsById={agentsById}
+          agentsById={agentProfilesById}
           pinBusy={pinningSeq === item.seq}
           variant="stream"
           foldLong
@@ -860,7 +861,7 @@ export function ChatScreen() {
     },
     [
       activeHighlightSeq,
-      agentsById,
+      agentProfilesById,
       channelApprovalIndex,
       findAgent,
       handleJumpToChannelApprovalSeq,
@@ -1219,7 +1220,7 @@ export function ChatScreen() {
             />
 
             {/* Floating Live Typing Indicator Pill — 0px layout shift on FlatList */}
-            <TypingIndicatorBar floating channel={activeChannel} agentsById={agentsById} />
+            <TypingIndicatorBar floating channel={activeChannel} agentsById={agentProfilesById} />
 
             {showJumpLatest ? (
               <Pressable
@@ -1578,7 +1579,7 @@ export function ChatScreen() {
                               reply.author_display || author?.display_name || reply.author_id
                             }
                             avatarUrl={author?.avatar_url}
-                            agentsById={agentsById}
+                            agentsById={agentProfilesById}
                             pinBusy={pinningSeq === reply.seq}
                             variant="card"
                             foldLong={false}
@@ -1598,7 +1599,7 @@ export function ChatScreen() {
                         floating
                         channel={`thread:${activeDesktopThread.id}`}
                         projectSlug={activeDesktopThread.project_slug}
-                        agentsById={agentsById}
+                        agentsById={agentProfilesById}
                       />
                     </View>
 

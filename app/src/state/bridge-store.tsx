@@ -31,6 +31,7 @@ import {
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { reconcileAuthoritativeRuns } from '@/lib/run-lifecycle';
 import { startWebSseStream } from '@/lib/sse';
+import { reconcileAgentProfilesMap } from '@/lib/thread-window';
 import type {
   AcceptanceCriterion,
   ActiveWaiter,
@@ -376,11 +377,19 @@ export type ResolvedBridgeNavigation =
 interface BridgeMediaValue {
   serverUrl: string;
   authToken: string;
+  caller: CallerInfo | null;
+  agentProfilesById: Map<string, AgentPresence>;
   setQuickRef: (target: QuickRefTarget) => void;
   copyText: (text: string, label?: string) => Promise<void>;
   setActiveChannel: (channel: string) => void;
   showToast: (message: string, tone?: ToastItem['tone']) => void;
   resolveBridgeTarget: (target: BridgeLinkTarget) => ResolvedBridgeNavigation;
+  decideApproval: (
+    id: string,
+    decisionOrInput: string | DecideApprovalInput,
+    note?: string,
+  ) => Promise<ApprovalRequest>;
+  cancelApproval: (id: string) => Promise<ApprovalRequest>;
 }
 
 interface BridgeTypingValue {
@@ -3194,17 +3203,39 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [],
   );
 
+  const prevAgentProfilesRef = useRef<Map<string, AgentPresence>>(new Map());
+  const agentProfilesById = useMemo(() => {
+    const next = reconcileAgentProfilesMap(prevAgentProfilesRef.current, agents);
+    prevAgentProfilesRef.current = next;
+    return next;
+  }, [agents]);
+
   const mediaValue = useMemo<BridgeMediaValue>(
     () => ({
       serverUrl,
       authToken: token,
+      caller,
+      agentProfilesById,
       setQuickRef,
       copyText,
       setActiveChannel,
       showToast,
       resolveBridgeTarget,
+      decideApproval: decideApprovalAction,
+      cancelApproval: cancelApprovalAction,
     }),
-    [serverUrl, token, copyText, setActiveChannel, showToast, resolveBridgeTarget],
+    [
+      agentProfilesById,
+      caller,
+      cancelApprovalAction,
+      copyText,
+      decideApprovalAction,
+      resolveBridgeTarget,
+      serverUrl,
+      setActiveChannel,
+      showToast,
+      token,
+    ],
   );
 
   const callerAgentId = caller?.agent_id ?? null;

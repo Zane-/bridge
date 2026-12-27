@@ -207,8 +207,15 @@ function AgentDispatchControls({
             gap: spacing.md,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <View style={{ gap: 2 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.md,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                 Auto-routing enabled
               </Text>
@@ -218,12 +225,14 @@ function AgentDispatchControls({
                   : 'Mode: Read & Reply (sandboxed)'}
               </Text>
             </View>
-            <Switch
-              value={enabled}
-              disabled={!isAdmin || saving}
-              onValueChange={(next) => onPatch(agentId, { enabled: next })}
-              trackColor={{ false: colors.border, true: colors.accent }}
-            />
+            <View style={{ flexShrink: 0 }}>
+              <Switch
+                value={enabled}
+                disabled={!isAdmin || saving}
+                onValueChange={(next) => onPatch(agentId, { enabled: next })}
+                trackColor={{ false: colors.border, true: colors.accent }}
+              />
+            </View>
           </View>
 
           {allProjectSlugs.length > 0 ? (

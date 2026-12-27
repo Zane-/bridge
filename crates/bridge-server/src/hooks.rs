@@ -12,7 +12,7 @@ use bridge_core::{
 };
 use bridge_mcp::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
-    PullRequestState,
+    PullRequestDiff, PullRequestState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -372,6 +372,22 @@ impl BridgeHooks for GitHubBridgeHooks {
         let repo = self.require_project_repo(project).await?;
         let state = self.bridge.pr_state(&repo, pr_number).await?;
         Ok(to_hook_state(state))
+    }
+
+    async fn github_pr_diff(
+        &self,
+        project: &str,
+        pr_number: u64,
+        head_sha: &str,
+    ) -> BridgeResult<PullRequestDiff> {
+        let repo = self.require_project_repo(project).await?;
+        let pr = self.bridge.pr_diff(&repo, pr_number, head_sha).await?;
+        Ok(PullRequestDiff {
+            base_ref: pr.base_ref,
+            base_sha: pr.base_sha,
+            github_head_sha: pr.github_head_sha,
+            diff: pr.diff,
+        })
     }
 
     async fn merge_github_pr(

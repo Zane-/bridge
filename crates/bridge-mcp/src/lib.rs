@@ -9,7 +9,7 @@ pub mod tools;
 
 pub use hooks::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
-    NoopBridgeHooks, PullRequestState,
+    NoopBridgeHooks, PullRequestDiff, PullRequestState,
 };
 pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,

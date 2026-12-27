@@ -29,6 +29,19 @@ pub struct PullRequestState {
     pub head_sha: String,
 }
 
+/// One PR head's diff as computed by GitHub, returned by [`BridgeHooks::github_pr_diff`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestDiff {
+    /// Base branch of the pull request.
+    pub base_ref: String,
+    /// Merge-base commit the diff starts from.
+    pub base_sha: String,
+    /// The PR's current head on GitHub, which may differ from the head that was diffed.
+    pub github_head_sha: String,
+    /// Raw unified diff (not yet bounded or redacted).
+    pub diff: String,
+}
+
 /// Result returned by [`BridgeHooks::push_git_branch`] after pushing a local `bridge/*` branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchPushResult {
@@ -116,6 +129,17 @@ pub trait BridgeHooks: Send + Sync {
         pr_number: u64,
     ) -> BridgeResult<PullRequestState> {
         let _ = (project, pr_number);
+        Err(github_not_configured())
+    }
+
+    /// Reads the diff of `head_sha` for `pr_number` in `project`'s repository from GitHub.
+    async fn github_pr_diff(
+        &self,
+        project: &str,
+        pr_number: u64,
+        head_sha: &str,
+    ) -> BridgeResult<PullRequestDiff> {
+        let _ = (project, pr_number, head_sha);
         Err(github_not_configured())
     }
 

@@ -189,6 +189,49 @@ pub struct PrMergeState {
     pub head_sha: String,
 }
 
+/// One PR head's diff as computed by GitHub, returned by [`GitHubBridge::pr_diff`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrDiff {
+    /// Base branch of the pull request.
+    pub base_ref: String,
+    /// Merge-base commit the diff starts from.
+    pub base_sha: String,
+    /// The PR's current head on GitHub, which may differ from the head that was diffed.
+    pub github_head_sha: String,
+    /// Raw unified diff (not yet bounded or redacted).
+    pub diff: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestPull {
+    #[serde(default)]
+    state: String,
+    head: GhRestRef,
+    base: GhRestRef,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRestRef {
+    #[serde(rename = "ref", default)]
+    name: String,
+    #[serde(default)]
+    sha: String,
+}
+
+/// Returns `true` for an `owner/name` that is safe to place in a REST API path.
+fn is_api_repo_path(repo: &str) -> bool {
+    let safe = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| safe(owner) && safe(name))
+}
+
 /// Summary returned by [`GitHubBridge::sync_open_prs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncReport {
@@ -395,6 +438,99 @@ impl GitHubBridge {
             is_draft: pr.is_draft,
             head_sha: pr.head_ref_oid,
         })
+    }
+
+    /// Reads the diff of `head_sha` against the base of `repo#pr_number` through the REST API.
+    ///
+    /// The diff is pinned to `head_sha` and to the merge-base GitHub resolves for it. An open PR
+    /// is compared with its base branch; a merged or closed one with the base commit GitHub
+    /// recorded, because the branch may already contain the head.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for malformed inputs and
+    /// [`BridgeError::Connector`] when `gh api` fails (including diffs GitHub refuses as too
+    /// large) or returns something unexpected.
+    pub async fn pr_diff(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+    ) -> BridgeResult<PrDiff> {
+        let repo = validate_repo_and_pr(repo, pr_number)?;
+        if !is_api_repo_path(repo) {
+            return Err(BridgeError::InvalidInput(format!(
+                "repo '{repo}' is not an owner/name pair"
+            )));
+        }
+        let head = head_sha.trim().to_ascii_lowercase();
+        if !is_full_sha(&head) {
+            return Err(BridgeError::InvalidInput(
+                "head_sha must be the full 40-character commit SHA".to_string(),
+            ));
+        }
+
+        let raw = self
+            .gh_api(vec![format!("repos/{repo}/pulls/{pr_number}")])
+            .await?;
+        let pull: GhRestPull = serde_json::from_str(&raw).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse GitHub PR JSON for {repo}#{pr_number}: {err}"
+            ))
+        })?;
+        let base = if pull.state == "open" && validate_safe_branch_name(&pull.base.name).is_ok() {
+            pull.base.name.clone()
+        } else if is_full_sha(&pull.base.sha) {
+            pull.base.sha.clone()
+        } else {
+            return Err(BridgeError::Connector(format!(
+                "GitHub returned no usable base for {repo}#{pr_number}"
+            )));
+        };
+
+        let merge_base = self
+            .gh_api(vec![
+                format!("repos/{repo}/compare/{base}...{head}"),
+                "--jq".to_string(),
+                ".merge_base_commit.sha".to_string(),
+            ])
+            .await?
+            .trim()
+            .to_ascii_lowercase();
+        if !is_full_sha(&merge_base) {
+            return Err(BridgeError::Connector(format!(
+                "GitHub returned no merge-base for {repo}#{pr_number} at {head}"
+            )));
+        }
+
+        let diff = self
+            .gh_api(vec![
+                "-H".to_string(),
+                "Accept: application/vnd.github.diff".to_string(),
+                format!("repos/{repo}/compare/{merge_base}...{head}"),
+            ])
+            .await?;
+
+        Ok(PrDiff {
+            base_ref: pull.base.name,
+            base_sha: merge_base,
+            github_head_sha: pull.head.sha.to_ascii_lowercase(),
+            diff,
+        })
+    }
+
+    /// Runs a read-only `gh api` request and returns its stdout.
+    async fn gh_api(&self, request: Vec<String>) -> BridgeResult<String> {
+        let mut args = vec!["api".to_string()];
+        args.extend(request);
+        let output = self.runner.run("gh", &args, None).await?;
+        if !output.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "gh api failed (exit {}): {}",
+                output.status_code,
+                first_stderr_line(&output.stderr)
+            )));
+        }
+        Ok(output.stdout)
     }
 
     /// Merges `repo#pr_number` only if GitHub's head is still exactly `expected_head_sha`.

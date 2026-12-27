@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Result, ensure};
+use bridge_connectors::CommandOutput;
 use bridge_core::AgentRole;
 use bridge_server::AuthConfig;
 use reqwest::StatusCode;
@@ -175,6 +176,108 @@ async fn item_diff_is_pinned_to_head_against_merge_base_and_redacted() -> Result
     assert_eq!(renamed["status"], "renamed");
     assert_eq!(renamed["old_path"], "old.txt");
     assert_eq!(file(&diff, "gone.txt")["status"], "deleted");
+    Ok(())
+}
+
+fn gh_ok(stdout: impl Into<String>) -> CommandOutput {
+    CommandOutput {
+        status_code: 0,
+        stdout: stdout.into(),
+        stderr: String::new(),
+    }
+}
+
+fn gh_pull(state: &str, head: &str, base_sha: &str) -> CommandOutput {
+    gh_ok(
+        json!({"state": state, "head": {"sha": head}, "base": {"ref": "main", "sha": base_sha}})
+            .to_string(),
+    )
+}
+
+const GH_DIFF: &str = "\
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -1 +1,2 @@
+ fn a() {}
++const KEY: &str = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\";
+";
+
+#[tokio::test]
+async fn item_diff_falls_back_to_github_pinned_redacted_and_cached() -> Result<()> {
+    let head = "c".repeat(40);
+    let merge_base = "d".repeat(40);
+    let srv = TestServer::spawn(
+        AuthConfig::fail_closed(),
+        vec![
+            gh_pull("open", &head, &merge_base),
+            gh_ok(format!("{merge_base}\n")),
+            gh_ok(GH_DIFF),
+        ],
+    )
+    .await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    // The seeded project has no local checkout on this machine.
+    srv.seed_penny_project(&admin).await?;
+    let item_id = create_item(&srv, &admin, Some(&head), "pr", 7).await;
+
+    let path = format!("/api/items/{item_id}/diff");
+    let diff = srv.get_json(&path, Some(&admin)).await?;
+    assert_eq!(diff["source"], "github");
+    assert_eq!(diff["base_ref"], "main");
+    assert_eq!(diff["base_sha"], merge_base.as_str());
+    assert_eq!(diff["head_sha"], head.as_str());
+    assert_eq!(diff["stale"], false);
+    assert_eq!(diff["total_files"], 1);
+    assert_eq!(file(&diff, "lib.rs")["additions"], 1);
+    assert!(!serde_json::to_string(&diff)?.contains("ghp_abcdefghijklmnop"));
+
+    let calls: Vec<Vec<String>> = srv.gh_runner.calls().into_iter().map(|c| c.args).collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0], ["api", "repos/acme/penny/pulls/7"]);
+    assert_eq!(
+        calls[1][1],
+        format!("repos/acme/penny/compare/main...{head}")
+    );
+    assert_eq!(
+        calls[2].last().map(String::as_str),
+        Some(format!("repos/acme/penny/compare/{merge_base}...{head}").as_str())
+    );
+
+    // A second view of the same head is served from memory.
+    assert_eq!(srv.get_json(&path, Some(&admin)).await?, diff);
+    assert_eq!(srv.gh_runner.calls().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn github_diff_of_a_moved_merged_pr_is_stale_and_uses_the_recorded_base() -> Result<()> {
+    let head = "c".repeat(40);
+    let newer = "e".repeat(40);
+    let base_sha = "f".repeat(40);
+    let srv = TestServer::spawn(
+        AuthConfig::fail_closed(),
+        vec![
+            gh_pull("closed", &newer, &base_sha),
+            gh_ok("d".repeat(40)),
+            gh_ok(GH_DIFF),
+        ],
+    )
+    .await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    srv.seed_penny_project(&admin).await?;
+    let item_id = create_item(&srv, &admin, Some(&head), "pr", 7).await;
+
+    let diff = srv
+        .get_json(&format!("/api/items/{item_id}/diff"), Some(&admin))
+        .await?;
+    assert_eq!(diff["head_sha"], head.as_str());
+    assert_eq!(diff["stale"], true);
+    assert_eq!(diff["current_head_sha"], newer.as_str());
+    assert_eq!(
+        srv.gh_runner.calls()[1].args[1],
+        format!("repos/acme/penny/compare/{base_sha}...{head}")
+    );
     Ok(())
 }
 

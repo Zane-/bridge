@@ -13,6 +13,7 @@ use tokio::sync::watch;
 
 use crate::auth::AuthConfig;
 use crate::hooks::BridgeRuntimeStatus;
+use crate::item_diff::GithubDiffCache;
 use crate::push::PushService;
 
 /// Shared state cloned across all REST, SSE, and auth middleware handlers.
@@ -34,6 +35,8 @@ pub struct AppState {
     pub shutdown_rx: watch::Receiver<bool>,
     /// Per-project `dispatch.toml` baseline loaded by the embedded dispatcher (display only).
     pub dispatch_baseline: DispatchBaseline,
+    /// Recently fetched GitHub PR diffs, used when there's no local checkout.
+    pub github_diffs: Arc<GithubDiffCache>,
 }
 
 #[derive(Debug, Default)]
@@ -218,6 +221,7 @@ impl AppState {
             hub_public_url: hub_public_url.into(),
             shutdown_rx,
             dispatch_baseline: DispatchBaseline::default(),
+            github_diffs: Arc::default(),
         }
     }
 

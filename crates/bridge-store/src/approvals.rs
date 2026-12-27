@@ -903,8 +903,11 @@ fn resolve_decision_picks(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    // Back-compat: a plain `decision` label is a single pick.
+    // Back-compat: a plain `decision` label is a single pick — but only for legacy clients that
+    // send nothing else. When `other_text` is present, `decision` is just a display summary
+    // (e.g. "Other: foo") and must not be parsed as an option label.
     if raw_picks.is_empty()
+        && non_empty_trimmed(input.other_text.as_deref()).is_none()
         && let Some(decision) = non_empty_trimmed(Some(&input.decision))
     {
         raw_picks.push(decision);
@@ -1608,6 +1611,31 @@ mod tests {
             opt("Reject"),
         ];
         assert!(create_approval(&mut conn, &gate).is_err());
+    }
+
+    #[test]
+    fn other_only_answer_ignores_summary_in_decision_field() {
+        let mut conn = db();
+        let mut input = decision_input(vec![opt("A"), opt("B")]);
+        input.allow_other = true;
+        let (card, _) = create_approval(&mut conn, &input).unwrap();
+        let (decided, _) = decide_approval(
+            &mut conn,
+            &DecideApproval {
+                approval_id: card.id.clone(),
+                decision: "Other: foo".to_string(),
+                selected_options: Vec::new(),
+                other_text: Some("foo".to_string()),
+                note: None,
+                decided_by: "zane".to_string(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            },
+        )
+        .unwrap();
+        assert_eq!(decided.selected_options, Vec::<String>::new());
+        assert_eq!(decided.decision_text.as_deref(), Some("foo"));
+        assert_eq!(decided.decision.as_deref(), Some("Other"));
     }
 
     #[test]

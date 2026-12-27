@@ -12,6 +12,14 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  ReduceMotion,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSpring,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ApprovalCard } from '@/components/approval-card';
@@ -20,6 +28,7 @@ import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
 import { CreateTaskModal } from '@/components/create-task-modal';
+import { DiffViewSettingsModal } from '@/components/diff-view-settings-modal';
 import { Icon } from '@/components/icon';
 import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
@@ -39,6 +48,13 @@ import {
 } from '@/components/verification-panel';
 import { formatItemDeepLink } from '@/lib/bridge-links';
 import {
+  countActiveDiffViewOverrides,
+  defaultDiffViewPrefs,
+  DIFF_VIEW_PREFS_STORAGE_KEY,
+  type DiffViewPrefs,
+  parseDiffViewPrefs,
+} from '@/lib/diff-view-prefs';
+import {
   formatDurationRemaining,
   formatMentionHint,
   formatRelativeTime,
@@ -52,6 +68,7 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
+import { readPref, writePref } from '@/lib/prefs-storage';
 import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -136,11 +153,88 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [assignRunOpen, setAssignRunOpen] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
+  const [handoffCopied, setHandoffCopied] = useState(false);
+  const handoffCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reducedMotion = useReducedMotion();
+  const handoffPopAnim = useSharedValue(1);
   const [activeTab, setActiveTab] = useState<ItemDetailTab>('overview');
   const [visitedFiles, setVisitedFiles] = useState(false);
   const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
+  const [diffScrollLocked, setDiffScrollLocked] = useState(false);
+  const diffDefaults = useMemo(() => defaultDiffViewPrefs(Platform.OS !== 'web'), []);
+  const [diffViewPrefs, setDiffViewPrefs] = useState<DiffViewPrefs>(diffDefaults);
+  const [diffSettingsOpen, setDiffSettingsOpen] = useState(false);
+  const [diffSettingsTop, setDiffSettingsTop] = useState<number>(106);
+  const [diffAllExpanded, setDiffAllExpanded] = useState(false);
+  const [diffExpandCommand, setDiffExpandCommand] = useState<{
+    nonce: number;
+    expand: boolean;
+  } | null>(null);
+  const gearButtonRef = useRef<React.ComponentRef<typeof View>>(null);
+  const verticalScrollGesture = useMemo(() => Gesture.Native(), []);
   const composerRef = useRef<MentionComposerHandle>(null);
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+
+  useEffect(() => {
+    let active = true;
+    void readPref(DIFF_VIEW_PREFS_STORAGE_KEY).then((raw) => {
+      if (!active || !raw) return;
+      setDiffViewPrefs(parseDiffViewPrefs(raw, diffDefaults));
+    });
+    return () => {
+      active = false;
+    };
+  }, [diffDefaults]);
+
+  useEffect(() => {
+    return () => {
+      if (handoffCopiedTimerRef.current) {
+        clearTimeout(handoffCopiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleUpdateDiffViewPrefs = useCallback((patch: Partial<DiffViewPrefs>) => {
+    setDiffViewPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      void writePref(DIFF_VIEW_PREFS_STORAGE_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  const handleResetDiffViewPrefs = useCallback(() => {
+    setDiffViewPrefs(diffDefaults);
+    void writePref(DIFF_VIEW_PREFS_STORAGE_KEY, JSON.stringify(diffDefaults));
+  }, [diffDefaults]);
+
+  const handleOpenDiffSettings = useCallback(() => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    const fallbackTop = (Platform.OS === 'ios' ? insets.top + 56 : insets.top + 52);
+    if (gearButtonRef.current && typeof gearButtonRef.current.measureInWindow === 'function') {
+      gearButtonRef.current.measureInWindow((_x, y, _w, h) => {
+        setDiffSettingsTop(Number.isFinite(y) && h > 0 ? y + h + 6 : fallbackTop);
+        setDiffSettingsOpen(true);
+      });
+    } else {
+      setDiffSettingsTop(fallbackTop);
+      setDiffSettingsOpen(true);
+    }
+  }, [insets.top]);
+
+  const diffViewOverrideCount = useMemo(
+    () => countActiveDiffViewOverrides(diffViewPrefs, diffDefaults),
+    [diffDefaults, diffViewPrefs],
+  );
+
+  const handoffBadgeAnimStyle = useAnimatedStyle(() => {
+    const p = handoffPopAnim.get();
+    return {
+      opacity: 0.35 + 0.65 * p,
+      transform: reducedMotion ? [] : [{ scale: 0.85 + 0.15 * p }],
+    };
+  });
 
   // Inline edit state
   const [editing, setEditing] = useState(false);
@@ -198,6 +292,9 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     setActiveTab(next);
     if (next === 'files') {
       setVisitedFiles(true);
+    } else {
+      setDiffScrollLocked(false);
+      setDiffSettingsOpen(false);
     }
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   }, []);
@@ -431,7 +528,29 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     if (!item || copyingHandoff) return;
     setCopyingHandoff(true);
     try {
-      await copyHandoff({ item_id: item.id });
+      const ok = await copyHandoff({ item_id: item.id });
+      if (ok) {
+        if (handoffCopiedTimerRef.current) {
+          clearTimeout(handoffCopiedTimerRef.current);
+        }
+        setHandoffCopied(true);
+        if (reducedMotion) {
+          handoffPopAnim.set(1);
+        } else {
+          handoffPopAnim.set(0);
+          handoffPopAnim.set(
+            withSpring(1, {
+              duration: 280,
+              dampingRatio: 0.78,
+              reduceMotion: ReduceMotion.System,
+            }),
+          );
+        }
+        handoffCopiedTimerRef.current = setTimeout(() => {
+          setHandoffCopied(false);
+          handoffCopiedTimerRef.current = null;
+        }, 2200);
+      }
     } finally {
       setCopyingHandoff(false);
     }
@@ -699,104 +818,199 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
 
           {item ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Copy link to task"
-                onPress={() => void copyText(formatItemDeepLink(item), 'Copied item link')}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  minHeight: 36,
-                  paddingHorizontal: spacing.sm,
-                  borderRadius: radius.md,
-                  backgroundColor: colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Icon name="link" size={14} color={colors.textSecondary} />
-                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                  Link
-                </Text>
-              </Pressable>
+              {(() => {
+                const showFilesGear = activeTab === 'files' && item.kind === 'pr';
+                return (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Copy link to task"
+                      onPress={() => void copyText(formatItemDeepLink(item), 'Copied item link')}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                        minWidth: 36,
+                        minHeight: 36,
+                        paddingHorizontal: showFilesGear ? 0 : spacing.sm,
+                        borderRadius: radius.md,
+                        backgroundColor: colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Icon name="link" size={14} color={colors.textSecondary} />
+                      {!showFilesGear ? (
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: colors.textSecondary, fontWeight: '600' },
+                          ]}
+                        >
+                          Link
+                        </Text>
+                      ) : null}
+                    </Pressable>
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Copy Handoff"
-                disabled={copyingHandoff}
-                onPress={() => void handleCopyHandoff()}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  minHeight: 36,
-                  paddingHorizontal: spacing.sm,
-                  borderRadius: radius.md,
-                  backgroundColor: colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  opacity: copyingHandoff ? 0.5 : pressed ? 0.78 : 1,
-                })}
-              >
-                <Icon name="clipboard" size={14} color={colors.textSecondary} />
-                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                  Handoff
-                </Text>
-              </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={handoffCopied ? 'Handoff copied' : 'Copy Handoff'}
+                      disabled={copyingHandoff}
+                      onPress={() => void handleCopyHandoff()}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                        minWidth: 36,
+                        minHeight: 36,
+                        paddingHorizontal: showFilesGear && !handoffCopied ? 0 : spacing.sm,
+                        borderRadius: radius.md,
+                        backgroundColor: handoffCopied ? colors.successSoft : colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: handoffCopied ? colors.successBorder : colors.border,
+                        opacity: copyingHandoff ? 0.65 : pressed ? 0.78 : 1,
+                      })}
+                    >
+                      {copyingHandoff ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : handoffCopied ? (
+                        <Animated.View
+                          style={[
+                            { flexDirection: 'row', alignItems: 'center', gap: 4 },
+                            handoffBadgeAnimStyle,
+                          ]}
+                        >
+                          <Icon name="check" size={14} color={colors.success} />
+                          <Text
+                            style={[
+                              typography.caption,
+                              { color: colors.success, fontWeight: '700' },
+                            ]}
+                          >
+                            Copied
+                          </Text>
+                        </Animated.View>
+                      ) : (
+                        <>
+                          <Icon name="clipboard" size={14} color={colors.textSecondary} />
+                          {!showFilesGear ? (
+                            <Text
+                              style={[
+                                typography.caption,
+                                { color: colors.textSecondary, fontWeight: '600' },
+                              ]}
+                            >
+                              Handoff
+                            </Text>
+                          ) : null}
+                        </>
+                      )}
+                    </Pressable>
 
-              {!isReadOnly ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => (editing ? setEditing(false) : startEditing())}
-                  style={({ pressed }) => ({
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 4,
-                    minHeight: 36,
-                    paddingHorizontal: spacing.sm,
-                    borderRadius: radius.md,
-                    backgroundColor: editing ? colors.accentSoft : colors.surfaceRaised,
-                    borderWidth: 1,
-                    borderColor: editing ? colors.accentBorder : colors.border,
-                    opacity: pressed ? 0.78 : 1,
-                  })}
-                >
-                  <Text
-                    style={[
-                      typography.caption,
-                      { color: editing ? colors.accent : colors.textSecondary, fontWeight: '600' },
-                    ]}
-                  >
-                    {editing ? 'Cancel Edit' : 'Edit'}
-                  </Text>
-                </Pressable>
-              ) : null}
+                    {!isReadOnly ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => (editing ? setEditing(false) : startEditing())}
+                        style={({ pressed }) => ({
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          minHeight: 36,
+                          paddingHorizontal: spacing.sm,
+                          borderRadius: radius.md,
+                          backgroundColor: editing ? colors.accentSoft : colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor: editing ? colors.accentBorder : colors.border,
+                          opacity: pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: editing ? colors.accent : colors.textSecondary,
+                              fontWeight: '600',
+                            },
+                          ]}
+                        >
+                          {editing ? 'Cancel Edit' : 'Edit'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
 
-              {prUrl ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => void Linking.openURL(prUrl)}
-                  style={({ pressed }) => ({
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 5,
-                    minHeight: 36,
-                    paddingHorizontal: spacing.sm,
-                    borderRadius: radius.md,
-                    backgroundColor: colors.accentSoft,
-                    borderWidth: 1,
-                    borderColor: colors.accentBorder,
-                    opacity: pressed ? 0.78 : 1,
-                  })}
-                >
-                  <Icon name="external-link" size={14} color={colors.accent} />
-                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                    PR
-                  </Text>
-                </Pressable>
-              ) : null}
+                    {prUrl ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => void Linking.openURL(prUrl)}
+                        style={({ pressed }) => ({
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 5,
+                          minHeight: 36,
+                          paddingHorizontal: spacing.sm,
+                          borderRadius: radius.md,
+                          backgroundColor: colors.accentSoft,
+                          borderWidth: 1,
+                          borderColor: colors.accentBorder,
+                          opacity: pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <Icon name="external-link" size={14} color={colors.accent} />
+                        <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                          PR
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    {showFilesGear ? (
+                      <View ref={gearButtonRef} collapsable={false}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Diff view settings"
+                          onPress={handleOpenDiffSettings}
+                          style={({ pressed }) => ({
+                            width: 36,
+                            height: 36,
+                            borderRadius: radius.md,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            backgroundColor:
+                              diffSettingsOpen || pressed
+                                ? colors.accentSoft
+                                : colors.surfaceRaised,
+                            borderWidth: 1,
+                            borderColor:
+                              diffSettingsOpen || pressed ? colors.accentBorder : colors.border,
+                          })}
+                        >
+                          <Icon
+                            name="settings"
+                            size={16}
+                            filled={diffSettingsOpen}
+                            color={diffSettingsOpen ? colors.accent : colors.textSecondary}
+                          />
+                          {diffViewOverrideCount > 0 && !diffSettingsOpen ? (
+                            <View
+                              style={{
+                                position: 'absolute',
+                                top: 6,
+                                right: 6,
+                                width: 6,
+                                height: 6,
+                                borderRadius: 3,
+                                backgroundColor: colors.accent,
+                              }}
+                            />
+                          ) : null}
+                        </Pressable>
+                      </View>
+                    ) : null}
+                  </>
+                );
+              })()}
             </View>
           ) : null}
         </View>
@@ -1006,19 +1220,21 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
         </View>
       ) : (
         <>
-          <ScrollView
-            ref={scrollRef}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={{
-              padding: spacing.lg,
-              paddingBottom:
-                activeTab === 'discussion' ? spacing.xxl : spacing.xxl + insets.bottom,
-              gap: spacing.lg,
-              maxWidth: 820,
-              width: '100%',
-              alignSelf: 'center',
-            }}
-          >
+          <GestureDetector gesture={verticalScrollGesture}>
+            <ScrollView
+              ref={scrollRef}
+              scrollEnabled={activeTab !== 'files' || !diffScrollLocked}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{
+                padding: spacing.lg,
+                paddingBottom:
+                  activeTab === 'discussion' ? spacing.xxl : spacing.xxl + insets.bottom,
+                gap: spacing.lg,
+                maxWidth: 820,
+                width: '100%',
+                alignSelf: 'center',
+              }}
+            >
             {/* ======================== OVERVIEW TAB ======================== */}
             {activeTab === 'overview' ? (
               <View style={{ gap: spacing.lg }}>
@@ -1632,6 +1848,12 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                       onDiffStateChange={setDiffStaleInfo}
                       refreshNonce={diffRefreshNonce}
                       onDiffSummary={handleDiffSummary}
+                      viewPrefs={diffViewPrefs}
+                      onUpdateViewPrefs={handleUpdateDiffViewPrefs}
+                      onScrollLockChange={setDiffScrollLocked}
+                      parentScrollGesture={verticalScrollGesture}
+                      expandCommand={diffExpandCommand}
+                      onExpandedStateChange={setDiffAllExpanded}
                     />
 
                     {item.head_sha && caller?.role !== 'read_only' ? (
@@ -2337,7 +2559,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 ) : null}
               </View>
             ) : null}
-          </ScrollView>
+            </ScrollView>
+          </GestureDetector>
 
           {/* Task-Scoped Mention Composer (shown cleanly on the Discussion tab) */}
           {activeTab === 'discussion' ? (
@@ -2366,6 +2589,23 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             item={item}
             onClose={() => setAssignRunOpen(false)}
             onDispatched={() => void loadItem()}
+          />
+          <DiffViewSettingsModal
+            visible={diffSettingsOpen}
+            topOffset={diffSettingsTop}
+            prefs={diffViewPrefs}
+            defaults={diffDefaults}
+            allFilesExpanded={diffAllExpanded}
+            hasFiles={(diffFilesCount ?? 0) > 0}
+            onChangePrefs={handleUpdateDiffViewPrefs}
+            onResetDefaults={handleResetDiffViewPrefs}
+            onExpandAll={() =>
+              setDiffExpandCommand((prev) => ({ nonce: (prev?.nonce ?? 0) + 1, expand: true }))
+            }
+            onCollapseAll={() =>
+              setDiffExpandCommand((prev) => ({ nonce: (prev?.nonce ?? 0) + 1, expand: false }))
+            }
+            onClose={() => setDiffSettingsOpen(false)}
           />
         </>
       )}

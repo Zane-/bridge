@@ -15,6 +15,7 @@ pub mod push;
 pub mod releases;
 pub mod review_summary;
 pub mod routes;
+pub mod skills;
 pub mod snippets;
 pub mod state;
 pub mod telemetry;

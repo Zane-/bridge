@@ -672,6 +672,31 @@ pub struct CompleteDispatchRun {
     pub usage: Option<RunUsage>,
 }
 
+/// Post-claim workspace update for [`BridgeStore::update_dispatch_run_workspace`], invoked when
+/// post-claim worktree provisioning rotates a merged branch or fails closed to read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDispatchRunWorkspace {
+    /// Target [`DispatchRun`] ID.
+    pub run_id: String,
+    /// Actual working directory where the turn executes.
+    pub cwd: String,
+    /// Actual active worktree branch (or `None` when running read-only in the base checkout).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    /// Actual enforced permission profile.
+    pub permission_profile: PermissionProfile,
+    /// When `true`, replaces the route's persisted `session_id` with [`Self::session_id`] (or
+    /// `""`) so the driver never resumes a session created in a different working directory.
+    #[serde(default)]
+    pub clear_session_id: bool,
+    /// Optional replacement preassigned session ID when `clear_session_id` is `true`.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
+    #[serde(default)]
+    pub expected_agent_id: Option<String>,
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -1326,6 +1351,18 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Updates a claimed/running dispatch run and its route with the actual workspace resolved
+    /// after claim (e.g. post-claim merged-branch rotation or fail-closed read-only fallback).
+    async fn update_dispatch_run_workspace(
+        &self,
+        input: UpdateDispatchRunWorkspace,
+    ) -> BridgeResult<(DispatchRun, SessionRoute)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "update_dispatch_run_workspace is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Marks a claimed/running dispatch run complete and updates its route state atomically.
     async fn complete_dispatch_run(
         &self,
@@ -1934,6 +1971,54 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<Option<String>> {
         let _ = (rule_id, scope_key);
         Ok(None)
+    }
+
+    // --- Project skills ---
+
+    /// Lists admin-managed skills for a project (or all projects when `project_slug` is `None`).
+    async fn list_project_skills(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<crate::ProjectSkill>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single admin-managed skill by ID.
+    async fn get_project_skill(&self, skill_id: &str) -> BridgeResult<Option<crate::ProjectSkill>> {
+        let _ = skill_id;
+        Ok(None)
+    }
+
+    /// Creates a new admin-managed skill for a project.
+    async fn create_project_skill(
+        &self,
+        input: crate::CreateProjectSkill,
+    ) -> BridgeResult<crate::ProjectSkill> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_project_skill is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Updates an existing admin-managed skill.
+    async fn update_project_skill(
+        &self,
+        skill_id: &str,
+        patch: crate::UpdateProjectSkill,
+    ) -> BridgeResult<crate::ProjectSkill> {
+        let _ = (skill_id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_project_skill is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Deletes an admin-managed skill, returning the owning project slug.
+    async fn delete_project_skill(&self, skill_id: &str) -> BridgeResult<String> {
+        let _ = skill_id;
+        Err(crate::BridgeError::Storage(
+            "delete_project_skill is not implemented for this store".to_string(),
+        ))
     }
 
     // --- Live event stream ---

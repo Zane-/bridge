@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bridge_core::{
-    AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message,
-    PermissionProfile, Project, RunEventData, RunEventInput, SessionRoute, SessionState,
-    TypingIndicator, now_rfc3339, now_utc,
+    AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
+    DispatchRunState, HubEvent, Message, PermissionProfile, Project, RunEventData, RunEventInput,
+    SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc,
+    select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -25,7 +26,7 @@ use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
     message_requests_read_only_mode, resolve_lead_routing, resolve_turn_model_selection,
-    resolve_turn_permission_profile_for_project, resolve_turn_phase,
+    resolve_turn_permission_profile_for_project, resolve_turn_phase, skill_mode_for_turn_phase,
 };
 use crate::run_live::LiveRun;
 use crate::worktree::{
@@ -1050,7 +1051,7 @@ async fn execute_single_trigger(
 
     // 5. Record-first atomic dispatch claim ("record first, act second").
     let caps = agent.driver.capabilities();
-    let needs_fresh_session =
+    let mut needs_fresh_session =
         force_rotate || existing_route.is_none_or(|r| r.session_id.trim().is_empty());
     let preassigned_session_id = if needs_fresh_session && caps.supports_preassigned_session_id {
         Some(Uuid::new_v4().to_string())
@@ -1065,7 +1066,7 @@ async fn execute_single_trigger(
         reply_channel: scope.reply_channel.clone(),
         runtime: caps.runtime.clone(),
         cwd: preview_cwd.to_string_lossy().to_string(),
-        worktree_branch: preview_branch,
+        worktree_branch: preview_branch.clone(),
         permission_profile: preview_profile,
         preassigned_session_id,
         trigger_seq: trigger.message.seq,
@@ -1093,7 +1094,7 @@ async fn execute_single_trigger(
         );
         return;
     }
-    let (Some(route), Some(run)) = (outcome.route, outcome.run) else {
+    let (Some(mut route), Some(run)) = (outcome.route, outcome.run) else {
         return;
     };
 
@@ -1117,6 +1118,50 @@ async fn execute_single_trigger(
     let worktree_branch = workspace.branch;
     let worktree_rotated_from = workspace.rotated_from;
     let worktree_dirty_warning = workspace.dirty_warning;
+
+    // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
+    // persist the actual workspace on both the run and route BEFORE starting the driver so live
+    // observers see the true branch and a directory mismatch never attempts `--resume`.
+    let cwd_diverged = effective_cwd != preview_cwd;
+    let branch_diverged = worktree_branch != preview_branch;
+    let profile_diverged = turn_profile != preview_profile;
+    if cwd_diverged || branch_diverged || profile_diverged {
+        let fallback_sid = if cwd_diverged {
+            needs_fresh_session = true;
+            if caps.supports_preassigned_session_id {
+                Some(Uuid::new_v4().to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ws_update = UpdateDispatchRunWorkspace {
+            run_id: run.id.clone(),
+            cwd: effective_cwd.to_string_lossy().to_string(),
+            worktree_branch: worktree_branch.clone(),
+            permission_profile: turn_profile,
+            clear_session_id: cwd_diverged,
+            session_id: fallback_sid.clone(),
+            expected_agent_id: None,
+        };
+        match agent.client.update_dispatch_run_workspace(&ws_update).await {
+            Ok((_updated_run, updated_route)) => {
+                route = updated_route;
+            }
+            Err(err) => {
+                warn!(
+                    agent = %agent_id,
+                    run_id = %run.id,
+                    error = %err,
+                    "failed to sync post-claim workspace update to Hub"
+                );
+                if cwd_diverged {
+                    route.session_id = fallback_sid.unwrap_or_default();
+                }
+            }
+        }
+    }
     let thread_meta = match scope.reply_channel.strip_prefix("thread:") {
         Some(tid) if !tid.trim().is_empty() => agent.client.get_thread(tid).await.ok(),
         _ => None,
@@ -1165,7 +1210,50 @@ async fn execute_single_trigger(
         debug!(run_id = %run.id, error = %err, "failed to mark run running");
     }
 
-    // 6. Gather bounded context & build provenance-tagged stdin prompt.
+    // 6. Gather bounded context, select trusted project skills for this turn's phase, and build
+    //    the provenance-tagged stdin prompt.
+    let trusted_skills = match agent.client.list_project_skills(project_slug).await {
+        Ok(list) => list,
+        Err(err) => {
+            warn!(
+                agent = %agent_id,
+                project = %project_slug,
+                run_id = %run.id,
+                error = %err,
+                "failed to load project skills; continuing without playbooks"
+            );
+            let err_event = [RunEventInput {
+                ts: None,
+                data: RunEventData::Error {
+                    message: format!("failed to load project skills: {err}"),
+                },
+            }];
+            if let Err(post_err) = agent.client.append_run_events(&run.id, &err_event).await {
+                debug!(run_id = %run.id, error = %post_err, "failed to record skills fetch error event");
+            }
+            Vec::new()
+        }
+    };
+    let skill_mode = skill_mode_for_turn_phase(turn_phase, turn_profile, &trigger.message);
+    let selected_skills = select_skills_for_mode(
+        &trusted_skills,
+        skill_mode,
+        DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
+    );
+    if !selected_skills.active_names.is_empty() || selected_skills.dropped_count > 0 {
+        let skill_event = [RunEventInput {
+            ts: None,
+            data: RunEventData::Skills {
+                mode: selected_skills.mode,
+                skills: selected_skills.active_names.clone(),
+                truncated: selected_skills.truncated_names.clone(),
+                dropped: selected_skills.dropped_count,
+            },
+        }];
+        if let Err(err) = agent.client.append_run_events(&run.id, &skill_event).await {
+            debug!(run_id = %run.id, error = %err, "failed to record active skills event");
+        }
+    }
     let channel_msgs = agent
         .client
         .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
@@ -1190,6 +1278,8 @@ async fn execute_single_trigger(
     let resume_existing = !needs_fresh_session && !route.session_id.trim().is_empty();
     let allow_approval_gated_merge =
         turn_profile == PermissionProfile::WorktreeEdit && trigger.allow_approval_gated_merge;
+    let skills_section = (!selected_skills.prompt_section.is_empty())
+        .then_some(selected_skills.prompt_section.as_str());
     let prompt = build_turn_prompt(&TurnPromptInput {
         agent_id,
         project: project_meta.as_ref(),
@@ -1207,6 +1297,7 @@ async fn execute_single_trigger(
         prior_context: &prior_context,
         new_messages: &new_messages,
         lead_roster: trigger.lead_roster.as_deref(),
+        skills_section,
     });
 
     // 7. Keep an honest live typing heartbeat running for the entire turn:

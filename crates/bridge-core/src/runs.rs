@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::skill::{MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_PROJECT, SkillMode};
 use crate::types::DispatchRunState;
 
 /// Hard cap on stored events per run. Past this a single `events_truncated` marker is kept.
@@ -151,6 +152,20 @@ pub enum RunEventData {
         /// Bounded, redacted message.
         message: String,
     },
+    /// Project skills injected into this turn's prompt.
+    Skills {
+        /// Turn mode used to filter matching skills.
+        mode: SkillMode,
+        /// Active skill names injected into the turn prompt, in priority order.
+        #[serde(default)]
+        skills: Vec<String>,
+        /// Active skill names whose bodies were truncated to fit the character budget.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        truncated: Vec<String>,
+        /// Number of matching skills omitted due to the prompt character budget.
+        #[serde(default)]
+        dropped: usize,
+    },
 }
 
 impl RunEventData {
@@ -165,6 +180,7 @@ impl RunEventData {
             Self::Usage(_) => "usage",
             Self::Steer { .. } => "steer",
             Self::Error { .. } => "error",
+            Self::Skills { .. } => "skills",
         }
     }
 
@@ -230,6 +246,34 @@ impl RunEventData {
                 let first = message.lines().next().unwrap_or_default();
                 Self::Error {
                     message: bound(&redact_secrets(first), MAX_RUN_ERROR_CHARS),
+                }
+            }
+            Self::Skills {
+                mode,
+                skills,
+                truncated,
+                dropped,
+            } => {
+                let clean: Vec<String> = skills
+                    .into_iter()
+                    .map(|s| bound(&redact_secrets(&s), MAX_SKILL_NAME_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .take(MAX_SKILLS_PER_PROJECT)
+                    .collect();
+                let clean_truncated: Vec<String> = truncated
+                    .into_iter()
+                    .map(|s| bound(&redact_secrets(&s), MAX_SKILL_NAME_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .take(MAX_SKILLS_PER_PROJECT)
+                    .collect();
+                if clean.is_empty() && dropped == 0 {
+                    return None;
+                }
+                Self::Skills {
+                    mode,
+                    skills: clean,
+                    truncated: clean_truncated,
+                    dropped,
                 }
             }
         };
@@ -619,5 +663,35 @@ mod tests {
             }
         );
         assert_eq!(SuccessRate::from_counts(2, 3).map(|r| r.0), Some(666_666));
+
+        let skills_ev = RunEvent {
+            run_id: "drun-1".into(),
+            seq: 4,
+            ts: "2026-12-27T00:00:01Z".into(),
+            data: RunEventData::Skills {
+                mode: SkillMode::Review,
+                skills: vec!["rust-review".into(), "security".into()],
+                truncated: vec!["rust-review".into()],
+                dropped: 1,
+            },
+        };
+        let sv: serde_json::Value = serde_json::to_value(&skills_ev).unwrap();
+        assert_eq!(sv["kind"], "skills");
+        assert_eq!(sv["data"]["mode"], "review");
+        assert_eq!(sv["data"]["truncated"], serde_json::json!(["rust-review"]));
+        assert_eq!(sv["data"]["dropped"], 1);
+        let back_skills: RunEvent = serde_json::from_value(sv).unwrap();
+        assert_eq!(back_skills, skills_ev);
+
+        assert!(
+            RunEventData::Skills {
+                mode: SkillMode::Build,
+                skills: vec![],
+                truncated: vec![],
+                dropped: 0,
+            }
+            .sanitized()
+            .is_none()
+        );
     }
 }

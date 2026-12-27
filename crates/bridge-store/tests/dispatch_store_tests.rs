@@ -6,6 +6,7 @@
 use bridge_core::{
     AgentRole, BridgeError, BridgeStore, ClaimDispatch, CompleteDispatchRun, DispatchRouteFilter,
     DispatchRunState, HubEvent, MessageSource, PermissionProfile, SessionState,
+    UpdateDispatchRunWorkspace,
 };
 use bridge_store::SqliteStore;
 
@@ -372,4 +373,83 @@ async fn dispatch_runs_record_immutable_worktree_branch_across_route_rotation() 
         reloaded_2.worktree_branch.as_deref(),
         Some("bridge/opus-mac/thread-rot-r2")
     );
+}
+
+#[tokio::test]
+async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_completion() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    // 1. Claim under old merged branch, then rotate mid-turn via update_dispatch_run_workspace.
+    let mut claim1 = sample_claim("opus-mac", "channel:general", 201, "worker-1");
+    claim1.permission_profile = PermissionProfile::WorktreeEdit;
+    claim1.cwd = "/tmp/wt/bridge/opus-mac/ch-general".to_string();
+    claim1.worktree_branch = Some("bridge/opus-mac/ch-general".to_string());
+    claim1.preassigned_session_id = Some("sess-initial".to_string());
+    let out1 = store.claim_dispatch(claim1).await.expect("claim 1");
+    let run1 = out1.run.expect("run 1");
+
+    // Cross-agent workspace update is forbidden.
+    let err = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: run1.id.clone(),
+            cwd: "/tmp/wt/bridge/opus-mac/ch-general".to_string(),
+            worktree_branch: Some("bridge/opus-mac/ch-general-r2".to_string()),
+            permission_profile: PermissionProfile::WorktreeEdit,
+            clear_session_id: false,
+            session_id: None,
+            expected_agent_id: Some("neon-mac".to_string()),
+        })
+        .await
+        .expect_err("other agent must be forbidden");
+    assert!(matches!(err, BridgeError::Forbidden));
+
+    // Owning agent updates rotated branch immediately before driver starts.
+    let (live_run, live_route) = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: run1.id.clone(),
+            cwd: "/tmp/wt/bridge/opus-mac/ch-general".to_string(),
+            worktree_branch: Some("bridge/opus-mac/ch-general-r2".to_string()),
+            permission_profile: PermissionProfile::WorktreeEdit,
+            clear_session_id: false,
+            session_id: None,
+            expected_agent_id: Some("opus-mac".to_string()),
+        })
+        .await
+        .expect("update rotated workspace");
+    assert_eq!(
+        live_run.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/ch-general-r2")
+    );
+    assert_eq!(
+        live_route.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/ch-general-r2")
+    );
+    assert_eq!(live_route.session_id, "sess-initial");
+
+    // 2. Now simulate worktree setup failure falling back to base checkout in ReadReviewReply:
+    //    both run and route reflect base cwd, ReadReviewReply, branch=None, and fresh session_id.
+    let (fb_run, fb_route) = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: run1.id.clone(),
+            cwd: "/tmp/base-repo".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::ReadReviewReply,
+            clear_session_id: true,
+            session_id: Some("sess-fallback-fresh".to_string()),
+            expected_agent_id: Some("opus-mac".to_string()),
+        })
+        .await
+        .expect("update fallback workspace");
+    assert_eq!(
+        fb_run.permission_profile,
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(fb_run.worktree_branch, None);
+    assert_eq!(fb_route.cwd, "/tmp/base-repo");
+    assert_eq!(
+        fb_route.permission_profile,
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(fb_route.worktree_branch, None);
+    assert_eq!(fb_route.session_id, "sess-fallback-fresh");
 }

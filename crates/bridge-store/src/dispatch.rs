@@ -5,7 +5,8 @@ use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState, UsdCost, now_rfc3339,
+    ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState, UpdateDispatchRunWorkspace,
+    UsdCost, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -1154,6 +1155,86 @@ pub(crate) fn claim_dispatch(
         route: Some(route),
         run: Some(run),
     })
+}
+
+pub(crate) fn update_dispatch_run_workspace(
+    conn: &mut Connection,
+    input: &UpdateDispatchRunWorkspace,
+) -> BridgeResult<(DispatchRun, SessionRoute)> {
+    let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
+    let cwd = require_non_empty("cwd", &input.cwd)?.to_string();
+    let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin update_dispatch_run_workspace tx", &err))?;
+
+    let existing_run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("dispatch run '{run_id}'")))?;
+
+    if let Some(expected) = input
+        .expected_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !existing_run.agent_id.eq_ignore_ascii_case(expected)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+
+    let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
+        BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
+    })?;
+
+    let worktree_branch = input
+        .worktree_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let next_session_id = if input.clear_session_id {
+        input
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        route.session_id.clone()
+    };
+
+    tx.execute(
+        "UPDATE dispatch_runs
+         SET permission_profile = ?1, worktree_branch = ?2
+         WHERE id = ?3",
+        params![input.permission_profile.as_str(), worktree_branch, run_id],
+    )
+    .map_err(|err| map_sqlite_err("update dispatch_run workspace", &err))?;
+
+    tx.execute(
+        "UPDATE session_routes
+         SET cwd = ?1, worktree_branch = ?2, permission_profile = ?3,
+             session_id = ?4, updated_at = ?5
+         WHERE id = ?6",
+        params![
+            cwd,
+            worktree_branch,
+            input.permission_profile.as_str(),
+            next_session_id,
+            now,
+            route.id,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("update session_route workspace", &err))?;
+
+    let updated_route = fetch_route_by_id(&tx, &route.id)?
+        .ok_or_else(|| BridgeError::Storage("updated session_route missing".to_string()))?;
+    let updated_run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::Storage("updated dispatch_run missing".to_string()))?;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit update_dispatch_run_workspace tx", &err))?;
+    Ok((updated_run, updated_route))
 }
 
 #[allow(clippy::too_many_lines)]

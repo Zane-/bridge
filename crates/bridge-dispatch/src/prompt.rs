@@ -54,6 +54,8 @@ pub struct TurnPromptInput<'a> {
     /// `Some(roster)` when this agent is the project's triage lead for an `@all` message; the
     /// roster lists the other agents it may hand off to. `None` for ordinary turns.
     pub lead_roster: Option<&'a [String]>,
+    /// Pre-budgeted `[PROJECT SKILLS]` section selected from trusted sources for this turn's mode.
+    pub skills_section: Option<&'a str>,
 }
 
 fn write_lead_triage(out: &mut String, roster: &[String]) {
@@ -200,6 +202,7 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
 
 /// Builds the complete, provenance-preserving stdin prompt delivered to the CLI driver.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     let mut out = String::new();
     let mode_label = if input.resumed {
@@ -260,6 +263,15 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
                 truncate_chars(proj.conventions.trim(), MAX_CONVENTIONS_CHARS)
             );
         }
+    }
+
+    if let Some(skills) = input
+        .skills_section
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{skills}");
     }
 
     if let Some(thread) = input.thread {

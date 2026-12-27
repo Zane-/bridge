@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
 pub mod runs;
+pub mod skill;
 pub mod store;
 pub mod time;
 pub mod types;
@@ -21,13 +22,13 @@ pub use auth::{
     verify_token_hash,
 };
 pub use autopilot::{
-    AutopilotAction, AutopilotRule, AutopilotRun, AutopilotRunOutcome, AutopilotTrigger,
-    CreateAutopilotRule, DEFAULT_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_COOLDOWN_SECS,
-    MAX_AUTOPILOT_DESCRIPTION_CHARS, MAX_AUTOPILOT_NAME_CHARS, MAX_AUTOPILOT_PROMPT_CHARS,
-    MAX_AUTOPILOT_RULES_PER_PROJECT, MAX_AUTOPILOT_RUNS_PER_RULE, MAX_SCHEDULE_INTERVAL_MINS,
-    MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS, RecordAutopilotRun,
-    UpdateAutopilotRule, ValidatedAutopilotSpec, all_required_suites_passed_for_sha,
-    render_autopilot_prompt, validate_autopilot_spec,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AutopilotAction, AutopilotRule, AutopilotRun,
+    AutopilotRunOutcome, AutopilotTrigger, CreateAutopilotRule, DEFAULT_AUTOPILOT_COOLDOWN_SECS,
+    MAX_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_DESCRIPTION_CHARS, MAX_AUTOPILOT_NAME_CHARS,
+    MAX_AUTOPILOT_PROMPT_CHARS, MAX_AUTOPILOT_RULES_PER_PROJECT, MAX_AUTOPILOT_RUNS_PER_RULE,
+    MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS,
+    RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
+    all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
 };
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use diff::{
@@ -58,6 +59,13 @@ pub use runs::{
     AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
     RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,
 };
+pub use skill::{
+    CreateProjectSkill, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, MAX_SKILL_BODY_CHARS,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_PROJECT,
+    MAX_SKILLS_PROMPT_CHAR_BUDGET, ProjectSkill, ProjectSkillsResponse, SelectedSkills, SkillMode,
+    SkillSource, UpdateProjectSkill, ValidatedSkillSpec, parse_skill_markdown,
+    select_skills_for_mode, validate_skill_spec,
+};
 pub use store::{
     AcquireLock, ApprovalFilter, BridgeStore, ChatSearchQuery, ClaimDispatch, ClaimItem,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateItem, CreateMilestone,
@@ -70,9 +78,9 @@ pub use store::{
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage,
     ProjectDispatchSettingsPatch, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
     ReleaseItem, ReleaseLock, ReviewQueueFilter, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview,
-    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, WAKEUP_EXTERNAL_REF_PREFIX,
-    thread_channel, thread_op_external_ref, validate_target_date,
+    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateDispatchRunWorkspace, UpdateItem,
+    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
+    WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref, validate_target_date,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,

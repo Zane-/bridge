@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
     DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, ProjectDispatchSettings,
-    RunEventInput, SessionRoute, SessionState, TypingIndicator,
+    ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute, SessionState,
+    TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -184,6 +185,35 @@ impl HubClient {
             .context("decode /api/messages")
     }
 
+    /// Fetches trusted skills (admin DB + default-branch `.bridge/skills/`) for `project_slug`.
+    ///
+    /// Returns an empty list on `404` so newer dispatchers stay compatible with older hubs.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or unexpected non-2xx status.
+    pub async fn list_project_skills(&self, project_slug: &str) -> Result<Vec<ProjectSkill>> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/projects/{}/skills",
+                self.base_url, project_slug
+            ))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/projects/{slug}/skills")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let parsed: ProjectSkillsResponse = ensure_ok(resp, "GET /api/projects/{slug}/skills")
+            .await?
+            .json()
+            .await
+            .context("decode /api/projects/{slug}/skills")?;
+        Ok(parsed.skills)
+    }
+
     /// Fetches global dispatch pause control, active waiters, and persisted session routes.
     ///
     /// # Errors
@@ -254,6 +284,37 @@ impl HubClient {
             .context("decode /api/dispatch/claim")
     }
 
+    /// Updates a claimed/running dispatch run and its route with the actual workspace resolved
+    /// after claim (e.g. post-claim merged-branch rotation or fail-closed read-only fallback).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn update_dispatch_run_workspace(
+        &self,
+        input: &UpdateDispatchRunWorkspace,
+    ) -> Result<(DispatchRun, SessionRoute)> {
+        let body = update_dispatch_run_workspace_payload(input);
+        let resp = self
+            .http
+            .patch(format!(
+                "{}/api/dispatch/runs/{}/workspace",
+                self.base_url, input.run_id
+            ))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("PATCH /api/dispatch/runs/{id}/workspace")?;
+        let parsed: CompleteRunResponse =
+            ensure_ok(resp, "PATCH /api/dispatch/runs/{id}/workspace")
+                .await?
+                .json()
+                .await
+                .context("decode /api/dispatch/runs/{id}/workspace")?;
+        Ok((parsed.run, parsed.route))
+    }
+
     /// Marks a claimed dispatch run complete and updates its route state atomically.
     ///
     /// # Errors
@@ -262,17 +323,7 @@ impl HubClient {
         &self,
         input: &CompleteDispatchRun,
     ) -> Result<(DispatchRun, SessionRoute)> {
-        let body = json!({
-            "run_state": input.run_state,
-            "session_state": input.session_state,
-            "session_id": input.session_id,
-            "clear_session_id": input.clear_session_id,
-            "last_dispatched_seq": input.last_dispatched_seq,
-            "human_triggered": input.human_triggered,
-            "summary": input.summary,
-            "error": input.error,
-            "usage": input.usage,
-        });
+        let body = complete_dispatch_run_payload(input);
         let resp = self
             .http
             .post(format!(
@@ -525,6 +576,31 @@ fn split_sse_frame(buf: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn complete_dispatch_run_payload(input: &CompleteDispatchRun) -> Value {
+    json!({
+        "run_state": input.run_state,
+        "session_state": input.session_state,
+        "session_id": input.session_id,
+        "clear_session_id": input.clear_session_id,
+        "last_dispatched_seq": input.last_dispatched_seq,
+        "human_triggered": input.human_triggered,
+        "summary": input.summary,
+        "error": input.error,
+        "worktree_branch": input.worktree_branch,
+        "usage": input.usage,
+    })
+}
+
+fn update_dispatch_run_workspace_payload(input: &UpdateDispatchRunWorkspace) -> Value {
+    json!({
+        "cwd": input.cwd,
+        "worktree_branch": input.worktree_branch,
+        "permission_profile": input.permission_profile,
+        "clear_session_id": input.clear_session_id,
+        "session_id": input.session_id,
+    })
+}
+
 /// Parses one SSE frame into a [`HubEvent`] when it carries a JSON `data:` payload.
 #[must_use]
 pub fn parse_sse_frame(frame: &str) -> Option<HubEvent> {
@@ -550,5 +626,51 @@ pub fn parse_sse_frame(frame: &str) -> Option<HubEvent> {
             debug!(error = %err, "ignoring non-HubEvent SSE frame");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge_core::{DispatchRunState, PermissionProfile};
+
+    use super::*;
+
+    #[test]
+    fn complete_and_workspace_payloads_forward_worktree_branch_and_fallback_fields() {
+        let complete = CompleteDispatchRun {
+            run_id: "drun-1".to_string(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: Some("sess-1".to_string()),
+            clear_session_id: false,
+            last_dispatched_seq: Some(42),
+            human_triggered: true,
+            summary: Some("done".to_string()),
+            error: None,
+            expected_agent_id: None,
+            worktree_branch: Some("bridge/opus-mac/ch-general-r2".to_string()),
+            usage: None,
+        };
+        let complete_json = complete_dispatch_run_payload(&complete);
+        assert_eq!(
+            complete_json["worktree_branch"],
+            "bridge/opus-mac/ch-general-r2"
+        );
+
+        let ws = UpdateDispatchRunWorkspace {
+            run_id: "drun-1".to_string(),
+            cwd: "/repo/base".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::ReadReviewReply,
+            clear_session_id: true,
+            session_id: Some("fresh-sid".to_string()),
+            expected_agent_id: None,
+        };
+        let ws_json = update_dispatch_run_workspace_payload(&ws);
+        assert_eq!(ws_json["cwd"], "/repo/base");
+        assert!(ws_json["worktree_branch"].is_null());
+        assert_eq!(ws_json["permission_profile"], "read_review_reply");
+        assert_eq!(ws_json["clear_session_id"], true);
+        assert_eq!(ws_json["session_id"], "fresh-sid");
     }
 }

@@ -11,11 +11,11 @@ use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
     ChatSearchHit, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
-    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, NotificationPreferences,
-    PermissionProfile, Priority, Project, ProjectChannel, ProjectDispatchSettings, PushDevice,
-    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchScope,
-    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
-    WorkItem,
+    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, Milestone,
+    MilestoneStatus, NotificationPreferences, PermissionProfile, Priority, Project, ProjectChannel,
+    ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
+    TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
@@ -230,6 +230,9 @@ pub struct CreateItem {
     /// When `true`, marks this item as a read-only mirror of an external tracker (e.g. git tasks).
     #[serde(default)]
     pub external_readonly: bool,
+    /// Optional roadmap milestone ID (must belong to the same project).
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
@@ -288,9 +291,100 @@ pub struct UpdateItem {
     /// Replacement proof-linked acceptance criteria checklist.
     #[serde(default)]
     pub acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
+    /// Updated roadmap milestone ID (same project). Ignored when `clear_milestone == true`.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
+    /// When `true`, unschedules the item (clears `milestone_id`).
+    #[serde(default)]
+    pub clear_milestone: bool,
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+}
+
+/// Input for [`BridgeStore::create_milestone`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMilestone {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Short title.
+    pub title: String,
+    /// Markdown description.
+    #[serde(default)]
+    pub description: String,
+    /// Initial status (defaults to `planned`).
+    #[serde(default)]
+    pub status: Option<MilestoneStatus>,
+    /// Optional `YYYY-MM-DD` target date.
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// Optional display order (defaults to after the last milestone in the project).
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+    /// Creator handle.
+    pub created_by: String,
+}
+
+/// Partial update for [`BridgeStore::update_milestone`]. `None` fields are left unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMilestone {
+    /// Updated title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Updated status.
+    #[serde(default)]
+    pub status: Option<MilestoneStatus>,
+    /// Updated `YYYY-MM-DD` target date. Ignored when `clear_target_date == true`.
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// When `true`, clears `target_date`.
+    #[serde(default)]
+    pub clear_target_date: bool,
+    /// Updated display order.
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+}
+
+/// Validates a milestone `target_date` as a real `YYYY-MM-DD` calendar date.
+///
+/// # Errors
+/// Returns [`crate::BridgeError::InvalidInput`] for anything else.
+pub fn validate_target_date(raw: &str) -> crate::BridgeResult<String> {
+    let trimmed = raw.trim();
+    let invalid = || {
+        crate::BridgeError::InvalidInput(format!(
+            "target_date '{trimmed}' must be a calendar date in YYYY-MM-DD form"
+        ))
+    };
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let year: u32 = trimmed[0..4].parse().map_err(|_| invalid())?;
+    let month: u32 = trimmed[5..7].parse().map_err(|_| invalid())?;
+    let day: u32 = trimmed[8..10].parse().map_err(|_| invalid())?;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if year < 1970 || day == 0 || day > max_day {
+        return Err(invalid());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Query filter for [`BridgeStore::list_items`].
@@ -311,6 +405,9 @@ pub struct ItemFilter {
     /// Restrict to a specific assignee ID.
     #[serde(default)]
     pub assignee_id: Option<String>,
+    /// Restrict to one milestone ID, or to unscheduled items when set to `"none"`.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     /// Maximum number of items to return.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -1240,6 +1337,51 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<usize> {
         let _ = (exclude_worker_id, agent_id);
         Ok(0)
+    }
+
+    /// Lists a project's roadmap milestones in `(sort_order, created_at)` order with rollups.
+    async fn list_milestones(&self, project_slug: &str) -> BridgeResult<Vec<Milestone>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Lists milestones across every project (bootstrap hydration).
+    async fn list_all_milestones(&self) -> BridgeResult<Vec<Milestone>> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches one milestone with its rollup.
+    async fn get_milestone(&self, milestone_id: &str) -> BridgeResult<Option<Milestone>> {
+        let _ = milestone_id;
+        Ok(None)
+    }
+
+    /// Creates a milestone.
+    async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_milestone is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Applies a partial update to a milestone.
+    async fn update_milestone(
+        &self,
+        milestone_id: &str,
+        patch: UpdateMilestone,
+    ) -> BridgeResult<Milestone> {
+        let _ = (milestone_id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_milestone is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Deletes a milestone, unscheduling its items. Returns the number of items unscheduled.
+    async fn delete_milestone(&self, milestone_id: &str) -> BridgeResult<usize> {
+        let _ = milestone_id;
+        Err(crate::BridgeError::Storage(
+            "delete_milestone is not implemented for this store".to_string(),
+        ))
     }
 
     /// Fetches one dispatch run by id.

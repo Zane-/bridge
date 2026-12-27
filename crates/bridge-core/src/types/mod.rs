@@ -13,8 +13,8 @@ pub use models::{
     ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest, AttachmentMeta, ChatSearchHit,
     ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun,
     DriverCapabilities, ForumThread, HandoffPacket, HubEvent, LocalProjectDispatch, Message,
-    MessageRead, MessageReadEvent, NotificationPreferences, Project, ProjectChannel,
-    ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
-    SearchHitKind, SearchScope, SessionRoute, StoredAttachment, ThreadFollow, TokenRecord,
-    TypingIndicator, WorkItem,
+    MessageRead, MessageReadEvent, Milestone, MilestoneCounts, MilestoneStatus,
+    NotificationPreferences, Project, ProjectChannel, ProjectDispatchSettings, PushDevice,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, SearchHitKind, SearchScope,
+    SessionRoute, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

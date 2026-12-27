@@ -390,6 +390,22 @@ CREATE TABLE IF NOT EXISTS project_channels (
 
 CREATE INDEX IF NOT EXISTS idx_project_channels_project_created
     ON project_channels (project_slug, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS milestones (
+    id TEXT PRIMARY KEY,
+    project_slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'planned',
+    target_date TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_milestones_project_order
+    ON milestones (project_slug, sort_order ASC, created_at ASC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -642,6 +658,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "is_draft",
             "ALTER TABLE work_items ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "milestone_id",
+            "ALTER TABLE work_items ADD COLUMN milestone_id TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -654,6 +674,11 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         [],
     )
     .map_err(|err| map_sqlite_err("create idx_work_items_parent", &err))?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_items_milestone ON work_items (milestone_id) WHERE milestone_id IS NOT NULL",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("create idx_work_items_milestone", &err))?;
     Ok(())
 }
 

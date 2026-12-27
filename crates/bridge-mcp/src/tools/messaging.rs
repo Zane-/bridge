@@ -334,7 +334,9 @@ impl WaitMatcher {
             | HubEvent::TypingUpdated { .. }
             | HubEvent::SessionUpdated(_)
             | HubEvent::RunUpdated(_)
-            | HubEvent::RunEvent { .. } => Ok(false),
+            | HubEvent::RunEvent { .. }
+            | HubEvent::MilestoneUpdated(_)
+            | HubEvent::MilestoneDeleted { .. } => Ok(false),
         }
     }
 

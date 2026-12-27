@@ -185,6 +185,7 @@ impl DiscordBridge {
     /// # Errors
     /// Returns [`BridgeError::Connector`] if posting to Discord fails after retries, or any
     /// underlying storage error while resolving the target project.
+    #[allow(clippy::too_many_lines)] // exhaustive HubEvent match; the tail is one no-op arm
     pub async fn handle_hub_event(&self, event: &HubEvent) -> BridgeResult<Option<String>> {
         match event {
             HubEvent::MessagePosted(msg) => {
@@ -284,7 +285,9 @@ impl DiscordBridge {
             | HubEvent::SessionUpdated(_)
             | HubEvent::ApprovalUpdated(_)
             | HubEvent::RunUpdated(_)
-            | HubEvent::RunEvent { .. } => Ok(None),
+            | HubEvent::RunEvent { .. }
+            | HubEvent::MilestoneUpdated(_)
+            | HubEvent::MilestoneDeleted { .. } => Ok(None),
         }
     }
 

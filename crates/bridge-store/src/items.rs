@@ -28,7 +28,7 @@ pub(crate) const ITEM_COLUMNS: &str = "
     author_id, author_model, assignee_id, lease_expires_at, lease_note,
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-    created_at, updated_at, claimed_at, is_draft
+    created_at, updated_at, claimed_at, is_draft, milestone_id
 ";
 
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
@@ -117,6 +117,9 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
         blocked_by: decode_json("work_items.blocked_by_json", &blocked_by_raw)?,
         acceptance_criteria: decode_json("work_items.acceptance_criteria_json", &ac_raw)?,
         external_readonly: external_readonly_raw != 0,
+        milestone_id: row
+            .get(26)
+            .map_err(|err| map_sqlite_err("read work_items.milestone_id", &err))?,
         created_at: row
             .get(22)
             .map_err(|err| map_sqlite_err("read work_items.created_at", &err))?,
@@ -303,6 +306,32 @@ fn validate_blocked_by(
     Ok(cleaned)
 }
 
+/// Validates that `raw` names an existing milestone in `project_slug` (blank -> `None`).
+fn validate_milestone_id(
+    conn: &Connection,
+    project_slug: &str,
+    raw: Option<&str>,
+) -> BridgeResult<Option<String>> {
+    let Some(milestone_id) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT project_slug FROM milestones WHERE id = ?1",
+            params![milestone_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query milestone project", &err))?;
+    match owner {
+        None => Err(BridgeError::NotFound(format!("milestone '{milestone_id}'"))),
+        Some(owner) if owner != project_slug => Err(BridgeError::InvalidInput(format!(
+            "milestone '{milestone_id}' belongs to project '{owner}', not '{project_slug}'"
+        ))),
+        Some(_) => Ok(Some(milestone_id.to_string())),
+    }
+}
+
 fn reject_forged_pr_merge(
     pr_number: Option<u64>,
     next_status: Option<ItemStatus>,
@@ -338,6 +367,7 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
 
     let parent_id = validate_parent_id(&tx, Some(&id), &project_slug, input.parent_id.as_deref())?;
     let blocked_by = validate_blocked_by(&tx, Some(&id), &project_slug, &input.blocked_by)?;
+    let milestone_id = validate_milestone_id(&tx, &project_slug, input.milestone_id.as_deref())?;
     let blocked_by_json = encode_json("work_items.blocked_by_json", &blocked_by)?;
     let ac_json = encode_json("work_items.acceptance_criteria_json", &acceptance_criteria)?;
 
@@ -347,13 +377,13 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
             author_id, author_model, assignee_id, lease_expires_at, lease_note,
             pr_number, pr_url, branch, head_sha, checks_status, is_draft,
             parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-            created_at, updated_at
+            created_at, updated_at, milestone_id
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, NULL, NULL, NULL,
             ?11, ?12, ?13, ?14, ?15, ?16,
             ?17, ?18, ?19, ?20,
-            ?21, ?22
+            ?21, ?22, ?23
         )",
         params![
             id,
@@ -378,6 +408,7 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
             i64::from(input.external_readonly),
             now,
             now,
+            milestone_id,
         ],
     );
 
@@ -419,6 +450,7 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
         blocked_by,
         acceptance_criteria,
         external_readonly: input.external_readonly,
+        milestone_id,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -478,6 +510,11 @@ fn apply_update_fields(
     if let Some(raw_ac) = patch.acceptance_criteria {
         item.acceptance_criteria = normalize_acceptance_criteria(&raw_ac)?;
     }
+    if patch.clear_milestone {
+        item.milestone_id = None;
+    } else if let Some(raw_milestone) = patch.milestone_id {
+        item.milestone_id = validate_milestone_id(tx, &item.project_slug, Some(&raw_milestone))?;
+    }
     Ok(())
 }
 
@@ -524,7 +561,8 @@ pub(crate) fn update_item(
          SET title = ?1, kind = ?2, status = ?3, priority = ?4, description = ?5,
              external_id = ?6, pr_number = ?7, pr_url = ?8, branch = ?9,
              head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
-             blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16
+             blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16,
+             milestone_id = ?18
          WHERE id = ?17",
         params![
             item.title,
@@ -544,6 +582,7 @@ pub(crate) fn update_item(
             ac_json,
             item.updated_at,
             item.id,
+            item.milestone_id,
         ],
     );
 
@@ -618,6 +657,14 @@ pub(crate) fn list_items(conn: &Connection, filter: &ItemFilter) -> BridgeResult
     if let Some(ref assignee_id) = filter.assignee_id {
         sql.push_str(" AND assignee_id = ?");
         values.push(Value::Text(assignee_id.clone()));
+    }
+    match filter.milestone_id.as_deref().map(str::trim) {
+        None | Some("") => {}
+        Some(m) if m.eq_ignore_ascii_case("none") => sql.push_str(" AND milestone_id IS NULL"),
+        Some(m) => {
+            sql.push_str(" AND milestone_id = ?");
+            values.push(Value::Text(m.to_string()));
+        }
     }
 
     sql.push_str(" ORDER BY priority ASC, created_at ASC, rowid ASC");

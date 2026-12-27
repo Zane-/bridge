@@ -195,6 +195,7 @@ async fn subscribe_broadcasts_all_write_events_in_order() {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            milestone_id: None,
             from_github_sync: false,
         })
         .await
@@ -296,6 +297,7 @@ async fn multi_connection_wal_claim_race_allows_exactly_one_winner() {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            milestone_id: None,
             from_github_sync: false,
         })
         .await

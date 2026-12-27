@@ -341,10 +341,107 @@ pub struct WorkItem {
     /// and rejects edits through Bridge REST/MCP endpoints.
     #[serde(default)]
     pub external_readonly: bool,
+    /// Optional roadmap milestone (same project) this item is scheduled under.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
     /// RFC 3339 UTC last-modified timestamp.
     pub updated_at: String,
+}
+
+/// Lifecycle status of a roadmap [`Milestone`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MilestoneStatus {
+    /// Scheduled but not started.
+    #[default]
+    Planned,
+    /// Currently being worked on.
+    Active,
+    /// All planned work shipped.
+    Completed,
+    /// Hidden from the default roadmap view.
+    Archived,
+}
+
+impl MilestoneStatus {
+    /// Stable lowercase storage/wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Active => "active",
+            Self::Completed => "completed",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+impl std::str::FromStr for MilestoneStatus {
+    type Err = crate::BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "planned" => Ok(Self::Planned),
+            "active" => Ok(Self::Active),
+            "completed" => Ok(Self::Completed),
+            "archived" => Ok(Self::Archived),
+            other => Err(crate::BridgeError::InvalidInput(format!(
+                "invalid milestone status '{other}' (expected planned, active, completed, or archived)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for MilestoneStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Server-computed rollup of the work items scheduled under a [`Milestone`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneCounts {
+    /// All items in the milestone.
+    pub total: u32,
+    /// Items that are `merged` or `closed`.
+    pub done: u32,
+    /// Items that are `in_progress` or `changes_requested`.
+    pub in_progress: u32,
+    /// Items that are `in_review` or `approved`.
+    pub in_review: u32,
+    /// Items with `blocked` status or at least one unresolved `blocked_by` dependency.
+    pub blocked: u32,
+}
+
+/// Roadmap milestone grouping work items within one project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Milestone {
+    /// Unique identifier.
+    pub id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Short title (e.g. `"v0.6 Roadmap"`).
+    pub title: String,
+    /// Markdown description.
+    #[serde(default)]
+    pub description: String,
+    /// Lifecycle status.
+    pub status: MilestoneStatus,
+    /// Optional target calendar date (`YYYY-MM-DD`, no time zone).
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// Ascending display order within the project.
+    pub sort_order: i64,
+    /// Handle that created the milestone.
+    pub created_by: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC last-modified timestamp.
+    pub updated_at: String,
+    /// Server-computed item rollup.
+    pub counts: MilestoneCounts,
 }
 
 /// Structured issue reported inside a [`ReviewRecord`].
@@ -551,6 +648,15 @@ pub enum HubEvent {
         /// The stored event.
         event: crate::runs::RunEvent,
     },
+    /// A roadmap milestone was created, edited, or its item rollup changed.
+    MilestoneUpdated(Milestone),
+    /// A roadmap milestone was deleted (its items were unscheduled).
+    MilestoneDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted milestone ID.
+        milestone_id: String,
+    },
 }
 
 impl HubEvent {
@@ -570,6 +676,8 @@ impl HubEvent {
             Self::ApprovalUpdated(_) => "approval_updated",
             Self::RunUpdated(_) => "run_updated",
             Self::RunEvent { .. } => "run_event",
+            Self::MilestoneUpdated(_) => "milestone_updated",
+            Self::MilestoneDeleted { .. } => "milestone_deleted",
         }
     }
 
@@ -580,13 +688,14 @@ impl HubEvent {
             Self::MessagePosted(msg) | Self::MessageUpdated(msg) => Some(msg.project_slug.as_str()),
             Self::ItemUpdated(item) => Some(item.project_slug.as_str()),
             Self::ThreadUpdated(thread) => Some(thread.project_slug.as_str()),
-            Self::LockChanged { project_slug, .. } | Self::TypingUpdated { project_slug, .. } => {
-                Some(project_slug.as_str())
-            }
+            Self::LockChanged { project_slug, .. }
+            | Self::TypingUpdated { project_slug, .. }
+            | Self::RunEvent { project_slug, .. }
+            | Self::MilestoneDeleted { project_slug, .. } => Some(project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),
-            Self::RunEvent { project_slug, .. } => Some(project_slug.as_str()),
+            Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
         }
     }

@@ -32,6 +32,9 @@ pub struct ListItemsQuery {
     pub priority: Option<String>,
     #[serde(default)]
     pub assignee_id: Option<String>,
+    /// Milestone ID, or `none` for unscheduled items.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -61,6 +64,7 @@ pub async fn list_items(
             status,
             priority,
             assignee_id: clean_opt(query.assignee_id),
+            milestone_id: clean_opt(query.milestone_id),
             limit: query.limit,
         })
         .await?;
@@ -103,6 +107,8 @@ pub struct CreateItemRequest {
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
     #[serde(default)]
     pub external_readonly: bool,
+    #[serde(default)]
+    pub milestone_id: Option<String>,
 }
 
 /// `POST /api/items`
@@ -137,6 +143,7 @@ pub async fn create_item(
             blocked_by: body.blocked_by,
             acceptance_criteria: body.acceptance_criteria,
             external_readonly: body.external_readonly,
+            milestone_id: body.milestone_id,
             from_github_sync: false,
         })
         .await?;

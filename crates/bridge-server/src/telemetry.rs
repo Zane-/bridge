@@ -798,6 +798,7 @@ mod tests {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            milestone_id: None,
             created_at: format_timestamp(old_claim),
             updated_at: format_timestamp(recent_sync),
         };

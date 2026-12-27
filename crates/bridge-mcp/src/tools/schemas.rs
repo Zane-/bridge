@@ -190,7 +190,9 @@ fn item_update_tool_definition() -> ToolDefinition {
                     "type": "array",
                     "items": acceptance_criterion_schema(),
                     "maxItems": 30
-                }
+                },
+                "milestone_id": { "type": "string", "description": "Schedule the item under this roadmap milestone (same project)." },
+                "clear_milestone": { "type": "boolean", "description": "When true, unschedules the item (removes milestone_id)." }
             },
             "required": ["item_id"],
             "additionalProperties": false
@@ -232,7 +234,8 @@ fn item_create_tool_definition() -> ToolDefinition {
                     "maxItems": 30,
                     "description": "Optional proof-linked acceptance criteria checklist."
                 },
-                "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. Penny git task)." }
+                "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. Penny git task)." },
+                "milestone_id": { "type": "string", "description": "Optional roadmap milestone ID in the same project." }
             },
             "required": ["project_slug", "title", "kind"],
             "additionalProperties": false
@@ -255,6 +258,7 @@ fn item_tool_definitions() -> Vec<ToolDefinition> {
                     "status": item_status_schema(),
                     "priority": priority_schema(),
                     "assignee_id": { "type": "string", "description": "Filter by current claim holder." },
+                    "milestone_id": { "type": "string", "description": "Filter by roadmap milestone ID, or 'none' for unscheduled items." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum items to return." }
                 },
                 "required": [],
@@ -660,10 +664,45 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 32 Bridge MCP tool definitions.
+fn milestone_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_milestone_list",
+            "List a project's roadmap milestones in display order, each with server-computed item counts (total, done, in_progress, in_review, blocked).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Project slug." }
+                },
+                "required": ["project_slug"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_milestone_upsert",
+            "Create a roadmap milestone (omit milestone_id; project_slug and title required) or edit one (pass milestone_id). Schedule items under it with bridge_item_update milestone_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "milestone_id": { "type": "string", "description": "Existing milestone to edit; omit to create." },
+                    "project_slug": { "type": "string", "description": "Owning project slug (required when creating)." },
+                    "title": { "type": "string", "maxLength": 200 },
+                    "description": { "type": "string", "description": "Markdown description." },
+                    "status": { "type": "string", "enum": ["planned", "active", "completed", "archived"] },
+                    "target_date": { "type": "string", "description": "Target date as YYYY-MM-DD; an empty string clears it." },
+                    "sort_order": { "type": "integer", "description": "Ascending display order (defaults to last)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Returns the complete deterministic list of all 34 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(32);
+    let mut defs = Vec::with_capacity(34);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -675,5 +714,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     }
     defs.extend(forum_tool_definitions());
     defs.extend(approval_tool_definitions());
+    defs.extend(milestone_tool_definitions());
     defs
 }

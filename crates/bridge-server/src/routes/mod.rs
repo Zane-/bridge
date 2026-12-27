@@ -8,6 +8,7 @@ mod dispatch;
 mod events;
 mod handoff;
 mod items;
+mod milestones;
 mod notifications;
 mod releases;
 mod repos;
@@ -46,6 +47,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .merge(repos::routes())
         .merge(runs::routes())
+        .merge(milestones::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/agents",

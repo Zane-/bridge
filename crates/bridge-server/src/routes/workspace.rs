@@ -235,6 +235,10 @@ pub async fn get_bootstrap(
     } else {
         Vec::new()
     };
+    let milestones = match active_project.as_deref() {
+        Some(slug) => state.store.list_milestones(slug).await?,
+        None => Vec::new(),
+    };
     let notification_prefs = state.store.get_notification_prefs(&caller.agent_id).await?;
     let bridges = state
         .bridges
@@ -249,6 +253,7 @@ pub async fn get_bootstrap(
         "active_project": active_project,
         "agents": agents,
         "items": items,
+        "milestones": milestones,
         "reviews": reviews,
         "review_summaries": review_summaries,
         "locks": locks,

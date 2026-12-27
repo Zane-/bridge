@@ -9,6 +9,7 @@ mod helpers;
 mod items;
 mod locks;
 mod messages;
+mod milestones;
 mod notifications;
 mod projects;
 mod releases;

@@ -29,6 +29,7 @@ fn task(title: &str, author: &str, blocked_by: Vec<String>) -> CreateItem {
         blocked_by,
         acceptance_criteria: Vec::new(),
         external_readonly: false,
+        milestone_id: None,
         from_github_sync: false,
     }
 }

@@ -76,13 +76,6 @@ export function formatTokenCount(n?: number | null): string {
   return `${(n / 1_000_000).toFixed(2)}M`;
 }
 
-export function formatUsd(usd?: number | null): string {
-  if (usd == null || !Number.isFinite(usd) || usd < 0) return '';
-  if (usd === 0) return '$0.00';
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  return `$${usd.toFixed(2)}`;
-}
-
 export function formatRunScope(scopeKey: string): string {
   if (scopeKey.startsWith('pr:')) return `PR #${scopeKey.slice(3)}`;
   if (scopeKey.startsWith('channel:')) return `#${scopeKey.slice(8)}`;
@@ -348,11 +341,6 @@ export function LiveRunCard({
           {totalTokens != null ? (
             <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
               {`· ${formatTokenCount(totalTokens)} tok`}
-            </Text>
-          ) : null}
-          {run.cost_usd != null ? (
-            <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
-              {`· ${formatUsd(run.cost_usd)}`}
             </Text>
           ) : null}
         </View>

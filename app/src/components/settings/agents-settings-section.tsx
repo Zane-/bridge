@@ -8,7 +8,6 @@ import { Icon, type IconName } from '@/components/icon';
 import {
   formatRunDuration,
   formatTokenCount,
-  formatUsd,
 } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
 import { classifyModel, formatRelativeTime } from '@/lib/format';
@@ -366,14 +365,6 @@ function AgentStatsStrip({ stats }: { stats?: AgentRunStats }) {
           <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
           <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
             {`${formatTokenCount(totalTokens)} tok`}
-          </Text>
-        </>
-      ) : null}
-      {stats.cost_usd > 0 ? (
-        <>
-          <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
-          <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
-            {formatUsd(stats.cost_usd)}
           </Text>
         </>
       ) : null}

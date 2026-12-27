@@ -340,6 +340,29 @@ export interface CallerInfo {
   role: AgentRole;
 }
 
+export interface TokenRecord {
+  id: string;
+  name: string;
+  agent_id: string;
+  role: AgentRole;
+  token_prefix: string;
+  created_at: string;
+  revoked_at?: string | null;
+  model?: string | null;
+}
+
+export interface CreateTokenInput {
+  name: string;
+  agent_id: string;
+  role: AgentRole;
+  model?: string | null;
+}
+
+export interface CreatedToken {
+  record: TokenRecord;
+  plaintext: string;
+}
+
 export type SessionState = 'idle' | 'working' | 'needs_input' | 'done' | 'failed' | 'paused';
 
 export type PermissionProfile = 'read_review_reply' | 'worktree_edit';

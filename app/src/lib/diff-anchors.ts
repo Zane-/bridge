@@ -167,17 +167,21 @@ function findBestLineKeyInFile(
     }
   }
 
-  // Pass 3: deleted/old line within `[startLine, rangeEnd]`
-  for (let hIdx = 0; hIdx < file.hunks.length; hIdx += 1) {
-    const hunk = file.hunks[hIdx];
-    for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
-      const line: DiffLine = hunk.lines[lIdx];
-      if (
-        typeof line.old_line === 'number' &&
-        line.old_line >= startLine &&
-        line.old_line <= rangeEnd
-      ) {
-        return { lineKey: `${hIdx}:${lIdx}`, anchorLine: line.old_line };
+  // Pass 3: only for fully deleted files (which have no `new_line` values), match `old_line`
+  // within `[startLine, rangeEnd]`. For modified/added/renamed files, fall back to file-level
+  // findings instead of risking pinning onto an unrelated deleted line sharing that old line #.
+  if (file.status === 'deleted') {
+    for (let hIdx = 0; hIdx < file.hunks.length; hIdx += 1) {
+      const hunk = file.hunks[hIdx];
+      for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+        const line: DiffLine = hunk.lines[lIdx];
+        if (
+          typeof line.old_line === 'number' &&
+          line.old_line >= startLine &&
+          line.old_line <= rangeEnd
+        ) {
+          return { lineKey: `${hIdx}:${lIdx}`, anchorLine: line.old_line };
+        }
       }
     }
   }

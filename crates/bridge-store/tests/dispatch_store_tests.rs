@@ -58,6 +58,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
     assert_eq!(route.turn_count, 0);
     assert_eq!(run.state, DispatchRunState::Claimed);
     assert_eq!(run.trigger_seq, 42);
+    assert_eq!(run.worktree_branch, None);
 
     // Emits SessionUpdated event.
     let ev = rx.try_recv().expect("session updated event");
@@ -289,4 +290,60 @@ async fn active_waiters_respect_grace_window_and_immediate_release() {
         .await
         .expect("list opus");
     assert_eq!(opus_waiters.len(), 0);
+}
+
+#[tokio::test]
+async fn dispatch_runs_record_immutable_worktree_branch_across_route_rotation() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    let mut claim1 = sample_claim("opus-mac", "thread:rot", 101, "worker-1");
+    claim1.worktree_branch = Some("bridge/opus-mac/thread-rot".to_string());
+    let out1 = store.claim_dispatch(claim1).await.expect("claim 1");
+    let run1 = out1.run.expect("run 1");
+    assert_eq!(
+        run1.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot")
+    );
+    store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run1.id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: Some(101),
+            human_triggered: true,
+            summary: None,
+            error: None,
+            expected_agent_id: None,
+            usage: None,
+        })
+        .await
+        .expect("complete run 1");
+
+    // Second turn on the same route rotates to a fresh branch.
+    let mut claim2 = sample_claim("opus-mac", "thread:rot", 102, "worker-1");
+    claim2.worktree_branch = Some("bridge/opus-mac/thread-rot-r2".to_string());
+    let out2 = store.claim_dispatch(claim2).await.expect("claim 2");
+    let run2 = out2.run.expect("run 2");
+    assert_eq!(
+        run2.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot-r2")
+    );
+
+    // Reloading run1 still reports run1's original branch, not the route's new branch.
+    let history = store
+        .list_dispatch_runs(Some("bridge"), Some("opus-mac"), 10)
+        .await
+        .expect("list runs");
+    let reloaded_1 = history.iter().find(|r| r.id == run1.id).expect("find run1");
+    let reloaded_2 = history.iter().find(|r| r.id == run2.id).expect("find run2");
+    assert_eq!(
+        reloaded_1.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot")
+    );
+    assert_eq!(
+        reloaded_2.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot-r2")
+    );
 }

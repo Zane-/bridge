@@ -11,7 +11,8 @@ use bridge_core::{
     ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
 };
 use bridge_mcp::{
-    BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest, PullRequestState,
+    BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
+    PullRequestState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -413,6 +414,26 @@ impl BridgeHooks for GitHubBridgeHooks {
             branch: pushed.branch,
             head_sha: pushed.head_sha,
             remote: pushed.remote,
+        })
+    }
+
+    async fn create_git_branch(
+        &self,
+        project: &str,
+        branch: &str,
+        base: &str,
+    ) -> BridgeResult<BranchCreateResult> {
+        let slug = project.trim();
+        let repo_dir = self.resolve_project_repo_dir(slug).await?;
+        let created = self
+            .bridge
+            .create_branch_from_base(&repo_dir, branch, base)
+            .await?;
+        Ok(BranchCreateResult {
+            project_slug: slug.to_string(),
+            branch: created.branch,
+            base: created.base,
+            base_sha: created.base_sha,
         })
     }
 

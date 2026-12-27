@@ -887,6 +887,8 @@ fn json_output_parser_and_prompt_provenance_headers() {
         permission_profile: PermissionProfile::ReadReviewReply,
         cwd: None,
         worktree_branch: None,
+        worktree_rotated_from: None,
+        worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
         resumed: true,
         prior_context: &prior,
@@ -916,6 +918,8 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         permission_profile: PermissionProfile::WorktreeEdit,
         cwd: Some(Path::new("/tmp/wt/bridge/neon-mac/thread-t1")),
         worktree_branch: Some("bridge/neon-mac/thread-t1"),
+        worktree_rotated_from: None,
+        worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
         resumed: false,
         prior_context: &[],
@@ -942,6 +946,8 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         permission_profile: PermissionProfile::WorktreeEdit,
         cwd: Some(Path::new("/tmp/wt/bridge/opus-mac/thread-t1")),
         worktree_branch: Some("bridge/opus-mac/thread-t1"),
+        worktree_rotated_from: None,
+        worktree_dirty_warning: None,
         allow_approval_gated_merge: true,
         resumed: true,
         prior_context: &[],
@@ -963,6 +969,8 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         permission_profile: PermissionProfile::WorktreeEdit,
         cwd: None,
         worktree_branch: None,
+        worktree_rotated_from: None,
+        worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
         resumed: true,
         prior_context: &[],
@@ -2035,5 +2043,159 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
         r#"{"conversation_id":"c1","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}"#,
     );
     assert_eq!(parsed.denied_actions, vec!["Bash: command".to_string()]);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
+    use bridge_dispatch::ensure_worktree_for_branch;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-wt-rotate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let origin = tmp.join("origin.git");
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&origin).expect("mkdir origin");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@bridge.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@bridge.local")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run(&origin, &["init", "--bare", "-b", "main"]);
+    run(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "base\n").expect("write readme");
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-m", "initial"]);
+    run(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().expect("utf8")],
+    );
+    run(&repo, &["push", "-u", "origin", "main"]);
+
+    // 1. Provision initial worktree (0 commits ahead of main): MUST NOT rotate.
+    let wt1 =
+        ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "thread:rot1", "main")
+            .expect("create wt1");
+    assert!(wt1.created);
+    assert!(
+        wt1.branch.starts_with("bridge/opus-mac/thread-rot1-"),
+        "unexpected branch: {}",
+        wt1.branch
+    );
+    let orig_branch = wt1.branch.clone();
+    let wt1_again =
+        ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "thread:rot1", "main")
+            .expect("reuse unmoved wt1");
+    assert!(!wt1_again.created);
+    assert_eq!(wt1_again.branch, orig_branch);
+    assert_eq!(wt1_again.rotated_from, None);
+    assert_eq!(wt1_again.dirty_warning, None);
+
+    // 2. Commit on the worktree branch and merge it into origin/main via a second clone.
+    std::fs::write(wt1.path.join("feature.txt"), "feature\n").expect("write feature");
+    run(&wt1.path, &["add", "."]);
+    run(&wt1.path, &["commit", "-m", "add feature"]);
+    run(&wt1.path, &["push", "origin", &orig_branch]);
+
+    let merger = tmp.join("merger");
+    std::fs::create_dir_all(&merger).expect("mkdir merger");
+    run(&merger, &["clone", origin.to_str().expect("utf8"), "."]);
+    run(&merger, &["fetch", "origin", &orig_branch]);
+    run(
+        &merger,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge feature",
+            &format!("origin/{orig_branch}"),
+        ],
+    );
+    run(&merger, &["push", "origin", "main"]);
+
+    // 3. Merged + DIRTY: MUST NOT rotate, MUST emit dirty_warning, MUST keep uncommitted file.
+    std::fs::write(wt1.path.join("wip.txt"), "uncommitted\n").expect("write wip");
+    let wt_dirty =
+        ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "thread:rot1", "main")
+            .expect("dirty merged wt");
+    assert_eq!(wt_dirty.branch, orig_branch);
+    assert_eq!(wt_dirty.rotated_from, None);
+    assert!(wt_dirty.dirty_warning.is_some());
+    assert!(wt1.path.join("wip.txt").exists());
+
+    // Prompt header surfaces the dirty warning cleanly.
+    let dirty_prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "opus-mac",
+        project: None,
+        thread: None,
+        project_slug: "bridge",
+        scope_key: "thread:rot1",
+        reply_channel: "thread:rot1",
+        permission_profile: PermissionProfile::WorktreeEdit,
+        cwd: Some(&wt_dirty.path),
+        worktree_branch: Some(&wt_dirty.branch),
+        worktree_rotated_from: wt_dirty.rotated_from.as_deref(),
+        worktree_dirty_warning: wt_dirty.dirty_warning.as_deref(),
+        allow_approval_gated_merge: false,
+        resumed: true,
+        prior_context: &[],
+        new_messages: &[],
+        lead_roster: None,
+    });
+    assert!(dirty_prompt.contains("Worktree WARNING:"));
+    assert!(dirty_prompt.contains("uncommitted changes"));
+
+    // 4. Merged + CLEAN: MUST rotate onto a fresh bridge/opus-mac/*-r2 branch off origin/main.
+    std::fs::remove_file(wt1.path.join("wip.txt")).expect("remove wip");
+    let rotated_wt =
+        ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "thread:rot1", "main")
+            .expect("clean merged wt rotates");
+    assert_eq!(
+        rotated_wt.rotated_from.as_deref(),
+        Some(orig_branch.as_str())
+    );
+    assert_eq!(rotated_wt.dirty_warning, None);
+    assert_eq!(rotated_wt.branch, format!("{orig_branch}-r2"));
+
+    let rotated_prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "opus-mac",
+        project: None,
+        thread: None,
+        project_slug: "bridge",
+        scope_key: "thread:rot1",
+        reply_channel: "thread:rot1",
+        permission_profile: PermissionProfile::WorktreeEdit,
+        cwd: Some(&rotated_wt.path),
+        worktree_branch: Some(&rotated_wt.branch),
+        worktree_rotated_from: rotated_wt.rotated_from.as_deref(),
+        worktree_dirty_warning: rotated_wt.dirty_warning.as_deref(),
+        allow_approval_gated_merge: false,
+        resumed: true,
+        prior_context: &[],
+        new_messages: &[],
+        lead_roster: None,
+    });
+    assert!(rotated_prompt.contains(&format!(
+        "Worktree branch: {} (rotated from merged '{}')",
+        rotated_wt.branch, orig_branch
+    )));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

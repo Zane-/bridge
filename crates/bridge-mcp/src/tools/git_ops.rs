@@ -27,6 +27,15 @@ struct GitPushArgs {
 }
 
 #[derive(Debug, Deserialize)]
+struct GitBranchArgs {
+    #[serde(alias = "project_slug")]
+    project: String,
+    branch: String,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct PrCreateArgs {
     #[serde(alias = "project_slug")]
     project: String,
@@ -146,6 +155,52 @@ pub(crate) async fn handle_git_push(
     }))
 }
 
+pub(crate) async fn handle_git_branch(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: GitBranchArgs = parse_args(raw)?;
+    let project_slug = require_non_empty("project", &args.project)?;
+    let branch = validate_agent_owned_bridge_branch(&args.branch, caller)?;
+
+    let project = state
+        .store
+        .get_project(&project_slug)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("project '{project_slug}'")))?;
+
+    let base = args
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                let d = project.default_branch.trim();
+                if d.is_empty() {
+                    "main".to_string()
+                } else {
+                    d.to_string()
+                }
+            },
+            ToString::to_string,
+        );
+
+    let created = state
+        .hooks
+        .create_git_branch(&project.slug, &branch, &base)
+        .await?;
+
+    Ok(json!({
+        "created": true,
+        "project_slug": created.project_slug,
+        "branch": created.branch,
+        "base": created.base,
+        "base_sha": created.base_sha,
+    }))
+}
+
 pub(crate) async fn handle_pr_create(
     state: &McpState,
     caller: &McpCaller,
@@ -255,4 +310,56 @@ pub(crate) async fn handle_pr_create(
         "created": pr.created,
         "item_updated": item_updated,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge_core::AgentRole;
+
+    use super::*;
+
+    fn caller(id: &str, role: AgentRole) -> McpCaller {
+        McpCaller {
+            agent_id: id.to_string(),
+            role,
+            model: None,
+            dispatched: true,
+            dispatched_profile: Some(bridge_core::PermissionProfile::WorktreeEdit),
+        }
+    }
+
+    #[test]
+    fn enforces_bridge_agent_namespace_for_branch_creation() {
+        let opus = caller("opus-mac", AgentRole::Agent);
+        let admin = caller("zane", AgentRole::Admin);
+
+        assert_eq!(
+            validate_agent_owned_bridge_branch("bridge/opus-mac/fresh-feature", &opus).unwrap(),
+            "bridge/opus-mac/fresh-feature"
+        );
+        // Cross-agent branch creation is forbidden for non-admins.
+        assert!(matches!(
+            validate_agent_owned_bridge_branch("bridge/neon-mac/fresh-feature", &opus),
+            Err(BridgeError::Forbidden)
+        ));
+        // Main, master, traversal, refspec smuggling, and .lock are always rejected.
+        for bad in [
+            "main",
+            "master",
+            "bridge/opus-mac/../main",
+            "bridge/opus-mac/a:main",
+            "bridge/opus-mac/bad.lock",
+            "-flag",
+        ] {
+            assert!(
+                validate_agent_owned_bridge_branch(bad, &opus).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+        // Admins may manage any valid bridge/<owner>/<slug> namespace.
+        assert_eq!(
+            validate_agent_owned_bridge_branch("bridge/opus-mac/fresh-feature", &admin).unwrap(),
+            "bridge/opus-mac/fresh-feature"
+        );
+    }
 }

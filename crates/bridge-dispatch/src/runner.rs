@@ -28,7 +28,7 @@ use crate::router::{
     resolve_turn_permission_profile_for_project, resolve_turn_phase,
 };
 use crate::run_live::LiveRun;
-use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
+use crate::worktree::{default_worktree_root, ensure_worktree_for_branch, existing_worktree};
 
 /// Runtime options controlling [`DispatcherRunner`].
 #[derive(Debug, Clone, Default)]
@@ -787,12 +787,21 @@ async fn run_scope_loop(
     }
 }
 
+struct ResolvedWorkspace {
+    profile: PermissionProfile,
+    cwd: PathBuf,
+    branch: Option<String>,
+    rotated_from: Option<String>,
+    dirty_warning: Option<String>,
+}
+
 async fn resolve_turn_workspace(
     agent: &AgentRuntimeHandle,
     trigger: &PendingTrigger,
     base_cwd: &Path,
     worktree_root: &Path,
-) -> (PermissionProfile, PathBuf, Option<String>) {
+    default_branch: &str,
+) -> ResolvedWorkspace {
     let caps = agent.driver.capabilities();
     let requested = if trigger.escalate_worktree
         && matches!(
@@ -811,10 +820,18 @@ async fn resolve_turn_workspace(
     let scope_key = trigger.scope.scope_key.clone();
     let root = worktree_root.to_path_buf();
     let repo = base_cwd.to_path_buf();
+    let default_br = default_branch.to_string();
 
     if requested == PermissionProfile::WorktreeEdit {
         match tokio::task::spawn_blocking(move || {
-            ensure_worktree(&root, &repo, &project_slug, &agent_id, &scope_key)
+            ensure_worktree_for_branch(
+                &root,
+                &repo,
+                &project_slug,
+                &agent_id,
+                &scope_key,
+                &default_br,
+            )
         })
         .await
         {
@@ -823,15 +840,19 @@ async fn resolve_turn_workspace(
                     agent = %agent.config.agent_id,
                     scope = %trigger.scope.scope_key,
                     branch = %info.branch,
+                    rotated_from = ?info.rotated_from,
+                    dirty_warning = ?info.dirty_warning,
                     worktree = %info.path.display(),
                     created = info.created,
                     "resolved isolated git worktree for worktree_edit turn"
                 );
-                return (
-                    PermissionProfile::WorktreeEdit,
-                    info.path,
-                    Some(info.branch),
-                );
+                return ResolvedWorkspace {
+                    profile: PermissionProfile::WorktreeEdit,
+                    cwd: info.path,
+                    branch: Some(info.branch),
+                    rotated_from: info.rotated_from,
+                    dirty_warning: info.dirty_warning,
+                };
             }
             Ok(Err(err)) => {
                 warn!(
@@ -850,11 +871,13 @@ async fn resolve_turn_workspace(
                 );
             }
         }
-        return (
-            PermissionProfile::ReadReviewReply,
-            base_cwd.to_path_buf(),
-            None,
-        );
+        return ResolvedWorkspace {
+            profile: PermissionProfile::ReadReviewReply,
+            cwd: base_cwd.to_path_buf(),
+            branch: None,
+            rotated_from: None,
+            dirty_warning: None,
+        };
     }
 
     // Read-only turns reuse an existing isolated worktree (if already created for this scope)
@@ -864,18 +887,22 @@ async fn resolve_turn_workspace(
     })
     .await
     {
-        return (
-            PermissionProfile::ReadReviewReply,
-            loc.path,
-            Some(loc.branch),
-        );
+        return ResolvedWorkspace {
+            profile: PermissionProfile::ReadReviewReply,
+            cwd: loc.path,
+            branch: Some(loc.branch),
+            rotated_from: None,
+            dirty_warning: None,
+        };
     }
 
-    (
-        PermissionProfile::ReadReviewReply,
-        base_cwd.to_path_buf(),
-        None,
-    )
+    ResolvedWorkspace {
+        profile: PermissionProfile::ReadReviewReply,
+        cwd: base_cwd.to_path_buf(),
+        branch: None,
+        rotated_from: None,
+        dirty_warning: None,
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -958,9 +985,26 @@ async fn execute_single_trigger(
             RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
         };
 
-    // 4. Resolve effective permission profile & isolated git worktree (failing closed if git fails).
-    let (turn_profile, effective_cwd, worktree_branch) =
-        resolve_turn_workspace(agent, trigger, cwd, worktree_root).await;
+    // 4. Fetch project metadata (for default branch), then resolve effective permission profile
+    //    & isolated git worktree (rotating off merged branches when clean, failing closed on git errors).
+    let project_meta: Option<Project> = agent
+        .client
+        .list_projects()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
+    let default_branch = project_meta
+        .as_ref()
+        .map(|p| p.default_branch.trim())
+        .filter(|b| !b.is_empty())
+        .unwrap_or("main");
+    let workspace =
+        resolve_turn_workspace(agent, trigger, cwd, worktree_root, default_branch).await;
+    let turn_profile = workspace.profile;
+    let effective_cwd = workspace.cwd;
+    let worktree_branch = workspace.branch;
+    let worktree_rotated_from = workspace.rotated_from;
+    let worktree_dirty_warning = workspace.dirty_warning;
     let cwd_changed = existing_route
         .is_some_and(|r| !r.cwd.trim().is_empty() && Path::new(&r.cwd) != effective_cwd.as_path());
     let force_rotate = force_rotate || cwd_changed;
@@ -1062,12 +1106,6 @@ async fn execute_single_trigger(
     }
 
     // 6. Gather bounded context & build provenance-tagged stdin prompt.
-    let project_meta: Option<Project> = agent
-        .client
-        .list_projects()
-        .await
-        .ok()
-        .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
     let channel_msgs = agent
         .client
         .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
@@ -1102,6 +1140,8 @@ async fn execute_single_trigger(
         permission_profile: turn_profile,
         cwd: Some(effective_cwd.as_path()),
         worktree_branch: worktree_branch.as_deref(),
+        worktree_rotated_from: worktree_rotated_from.as_deref(),
+        worktree_dirty_warning: worktree_dirty_warning.as_deref(),
         allow_approval_gated_merge,
         resumed: resume_existing,
         prior_context: &prior_context,

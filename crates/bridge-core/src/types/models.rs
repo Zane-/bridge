@@ -926,6 +926,9 @@ pub struct DispatchRun {
     /// Channel the run replies in.
     #[serde(default)]
     pub reply_channel: String,
+    /// Immutable isolated git worktree branch active when this run started (if any).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
     /// Enforced permission profile for this turn.
     #[serde(default)]
     pub permission_profile: PermissionProfile,

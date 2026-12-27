@@ -42,6 +42,19 @@ pub struct BranchPushResult {
     pub remote: String,
 }
 
+/// Result returned by [`BridgeHooks::create_git_branch`] after cutting a fresh `bridge/*` branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchCreateResult {
+    /// Owning Bridge project slug.
+    pub project_slug: String,
+    /// Branch created (always under `bridge/*`).
+    pub branch: String,
+    /// Base branch resolved (`origin/<base>` or `<base>`).
+    pub base: String,
+    /// Exact 40-char commit SHA the branch starts at.
+    pub base_sha: String,
+}
+
 /// Validated parameters for [`BridgeHooks::create_github_pr`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatePullRequestSpec {
@@ -143,6 +156,19 @@ pub trait BridgeHooks: Send + Sync {
         expected_head_sha: Option<&str>,
     ) -> BridgeResult<BranchPushResult> {
         let _ = (project, branch, expected_head_sha);
+        Err(github_not_configured())
+    }
+
+    /// Creates a fresh local `bridge/*` branch of `project` off `base` (never overwrites or
+    /// force-pushes). Callers are responsible for authorization and ownership checks (see
+    /// `bridge_git_branch`).
+    async fn create_git_branch(
+        &self,
+        project: &str,
+        branch: &str,
+        base: &str,
+    ) -> BridgeResult<BranchCreateResult> {
+        let _ = (project, branch, base);
         Err(github_not_configured())
     }
 

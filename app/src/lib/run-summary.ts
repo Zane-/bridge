@@ -94,13 +94,14 @@ export function resolveRunContext(
     }
   }
 
+  const runBranch = run.worktree_branch?.trim() || null;
   const routeBranch = route?.worktree_branch?.trim() || null;
   const isItemOrPrScope =
     run.scope_key.startsWith('item:') || run.scope_key.startsWith('pr:');
-  // Only expose the route's mutable `worktree_branch` when the run is still active or
-  // explicitly scoped to an item/PR — historical runs on long-lived thread/channel routes
-  // must not inherit whatever branch the route later moved to (or misattribute to old PRs).
+  // Prefer the run's immutable `worktree_branch` recorded at claim time. Only fall back to
+  // the route's mutable branch for active or item/PR-scoped legacy runs that lack it.
   const branch =
+    runBranch ||
     linkedItem?.branch?.trim() ||
     ((isItemOrPrScope || isRunActiveState(run.state)) ? routeBranch : null);
   return { route, linkedItem, branch };
@@ -210,10 +211,9 @@ export function summarizeRunTimeline(
 }
 
 /**
- * Matches active and recent runs explicitly scoped to a specific WorkItem or PR
- * (`item:<id>` or `pr:<number>`). Intentionally does not match by mutable route
- * `worktree_branch` so runs on long-lived thread/channel routes are never misattributed
- * to an unrelated PR that previously shared that branch.
+ * Matches active and recent runs linked to a specific WorkItem or PR via explicit
+ * `item:<id>` / `pr:<number>` scope OR the run's immutable `worktree_branch` recorded at
+ * claim time (never via the route's mutable current branch).
  */
 export function matchRunsForItem(
   item: WorkItem,
@@ -221,11 +221,13 @@ export function matchRunsForItem(
 ): DispatchRun[] {
   const itemScope = `item:${item.id}`;
   const prScope = item.pr_number != null ? `pr:${item.pr_number}` : null;
+  const itemBranch = item.branch?.trim() || null;
 
   const matched = runs.filter((run) => {
     if (run.project_slug !== item.project_slug) return false;
     if (run.scope_key === itemScope) return true;
     if (prScope && run.scope_key === prScope) return true;
+    if (itemBranch && run.worktree_branch?.trim() === itemBranch) return true;
     return false;
   });
 

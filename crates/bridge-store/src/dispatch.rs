@@ -26,7 +26,7 @@ pub(crate) const RUN_COLUMNS: &str = "
     trigger_author_id, trigger_author_role, state, worker_id, summary, error,
     started_at, finished_at, reply_channel, permission_profile, runtime, streams_events,
     reply_message_seq, input_tokens, output_tokens, cache_read_tokens, cost_micros,
-    duration_ms, event_count, cancel_requested_at, cancel_requested_by
+    duration_ms, event_count, cancel_requested_at, cancel_requested_by, worktree_branch
 ";
 
 fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
@@ -118,6 +118,7 @@ pub(crate) fn row_to_run(row: &Row<'_>) -> BridgeResult<DispatchRun> {
         event_count: row.get(25).map_err(|e| col("event_count", &e))?,
         cancel_requested_at: row.get(26).map_err(|e| col("cancel_requested_at", &e))?,
         cancel_requested_by: row.get(27).map_err(|e| col("cancel_requested_by", &e))?,
+        worktree_branch: row.get(28).map_err(|e| col("worktree_branch", &e))?,
         ..base
     })
 }
@@ -179,6 +180,7 @@ fn row_to_run_base(row: &Row<'_>) -> BridgeResult<DispatchRun> {
             .get(14)
             .map_err(|err| map_sqlite_err("read dispatch_runs.finished_at", &err))?,
         reply_channel: String::new(),
+        worktree_branch: None,
         permission_profile: PermissionProfile::default(),
         runtime: String::new(),
         streams_events: false,
@@ -1114,9 +1116,9 @@ pub(crate) fn claim_dispatch(
             id, route_id, agent_id, project_slug, scope_key, trigger_seq,
             trigger_source, trigger_author_id, trigger_author_role, state,
             worker_id, summary, error, started_at, finished_at,
-            reply_channel, permission_profile, runtime, streams_events
+            reply_channel, permission_profile, runtime, streams_events, worktree_branch
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL,
-                   ?12, ?13, ?14, ?15)",
+                   ?12, ?13, ?14, ?15, ?16)",
         params![
             run_id,
             route_id,
@@ -1133,6 +1135,7 @@ pub(crate) fn claim_dispatch(
             claim.permission_profile.as_str(),
             claim.runtime,
             i64::from(claim.streams_events),
+            claim.worktree_branch,
         ],
     )
     .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;

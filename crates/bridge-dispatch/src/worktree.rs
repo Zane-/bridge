@@ -57,6 +57,12 @@ pub struct WorktreeInfo {
     pub branch: String,
     /// `true` when this call created a brand-new worktree; `false` when reused.
     pub created: bool,
+    /// When the previous branch was already merged into `origin/<default>` and the worktree was
+    /// clean, holds the merged branch name that was rotated off.
+    pub rotated_from: Option<String>,
+    /// When the active branch was already merged into `origin/<default>` but the worktree had
+    /// uncommitted changes, holds the warning explaining why rotation was skipped.
+    pub dirty_warning: Option<String>,
 }
 
 /// Default root directory for Bridge-managed isolated worktrees (`~/.local/share/bridge/worktrees`).
@@ -232,16 +238,148 @@ fn resolve_base_ref(repo_root: &Path) -> Result<String, WorktreeError> {
     })
 }
 
+fn is_safe_default_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('-')
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && !name.contains("//")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+fn branch_exists_local_or_origin(repo_root: &Path, branch: &str) -> bool {
+    let local_ref = format!("refs/heads/{branch}");
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    run_git(repo_root, &["show-ref", "--verify", "--quiet", &local_ref]).is_ok()
+        || run_git(repo_root, &["show-ref", "--verify", "--quiet", &remote_ref]).is_ok()
+}
+
+fn next_fresh_branch_name(
+    repo_root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> String {
+    let base = resolve_worktree_location(repo_root, project_slug, agent_id, scope_key).branch;
+    for rev in 2..=999_u32 {
+        let candidate = format!("{base}-r{rev}");
+        if !branch_exists_local_or_origin(repo_root, &candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-r{}", short_hash_4(&format!("{base}-overflow")))
+}
+
+fn refresh_default_branch_ref(repo_root: &Path, default_branch: &str) {
+    if run_git(repo_root, &["remote", "get-url", "origin"]).is_ok() {
+        let refspec = format!("+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}");
+        let _ = run_git(
+            repo_root,
+            &["fetch", "--no-tags", "--quiet", "origin", &refspec],
+        );
+    }
+}
+
+fn resolve_default_base_commit(repo_root: &Path, default_branch: &str) -> Option<(String, String)> {
+    let candidates = [
+        (
+            format!("origin/{default_branch}"),
+            format!("refs/remotes/origin/{default_branch}^{{commit}}"),
+        ),
+        (
+            default_branch.to_string(),
+            format!("refs/heads/{default_branch}^{{commit}}"),
+        ),
+    ];
+    for (label, spec) in candidates {
+        if let Ok(out) = run_git(repo_root, &["rev-parse", "--verify", "--quiet", &spec]) {
+            let sha = out.trim().to_ascii_lowercase();
+            if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some((label, sha));
+            }
+        }
+    }
+    None
+}
+
+fn maybe_rotate_merged_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+    current_branch: &str,
+    default_branch: &str,
+) -> (String, Option<String>, Option<String>) {
+    if !current_branch.starts_with("bridge/") {
+        return (current_branch.to_string(), None, None);
+    }
+
+    refresh_default_branch_ref(repo_root, default_branch);
+    let Some((base_label, base_sha)) = resolve_default_base_commit(repo_root, default_branch)
+    else {
+        return (current_branch.to_string(), None, None);
+    };
+
+    let Ok(head_raw) = run_git(worktree_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
+        return (current_branch.to_string(), None, None);
+    };
+    let head_sha = head_raw.trim().to_ascii_lowercase();
+    // Do not rotate a brand-new branch sitting directly at `origin/<default>` with zero commits.
+    if head_sha == base_sha {
+        return (current_branch.to_string(), None, None);
+    }
+    let is_merged = run_git(
+        worktree_path,
+        &["merge-base", "--is-ancestor", &head_sha, &base_sha],
+    )
+    .is_ok();
+    if !is_merged {
+        return (current_branch.to_string(), None, None);
+    }
+
+    // Never discard or silently carry uncommitted changes across a branch rotation.
+    let porcelain = run_git(worktree_path, &["status", "--porcelain"]).unwrap_or_default();
+    if !porcelain.trim().is_empty() {
+        let warning = format!(
+            "Branch '{current_branch}' is already merged into {base_label}, but the worktree has uncommitted changes — rotation skipped to preserve your work."
+        );
+        return (current_branch.to_string(), None, Some(warning));
+    }
+
+    let fresh_branch = next_fresh_branch_name(repo_root, project_slug, agent_id, scope_key);
+    match run_git(worktree_path, &["checkout", "-b", &fresh_branch, &base_sha]) {
+        Ok(_) => (fresh_branch, Some(current_branch.to_string()), None),
+        Err(err) => {
+            let warning = format!(
+                "Branch '{current_branch}' is merged into {base_label}, but failed to rotate to '{fresh_branch}': {err}"
+            );
+            (current_branch.to_string(), None, Some(warning))
+        }
+    }
+}
+
 /// Provisions or reuses a deterministic isolated git worktree for `(project, agent, scope)`.
+///
+/// Before reusing an existing `bridge/*` worktree, fetches `origin/<default_branch>` and checks
+/// whether `HEAD` is strictly merged into it:
+/// - If merged and clean: rotates onto a fresh `bridge/<agent>/<scope>-rN` branch off
+///   `origin/<default_branch>`.
+/// - If merged and dirty: leaves the worktree untouched and returns `dirty_warning`.
 ///
 /// # Errors
 /// Returns [`WorktreeError`] if `repo_root` is not a git repo or git fails to attach the worktree.
-pub fn ensure_worktree(
+pub fn ensure_worktree_for_branch(
     root: &Path,
     repo_root: &Path,
     project_slug: &str,
     agent_id: &str,
     scope_key: &str,
+    default_branch: &str,
 ) -> Result<WorktreeInfo, WorktreeError> {
     if let Err(err) = run_git(repo_root, &["rev-parse", "--git-dir"]) {
         return Err(WorktreeError::NotAGitRepo {
@@ -249,6 +387,14 @@ pub fn ensure_worktree(
             detail: err.to_string(),
         });
     }
+    let clean_default = {
+        let trimmed = default_branch.trim();
+        if is_safe_default_branch(trimmed) {
+            trimmed
+        } else {
+            "main"
+        }
+    };
 
     let loc = resolve_worktree_location(root, project_slug, agent_id, scope_key);
     if loc.path.exists()
@@ -256,15 +402,26 @@ pub fn ensure_worktree(
         && inside.trim() == "true"
     {
         link_shared_node_modules(repo_root, &loc.path);
-        let branch = run_git(&loc.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        let current_branch = run_git(&loc.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .ok()
             .map(|b| b.trim().to_string())
             .filter(|b| !b.is_empty() && b != "HEAD")
             .unwrap_or(loc.branch);
+        let (branch, rotated_from, dirty_warning) = maybe_rotate_merged_worktree(
+            repo_root,
+            &loc.path,
+            project_slug,
+            agent_id,
+            scope_key,
+            &current_branch,
+            clean_default,
+        );
         return Ok(WorktreeInfo {
             path: loc.path,
             branch,
             created: false,
+            rotated_from,
+            dirty_warning,
         });
     }
 
@@ -275,11 +432,9 @@ pub fn ensure_worktree(
         })?;
     }
 
-    // Best-effort prune of stale worktree metadata and quiet fetch of origin/main.
+    // Best-effort prune of stale worktree metadata and quiet fetch of origin/<default_branch>.
     let _ = run_git(repo_root, &["worktree", "prune"]);
-    if run_git(repo_root, &["remote", "get-url", "origin"]).is_ok() {
-        let _ = run_git(repo_root, &["fetch", "--quiet", "origin", "main"]);
-    }
+    refresh_default_branch_ref(repo_root, clean_default);
 
     let ref_name = format!("refs/heads/{}", loc.branch);
     let branch_exists = run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok();
@@ -288,7 +443,8 @@ pub fn ensure_worktree(
     if branch_exists {
         run_git(repo_root, &["worktree", "add", &path_str, &loc.branch])?;
     } else {
-        let base_ref = resolve_base_ref(repo_root)?;
+        let base_ref = resolve_default_base_commit(repo_root, clean_default)
+            .map_or_else(|| resolve_base_ref(repo_root), |(_, sha)| Ok(sha))?;
         run_git(
             repo_root,
             &["worktree", "add", "-b", &loc.branch, &path_str, &base_ref],
@@ -301,7 +457,24 @@ pub fn ensure_worktree(
         path: loc.path,
         branch: loc.branch,
         created: true,
+        rotated_from: None,
+        dirty_warning: None,
     })
+}
+
+/// Provisions or reuses a deterministic isolated git worktree for `(project, agent, scope)`
+/// using `"main"` as the default branch for merged-branch rotation.
+///
+/// # Errors
+/// Returns [`WorktreeError`] if `repo_root` is not a git repo or git fails to attach the worktree.
+pub fn ensure_worktree(
+    root: &Path,
+    repo_root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> Result<WorktreeInfo, WorktreeError> {
+    ensure_worktree_for_branch(root, repo_root, project_slug, agent_id, scope_key, "main")
 }
 
 /// Best-effort symlinks `<repo_root>/app/node_modules` into `<worktree>/app/node_modules`

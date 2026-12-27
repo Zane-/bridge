@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bridge_core::{
     DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile,
-    RunUsage, UsdCost,
+    RunEventData, RunUsage, UsdCost,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -192,14 +192,17 @@ pub struct DriverTurnRequest {
     pub hooks: TurnHooks,
 }
 
-/// Live hooks for one turn. Both are optional; drivers that cannot honor one simply ignore it
-/// (and say so in [`DriverCapabilities`]).
+/// Live hooks for one turn. All channels are optional; drivers that cannot honor one simply
+/// ignore it (and say so in [`DriverCapabilities`]).
 #[derive(Debug, Clone, Default)]
 pub struct TurnHooks {
     /// Flips to `true` when an operator asks to cancel the turn.
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Receives each stdout line as the CLI prints it (used for live run events).
+    /// Receives each stdout line as the CLI prints it (used by Claude `stream-json`).
     pub stdout_lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Receives structured [`RunEventData`] directly (used by drivers that tail transcripts,
+    /// such as [`AgyDriver`]).
+    pub run_events: Option<tokio::sync::mpsc::UnboundedSender<RunEventData>>,
 }
 
 /// Structured result of one completed driver turn.
@@ -698,6 +701,7 @@ impl AgentDriver for ClaudeDriver {
 #[derive(Debug, Clone)]
 pub struct AgyDriver {
     binary: PathBuf,
+    brain_dir: Option<PathBuf>,
 }
 
 impl AgyDriver {
@@ -706,7 +710,16 @@ impl AgyDriver {
     pub fn new(binary: Option<PathBuf>) -> Self {
         Self {
             binary: binary.unwrap_or_else(|| PathBuf::from("agy")),
+            brain_dir: None,
         }
+    }
+
+    /// Overrides the Antigravity CLI brain directory used for live transcript tailing (useful
+    /// in hermetic tests).
+    #[must_use]
+    pub fn with_brain_dir(mut self, brain_dir: PathBuf) -> Self {
+        self.brain_dir = Some(brain_dir);
+        self
     }
 
     /// Builds the exact non-shell subprocess command specification (testable without spawning).
@@ -785,10 +798,10 @@ impl AgentDriver for AgyDriver {
             enforces_strict_mcp_isolation: false,
             supports_stdin_prompt: false,
             max_supported_profile: PermissionProfile::WorktreeEdit,
-            // `agy --output-format json` prints one document at exit; transcript tailing is a
-            // follow-up. Usage is forwarded only if that document happens to include it.
-            streams_events: false,
-            reports_usage: false,
+            // Live tool-call/result events and cumulative token usage are tailed from Agy's
+            // `<brain_dir>/<session_id>/.system_generated/logs/transcript.jsonl` during the turn.
+            streams_events: true,
+            reports_usage: true,
             supports_cancel: true,
             supports_mid_turn_steer: false,
         }
@@ -812,7 +825,44 @@ impl AgentDriver for AgyDriver {
         };
         let guard = TempFileGuard::write_restricted("bridge-agy-settings", &settings_json)?;
         let spec = self.build_command_spec(&req, guard.path())?;
-        let raw = execute_command_spec_with_hooks(&spec, req.timeout_secs, &req.hooks).await?;
+
+        // Start tailing Agy's transcript.jsonl before spawning so we capture every step and
+        // never replay history from prior turns.
+        let known_sid = req
+            .resume_existing
+            .then_some(req.session_id.trim())
+            .filter(|s| !s.is_empty());
+        let tailer = self
+            .brain_dir
+            .clone()
+            .or_else(crate::agy_stream::default_agy_brain_dir)
+            .map(|brain| {
+                let fp = crate::agy_stream::prompt_fingerprint(&req.prompt, &req.scope_key);
+                crate::agy_stream::AgyTranscriptTailer::start(
+                    brain,
+                    known_sid,
+                    fp,
+                    req.cwd.clone(),
+                    req.hooks.run_events.clone(),
+                )
+            });
+
+        // Do not forward Agy's final JSON stdout to Claude's `stream-json` parser; live events
+        // flow through `hooks.run_events` from the transcript tailer.
+        let cmd_hooks = TurnHooks {
+            cancel: req.hooks.cancel.clone(),
+            stdout_lines: None,
+            run_events: None,
+        };
+        let raw = match execute_command_spec_with_hooks(&spec, req.timeout_secs, &cmd_hooks).await {
+            Ok(raw) => raw,
+            Err(err) => {
+                if let Some(t) = tailer {
+                    let _ = t.finish(known_sid).await;
+                }
+                return Err(err);
+            }
+        };
         let parsed = parse_cli_json_output(&raw);
         let confirmed_sid = parsed
             .session_id
@@ -830,56 +880,102 @@ impl AgentDriver for AgyDriver {
                 .is_none_or(|s| s.trim().is_empty());
         if aborted_on_ask {
             let denied_summary = parsed.denied_actions.join("; ");
-            if let Some(ref sid) = confirmed_sid {
-                let mut recovery_req = req.clone();
-                recovery_req.session_id = sid.clone();
-                recovery_req.resume_existing = true;
-                recovery_req.prompt = format!(
-                    "[SANDBOX RECOVERY]\n\
-                     Your previous tool call was blocked by the {} sandbox ({denied_summary}).\n\
-                     Do NOT retry that blocked command or any disallowed shell chain (`&&`, `|`, etc.).\n\
-                     Using only permitted tools and the `{mcp_server_name}` MCP server, \
-                     finish answering the user and call `bridge_post` right now to project='{}', channel='{}'.",
-                    req.permission_profile, req.project_slug, req.reply_channel
-                );
-                let rec_spec = self.build_command_spec(&recovery_req, guard.path())?;
-                let rec_raw =
-                    execute_command_spec_with_hooks(&rec_spec, req.timeout_secs, &req.hooks)
-                        .await?;
-                let rec_parsed = parse_cli_json_output(&rec_raw);
-                let rec_sid = rec_parsed.session_id.or(confirmed_sid);
-                let still_aborted = !rec_parsed.denied_actions.is_empty()
-                    && rec_parsed
-                        .summary
-                        .as_deref()
-                        .is_none_or(|s| s.trim().is_empty());
-                if still_aborted {
-                    return Err(DriverError::NonZeroExit {
-                        code: Some(0),
-                        stderr: format!(
-                            "agy turn aborted on denied_actions even after recovery: {}",
-                            rec_parsed.denied_actions.join("; ")
-                        ),
-                    });
-                }
-                return Ok(DriverTurnOutput {
-                    session_id: rec_sid,
-                    summary: rec_parsed.summary,
-                    raw_stdout: rec_raw,
-                    usage: rec_parsed.usage,
-                });
+            return self
+                .run_sandbox_recovery_turn(
+                    &req,
+                    guard.path(),
+                    mcp_server_name,
+                    &denied_summary,
+                    confirmed_sid,
+                    known_sid,
+                    &cmd_hooks,
+                    tailer,
+                )
+                .await;
+        }
+
+        let tailer_usage = match tailer {
+            Some(t) => t.finish(confirmed_sid.as_deref()).await,
+            None => None,
+        };
+        Ok(DriverTurnOutput {
+            session_id: confirmed_sid,
+            summary: parsed.summary,
+            raw_stdout: raw,
+            usage: parsed.usage.or(tailer_usage),
+        })
+    }
+}
+
+impl AgyDriver {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_sandbox_recovery_turn(
+        &self,
+        req: &DriverTurnRequest,
+        settings_path: &Path,
+        mcp_server_name: &str,
+        denied_summary: &str,
+        confirmed_sid: Option<String>,
+        known_sid: Option<&str>,
+        cmd_hooks: &TurnHooks,
+        tailer: Option<crate::agy_stream::AgyTranscriptTailer>,
+    ) -> Result<DriverTurnOutput, DriverError> {
+        let Some(ref sid) = confirmed_sid else {
+            if let Some(t) = tailer {
+                let _ = t.finish(known_sid).await;
             }
             return Err(DriverError::NonZeroExit {
                 code: Some(0),
                 stderr: format!("agy turn aborted on denied_actions: {denied_summary}"),
             });
+        };
+        let mut recovery_req = req.clone();
+        recovery_req.session_id = sid.clone();
+        recovery_req.resume_existing = true;
+        recovery_req.prompt = format!(
+            "[SANDBOX RECOVERY]\n\
+             Your previous tool call was blocked by the {} sandbox ({denied_summary}).\n\
+             Do NOT retry that blocked command or any disallowed shell chain (`&&`, `|`, etc.).\n\
+             Using only permitted tools and the `{mcp_server_name}` MCP server, \
+             finish answering the user and call `bridge_post` right now to project='{}', channel='{}'.",
+            req.permission_profile, req.project_slug, req.reply_channel
+        );
+        let rec_spec = self.build_command_spec(&recovery_req, settings_path)?;
+        let rec_raw =
+            match execute_command_spec_with_hooks(&rec_spec, req.timeout_secs, cmd_hooks).await {
+                Ok(raw) => raw,
+                Err(err) => {
+                    if let Some(t) = tailer {
+                        let _ = t.finish(Some(sid.as_str())).await;
+                    }
+                    return Err(err);
+                }
+            };
+        let rec_parsed = parse_cli_json_output(&rec_raw);
+        let rec_sid = rec_parsed.session_id.or(confirmed_sid);
+        let tailer_usage = match tailer {
+            Some(t) => t.finish(rec_sid.as_deref()).await,
+            None => None,
+        };
+        let still_aborted = !rec_parsed.denied_actions.is_empty()
+            && rec_parsed
+                .summary
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty());
+        if still_aborted {
+            return Err(DriverError::NonZeroExit {
+                code: Some(0),
+                stderr: format!(
+                    "agy turn aborted on denied_actions even after recovery: {}",
+                    rec_parsed.denied_actions.join("; ")
+                ),
+            });
         }
-
         Ok(DriverTurnOutput {
-            session_id: confirmed_sid,
-            summary: parsed.summary,
-            raw_stdout: raw,
-            usage: parsed.usage,
+            session_id: rec_sid,
+            summary: rec_parsed.summary,
+            raw_stdout: rec_raw,
+            usage: rec_parsed.usage.or(tailer_usage),
         })
     }
 }

@@ -67,12 +67,14 @@ impl LiveRun {
         });
 
         let (forward_task, forward_done) = if streams_events {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (line_tx, line_rx) = mpsc::unbounded_channel();
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             let (done_tx, done_rx) = oneshot::channel();
-            hooks.stdout_lines = Some(tx);
+            hooks.stdout_lines = Some(line_tx);
+            hooks.run_events = Some(ev_tx);
             let client = client.clone();
             let run_id = run_id.to_string();
-            let task = tokio::spawn(forward_events(client, run_id, cwd, rx, done_rx));
+            let task = tokio::spawn(forward_events(client, run_id, cwd, line_rx, ev_rx, done_rx));
             (Some(task), Some(done_tx))
         } else {
             (None, None)
@@ -122,27 +124,53 @@ async fn forward_events(
     client: HubClient,
     run_id: String,
     cwd: PathBuf,
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut line_rx: mpsc::UnboundedReceiver<String>,
+    mut ev_rx: mpsc::UnboundedReceiver<RunEventData>,
     mut done: oneshot::Receiver<()>,
 ) -> usize {
     let mut buf: Vec<RunEventInput> = Vec::new();
-    let mut lines = 0_usize;
+    let mut seen = 0_usize;
+    let mut lines_open = true;
+    let mut events_open = true;
     let mut tick = tokio::time::interval(FLUSH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if !lines_open && !events_open {
+            break;
+        }
         tokio::select! {
-            line = rx.recv() => {
-                let Some(line) = line else { break };
-                lines += 1;
-                buffer_line(&line, &cwd, &mut buf);
-                if buf.len() >= FLUSH_AT {
-                    flush(&client, &run_id, &mut buf).await;
+            line = line_rx.recv(), if lines_open => {
+                match line {
+                    Some(line) => {
+                        seen += 1;
+                        buffer_line(&line, &cwd, &mut buf);
+                        if buf.len() >= FLUSH_AT {
+                            flush(&client, &run_id, &mut buf).await;
+                        }
+                    }
+                    None => lines_open = false,
+                }
+            }
+            ev = ev_rx.recv(), if events_open => {
+                match ev {
+                    Some(data) => {
+                        seen += 1;
+                        buffer_event(data, &mut buf);
+                        if buf.len() >= FLUSH_AT {
+                            flush(&client, &run_id, &mut buf).await;
+                        }
+                    }
+                    None => events_open = false,
                 }
             }
             _ = &mut done => {
-                while let Ok(line) = rx.try_recv() {
-                    lines += 1;
+                while let Ok(line) = line_rx.try_recv() {
+                    seen += 1;
                     buffer_line(&line, &cwd, &mut buf);
+                }
+                while let Ok(data) = ev_rx.try_recv() {
+                    seen += 1;
+                    buffer_event(data, &mut buf);
                 }
                 break;
             }
@@ -153,15 +181,18 @@ async fn forward_events(
         let mut batch = chunk.to_vec();
         flush(&client, &run_id, &mut batch).await;
     }
-    lines
+    seen
+}
+
+fn buffer_event(data: RunEventData, buf: &mut Vec<RunEventInput>) {
+    // Final usage is reported once with completion; skip it here to avoid doubles.
+    if !matches!(data, RunEventData::Usage(_)) {
+        buf.push(RunEventInput { ts: None, data });
+    }
 }
 
 fn buffer_line(line: &str, cwd: &std::path::Path, buf: &mut Vec<RunEventInput>) {
-    // Final usage is reported once with completion; skip it here to avoid doubles.
-    buf.extend(
-        claude_stream_events(line, Some(cwd))
-            .into_iter()
-            .filter(|e| !matches!(e, RunEventData::Usage(_)))
-            .map(|data| RunEventInput { ts: None, data }),
-    );
+    for data in claude_stream_events(line, Some(cwd)) {
+        buffer_event(data, buf);
+    }
 }

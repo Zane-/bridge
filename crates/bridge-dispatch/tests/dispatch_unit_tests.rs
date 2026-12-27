@@ -611,6 +611,7 @@ async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group()
     let hooks = TurnHooks {
         cancel: Some(cancel_rx),
         stdout_lines: Some(line_tx),
+        run_events: None,
     };
     let run = tokio::spawn(async move {
         bridge_dispatch::execute_command_spec_with_hooks(&spec, 60, &hooks).await

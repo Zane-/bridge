@@ -1926,6 +1926,54 @@ pub trait BridgeStore: Send + Sync {
         Ok(None)
     }
 
+    // --- Project skills ---
+
+    /// Lists admin-managed skills for a project (or all projects when `project_slug` is `None`).
+    async fn list_project_skills(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<crate::ProjectSkill>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single admin-managed skill by ID.
+    async fn get_project_skill(&self, skill_id: &str) -> BridgeResult<Option<crate::ProjectSkill>> {
+        let _ = skill_id;
+        Ok(None)
+    }
+
+    /// Creates a new admin-managed skill for a project.
+    async fn create_project_skill(
+        &self,
+        input: crate::CreateProjectSkill,
+    ) -> BridgeResult<crate::ProjectSkill> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_project_skill is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Updates an existing admin-managed skill.
+    async fn update_project_skill(
+        &self,
+        skill_id: &str,
+        patch: crate::UpdateProjectSkill,
+    ) -> BridgeResult<crate::ProjectSkill> {
+        let _ = (skill_id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_project_skill is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Deletes an admin-managed skill, returning the owning project slug.
+    async fn delete_project_skill(&self, skill_id: &str) -> BridgeResult<String> {
+        let _ = skill_id;
+        Err(crate::BridgeError::Storage(
+            "delete_project_skill is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.

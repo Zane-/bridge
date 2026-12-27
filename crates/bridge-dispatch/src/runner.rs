@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bridge_core::{
-    AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message,
-    PermissionProfile, Project, RunEventData, RunEventInput, SessionRoute, SessionState,
-    TypingIndicator, now_rfc3339, now_utc,
+    AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
+    DispatchRunState, HubEvent, Message, PermissionProfile, Project, RunEventData, RunEventInput,
+    SessionRoute, SessionState, TypingIndicator, now_rfc3339, now_utc, select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -23,7 +23,7 @@ use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
-    evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
+    evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown, infer_turn_skill_mode,
     message_requests_read_only_mode, resolve_lead_routing,
     resolve_turn_permission_profile_for_project,
 };
@@ -1024,13 +1024,44 @@ async fn execute_single_trigger(
         debug!(run_id = %run.id, error = %err, "failed to mark run running");
     }
 
-    // 6. Gather bounded context & build provenance-tagged stdin prompt.
+    // 6. Gather bounded context, select trusted project skills for this turn's mode, and build
+    //    the provenance-tagged stdin prompt.
     let project_meta: Option<Project> = agent
         .client
         .list_projects()
         .await
         .ok()
         .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
+    let trusted_skills = agent
+        .client
+        .list_project_skills(project_slug)
+        .await
+        .unwrap_or_default();
+    let skill_mode = infer_turn_skill_mode(
+        &scope.scope_key,
+        &scope.reply_channel,
+        turn_profile,
+        &trigger.message,
+    );
+    let selected_skills = select_skills_for_mode(
+        &trusted_skills,
+        skill_mode,
+        DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
+    );
+    if !selected_skills.active_names.is_empty() || selected_skills.dropped_count > 0 {
+        let skill_event = [RunEventInput {
+            ts: None,
+            data: RunEventData::Skills {
+                mode: selected_skills.mode,
+                skills: selected_skills.active_names.clone(),
+                dropped: selected_skills.dropped_count,
+            },
+        }];
+        if let Err(err) = agent.client.append_run_events(&run.id, &skill_event).await {
+            debug!(run_id = %run.id, error = %err, "failed to record active skills event");
+        }
+    }
+
     let thread_meta = match scope.reply_channel.strip_prefix("thread:") {
         Some(tid) if !tid.trim().is_empty() => agent.client.get_thread(tid).await.ok(),
         _ => None,
@@ -1059,6 +1090,8 @@ async fn execute_single_trigger(
     let resume_existing = !needs_fresh_session && !route.session_id.trim().is_empty();
     let allow_approval_gated_merge =
         turn_profile == PermissionProfile::WorktreeEdit && trigger.allow_approval_gated_merge;
+    let skills_section = (!selected_skills.prompt_section.is_empty())
+        .then_some(selected_skills.prompt_section.as_str());
     let prompt = build_turn_prompt(&TurnPromptInput {
         agent_id,
         project: project_meta.as_ref(),
@@ -1074,6 +1107,7 @@ async fn execute_single_trigger(
         prior_context: &prior_context,
         new_messages: &new_messages,
         lead_roster: trigger.lead_roster.as_deref(),
+        skills_section,
     });
 
     // 7. Keep an honest live typing heartbeat running for the entire turn:

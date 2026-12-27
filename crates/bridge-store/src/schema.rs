@@ -485,6 +485,25 @@ CREATE TABLE IF NOT EXISTS autopilot_fired_refs (
     fired_at TEXT NOT NULL,
     PRIMARY KEY (rule_id, trigger_ref)
 );
+
+CREATE TABLE IF NOT EXISTS project_skills (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    modes_json TEXT NOT NULL DEFAULT '[]',
+    body TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_project_skills_project_name
+    ON project_skills (project_slug, LOWER(name));
+
+CREATE INDEX IF NOT EXISTS idx_project_skills_project_enabled
+    ON project_skills (project_slug, enabled, LOWER(name));
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

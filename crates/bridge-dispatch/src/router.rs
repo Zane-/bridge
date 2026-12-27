@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use bridge_core::{
     ActiveWaiter, AgentRole, Message, MessageSource, PermissionProfile, SYSTEM_AUTHOR_ID,
-    SessionRoute, is_expired,
+    SessionRoute, SkillMode, is_expired,
 };
 use jiff::Timestamp;
 
@@ -90,6 +90,70 @@ pub fn message_requests_read_only_mode(body: &str) -> bool {
         || trimmed
             .get(..12)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[mode: plan]"))
+}
+
+/// Parses an explicit leading `[mode: <name>]` directive from a message body, if present.
+#[must_use]
+pub fn explicit_message_skill_mode(body: &str) -> Option<SkillMode> {
+    let trimmed = body.trim_start();
+    let rest = trimmed
+        .strip_prefix("[mode:")
+        .or_else(|| trimmed.strip_prefix("[MODE:"))
+        .or_else(|| {
+            trimmed
+                .get(..6)
+                .filter(|p| p.eq_ignore_ascii_case("[mode:"))
+                .map(|_| &trimmed[6..])
+        })?;
+    let end = rest.find(']')?;
+    let token = rest[..end].trim();
+    if token.eq_ignore_ascii_case("discuss") {
+        return Some(SkillMode::Plan);
+    }
+    SkillMode::parse_token(token)
+}
+
+/// Infers the [`SkillMode`] for a dispatched turn from explicit composer directives, autopilot
+/// system triggers, channel/scope context, and the enforced [`PermissionProfile`].
+#[must_use]
+pub fn infer_turn_skill_mode(
+    scope_key: &str,
+    reply_channel: &str,
+    permission_profile: PermissionProfile,
+    trigger: &Message,
+) -> SkillMode {
+    if let Some(explicit) = explicit_message_skill_mode(&trigger.body) {
+        return explicit;
+    }
+
+    let body_lower = trigger.body.to_ascii_lowercase();
+    if is_bridge_system_message(trigger) {
+        let is_health_audit = body_lower.contains("project health audit")
+            || body_lower.contains("health check")
+            || body_lower.contains("health_check")
+            || trigger
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("health"));
+        if is_health_audit {
+            return SkillMode::HealthCheck;
+        }
+        if body_lower.contains("cross-model review") || body_lower.contains("ready for review") {
+            return SkillMode::Review;
+        }
+    }
+
+    if reply_channel.trim().eq_ignore_ascii_case("reviews") {
+        return SkillMode::Review;
+    }
+    if scope_key.starts_with("pr:") && permission_profile == PermissionProfile::ReadReviewReply {
+        return SkillMode::Review;
+    }
+
+    match permission_profile {
+        PermissionProfile::ReadReviewReply => SkillMode::Plan,
+        PermissionProfile::WorktreeEdit => SkillMode::Build,
+    }
 }
 
 /// Resolves the effective [`PermissionProfile`] for a single dispatched turn on a project.

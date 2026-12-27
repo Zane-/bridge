@@ -18,6 +18,7 @@ mod reviews;
 mod runs;
 mod schema;
 mod search;
+mod skills;
 mod store;
 mod threads;
 mod tokens;

@@ -27,25 +27,33 @@ __d(function(g,r,_i,a,m,e,d){"use strict";var n,t=Object.create,u=Object.defineP
 __d(function (global, require, _$$_IMPORT_DEFAULT, _$$_IMPORT_ALL, module, exports, dependencyMap) {
   module.exports = Object.assign({
     "nativeTabsContainer": "EFtDwW_nativeTabsContainer",
-    "navigationMenuTrigger": "EFtDwW_navigationMenuTrigger",
     "tabText": "EFtDwW_tabText",
-    "tabBadge": "EFtDwW_tabBadge",
-    "navigationMenuRoot": "EFtDwW_navigationMenuRoot",
     "emptyTabBadge": "EFtDwW_emptyTabBadge",
-    "tabContent": "EFtDwW_tabContent"
+    "navigationMenuTrigger": "EFtDwW_navigationMenuTrigger",
+    "tabContent": "EFtDwW_tabContent",
+    "tabBadge": "EFtDwW_tabBadge",
+    "navigationMenuRoot": "EFtDwW_navigationMenuRoot"
   }, {
     unstable_styles: {
       "nativeTabsContainer": {
         "$$css": true,
         "_": "EFtDwW_nativeTabsContainer"
       },
+      "tabText": {
+        "$$css": true,
+        "_": "EFtDwW_tabText"
+      },
+      "emptyTabBadge": {
+        "$$css": true,
+        "_": "EFtDwW_emptyTabBadge"
+      },
       "navigationMenuTrigger": {
         "$$css": true,
         "_": "EFtDwW_navigationMenuTrigger"
       },
-      "tabText": {
+      "tabContent": {
         "$$css": true,
-        "_": "EFtDwW_tabText"
+        "_": "EFtDwW_tabContent"
       },
       "tabBadge": {
         "$$css": true,
@@ -54,14 +62,6 @@ __d(function (global, require, _$$_IMPORT_DEFAULT, _$$_IMPORT_ALL, module, expor
       "navigationMenuRoot": {
         "$$css": true,
         "_": "EFtDwW_navigationMenuRoot"
-      },
-      "emptyTabBadge": {
-        "$$css": true,
-        "_": "EFtDwW_emptyTabBadge"
-      },
-      "tabContent": {
-        "$$css": true,
-        "_": "EFtDwW_tabContent"
       }
     }
   }, {});

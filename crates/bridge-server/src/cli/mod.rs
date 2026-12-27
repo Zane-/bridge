@@ -1,7 +1,7 @@
 //! Clap CLI definitions and subcommand dispatch for the `bridge` binary.
 
 mod commands;
-mod serve;
+pub(crate) mod serve;
 
 use std::path::{Path, PathBuf};
 

@@ -5,9 +5,9 @@ import {
   ScrollView,
   Switch,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -550,7 +550,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
 
           <View style={{ gap: 4 }}>
             <Text style={[typography.caption, { color: colors.textMuted }]}>Rule Name</Text>
-            <TextInput
+            <BridgeTextInput
               value={name}
               onChangeText={setName}
               placeholder="e.g. Auto-verify open PRs"
@@ -563,7 +563,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               Description (optional)
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={description}
               onChangeText={setDescription}
               placeholder="What this automation does…"
@@ -698,7 +698,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
                     Schedule Interval (minutes, 5–10080)
                   </Text>
-                  <TextInput
+                  <BridgeTextInput
                     value={scheduleMins}
                     onChangeText={setScheduleMins}
                     keyboardType="number-pad"
@@ -712,7 +712,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                     <Text style={[typography.caption, { color: colors.textMuted }]}>
                       Report Channel
                     </Text>
-                    <TextInput
+                    <BridgeTextInput
                       value={channel}
                       onChangeText={setChannel}
                       autoCapitalize="none"
@@ -734,7 +734,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
                     Target (author / opposite_reviewer / @handle)
                   </Text>
-                  <TextInput
+                  <BridgeTextInput
                     value={targetAgent}
                     onChangeText={setTargetAgent}
                     autoCapitalize="none"
@@ -748,7 +748,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
                     Channel (or item)
                   </Text>
-                  <TextInput
+                  <BridgeTextInput
                     value={channel}
                     onChangeText={setChannel}
                     autoCapitalize="none"
@@ -764,7 +764,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
                   Message Template (optional; supports {'{pr} {title} {sha} {suite} {project}'})
                 </Text>
-                <TextInput
+                <BridgeTextInput
                   value={promptTemplate}
                   onChangeText={setPromptTemplate}
                   multiline
@@ -780,7 +780,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               Cooldown (seconds)
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={cooldownSecs}
               onChangeText={setCooldownSecs}
               keyboardType="number-pad"

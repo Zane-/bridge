@@ -19,6 +19,7 @@ import {
   AgentsSettingsSection,
   AppearanceSettingsSection,
   ChangelogSettingsSection,
+  DispatchConfigEditorSection,
   McpSettingsSection,
   NotificationsSettingsSection,
   ProjectSettingsSection,
@@ -102,7 +103,13 @@ export function HubScreen() {
   const renderModuleContent = (moduleId: SettingsModuleId) => {
     switch (moduleId) {
       case 'project':
-        return <ProjectSettingsSection />;
+        return (
+          <ProjectSettingsSection
+            onOpenDispatchConfig={
+              caller?.role === 'admin' ? () => setSelectedModule('dispatch-config') : undefined
+            }
+          />
+        );
       case 'agents':
         return <AgentsSettingsSection />;
       case 'notifications':
@@ -111,6 +118,8 @@ export function HubScreen() {
         return <AppearanceSettingsSection />;
       case 'mcp':
         return <McpSettingsSection />;
+      case 'dispatch-config':
+        return <DispatchConfigEditorSection />;
       case 'session':
         return <SessionSettingsSection onSignedOut={handleSignedOut} />;
       case 'changelog':
@@ -218,7 +227,11 @@ export function HubScreen() {
             </View>
 
             {SETTINGS_CATEGORIES.map((cat) => {
-              const mods = SETTINGS_MODULES.filter((m) => m.category === cat.id);
+              const mods = SETTINGS_MODULES.filter(
+                (m) =>
+                  m.category === cat.id &&
+                  (m.id !== 'dispatch-config' || caller?.role === 'admin'),
+              );
               return (
                 <View key={cat.id} style={{ gap: 4 }}>
                   <Text
@@ -450,6 +463,17 @@ export function HubScreen() {
               showChevron
               onPress={() => setSelectedModule('mcp')}
             />
+            {caller?.role === 'admin' ? (
+              <SettingsRow
+                icon="settings"
+                iconTone="accent"
+                title="Dispatch Config (TOML)"
+                subtitle="Full dispatch.toml editor with live hot-reload"
+                value="Advanced"
+                showChevron
+                onPress={() => setSelectedModule('dispatch-config')}
+              />
+            ) : null}
             <SettingsRow
               icon="lock"
               iconTone="neutral"

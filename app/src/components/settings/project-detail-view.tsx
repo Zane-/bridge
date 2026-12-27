@@ -5,9 +5,9 @@ import {
   Pressable,
   Switch,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -76,12 +76,14 @@ export function ProjectDetailView({
   onBack,
   onOpenAutopilots,
   onOpenModelRouting,
+  onOpenDispatchConfig,
 }: {
   project: Project;
   settings?: ProjectDispatchSettings;
   onBack: () => void;
   onOpenAutopilots: () => void;
   onOpenModelRouting: () => void;
+  onOpenDispatchConfig?: () => void;
 }) {
   const { colors } = useAppTheme();
   const {
@@ -459,11 +461,38 @@ export function ProjectDetailView({
 
         <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
           {localKnownMissing
-            ? `Not configured in dispatch.toml yet — add a [projects.${project.slug}] block on the Hub host to enable auto-dispatch.`
+            ? `Not configured in dispatch.toml yet — add a [projects.${project.slug}] block in dispatch.toml to enable auto-dispatch.`
             : isAdmin
               ? 'Changes apply live on the next message without restarting the Hub. Overrides can narrow dispatch.toml permissions and never widen local security caps.'
               : 'Read-only view — sign in as an admin to change project permissions.'}
         </Text>
+
+        {isAdmin && onOpenDispatchConfig ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open dispatch.toml editor"
+            onPress={onOpenDispatchConfig}
+            style={({ pressed }) => ({
+              alignSelf: 'flex-start',
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: spacing.sm + 2,
+              paddingVertical: 6,
+              borderRadius: radius.sm,
+              backgroundColor: colors.accentSoft,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              opacity: pressed ? 0.78 : 1,
+            })}
+          >
+            <Icon name="settings" size={13} color={colors.accent} />
+            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+              Edit dispatch.toml
+            </Text>
+            <Icon name="chevron-right" size={12} color={colors.accent} />
+          </Pressable>
+        ) : null}
 
         {/* Auto-Dispatch Enabled */}
         <View
@@ -875,7 +904,7 @@ export function ProjectDetailView({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               Name
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={name}
               onChangeText={setName}
               editable={!savingMeta}
@@ -886,7 +915,7 @@ export function ProjectDetailView({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               Default Branch
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={defaultBranch}
               onChangeText={setDefaultBranch}
               autoCapitalize="none"
@@ -902,7 +931,7 @@ export function ProjectDetailView({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               GitHub Repo
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={repo}
               onChangeText={setRepo}
               placeholder="owner/repo"
@@ -917,7 +946,7 @@ export function ProjectDetailView({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               Discord Channel ID
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={discordChannelId}
               onChangeText={setDiscordChannelId}
               placeholder="Optional"
@@ -934,7 +963,7 @@ export function ProjectDetailView({
           <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
             Goal
           </Text>
-          <TextInput
+          <BridgeTextInput
             value={goal}
             onChangeText={setGoal}
             multiline
@@ -947,7 +976,7 @@ export function ProjectDetailView({
           <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
             Conventions
           </Text>
-          <TextInput
+          <BridgeTextInput
             value={conventions}
             onChangeText={setConventions}
             multiline
@@ -960,7 +989,7 @@ export function ProjectDetailView({
           <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
             Codepaths (one per line)
           </Text>
-          <TextInput
+          <BridgeTextInput
             value={codepathsText}
             onChangeText={setCodepathsText}
             autoCapitalize="none"

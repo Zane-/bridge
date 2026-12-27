@@ -6,9 +6,9 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 import type { GestureType } from 'react-native-gesture-handler';
 
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -1878,7 +1878,7 @@ export function PrDiffViewer({
 
                                       {inlineMode === 'comment' && canPostCommentInline ? (
                                         <>
-                                          <TextInput
+                                          <BridgeTextInput
                                             value={inlineCommentText}
                                             onChangeText={setInlineCommentText}
                                             placeholder="Leave an inline comment on the highlighted lines…"
@@ -2033,7 +2033,7 @@ export function PrDiffViewer({
                                             })}
                                           </View>
 
-                                          <TextInput
+                                          <BridgeTextInput
                                             value={inlineSummary}
                                             onChangeText={setInlineSummary}
                                             placeholder="Describe the finding on the highlighted lines…"
@@ -2053,7 +2053,7 @@ export function PrDiffViewer({
                                               },
                                             ]}
                                           />
-                                          <TextInput
+                                          <BridgeTextInput
                                             value={inlineFix}
                                             onChangeText={setInlineFix}
                                             placeholder="Optional suggested fix…"

@@ -489,10 +489,14 @@ fn evaluate_head_reviews(
 ) -> (HeadReviewState, Option<String>) {
     // When `head_sha` is missing/empty, exact-head matching is impossible.
     let mut latest_current_by_reviewer: BTreeMap<String, (usize, &ReviewRecord)> = BTreeMap::new();
+    let mut current_head_changes: Vec<&ReviewRecord> = Vec::new();
     if let Some(sha) = head_sha {
         for &(idx, rev) in eligible_reviews {
             if !rev.head_sha.trim().eq_ignore_ascii_case(sha) {
                 continue;
+            }
+            if rev.verdict == ReviewVerdict::ChangesRequested {
+                current_head_changes.push(rev);
             }
             let key = reviewer_key(rev);
             let replace =
@@ -511,14 +515,11 @@ fn evaluate_head_reviews(
     let has_current_approval = latest_current_by_reviewer
         .values()
         .any(|(_, r)| r.verdict == ReviewVerdict::Approved);
-    let has_current_changes = latest_current_by_reviewer
-        .values()
-        .any(|(_, r)| r.verdict == ReviewVerdict::ChangesRequested);
-    let current_findings_count: usize = latest_current_by_reviewer
-        .values()
-        .filter(|(_, r)| r.verdict == ReviewVerdict::ChangesRequested)
-        .map(|(_, r)| r.findings.len())
-        .sum();
+    // Fail closed on conflicting verdicts at the exact same `head_sha` (matching `bridge_pr_merge`):
+    // any `changes_requested` at this SHA keeps the review state in ChangesRequested until a new
+    // commit is pushed.
+    let has_current_changes = !current_head_changes.is_empty();
+    let current_findings_count: usize = current_head_changes.iter().map(|r| r.findings.len()).sum();
     let has_stale_head =
         head_sha.is_some() && !eligible_reviews.is_empty() && latest_current_by_reviewer.is_empty();
     let head_review = if has_stale_head {
@@ -752,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_verdict_per_reviewer_on_same_sha_supersedes_earlier_verdict() {
+    fn conflicting_changes_requested_and_approved_on_same_sha_fails_closed() {
         let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
         let first = sample_review(
             "r1",
@@ -771,9 +772,31 @@ mod tests {
             "2026-12-25T21:15:00Z",
         );
         let summary = compute_review_summary(&pr, &[first, second]);
-        assert_eq!(summary.review_status, "Ready to merge");
-        assert_eq!(summary.review_bucket, ReviewBucket::Ready);
-        assert_eq!(summary.review_marks.neon.state, MarkState::Approved);
+        assert_eq!(summary.review_status, "Changes requested");
+        assert_eq!(summary.review_bucket, ReviewBucket::NeedsAuthor);
+        assert!(!summary.merge_gate_passed);
+
+        // Once a new commit is pushed and approved, earlier changes_requested on the old SHA clears.
+        let prior_sha = sample_review(
+            "r1",
+            "neon-mac",
+            "gemini-3-pro",
+            "0000000000000000",
+            ReviewVerdict::ChangesRequested,
+            "2026-12-25T21:05:00Z",
+        );
+        let new_sha = sample_review(
+            "r2",
+            "neon-mac",
+            "gemini-3-pro",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-25T21:15:00Z",
+        );
+        let cleared = compute_review_summary(&pr, &[prior_sha, new_sha]);
+        assert_eq!(cleared.review_status, "Ready to merge");
+        assert_eq!(cleared.review_bucket, ReviewBucket::Ready);
+        assert!(cleared.merge_gate_passed);
     }
 
     #[test]

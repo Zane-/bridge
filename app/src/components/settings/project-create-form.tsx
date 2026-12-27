@@ -5,9 +5,9 @@ import {
   Pressable,
   Switch,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -350,7 +350,7 @@ export function ProjectCreateForm({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 Owner / Org *
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={ghOwner}
                 onChangeText={setGhOwner}
                 placeholder="Zane-"
@@ -365,7 +365,7 @@ export function ProjectCreateForm({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 Repository Name *
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={ghRepoName}
                 onChangeText={handleRepoNameChange}
                 placeholder="my-awesome-app"
@@ -560,7 +560,7 @@ export function ProjectCreateForm({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               Project Name *
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={name}
               onChangeText={handleNameChange}
               placeholder="e.g. Atlas"
@@ -573,7 +573,7 @@ export function ProjectCreateForm({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               Slug *
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={slug}
               onChangeText={(next) => {
                 setSlugTouched(true);
@@ -593,7 +593,7 @@ export function ProjectCreateForm({
           <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
             Goal / Description
           </Text>
-          <TextInput
+          <BridgeTextInput
             value={goal}
             onChangeText={setGoal}
             placeholder="What is this project building?"
@@ -610,7 +610,7 @@ export function ProjectCreateForm({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 GitHub Repo (optional)
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={existingRepo}
                 onChangeText={setExistingRepo}
                 placeholder="owner/repo"
@@ -626,7 +626,7 @@ export function ProjectCreateForm({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               Default Branch
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={defaultBranch}
               onChangeText={setDefaultBranch}
               placeholder="main"
@@ -645,7 +645,7 @@ export function ProjectCreateForm({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 Local Codepaths (one per line)
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={codepathsText}
                 onChangeText={setCodepathsText}
                 placeholder="~/Projects/atlas"
@@ -662,7 +662,7 @@ export function ProjectCreateForm({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 Engineering Conventions
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={conventions}
                 onChangeText={setConventions}
                 placeholder="Languages, linters, test rules, branch naming…"
@@ -677,7 +677,7 @@ export function ProjectCreateForm({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 Discord Channel ID (optional)
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={discordChannelId}
                 onChangeText={setDiscordChannelId}
                 placeholder="123456789012345678"

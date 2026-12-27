@@ -6,9 +6,9 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
@@ -348,7 +348,7 @@ export function AssignRunModal({
               <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
                 Steering Note (Optional)
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={instructions}
                 onChangeText={setInstructions}
                 placeholder="Constraints, edge cases, or focus areas…"

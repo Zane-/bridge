@@ -8,10 +8,11 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
+  type TextInput,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
@@ -735,7 +736,7 @@ export function ChatSearchInlineBar({
           }}
         >
           <Icon name="search" size={15} color={colors.accent} />
-          <TextInput
+          <BridgeTextInput
             ref={inputRef}
             value={query}
             onChangeText={setQuery}
@@ -904,7 +905,7 @@ export function ChatSearchPaletteModal({
             }}
           >
             <Icon name="search" size={17} color={colors.accent} />
-            <TextInput
+            <BridgeTextInput
               ref={inputRef}
               value={query}
               onChangeText={setQuery}

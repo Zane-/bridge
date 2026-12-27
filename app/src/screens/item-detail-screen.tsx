@@ -8,9 +8,9 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   ReduceMotion,
@@ -1283,7 +1283,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                     }}
                   >
                     <Text style={[typography.sectionTitle, { color: colors.accent }]}>EDIT TASK</Text>
-                    <TextInput
+                    <BridgeTextInput
                       value={editTitle}
                       onChangeText={setEditTitle}
                       placeholder="Task title"
@@ -1416,7 +1416,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                         </View>
                       </View>
                     ) : null}
-                    <TextInput
+                    <BridgeTextInput
                       value={editDesc}
                       onChangeText={setEditDesc}
                       placeholder="Markdown description…"
@@ -2278,7 +2278,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
 
                         {editingProofId === ac.id ? (
                           <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center', marginTop: 2 }}>
-                            <TextInput
+                            <BridgeTextInput
                               value={editingProofText}
                               onChangeText={setEditingProofText}
                               placeholder="Commit SHA, test name, or URL…"
@@ -2317,7 +2317,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   {!isReadOnly ? (
                     <View style={{ gap: 6, marginTop: 2 }}>
                       <View style={{ flexDirection: 'row', gap: 6 }}>
-                        <TextInput
+                        <BridgeTextInput
                           value={newAcText}
                           onChangeText={setNewAcText}
                           placeholder="Add verifiable acceptance criterion…"
@@ -2352,7 +2352,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                         </Pressable>
                       </View>
                       {newAcText.trim() ? (
-                        <TextInput
+                        <BridgeTextInput
                           value={newAcProof}
                           onChangeText={setNewAcProof}
                           placeholder="Optional proof reference (test, SHA, link)…"

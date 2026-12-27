@@ -6,9 +6,9 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -100,7 +100,7 @@ export function AuthGate() {
                 <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
                   HUB SERVER URL
                 </Text>
-                <TextInput
+                <BridgeTextInput
                   value={urlInput}
                   onChangeText={setUrlInput}
                   placeholder="https://your-mac.ts.net"
@@ -151,7 +151,7 @@ export function AuthGate() {
               <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
                 BEARER TOKEN
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={tokenInput}
                 onChangeText={setTokenInput}
                 placeholder="brg_..."

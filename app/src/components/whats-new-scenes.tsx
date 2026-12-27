@@ -109,9 +109,9 @@ function HeroScene({ active }: { active: boolean }) {
   });
 
   const pills: { name: string; role: string; color: string; style: ReturnType<typeof useAnimatedStyle> }[] = [
-    { name: 'Neon', role: 'Gemini', color: colors.accent, style: chipLeft },
-    { name: 'Zane', role: 'Human', color: colors.success, style: chipCenter },
-    { name: 'Tuppence', role: 'Opus', color: colors.warning, style: chipRight },
+    { name: 'Agent A', role: 'Builder', color: colors.accent, style: chipLeft },
+    { name: 'You', role: 'Lead', color: colors.success, style: chipCenter },
+    { name: 'Agent B', role: 'Reviewer', color: colors.warning, style: chipRight },
   ];
 
   return (
@@ -248,7 +248,7 @@ function DispatcherScene({ active }: { active: boolean }) {
 
       {[
         {
-          scope: '#reviews · PR #1565',
+          scope: '#reviews · PR #42',
           session: 'Session A',
           status: 'Active',
           tone: colors.success,
@@ -256,7 +256,7 @@ function DispatcherScene({ active }: { active: boolean }) {
           style: routeA,
         },
         {
-          scope: 'thread · Bridge Roadmap',
+          scope: 'thread · Q2 Roadmap',
           session: 'Session B',
           status: 'Idle · Ready',
           tone: colors.accent,
@@ -364,7 +364,7 @@ function ApprovalsScene({ active }: { active: boolean }) {
         </View>
 
         <Text style={[typography.caption, { color: colors.textSecondary }]}>
-          Unclipped title, explicit approve/reject flags, 24h fail-closed TTL, one-time consume.
+          Full context, explicit approve/reject choices, expiry guard, and single-use tokens.
         </Text>
 
         <Animated.View
@@ -402,9 +402,9 @@ function TasksScene({ active }: { active: boolean }) {
   const row3 = useStaggerEntrance(active, 230, 8);
 
   const criteria = [
-    { id: 'ac-1', label: '1-level subtasks & cycle-safe blockers', proof: 'verified', style: row1 },
-    { id: 'ac-2', label: 'Server-derived PR merge status', proof: 'gh sync', style: row2 },
-    { id: 'ac-3', label: 'Budgeted portable handoff packet', proof: '12k cap', style: row3 },
+    { id: 'ac-1', label: 'Subtasks & cycle-safe blockers', proof: 'verified', style: row1 },
+    { id: 'ac-2', label: 'Synced pull request status', proof: 'github', style: row2 },
+    { id: 'ac-3', label: 'Portable handoff brief', proof: '1-tap', style: row3 },
   ];
 
   return (
@@ -424,7 +424,7 @@ function TasksScene({ active }: { active: boolean }) {
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Icon name="board" size={14} color={colors.warning} filled />
           <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-            SQLite Task · 3/3 AC
+            Milestone Task · 3/3 Done
           </Text>
         </View>
         <View
@@ -567,7 +567,7 @@ function MockupsScene({ active }: { active: boolean }) {
             Live Sandboxed Canvas
           </Text>
           <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-            Web iframe + native iOS WKWebView
+            Isolated preview on Web &amp; iOS
           </Text>
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 7, height: 56 }}>
@@ -676,13 +676,13 @@ function AutonomyScene({ active }: { active: boolean }) {
         ]}
       >
         <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-          @neon-mac
+          @agent-a
         </Text>
         <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11 }]}>
           ⇄ cross-review ⇄
         </Text>
         <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
-          @opus-mac
+          @agent-b
         </Text>
       </Animated.View>
 
@@ -705,7 +705,7 @@ function AutonomyScene({ active }: { active: boolean }) {
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Icon name="shield" size={13} color={colors.success} />
           <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-            Approve → bridge_pr_merge
+            Verified Cross-Review Merge
           </Text>
         </View>
         <Text style={[typography.mono, { color: colors.success, fontSize: 11, fontWeight: '700' }]}>
@@ -753,8 +753,8 @@ function RunsScene({ active }: { active: boolean }) {
       </Animated.View>
 
       {[
-        { tool: 'Edit', detail: 'crates/bridge-server/src/routes/runs.rs', style: stepA },
-        { tool: 'Bash', detail: 'cargo test --workspace (0 failed)', style: stepB },
+        { tool: 'Edit', detail: 'src/api/runs.rs', style: stepA },
+        { tool: 'Test', detail: 'workspace suite (all passing)', style: stepB },
       ].map((row) => (
         <Animated.View
           key={row.tool}
@@ -868,8 +868,8 @@ function ProjectsScene({ active }: { active: boolean }) {
       </Animated.View>
 
       {[
-        { name: 'Bridge', meta: 'Zane-/bridge · Autonomous', badge: 'Active', tone: colors.accent, bg: colors.accentSoft, style: rowA },
-        { name: 'New Repo', meta: 'Private · README · Rust .gitignore', badge: 'gh create', tone: colors.success, bg: colors.successSoft, style: rowB },
+        { name: 'Acme Web', meta: 'acme/web · Autonomous', badge: 'Active', tone: colors.accent, bg: colors.accentSoft, style: rowA },
+        { name: 'New Repo', meta: 'Private · README · .gitignore', badge: 'Created', tone: colors.success, bg: colors.successSoft, style: rowB },
       ].map((row) => (
         <Animated.View
           key={row.name}
@@ -937,8 +937,8 @@ function DecisionsScene({ active }: { active: boolean }) {
           </Text>
         </View>
         {[
-          { label: 'Option A · 4 tabs + Plan switcher', checked: true },
-          { label: 'Other: Custom workspace root', checked: true },
+          { label: 'Option A · Enable per-project auto-merge', checked: true },
+          { label: 'Other: Restrict to release branches', checked: true },
         ].map((opt) => (
           <View
             key={opt.label}
@@ -974,7 +974,7 @@ function DecisionsScene({ active }: { active: boolean }) {
           linkPill,
         ]}
       >
-        {['↗ item:d7d956ab', '↗ #reviews', '↗ msg:504'].map((chip) => (
+        {['↗ item:a1b2c3d4', '↗ #reviews', '↗ msg:42'].map((chip) => (
           <View
             key={chip}
             style={{

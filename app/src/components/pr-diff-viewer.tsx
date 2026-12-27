@@ -403,6 +403,28 @@ export function PrDiffViewer({ item, reviews, onCommentOnLine }: PrDiffViewerPro
     if (onlyFlagged && (anchorIndex.byFilePath[path]?.totalCount ?? 0) === 0) {
       setOnlyFlagged(false);
     }
+    const targetFile = diff?.files.find((f) => f.path === path);
+    const anchors = anchorIndex.byFilePath[path];
+    if (targetFile && anchors) {
+      let deepestFlatIdx = -1;
+      let runningIdx = 0;
+      for (let hIdx = 0; hIdx < targetFile.hunks.length; hIdx += 1) {
+        const hunk = targetFile.hunks[hIdx];
+        for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+          if (anchors.byLineKey[`${hIdx}:${lIdx}`]?.length) {
+            deepestFlatIdx = runningIdx;
+          }
+          runningIdx += 1;
+        }
+      }
+      if (deepestFlatIdx >= INITIAL_FILE_LINE_CAP) {
+        const needed = Math.min(runningIdx, deepestFlatIdx + 20);
+        setFileLineLimits((prev) => ({
+          ...prev,
+          [path]: Math.max(prev[path] ?? INITIAL_FILE_LINE_CAP, needed),
+        }));
+      }
+    }
     setExpandedFiles((prev) => ({ ...prev, [path]: true }));
     setFocusedPath(path);
   };

@@ -1,3 +1,4 @@
+import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -23,10 +24,18 @@ import {
 } from '@/components/live-run-card';
 import { ModalHeader } from '@/components/modal-header';
 import { RelativeTime } from '@/components/relative-time';
+import { sanitizeHttpUrl } from '@/lib/format';
 import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
+import {
+  isTestToolCall,
+  resolveRunContext,
+  summarizeRunTimeline,
+} from '@/lib/run-summary';
 import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { RunEvent, SteerMode } from '@/types/bridge';
+
+type TimelineFilter = 'all' | 'tools' | 'tests' | 'files' | 'errors';
 
 function formatEventClock(iso: string): string {
   const ts = Date.parse(iso);
@@ -47,6 +56,7 @@ export function RunInspectorModal() {
     caller,
     threads,
     items,
+    sessionRoutes,
     connectionState,
     activeRuns,
     inspectedRunId,
@@ -55,6 +65,7 @@ export function RunInspectorModal() {
     cancelRun,
     steerRun,
     setActiveChannel,
+    copyText,
     showToast,
   } = useBridgeStore();
   const events = useRunEvents(inspectedRunId);
@@ -64,6 +75,7 @@ export function RunInspectorModal() {
   const [hasMore, setHasMore] = useState(false);
   const [truncated, setTruncated] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>('all');
 
   const [steerText, setSteerText] = useState('');
   const [steerMode, setSteerMode] = useState<SteerMode>('queue');
@@ -110,6 +122,7 @@ export function RunInspectorModal() {
     if (!inspectedRunId) return;
     setSteerText('');
     setSteerMode('queue');
+    setTimelineFilter('all');
     void loadEvents(0, false);
   }, [inspectedRunId, loadEvents]);
 
@@ -139,23 +152,15 @@ export function RunInspectorModal() {
     return () => clearInterval(timer);
   }, [fetchRunDetail, inspectedRunId, runIsActive]);
 
-  // Index tool_results by call_id so each tool_call card displays its live completion status inline
-  const toolResultsByCallId = useMemo(() => {
-    const map = new Map<
-      string,
-      { ok: boolean; exit_code?: number | null; summary?: string | null }
-    >();
-    for (const ev of events) {
-      if (ev.kind === 'tool_result') {
-        map.set(ev.data.call_id, {
-          ok: ev.data.ok,
-          exit_code: ev.data.exit_code,
-          summary: ev.data.summary,
-        });
-      }
-    }
-    return map;
-  }, [events]);
+  // Summarize files touched, commands run, test results, and per-tool durations
+  const summary = useMemo(() => summarizeRunTimeline(events), [events]);
+  const { toolResultsByCallId, toolDurationsByCallId } = summary;
+
+  const runContext = useMemo(
+    () => (run ? resolveRunContext(run, sessionRoutes, items) : null),
+    [items, run, sessionRoutes],
+  );
+  const linkedPrUrl = sanitizeHttpUrl(runContext?.linkedItem?.pr_url);
 
   const timelineEvents = useMemo(() => {
     const callIds = new Set<string>();
@@ -167,6 +172,31 @@ export function RunInspectorModal() {
       (ev) => !(ev.kind === 'tool_result' && callIds.has(ev.data.call_id)),
     );
   }, [events]);
+
+  const filteredTimelineEvents = useMemo(() => {
+    if (timelineFilter === 'all') return timelineEvents;
+    return timelineEvents.filter((ev) => {
+      if (timelineFilter === 'tools') {
+        return ev.kind === 'tool_call' || ev.kind === 'tool_result';
+      }
+      if (timelineFilter === 'tests') {
+        return ev.kind === 'tool_call' && isTestToolCall(ev.data.tool, ev.data.summary);
+      }
+      if (timelineFilter === 'files') {
+        return ev.kind === 'tool_call' && ev.data.files.length > 0;
+      }
+      if (timelineFilter === 'errors') {
+        if (ev.kind === 'error') return true;
+        if (ev.kind === 'tool_result') return !ev.data.ok;
+        if (ev.kind === 'tool_call') {
+          const res = toolResultsByCallId.get(ev.data.call_id);
+          return Boolean(res && !res.ok);
+        }
+        return false;
+      }
+      return true;
+    });
+  }, [timelineEvents, timelineFilter, toolResultsByCallId]);
 
   const agent = useMemo(
     () =>
@@ -273,6 +303,7 @@ export function RunInspectorModal() {
 
       case 'tool_call': {
         const result = toolResultsByCallId.get(ev.data.call_id);
+        const callDurationMs = toolDurationsByCallId.get(ev.data.call_id);
         return (
           <View
             key={ev.seq}
@@ -297,7 +328,7 @@ export function RunInspectorModal() {
                 gap: spacing.xs,
               }}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, flexWrap: 'wrap' }}>
                 <Icon name="terminal" size={13} color={colors.accent} />
                 <Badge label={ev.data.tool} tone="accent" />
                 {result ? (
@@ -314,6 +345,11 @@ export function RunInspectorModal() {
                   />
                 ) : active ? (
                   <ActivityIndicator size="small" color={colors.accent} />
+                ) : null}
+                {callDurationMs != null ? (
+                  <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                    {formatRunDuration(callDurationMs)}
+                  </Text>
                 ) : null}
               </View>
               <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
@@ -663,6 +699,100 @@ export function RunInspectorModal() {
                   <Badge label={`Cache ${formatTokenCount(run.cache_read_tokens)}`} tone="muted" />
                 ) : null}
               </View>
+
+              {/* Linked Item, PR & Branch Context Strip */}
+              {runContext && (runContext.linkedItem || runContext.branch) ? (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+                  {runContext.linkedItem ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        const targetId = runContext.linkedItem!.id;
+                        closeRunInspector();
+                        router.push(`/item/${encodeURIComponent(targetId)}` as never);
+                      }}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 4,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.accentSoft,
+                        borderWidth: 1,
+                        borderColor: colors.accentBorder,
+                        maxWidth: '100%',
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Icon name="link" size={12} color={colors.accent} />
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.caption, { color: colors.accent, fontWeight: '700', flexShrink: 1 }]}
+                      >
+                        {runContext.linkedItem.pr_number != null
+                          ? `PR #${runContext.linkedItem.pr_number} · ${runContext.linkedItem.title}`
+                          : runContext.linkedItem.title}
+                      </Text>
+                      <Icon name="chevron-right" size={12} color={colors.accent} />
+                    </Pressable>
+                  ) : null}
+
+                  {runContext.branch ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Copy branch ${runContext.branch}`}
+                      onPress={() => void copyText(runContext.branch!, 'Copied branch name')}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 4,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.codeBg,
+                        borderWidth: 1,
+                        borderColor: colors.borderSubtle,
+                        maxWidth: '100%',
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Icon name="code-branch" size={12} color={colors.textSecondary} />
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.mono, { color: colors.textSecondary, fontSize: 11.5, flexShrink: 1 }]}
+                      >
+                        {runContext.branch}
+                      </Text>
+                      <Icon name="copy" size={11} color={colors.textMuted} />
+                    </Pressable>
+                  ) : null}
+
+                  {linkedPrUrl ? (
+                    <Pressable
+                      accessibilityRole="link"
+                      onPress={() => void Linking.openURL(linkedPrUrl)}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 4,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Icon name="external-link" size={11} color={colors.textSecondary} />
+                      <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                        GitHub
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
             </View>
 
             {/* Chronological Event Timeline */}
@@ -677,6 +807,212 @@ export function RunInspectorModal() {
                 alignSelf: 'center',
               }}
             >
+              {/* Session Activity Summary: Files Touched, Commands Run, Test Results */}
+              {summary.toolCallCount > 0 || summary.errorCount > 0 ? (
+                <View
+                  style={{
+                    backgroundColor: colors.surface,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor:
+                      summary.testFailed > 0 || summary.errorCount > 0
+                        ? colors.dangerBorder
+                        : colors.border,
+                    padding: spacing.md,
+                    gap: spacing.sm,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                      Session Summary
+                    </Text>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                      <Badge label={`${summary.toolCallCount} tools`} tone="neutral" />
+                      {summary.commands.length > 0 ? (
+                        <Badge
+                          label={`${summary.commands.length} ${summary.commands.length === 1 ? 'cmd' : 'cmds'}`}
+                          tone="neutral"
+                          icon="terminal"
+                        />
+                      ) : null}
+                      {summary.filesTouched.length > 0 ? (
+                        <Badge
+                          label={`${summary.filesTouched.length} ${summary.filesTouched.length === 1 ? 'file' : 'files'}`}
+                          tone="accent"
+                          icon="file"
+                        />
+                      ) : null}
+                      {summary.testPassed > 0 ? (
+                        <Badge label={`${summary.testPassed} passed`} tone="success" icon="check" />
+                      ) : null}
+                      {summary.testFailed > 0 ? (
+                        <Badge label={`${summary.testFailed} failed`} tone="danger" icon="alert" />
+                      ) : null}
+                      {summary.testRunning > 0 ? (
+                        <Badge label={`${summary.testRunning} running`} tone="accent" icon="clock" />
+                      ) : null}
+                    </View>
+                  </View>
+
+                  {summary.tests.length > 0 ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                        TESTS &amp; CHECKS
+                      </Text>
+                      {summary.tests.slice(-6).map((t) => (
+                        <View
+                          key={t.callId}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: spacing.xs,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 5,
+                            borderRadius: radius.xs,
+                            backgroundColor:
+                              t.ok === false
+                                ? colors.dangerSoft
+                                : t.ok === true
+                                  ? colors.successSoft
+                                  : colors.surfaceRaised,
+                            borderWidth: 1,
+                            borderColor:
+                              t.ok === false
+                                ? colors.dangerBorder
+                                : t.ok === true
+                                  ? colors.successBorder
+                                  : colors.borderSubtle,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                            <Icon
+                              name={t.ok === true ? 'check' : t.ok === false ? 'alert' : 'clock'}
+                              size={12}
+                              color={
+                                t.ok === true
+                                  ? colors.success
+                                  : t.ok === false
+                                    ? colors.danger
+                                    : colors.accent
+                              }
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={[typography.mono, { color: colors.text, fontSize: 11.5, flex: 1 }]}
+                            >
+                              {t.summary}
+                            </Text>
+                          </View>
+                          {t.durationMs != null ? (
+                            <Text style={[typography.mono, { color: colors.textMuted, fontSize: 10.5 }]}>
+                              {formatRunDuration(t.durationMs)}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ))}
+                    </View>
+                  ) : null}
+
+                  {summary.filesTouched.length > 0 ? (
+                    <View style={{ gap: 4 }}>
+                      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                        FILES TOUCHED
+                      </Text>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
+                        {summary.filesTouched.slice(0, 16).map((file) => (
+                          <Pressable
+                            key={file}
+                            accessibilityRole="button"
+                            onPress={() => void copyText(file, 'Copied file path')}
+                            style={{
+                              paddingHorizontal: 7,
+                              paddingVertical: 3,
+                              borderRadius: radius.xs,
+                              backgroundColor: colors.codeBg,
+                              borderWidth: 1,
+                              borderColor: colors.borderSubtle,
+                            }}
+                          >
+                            <Text style={[typography.mono, { fontSize: 11, color: colors.textSecondary }]}>
+                              {file}
+                            </Text>
+                          </Pressable>
+                        ))}
+                        {summary.filesTouched.length > 16 ? (
+                          <Text style={[typography.caption, { color: colors.textMuted, alignSelf: 'center' }]}>
+                            {`+${summary.filesTouched.length - 16} more`}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {/* Timeline Filter Pills */}
+              {timelineEvents.length > 0 ? (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {(
+                    [
+                      { id: 'all', label: `All (${timelineEvents.length})` },
+                      { id: 'tools', label: `Tools (${summary.toolCallCount})` },
+                      ...(summary.tests.length > 0
+                        ? [{ id: 'tests' as const, label: `Tests (${summary.tests.length})` }]
+                        : []),
+                      ...(summary.filesTouched.length > 0
+                        ? [{ id: 'files' as const, label: `Files (${summary.filesTouched.length})` }]
+                        : []),
+                      ...(summary.toolErrorCount + summary.errorCount > 0
+                        ? [
+                            {
+                              id: 'errors' as const,
+                              label: `Errors (${summary.toolErrorCount + summary.errorCount})`,
+                            },
+                          ]
+                        : []),
+                    ] as { id: TimelineFilter; label: string }[]
+                  ).map((pill) => {
+                    const selected = timelineFilter === pill.id;
+                    return (
+                      <Pressable
+                        key={pill.id}
+                        accessibilityRole="button"
+                        onPress={() => setTimelineFilter(pill.id)}
+                        style={{
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 4,
+                          borderRadius: radius.full,
+                          backgroundColor: selected ? colors.accentSoft : colors.surface,
+                          borderWidth: 1,
+                          borderColor: selected ? colors.accentBorder : colors.border,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: selected ? colors.accent : colors.textSecondary,
+                              fontWeight: selected ? '700' : '500',
+                            },
+                          ]}
+                        >
+                          {pill.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
               {truncated ? (
                 <View
                   style={{
@@ -746,8 +1082,23 @@ export function RunInspectorModal() {
                       : 'Live tool calls, assistant output, and usage updates stream here automatically.'}
                   </Text>
                 </View>
+              ) : filteredTimelineEvents.length === 0 ? (
+                <View
+                  style={{
+                    padding: spacing.md,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.surface,
+                    borderWidth: 1,
+                    borderColor: colors.borderSubtle,
+                    alignItems: 'center',
+                  }}
+                >
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>
+                    No timeline events match this filter.
+                  </Text>
+                </View>
               ) : (
-                timelineEvents.map(renderEventRow)
+                filteredTimelineEvents.map(renderEventRow)
               )}
 
               {hasMore ? (

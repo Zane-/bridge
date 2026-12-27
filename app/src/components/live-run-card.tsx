@@ -5,7 +5,7 @@ import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
-import { useBridgeStore } from '@/state/bridge-store';
+import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { DispatchRun, DispatchRunState, RunEvent } from '@/types/bridge';
 
@@ -107,11 +107,11 @@ export function LiveRunCard({
   const {
     agents,
     caller,
-    runEventsByRunId,
     openRunInspector,
     cancelRun,
     showToast,
   } = useBridgeStore();
+  const events = useRunEvents(run.id);
   const [cancelling, setCancelling] = useState(false);
 
   const agent = useMemo(
@@ -121,7 +121,6 @@ export function LiveRunCard({
   const displayName = agent?.display_name || run.agent_id;
   const active = isRunActive(run.state);
   const badge = runStateBadge(run);
-  const events = runEventsByRunId[run.id] ?? [];
   const latestPreview = useMemo(() => summarizeLatestEvent(events), [events]);
 
   const canCancel =

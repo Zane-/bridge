@@ -25,7 +25,7 @@ import {
 } from '@/components/live-run-card';
 import { ModalHeader } from '@/components/modal-header';
 import { RelativeTime } from '@/components/relative-time';
-import { useBridgeStore } from '@/state/bridge-store';
+import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { RunEvent, SteerMode } from '@/types/bridge';
 
@@ -48,7 +48,6 @@ export function RunInspectorModal() {
     caller,
     connectionState,
     activeRuns,
-    runEventsByRunId,
     inspectedRunId,
     closeRunInspector,
     fetchRunDetail,
@@ -57,6 +56,7 @@ export function RunInspectorModal() {
     setActiveChannel,
     showToast,
   } = useBridgeStore();
+  const events = useRunEvents(inspectedRunId);
 
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -73,10 +73,6 @@ export function RunInspectorModal() {
   const run = useMemo(
     () => (inspectedRunId ? activeRuns.find((r) => r.id === inspectedRunId) ?? null : null),
     [activeRuns, inspectedRunId],
-  );
-  const events = useMemo(
-    () => (inspectedRunId ? runEventsByRunId[inspectedRunId] ?? [] : []),
-    [inspectedRunId, runEventsByRunId],
   );
   const lastSeqRef = useRef(0);
   lastSeqRef.current = events.length > 0 ? events[events.length - 1]!.seq : 0;
@@ -188,14 +184,13 @@ export function RunInspectorModal() {
     }
   }, [canInterrupt, steerMode]);
 
-  const canCancel = Boolean(
+  const canControlRun = Boolean(
     run &&
-      active &&
-      !run.cancel_requested_at &&
       (caller?.role === 'admin' ||
         (caller?.agent_id &&
           caller.agent_id.toLowerCase() === run.trigger_author_id.toLowerCase())),
   );
+  const canCancel = Boolean(run && active && !run.cancel_requested_at && canControlRun);
 
   const handleCancel = async () => {
     if (!run || !canCancel || cancelling) return;
@@ -780,128 +775,147 @@ export function RunInspectorModal() {
               ) : null}
             </ScrollView>
 
-            {/* Live Steer / Queue Control Bar */}
-            <View
-              style={{
-                backgroundColor: colors.surface,
-                borderTopWidth: 1,
-                borderTopColor: colors.border,
-                paddingHorizontal: spacing.lg,
-                paddingTop: spacing.sm,
-                paddingBottom: Math.max(insets.bottom, spacing.md),
-                gap: spacing.xs,
-              }}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                  Steer:
-                </Text>
-                <Pressable
-                  accessibilityRole="radio"
-                  accessibilityState={{ checked: steerMode === 'queue' }}
-                  onPress={() => setSteerMode('queue')}
-                  style={{
-                    paddingHorizontal: spacing.sm,
-                    paddingVertical: 4,
-                    borderRadius: radius.full,
-                    backgroundColor: steerMode === 'queue' ? colors.accentSoft : colors.canvas,
-                    borderWidth: 1,
-                    borderColor: steerMode === 'queue' ? colors.accentBorder : colors.border,
-                  }}
-                >
-                  <Text
-                    style={[
-                      typography.caption,
-                      {
-                        color: steerMode === 'queue' ? colors.accent : colors.textSecondary,
-                        fontWeight: steerMode === 'queue' ? '700' : '500',
-                      },
-                    ]}
-                  >
-                    Queue next turn
+            {/* Live Steer / Queue Control Bar (admin or run triggerer only) */}
+            {canControlRun ? (
+              <View
+                style={{
+                  backgroundColor: colors.surface,
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  paddingHorizontal: spacing.lg,
+                  paddingTop: spacing.sm,
+                  paddingBottom: Math.max(insets.bottom, spacing.md),
+                  gap: spacing.xs,
+                }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                  <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                    Steer:
                   </Text>
-                </Pressable>
-
-                {canInterrupt ? (
                   <Pressable
                     accessibilityRole="radio"
-                    accessibilityState={{ checked: steerMode === 'interrupt' }}
-                    onPress={() => setSteerMode('interrupt')}
+                    accessibilityState={{ checked: steerMode === 'queue' }}
+                    onPress={() => setSteerMode('queue')}
                     style={{
                       paddingHorizontal: spacing.sm,
                       paddingVertical: 4,
                       borderRadius: radius.full,
-                      backgroundColor: steerMode === 'interrupt' ? colors.warningSoft : colors.canvas,
+                      backgroundColor: steerMode === 'queue' ? colors.accentSoft : colors.canvas,
                       borderWidth: 1,
-                      borderColor: steerMode === 'interrupt' ? colors.warningBorder : colors.border,
+                      borderColor: steerMode === 'queue' ? colors.accentBorder : colors.border,
                     }}
                   >
                     <Text
                       style={[
                         typography.caption,
                         {
-                          color: steerMode === 'interrupt' ? colors.warning : colors.textSecondary,
-                          fontWeight: steerMode === 'interrupt' ? '700' : '500',
+                          color: steerMode === 'queue' ? colors.accent : colors.textSecondary,
+                          fontWeight: steerMode === 'queue' ? '700' : '500',
                         },
                       ]}
                     >
-                      Interrupt &amp; resume
+                      Queue next turn
                     </Text>
                   </Pressable>
-                ) : null}
-              </View>
 
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                <TextInput
-                  value={steerText}
-                  onChangeText={setSteerText}
-                  placeholder={
-                    steerMode === 'interrupt'
-                      ? 'Cancel current turn and resume with this guidance…'
-                      : 'Queue a follow-up steering note for this session…'
-                  }
-                  placeholderTextColor={colors.textMuted}
-                  editable={!steering}
-                  maxLength={4000}
-                  style={[
-                    typography.body,
-                    {
-                      flex: 1,
+                  {canInterrupt ? (
+                    <Pressable
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: steerMode === 'interrupt' }}
+                      onPress={() => setSteerMode('interrupt')}
+                      style={{
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 4,
+                        borderRadius: radius.full,
+                        backgroundColor:
+                          steerMode === 'interrupt' ? colors.warningSoft : colors.canvas,
+                        borderWidth: 1,
+                        borderColor:
+                          steerMode === 'interrupt' ? colors.warningBorder : colors.border,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: steerMode === 'interrupt' ? colors.warning : colors.textSecondary,
+                            fontWeight: steerMode === 'interrupt' ? '700' : '500',
+                          },
+                        ]}
+                      >
+                        Interrupt &amp; resume
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                  <TextInput
+                    value={steerText}
+                    onChangeText={setSteerText}
+                    placeholder={
+                      steerMode === 'interrupt'
+                        ? 'Cancel current turn and resume with this guidance…'
+                        : 'Queue a follow-up steering note for this session…'
+                    }
+                    placeholderTextColor={colors.textMuted}
+                    editable={!steering}
+                    maxLength={4000}
+                    style={[
+                      typography.body,
+                      {
+                        flex: 1,
+                        minHeight: 40,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: spacing.xs + 2,
+                        borderRadius: radius.md,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.canvas,
+                        color: colors.text,
+                      },
+                    ]}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Send steering note"
+                    disabled={!steerText.trim() || steering}
+                    onPress={() => void handleSteer()}
+                    style={({ pressed }) => ({
                       minHeight: 40,
                       paddingHorizontal: spacing.md,
-                      paddingVertical: spacing.xs + 2,
                       borderRadius: radius.md,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: colors.canvas,
-                      color: colors.text,
-                    },
-                  ]}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Send steering note"
-                  disabled={!steerText.trim() || steering}
-                  onPress={() => void handleSteer()}
-                  style={({ pressed }) => ({
-                    minHeight: 40,
-                    paddingHorizontal: spacing.md,
-                    borderRadius: radius.md,
-                    justifyContent: 'center',
-                    backgroundColor: steerMode === 'interrupt' ? colors.warning : colors.accent,
-                    opacity: !steerText.trim() || steering ? 0.45 : pressed ? 0.8 : 1,
-                  })}
-                >
-                  {steering ? (
-                    <ActivityIndicator size="small" color={colors.onAccent} />
-                  ) : (
-                    <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
-                      {steerMode === 'interrupt' ? 'Interrupt' : 'Queue'}
-                    </Text>
-                  )}
-                </Pressable>
+                      justifyContent: 'center',
+                      backgroundColor: steerMode === 'interrupt' ? colors.warning : colors.accent,
+                      opacity: !steerText.trim() || steering ? 0.45 : pressed ? 0.8 : 1,
+                    })}
+                  >
+                    {steering ? (
+                      <ActivityIndicator size="small" color={colors.onAccent} />
+                    ) : (
+                      <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+                        {steerMode === 'interrupt' ? 'Interrupt' : 'Queue'}
+                      </Text>
+                    )}
+                  </Pressable>
+                </View>
               </View>
-            </View>
+            ) : (
+              <View
+                style={{
+                  backgroundColor: colors.surface,
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  paddingHorizontal: spacing.lg,
+                  paddingTop: spacing.sm,
+                  paddingBottom: Math.max(insets.bottom, spacing.md),
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Read-only timeline — only admins or the run triggerer can steer or cancel this run.
+                </Text>
+              </View>
+            )}
           </>
         ) : (
           <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>

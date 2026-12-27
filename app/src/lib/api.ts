@@ -483,7 +483,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<{ run: DispatchRun }>('POST', `/api/runs/${encodeURIComponent(id)}/cancel`, {}),
 
     steerRun: (id: string, payload: { text: string; mode: SteerMode }) =>
-      request<{ run: DispatchRun; queued_run?: DispatchRun | null }>(
+      request<{ run: DispatchRun; queued_run?: DispatchRun | null; message?: Message }>(
         'POST',
         `/api/runs/${encodeURIComponent(id)}/steer`,
         payload,

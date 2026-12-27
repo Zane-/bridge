@@ -126,7 +126,6 @@ interface BridgeStoreValue {
   agentDispatchSettings: AgentDispatchSettings[];
   projectDispatchSettings: ProjectDispatchSettings[];
   activeRuns: DispatchRun[];
-  runEventsByRunId: Record<string, RunEvent[]>;
   inspectedRunId: string | null;
   agentTelemetry: AgentTelemetry[];
   latestSeq: number;
@@ -334,14 +333,45 @@ interface BridgeTypingValue {
   callerAgentId: string | null;
 }
 
+interface BridgeRunEventsValue {
+  runEventsByRunId: Record<string, RunEvent[]>;
+}
+
 const BridgeStoreContext = createContext<BridgeStoreValue | null>(null);
 const BridgeMediaContext = createContext<BridgeMediaValue | null>(null);
 const BridgeTypingContext = createContext<BridgeTypingValue | null>(null);
+const BridgeRunEventsContext = createContext<BridgeRunEventsValue | null>(null);
 
 const OLDER_MESSAGES_PAGE_SIZE = 40;
 const BOOTSTRAP_FULL_THRESHOLD = 60;
 const MAX_CACHED_RUN_EVENTS = 600;
 const MAX_CACHED_RUNS = 40;
+const MAX_CACHED_RUN_EVENT_BUCKETS = 24;
+
+function pruneRunEventBuckets(
+  prev: Record<string, RunEvent[]>,
+  updatedRunId: string,
+  nextEvents: RunEvent[],
+  keepIds: Set<string>,
+): Record<string, RunEvent[]> {
+  const next: Record<string, RunEvent[]> = { ...prev, [updatedRunId]: nextEvents };
+  const keys = Object.keys(next);
+  if (keys.length <= MAX_CACHED_RUN_EVENT_BUCKETS) return next;
+  const evictable = keys
+    .filter((id) => id !== updatedRunId && !keepIds.has(id))
+    .sort((a, b) => {
+      const aTs = next[a]?.[next[a]!.length - 1]?.ts ?? '';
+      const bTs = next[b]?.[next[b]!.length - 1]?.ts ?? '';
+      return aTs.localeCompare(bTs);
+    });
+  let overflow = keys.length - MAX_CACHED_RUN_EVENT_BUCKETS;
+  for (const id of evictable) {
+    if (overflow <= 0) break;
+    delete next[id];
+    overflow -= 1;
+  }
+  return next;
+}
 
 function isRunActiveState(state: DispatchRunState): boolean {
   return state === 'queued' || state === 'claimed' || state === 'running';
@@ -637,6 +667,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [activeRuns, setActiveRuns] = useState<DispatchRun[]>([]);
   const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
+  const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
+  activeRunsRef.current = activeRuns;
+  const inspectedRunIdRef = useRef<string | null>(inspectedRunId);
+  inspectedRunIdRef.current = inspectedRunId;
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
@@ -1158,10 +1192,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           const payload = event.data;
           const ev = payload?.event;
           if (!ev?.run_id) return;
-          setRunEventsByRunId((prev) => ({
-            ...prev,
-            [ev.run_id]: mergeRunEvents(prev[ev.run_id] ?? [], [ev]),
-          }));
+          setRunEventsByRunId((prev) => {
+            const keep = new Set<string>(
+              activeRunsRef.current.filter((r) => isRunActiveState(r.state)).map((r) => r.id),
+            );
+            if (inspectedRunIdRef.current) keep.add(inspectedRunIdRef.current);
+            const merged = mergeRunEvents(prev[ev.run_id] ?? [], [ev]);
+            return pruneRunEventBuckets(prev, ev.run_id, merged, keep);
+          });
           break;
         }
       }
@@ -2007,10 +2045,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       const detail = await api.getRun(runId, params);
       setActiveRuns((prev) => mergeRunList(prev, [detail.run]));
       if (detail.events.length > 0) {
-        setRunEventsByRunId((prev) => ({
-          ...prev,
-          [detail.run.id]: mergeRunEvents(prev[detail.run.id] ?? [], detail.events),
-        }));
+        setRunEventsByRunId((prev) => {
+          const keep = new Set<string>(
+            activeRunsRef.current.filter((r) => isRunActiveState(r.state)).map((r) => r.id),
+          );
+          keep.add(detail.run.id);
+          if (inspectedRunIdRef.current) keep.add(inspectedRunIdRef.current);
+          const merged = mergeRunEvents(prev[detail.run.id] ?? [], detail.events);
+          return pruneRunEventBuckets(prev, detail.run.id, merged, keep);
+        });
       }
       return detail;
     },
@@ -2035,6 +2078,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       const res = await api.steerRun(runId, { text, mode });
       const updates = res.queued_run ? [res.run, res.queued_run] : [res.run];
       setActiveRuns((prev) => mergeRunList(prev, updates));
+      if (res.message) {
+        setMessages((prev) => mergeMessages(prev, [res.message!]));
+      }
       if (Platform.OS === 'ios') {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
@@ -2338,7 +2384,6 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       agentDispatchSettings,
       projectDispatchSettings,
       activeRuns,
-      runEventsByRunId,
       inspectedRunId,
       agentTelemetry,
       latestSeq,
@@ -2447,7 +2492,6 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       agentDispatchSettings,
       projectDispatchSettings,
       activeRuns,
-      runEventsByRunId,
       inspectedRunId,
       agentTelemetry,
       latestSeq,
@@ -2629,13 +2673,31 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [typingIndicators, activeProjectSlug, callerAgentId],
   );
 
+  const runEventsValue = useMemo<BridgeRunEventsValue>(
+    () => ({ runEventsByRunId }),
+    [runEventsByRunId],
+  );
+
   return (
     <BridgeMediaContext.Provider value={mediaValue}>
       <BridgeTypingContext.Provider value={typingValue}>
-        <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>
+        <BridgeRunEventsContext.Provider value={runEventsValue}>
+          <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>
+        </BridgeRunEventsContext.Provider>
       </BridgeTypingContext.Provider>
     </BridgeMediaContext.Provider>
   );
+}
+
+const EMPTY_RUN_EVENTS: RunEvent[] = [];
+
+export function useRunEvents(runId: string | null | undefined): RunEvent[] {
+  const ctx = useContext(BridgeRunEventsContext);
+  if (!ctx) {
+    throw new Error('useRunEvents must be used inside BridgeStoreProvider');
+  }
+  if (!runId) return EMPTY_RUN_EVENTS;
+  return ctx.runEventsByRunId[runId] ?? EMPTY_RUN_EVENTS;
 }
 
 export function useBridgeMedia(): BridgeMediaValue {

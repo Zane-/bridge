@@ -74,10 +74,11 @@ fn select_suites(
     };
     let mut picked = Vec::new();
     for raw in names {
+        // Stored names are always lowercase (`[a-z0-9_-]`), so match requests case-insensitively.
         let name = raw.trim();
         let suite = suites
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| BridgeError::InvalidInput(format!("unknown verify suite '{name}'")))?;
         if !picked.iter().any(|p: &VerifySuite| p.name == suite.name) {
             picked.push(suite.clone());
@@ -256,7 +257,7 @@ mod tests {
         let all = vec![suite("rust", "cargo"), suite("app", "npm")];
         assert_eq!(select_suites(all.clone(), None).unwrap().len(), 2);
         let picked =
-            select_suites(all.clone(), Some(&["app".to_string(), "app".to_string()])).unwrap();
+            select_suites(all.clone(), Some(&["app".to_string(), " APP ".to_string()])).unwrap();
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].name, "app");
         assert!(select_suites(all, Some(&["nope".to_string()])).is_err());

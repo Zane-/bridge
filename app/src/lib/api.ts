@@ -8,9 +8,12 @@ import type {
   ApprovalRequest,
   ApprovalState,
   AttachmentMeta,
+  AutopilotRule,
+  AutopilotRun,
   BootstrapResponse,
   ChatSearchResponse,
   ConfigSnippetsResponse,
+  CreateAutopilotRuleInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
   DecideApprovalInput,
@@ -52,6 +55,7 @@ import type {
   ThreadFollow,
   TriggerVerificationsResponse,
   TypingIndicator,
+  UpdateAutopilotRuleInput,
   UpsertProjectInput,
   VerificationRun,
   WorkItem,
@@ -570,6 +574,34 @@ export function createBridgeApi(config: ApiClientConfig) {
       suites?: string[];
       force?: boolean;
     }) => request<TriggerVerificationsResponse>('POST', '/api/verifications', payload),
+
+    listAutopilots: (project?: string) =>
+      request<AutopilotRule[]>('GET', `/api/autopilots${buildQuery({ project })}`),
+
+    createAutopilot: (payload: CreateAutopilotRuleInput) =>
+      request<AutopilotRule>('POST', '/api/autopilots', payload),
+
+    updateAutopilot: (id: string, patch: UpdateAutopilotRuleInput) =>
+      request<AutopilotRule>('PATCH', `/api/autopilots/${encodeURIComponent(id)}`, patch),
+
+    deleteAutopilot: (id: string) =>
+      request<{ deleted: boolean; rule_id: string; project_slug: string }>(
+        'DELETE',
+        `/api/autopilots/${encodeURIComponent(id)}`,
+      ),
+
+    runAutopilotNow: (id: string) =>
+      request<{ run: AutopilotRun; rule: AutopilotRule }>(
+        'POST',
+        `/api/autopilots/${encodeURIComponent(id)}/run`,
+        {},
+      ),
+
+    listAutopilotRuns: (id: string, limit = 25) =>
+      request<AutopilotRun[]>(
+        'GET',
+        `/api/autopilots/${encodeURIComponent(id)}/runs${buildQuery({ limit })}`,
+      ),
 
     getNotificationPrefs: () =>
       request<NotificationsSettingsResponse>('GET', '/api/notifications/prefs'),

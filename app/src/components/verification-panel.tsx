@@ -29,6 +29,7 @@ export interface SuiteVerificationRow {
   required: boolean;
   command: string[];
   latestRun: VerificationRun | null;
+  staleRun: VerificationRun | null;
 }
 
 export interface VerificationSummaryForSha {
@@ -40,6 +41,15 @@ export interface VerificationSummaryForSha {
   runningCount: number;
   failedRequiredCount: number;
   failedAdvisoryCount: number;
+  staleCount: number;
+}
+
+function commandsEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function isRunStateActive(state: VerificationState): boolean {
@@ -93,14 +103,16 @@ export function summarizeVerificationsForSha(
       )
     : [];
 
-  // Store keeps newest-first; keep the most recent run per suite name.
-  const latestBySuite = new Map<string, VerificationRun>();
+  // Group runs by suite name, newest-first.
+  const runsBySuite = new Map<string, VerificationRun[]>();
   for (const run of matchingRuns) {
     const key = run.suite.toLowerCase();
-    const existing = latestBySuite.get(key);
-    if (!existing || run.created_at.localeCompare(existing.created_at) > 0) {
-      latestBySuite.set(key, run);
-    }
+    const list = runsBySuite.get(key);
+    if (list) list.push(run);
+    else runsBySuite.set(key, [run]);
+  }
+  for (const list of runsBySuite.values()) {
+    list.sort((a, b) => b.created_at.localeCompare(a.created_at));
   }
 
   const rows: SuiteVerificationRow[] = [];
@@ -109,21 +121,29 @@ export function summarizeVerificationsForSha(
   for (const suite of configuredSuites) {
     const key = suite.name.toLowerCase();
     seenSuites.add(key);
+    const suiteRuns = runsBySuite.get(key) ?? [];
+    // Mirror hub `check_verification_gate`: only runs matching the current suite argv qualify.
+    const matchingRun = suiteRuns.find((r) => commandsEqual(r.command, suite.command)) ?? null;
+    const staleRun = matchingRun ? null : (suiteRuns[0] ?? null);
     rows.push({
       suite: suite.name,
       required: suite.required,
       command: suite.command,
-      latestRun: latestBySuite.get(key) ?? null,
+      latestRun: matchingRun,
+      staleRun,
     });
   }
 
-  for (const [key, run] of latestBySuite.entries()) {
+  for (const [key, suiteRuns] of runsBySuite.entries()) {
     if (seenSuites.has(key)) continue;
+    const newest = suiteRuns[0];
+    if (!newest) continue;
     rows.push({
-      suite: run.suite,
-      required: run.required,
-      command: run.command,
-      latestRun: run,
+      suite: newest.suite,
+      required: newest.required,
+      command: newest.command,
+      latestRun: newest,
+      staleRun: null,
     });
   }
 
@@ -137,6 +157,7 @@ export function summarizeVerificationsForSha(
       runningCount: 0,
       failedRequiredCount: 0,
       failedAdvisoryCount: 0,
+      staleCount: 0,
     };
   }
 
@@ -146,9 +167,13 @@ export function summarizeVerificationsForSha(
   let runningCount = 0;
   let failedRequiredCount = 0;
   let failedAdvisoryCount = 0;
+  let staleCount = 0;
 
   for (const row of rows) {
     if (row.required) requiredCount += 1;
+    if (!row.latestRun && row.staleRun) {
+      staleCount += 1;
+    }
     const st = row.latestRun?.state;
     if (!st) continue;
     if (st === 'passed') {
@@ -190,6 +215,7 @@ export function summarizeVerificationsForSha(
     runningCount,
     failedRequiredCount,
     failedAdvisoryCount,
+    staleCount,
   };
 }
 
@@ -259,7 +285,13 @@ export function VerificationBadge({
       );
     case 'pending':
     default:
-      return (
+      return summary.staleCount > 0 ? (
+        <Badge
+          label={`Hub checks stale @ ${sha7}`}
+          tone="warning"
+          icon="alert"
+        />
+      ) : (
         <Badge
           label={`Hub checks not run @ ${sha7}`}
           tone="muted"
@@ -458,13 +490,17 @@ export function VerificationPanel({
         <View style={{ gap: spacing.xs }}>
           {summary.rows.map((row) => {
             const run = row.latestRun;
+            const isStale = !run && row.staleRun !== null;
+            const displayRun = run ?? row.staleRun;
             const badge = run
               ? verificationStateBadge(run.state)
-              : { label: 'Not run', tone: 'muted' as BadgeTone, icon: 'clock' as IconName };
+              : isStale
+                ? { label: 'Stale (suite changed)', tone: 'warning' as BadgeTone, icon: 'alert' as IconName }
+                : { label: 'Not run', tone: 'muted' as BadgeTone, icon: 'clock' as IconName };
             const isExpanded = expandedSuite === row.suite;
-            const hasLogs = Boolean(run?.log_tail && run.log_tail.trim().length > 0);
-            const durationText = formatRunDuration(run?.duration_ms);
-            const cmdLine = (run?.command ?? row.command).join(' ');
+            const hasLogs = Boolean(displayRun?.log_tail && displayRun.log_tail.trim().length > 0);
+            const durationText = formatRunDuration(displayRun?.duration_ms);
+            const cmdLine = row.command.join(' ');
 
             return (
               <View
@@ -479,7 +515,9 @@ export function VerificationPanel({
                       ? colors.dangerBorder
                       : run?.state === 'passed'
                         ? colors.successBorder
-                        : colors.borderSubtle,
+                        : isStale
+                          ? colors.warningBorder
+                          : colors.borderSubtle,
                   padding: spacing.sm,
                   gap: 6,
                 }}
@@ -606,7 +644,7 @@ export function VerificationPanel({
                   ) : null}
                 </View>
 
-                {isExpanded && hasLogs && run ? (
+                {isExpanded && hasLogs && displayRun ? (
                   <View
                     style={{
                       backgroundColor: colors.codeBg,
@@ -625,11 +663,11 @@ export function VerificationPanel({
                       }}
                     >
                       <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                        Sanitized hub output tail
+                        {isStale ? 'Previous suite output tail (command changed)' : 'Sanitized hub output tail'}
                       </Text>
                       <Pressable
                         accessibilityRole="button"
-                        onPress={() => void copyText(run.log_tail, `Copied ${row.suite} log`)}
+                        onPress={() => void copyText(displayRun.log_tail, `Copied ${row.suite} log`)}
                         style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
                       >
                         <Icon name="copy" size={12} color={colors.accent} />
@@ -654,7 +692,7 @@ export function VerificationPanel({
                           },
                         ]}
                       >
-                        {run.log_tail}
+                        {displayRun.log_tail}
                       </Text>
                     </ScrollView>
                   </View>

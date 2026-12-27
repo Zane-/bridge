@@ -78,8 +78,10 @@ import type {
   SessionRoute,
   SteerMode,
   TestPushReport,
+  TriggerVerificationsResponse,
   TypingIndicator,
   UpsertProjectInput,
+  VerificationRun,
   WorkItem,
 } from '@/types/bridge';
 
@@ -130,6 +132,7 @@ interface BridgeStoreValue {
   projectDispatchSettings: ProjectDispatchSettings[];
   activeRuns: DispatchRun[];
   inspectedRunId: string | null;
+  verifications: VerificationRun[];
   agentTelemetry: AgentTelemetry[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
@@ -325,6 +328,18 @@ interface BridgeStoreValue {
   cancelRun: (runId: string) => Promise<DispatchRun>;
   steerRun: (runId: string, text: string, mode: SteerMode) => Promise<DispatchRun>;
   getAgentStats: (agentId: string, days?: number) => Promise<AgentRunStats>;
+  loadVerifications: (params?: {
+    project_slug?: string;
+    sha?: string;
+    suite?: string;
+    limit?: number;
+  }) => Promise<VerificationRun[]>;
+  triggerVerifications: (payload: {
+    project_slug?: string;
+    sha: string;
+    suites?: string[];
+    force?: boolean;
+  }) => Promise<TriggerVerificationsResponse>;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -423,6 +438,27 @@ function mergeRunEvents(existing: RunEvent[], incoming: RunEvent[]): RunEvent[] 
   const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   return sorted.length > MAX_CACHED_RUN_EVENTS
     ? sorted.slice(sorted.length - MAX_CACHED_RUN_EVENTS)
+    : sorted;
+}
+
+const MAX_CACHED_VERIFICATIONS = 250;
+const MAX_PRESERVED_CHANNEL_APPROVALS = 120;
+const TRANSIENT_APPROVAL_BACKOFF_MS = 60_000;
+
+function mergeVerifications(
+  existing: VerificationRun[],
+  incoming: VerificationRun[],
+): VerificationRun[] {
+  if (incoming.length === 0) return existing;
+  const byId = new Map<string, VerificationRun>();
+  for (const r of existing) byId.set(r.id, r);
+  for (const r of incoming) byId.set(r.id, r);
+  const sorted = Array.from(byId.values()).sort((a, b) => {
+    const cmp = b.created_at.localeCompare(a.created_at);
+    return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+  });
+  return sorted.length > MAX_CACHED_VERIFICATIONS
+    ? sorted.slice(0, MAX_CACHED_VERIFICATIONS)
     : sorted;
 }
 
@@ -704,6 +740,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [activeRuns, setActiveRuns] = useState<DispatchRun[]>([]);
   const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
+  const [verifications, setVerifications] = useState<VerificationRun[]>([]);
   const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
   activeRunsRef.current = activeRuns;
   const inspectedRunIdRef = useRef<string | null>(inspectedRunId);
@@ -831,6 +868,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       } else if (!sameProject) {
         setMilestones([]);
       }
+      if (!sameProject) {
+        setVerifications([]);
+      }
       setReviewsByItem((prev) => reconcileByJson(prev, groupReviewsByItem(data.reviews ?? [])));
       setReviewSummaries((prev) => reconcileByJson(prev, data.review_summaries ?? {}));
       setLocks((prev) => reconcileByJson(prev, data.locks ?? []));
@@ -874,13 +914,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             return reconcileByJson(prev, incomingApprovals);
           }
           const incomingIds = new Set(incomingApprovals.map((a) => a.id));
-          const preserved = prev.filter(
-            (a) =>
-              !incomingIds.has(a.id) &&
-              a.project_slug === resolvedProject &&
-              a.state !== 'pending',
-          );
-          const merged = [...incomingApprovals, ...preserved].slice(0, 250);
+          const preserved = prev
+            .filter(
+              (a) =>
+                !incomingIds.has(a.id) &&
+                a.project_slug === resolvedProject &&
+                a.state !== 'pending',
+            )
+            .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+            .slice(0, MAX_PRESERVED_CHANNEL_APPROVALS);
+          const merged = [...incomingApprovals, ...preserved];
           return reconcileByJson(prev, merged);
         });
       }
@@ -1288,6 +1331,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           }
           break;
         }
+        case 'verification_updated': {
+          const run = event.data;
+          if (!run?.id) return;
+          if (!activeProjectRef.current || run.project_slug === activeProjectRef.current) {
+            setVerifications((prev) => mergeVerifications(prev, [run]));
+          }
+          break;
+        }
       }
     },
     [api, refreshReviewSummaries],
@@ -1491,6 +1542,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setUnreadByChannel({});
       setHasMoreByChannel({});
       setTypingIndicators([]);
+      setVerifications([]);
       setLoadingOlderChannel(null);
       await writePref(PROJECT_PREF_KEY, slug);
       await refreshAll(slug);
@@ -2091,7 +2143,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
-  const failedApprovalIdsRef = useRef<Set<string>>(new Set());
+  const failedApprovalIdsRef = useRef<Map<string, number>>(new Map());
   const inflightApprovalChannelsRef = useRef<Set<string>>(new Set());
 
   const loadChannelApprovalsAction = useCallback(
@@ -2131,14 +2183,23 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const loadApprovalByIdAction = useCallback(
     async (id: string): Promise<ApprovalRequest | null> => {
       const normalized = id.trim().toLowerCase();
-      if (!normalized || failedApprovalIdsRef.current.has(normalized)) return null;
+      if (!normalized) return null;
+      const blockedUntil = failedApprovalIdsRef.current.get(normalized);
+      if (blockedUntil !== undefined && Date.now() < blockedUntil) {
+        return null;
+      }
       try {
         const fetched = await api.getApproval(id.trim());
+        failedApprovalIdsRef.current.delete(normalized);
         setApprovals((prev) => upsertByKey(prev, fetched, (a) => a.id));
         return fetched;
-      } catch {
-        // Remember 404/403 IDs for this session so scroll re-renders never loop on them.
-        failedApprovalIdsRef.current.add(normalized);
+      } catch (err) {
+        // Permanently memoize 404/403 for this session, while transiently backing off network/5xx blips.
+        const isPermanent = err instanceof ApiError && (err.status === 404 || err.status === 403);
+        failedApprovalIdsRef.current.set(
+          normalized,
+          isPermanent ? Number.POSITIVE_INFINITY : Date.now() + TRANSIENT_APPROVAL_BACKOFF_MS,
+        );
         return null;
       }
     },
@@ -2299,6 +2360,70 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       return api.getAgentStats(agentId, days);
     },
     [api],
+  );
+
+  const loadVerificationsAction = useCallback(
+    async (params?: {
+      project_slug?: string;
+      sha?: string;
+      suite?: string;
+      limit?: number;
+    }): Promise<VerificationRun[]> => {
+      const slug = (params?.project_slug ?? activeProjectRef.current)?.trim();
+      if (!slug) return [];
+      try {
+        const fetched = await api.listVerifications({
+          project_slug: slug,
+          sha: params?.sha,
+          suite: params?.suite,
+          limit: params?.limit ?? 100,
+        });
+        if (fetched.length > 0) {
+          setVerifications((prev) => mergeVerifications(prev, fetched));
+        }
+        return fetched;
+      } catch {
+        return [];
+      }
+    },
+    [api],
+  );
+
+  const triggerVerificationsAction = useCallback(
+    async (payload: {
+      project_slug?: string;
+      sha: string;
+      suites?: string[];
+      force?: boolean;
+    }): Promise<TriggerVerificationsResponse> => {
+      const slug = (payload.project_slug ?? activeProjectRef.current)?.trim();
+      if (!slug) throw new Error('No active project selected');
+      const res = await api.triggerVerifications({
+        project_slug: slug,
+        sha: payload.sha,
+        suites: payload.suites,
+        force: payload.force,
+      });
+      const combined = [...(res.started ?? []), ...(res.reused ?? [])];
+      if (combined.length > 0) {
+        setVerifications((prev) => mergeVerifications(prev, combined));
+      }
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      const startedCount = res.started?.length ?? 0;
+      const reusedCount = res.reused?.length ?? 0;
+      showToast(
+        startedCount > 0
+          ? `Started ${startedCount} hub verification ${startedCount === 1 ? 'suite' : 'suites'}`
+          : reusedCount > 0
+            ? `Reused ${reusedCount} passing/active ${reusedCount === 1 ? 'suite' : 'suites'}`
+            : 'Verification request accepted',
+        'success',
+      );
+      return res;
+    },
+    [api, showToast],
   );
 
   const updateAgentDispatchSettingsAction = useCallback(
@@ -2585,6 +2710,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       projectDispatchSettings,
       activeRuns,
       inspectedRunId,
+      verifications,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2666,6 +2792,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelRun: cancelRunAction,
       steerRun: steerRunAction,
       getAgentStats: getAgentStatsAction,
+      loadVerifications: loadVerificationsAction,
+      triggerVerifications: triggerVerificationsAction,
     }),
     [
       api,
@@ -2699,6 +2827,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       projectDispatchSettings,
       activeRuns,
       inspectedRunId,
+      verifications,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2778,6 +2907,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelRunAction,
       steerRunAction,
       getAgentStatsAction,
+      loadVerificationsAction,
+      triggerVerificationsAction,
     ],
   );
 
@@ -2909,6 +3040,14 @@ export function useRunEvents(runId: string | null | undefined): RunEvent[] {
   }
   if (!runId) return EMPTY_RUN_EVENTS;
   return ctx.runEventsByRunId[runId] ?? EMPTY_RUN_EVENTS;
+}
+
+export function useAllRunEvents(): Record<string, RunEvent[]> {
+  const ctx = useContext(BridgeRunEventsContext);
+  if (!ctx) {
+    throw new Error('useAllRunEvents must be used inside BridgeStoreProvider');
+  }
+  return ctx.runEventsByRunId;
 }
 
 export function useBridgeMedia(): BridgeMediaValue {

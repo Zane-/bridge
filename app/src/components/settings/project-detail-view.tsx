@@ -22,6 +22,7 @@ import type {
 } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
+import { VerifySuitesEditor } from './verify-suites-editor';
 
 function OptionPill({
   label,
@@ -165,19 +166,21 @@ export function ProjectDetailView({
     return agentIds.filter((a) => set.has(a.toLowerCase()));
   }, [agentIds, allowedAgentsOverride]);
 
-  const patchPerms = async (patch: ProjectDispatchSettingsPatch) => {
-    if (!isAdmin || savingPerms) return;
+  const patchPerms = async (patch: ProjectDispatchSettingsPatch): Promise<boolean> => {
+    if (!isAdmin || savingPerms) return false;
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync().catch(() => {});
     }
     setSavingPerms(true);
     try {
       await updateProjectDispatchSettings(project.slug, patch);
+      return true;
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Failed to update project permissions',
         'danger',
       );
+      return false;
     } finally {
       setSavingPerms(false);
     }
@@ -256,7 +259,8 @@ export function ProjectDetailView({
     settings?.max_permission_profile != null ||
     settings?.allowed_agents != null ||
     Boolean(settings?.lead_agent) ||
-    settings?.auto_merge != null;
+    settings?.auto_merge != null ||
+    settings?.verify_suites != null;
 
   return (
     <View style={{ gap: spacing.md }}>
@@ -379,6 +383,13 @@ export function ProjectDetailView({
           <Badge label={`Branch · ${project.default_branch || 'main'}`} tone="neutral" />
           {effectiveAutoMerge ? (
             <Badge label="Auto-Merge ON" tone="warning" icon="shield" />
+          ) : null}
+          {settings?.verify_suites && settings.verify_suites.length > 0 ? (
+            <Badge
+              label={`${settings.verify_suites.length} verify ${settings.verify_suites.length === 1 ? 'suite' : 'suites'}`}
+              tone="success"
+              icon="check"
+            />
           ) : null}
         </View>
       </SettingsSectionCard>
@@ -763,6 +774,14 @@ export function ProjectDetailView({
           </Text>
         ) : null}
       </SettingsSectionCard>
+
+      {/* Admin-Defined Hub Verification Suites */}
+      <VerifySuitesEditor
+        suites={settings?.verify_suites ?? []}
+        isAdmin={isAdmin}
+        saving={savingPerms}
+        onSaveSuites={(next) => patchPerms({ verify_suites: next })}
+      />
 
       {/* Project Metadata & Codepaths Editor */}
       <SettingsSectionCard>

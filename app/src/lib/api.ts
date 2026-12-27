@@ -50,8 +50,10 @@ import type {
   TestPushReport,
   ThreadDetailResponse,
   ThreadFollow,
+  TriggerVerificationsResponse,
   TypingIndicator,
   UpsertProjectInput,
+  VerificationRun,
   WorkItem,
 } from '@/types/bridge';
 
@@ -550,6 +552,24 @@ export function createBridgeApi(config: ApiClientConfig) {
         'GET',
         `/api/agents/${encodeURIComponent(agentId)}/stats${buildQuery({ days })}`,
       ),
+
+    listVerifications: (params?: {
+      project_slug?: string;
+      sha?: string;
+      suite?: string;
+      limit?: number;
+    }) =>
+      request<VerificationRun[]>('GET', `/api/verifications${buildQuery(params)}`),
+
+    getVerification: (id: string) =>
+      request<VerificationRun>('GET', `/api/verifications/${encodeURIComponent(id)}`),
+
+    triggerVerifications: (payload: {
+      project_slug: string;
+      sha: string;
+      suites?: string[];
+      force?: boolean;
+    }) => request<TriggerVerificationsResponse>('POST', '/api/verifications', payload),
 
     getNotificationPrefs: () =>
       request<NotificationsSettingsResponse>('GET', '/api/notifications/prefs'),

@@ -374,6 +374,48 @@ export interface AgentDispatchSettings {
   updated_by?: string | null;
 }
 
+export interface VerifySuite {
+  name: string;
+  command: string[];
+  timeout_secs?: number | null;
+  required: boolean;
+  env?: Record<string, string>;
+  link_paths?: string[];
+}
+
+export type VerificationState =
+  | 'queued'
+  | 'running'
+  | 'passed'
+  | 'failed'
+  | 'timed_out'
+  | 'error';
+
+export interface VerificationRun {
+  id: string;
+  project_slug: string;
+  sha: string;
+  suite: string;
+  command: string[];
+  required: boolean;
+  state: VerificationState;
+  exit_code?: number | null;
+  duration_ms?: number | null;
+  log_tail: string;
+  requested_by: string;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface TriggerVerificationsResponse {
+  project_slug: string;
+  sha: string;
+  started: VerificationRun[];
+  reused: VerificationRun[];
+  hint?: string;
+}
+
 export interface ProjectDispatchLocalBaseline {
   enabled: boolean;
   allow_agent_worktree_edit: boolean;
@@ -388,6 +430,7 @@ export interface ProjectDispatchSettings {
   allowed_agents?: string[] | null;
   lead_agent?: string | null;
   auto_merge?: boolean | null;
+  verify_suites?: VerifySuite[] | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
@@ -402,6 +445,7 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'allowed_agents'
     | 'lead_agent'
     | 'auto_merge'
+    | 'verify_suites'
   >
 >;
 
@@ -905,6 +949,7 @@ export type HubEvent =
         project_slug: string;
         milestone_id: string;
       };
-    };
+    }
+  | { type: 'verification_updated'; data: VerificationRun };
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

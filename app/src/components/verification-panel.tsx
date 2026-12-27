@@ -1,0 +1,669 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
+
+import { Badge, type BadgeTone } from '@/components/badge';
+import { Icon, type IconName } from '@/components/icon';
+import { formatRunDuration } from '@/components/live-run-card';
+import { RelativeTime } from '@/components/relative-time';
+import { shortSha } from '@/lib/format';
+import { useBridgeStore } from '@/state/bridge-store';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
+import type { VerificationRun, VerificationState, VerifySuite } from '@/types/bridge';
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+
+export function isFullCommitSha(sha?: string | null): sha is string {
+  return Boolean(sha && FULL_SHA_RE.test(sha.trim()));
+}
+
+export type VerificationOverallStatus =
+  | 'verified'
+  | 'running'
+  | 'failed'
+  | 'advisory_failed'
+  | 'pending'
+  | 'unconfigured';
+
+export interface SuiteVerificationRow {
+  suite: string;
+  required: boolean;
+  command: string[];
+  latestRun: VerificationRun | null;
+}
+
+export interface VerificationSummaryForSha {
+  status: VerificationOverallStatus;
+  rows: SuiteVerificationRow[];
+  passedCount: number;
+  requiredCount: number;
+  requiredPassedCount: number;
+  runningCount: number;
+  failedRequiredCount: number;
+  failedAdvisoryCount: number;
+}
+
+function isRunStateActive(state: VerificationState): boolean {
+  return state === 'queued' || state === 'running';
+}
+
+function isRunStateFailed(state: VerificationState): boolean {
+  return state === 'failed' || state === 'timed_out' || state === 'error';
+}
+
+export function verificationStateBadge(state: VerificationState): {
+  label: string;
+  tone: BadgeTone;
+  icon: IconName;
+} {
+  switch (state) {
+    case 'passed':
+      return { label: 'Passed', tone: 'success', icon: 'check-circle' };
+    case 'running':
+      return { label: 'Running', tone: 'accent', icon: 'refresh' };
+    case 'queued':
+      return { label: 'Queued', tone: 'neutral', icon: 'clock' };
+    case 'failed':
+      return { label: 'Failed', tone: 'danger', icon: 'x-circle' };
+    case 'timed_out':
+      return { label: 'Timed out', tone: 'warning', icon: 'clock' };
+    case 'error':
+    default:
+      return { label: 'Error', tone: 'danger', icon: 'alert' };
+  }
+}
+
+/**
+ * Combines a project's configured `verify_suites` with recorded hub `VerificationRun` rows
+ * for a single exact commit SHA (newest run wins per suite).
+ */
+export function summarizeVerificationsForSha(
+  allRuns: VerificationRun[],
+  configuredSuites: VerifySuite[],
+  projectSlug: string,
+  sha?: string | null,
+): VerificationSummaryForSha {
+  const cleanSha = sha?.trim().toLowerCase() ?? '';
+  const cleanProject = projectSlug.trim().toLowerCase();
+
+  const matchingRuns = cleanSha
+    ? allRuns.filter(
+        (r) =>
+          r.project_slug.toLowerCase() === cleanProject &&
+          r.sha.toLowerCase() === cleanSha,
+      )
+    : [];
+
+  // Store keeps newest-first; keep the most recent run per suite name.
+  const latestBySuite = new Map<string, VerificationRun>();
+  for (const run of matchingRuns) {
+    const key = run.suite.toLowerCase();
+    const existing = latestBySuite.get(key);
+    if (!existing || run.created_at.localeCompare(existing.created_at) > 0) {
+      latestBySuite.set(key, run);
+    }
+  }
+
+  const rows: SuiteVerificationRow[] = [];
+  const seenSuites = new Set<string>();
+
+  for (const suite of configuredSuites) {
+    const key = suite.name.toLowerCase();
+    seenSuites.add(key);
+    rows.push({
+      suite: suite.name,
+      required: suite.required,
+      command: suite.command,
+      latestRun: latestBySuite.get(key) ?? null,
+    });
+  }
+
+  for (const [key, run] of latestBySuite.entries()) {
+    if (seenSuites.has(key)) continue;
+    rows.push({
+      suite: run.suite,
+      required: run.required,
+      command: run.command,
+      latestRun: run,
+    });
+  }
+
+  if (rows.length === 0) {
+    return {
+      status: 'unconfigured',
+      rows: [],
+      passedCount: 0,
+      requiredCount: 0,
+      requiredPassedCount: 0,
+      runningCount: 0,
+      failedRequiredCount: 0,
+      failedAdvisoryCount: 0,
+    };
+  }
+
+  let passedCount = 0;
+  let requiredCount = 0;
+  let requiredPassedCount = 0;
+  let runningCount = 0;
+  let failedRequiredCount = 0;
+  let failedAdvisoryCount = 0;
+
+  for (const row of rows) {
+    if (row.required) requiredCount += 1;
+    const st = row.latestRun?.state;
+    if (!st) continue;
+    if (st === 'passed') {
+      passedCount += 1;
+      if (row.required) requiredPassedCount += 1;
+    } else if (isRunStateActive(st)) {
+      runningCount += 1;
+    } else if (isRunStateFailed(st)) {
+      if (row.required) failedRequiredCount += 1;
+      else failedAdvisoryCount += 1;
+    }
+  }
+
+  let status: VerificationOverallStatus;
+  if (failedRequiredCount > 0) {
+    status = 'failed';
+  } else if (runningCount > 0) {
+    status = 'running';
+  } else if (requiredCount > 0) {
+    if (requiredPassedCount === requiredCount) {
+      status = failedAdvisoryCount > 0 ? 'advisory_failed' : 'verified';
+    } else {
+      status = 'pending';
+    }
+  } else if (failedAdvisoryCount > 0) {
+    status = 'advisory_failed';
+  } else if (passedCount === rows.length) {
+    status = 'verified';
+  } else {
+    status = 'pending';
+  }
+
+  return {
+    status,
+    rows,
+    passedCount,
+    requiredCount,
+    requiredPassedCount,
+    runningCount,
+    failedRequiredCount,
+    failedAdvisoryCount,
+  };
+}
+
+/**
+ * Compact hub-verification proof chip rendered on ReviewsScreen PR rows.
+ */
+export function VerificationBadge({
+  projectSlug,
+  sha,
+}: {
+  projectSlug: string;
+  sha?: string | null;
+}) {
+  const { verifications, projectDispatchSettings } = useBridgeStore();
+
+  const configuredSuites = useMemo(() => {
+    const settings = projectDispatchSettings.find(
+      (s) => s.project_slug.toLowerCase() === projectSlug.toLowerCase(),
+    );
+    return settings?.verify_suites ?? [];
+  }, [projectDispatchSettings, projectSlug]);
+
+  const summary = useMemo(
+    () => summarizeVerificationsForSha(verifications, configuredSuites, projectSlug, sha),
+    [configuredSuites, projectSlug, sha, verifications],
+  );
+
+  if (!isFullCommitSha(sha) || summary.status === 'unconfigured') {
+    return null;
+  }
+
+  const sha7 = shortSha(sha, 7);
+
+  switch (summary.status) {
+    case 'verified':
+      return (
+        <Badge
+          label={`Verified by hub @ ${sha7}`}
+          tone="success"
+          icon="shield"
+          mono
+        />
+      );
+    case 'advisory_failed':
+      return (
+        <Badge
+          label={`Hub verified @ ${sha7} · advisory failed`}
+          tone="warning"
+          icon="shield"
+        />
+      );
+    case 'running':
+      return (
+        <Badge
+          label={`Hub verifying ${summary.passedCount}/${summary.rows.length}…`}
+          tone="accent"
+          icon="refresh"
+        />
+      );
+    case 'failed':
+      return (
+        <Badge
+          label={`Hub check failed (${summary.failedRequiredCount})`}
+          tone="danger"
+          icon="x-circle"
+        />
+      );
+    case 'pending':
+    default:
+      return (
+        <Badge
+          label={`Hub checks not run @ ${sha7}`}
+          tone="muted"
+          icon="clock"
+        />
+      );
+  }
+}
+
+/**
+ * Full Hub Verified Runs panel for ItemDetailScreen: shows per-suite status, duration,
+ * exit code, expandable sanitized log tail, and Verify / Re-run triggers.
+ */
+export function VerificationPanel({
+  projectSlug,
+  sha,
+}: {
+  projectSlug: string;
+  sha?: string | null;
+}) {
+  const { colors } = useAppTheme();
+  const {
+    caller,
+    verifications,
+    projectDispatchSettings,
+    loadVerifications,
+    triggerVerifications,
+    copyText,
+    showToast,
+  } = useBridgeStore();
+
+  const [triggering, setTriggering] = useState(false);
+  const [expandedSuite, setExpandedSuite] = useState<string | null>(null);
+
+  const validSha = isFullCommitSha(sha) ? sha.trim() : null;
+
+  const configuredSuites = useMemo(() => {
+    const settings = projectDispatchSettings.find(
+      (s) => s.project_slug.toLowerCase() === projectSlug.toLowerCase(),
+    );
+    return settings?.verify_suites ?? [];
+  }, [projectDispatchSettings, projectSlug]);
+
+  useEffect(() => {
+    if (!validSha) return;
+    void loadVerifications({ project_slug: projectSlug, sha: validSha, limit: 50 });
+  }, [loadVerifications, projectSlug, validSha]);
+
+  const summary = useMemo(
+    () => summarizeVerificationsForSha(verifications, configuredSuites, projectSlug, validSha),
+    [configuredSuites, projectSlug, validSha, verifications],
+  );
+
+  // Poll lightly while any suite for this SHA is still queued/running (helps native iOS too).
+  useEffect(() => {
+    if (!validSha || summary.runningCount === 0) return undefined;
+    const timer = setInterval(() => {
+      void loadVerifications({ project_slug: projectSlug, sha: validSha, limit: 50 });
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [loadVerifications, projectSlug, summary.runningCount, validSha]);
+
+  if (!validSha) return null;
+
+  const sha8 = shortSha(validSha, 8);
+  const canTrigger = caller?.role !== 'read_only' && configuredSuites.length > 0;
+  const hasAnyRun = summary.rows.some((r) => r.latestRun !== null);
+
+  const handleRun = async (opts?: { suites?: string[]; force?: boolean }) => {
+    if (!canTrigger || triggering) return;
+    setTriggering(true);
+    try {
+      await triggerVerifications({
+        project_slug: projectSlug,
+        sha: validSha,
+        suites: opts?.suites,
+        force: opts?.force,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to start verification', 'danger');
+    } finally {
+      setTriggering(false);
+    }
+  };
+
+  const borderColor =
+    summary.status === 'verified'
+      ? colors.successBorder
+      : summary.status === 'failed'
+        ? colors.dangerBorder
+        : summary.status === 'running'
+          ? colors.accentBorder
+          : colors.border;
+
+  return (
+    <View
+      style={{
+        backgroundColor: colors.surface,
+        borderRadius: radius.md,
+        borderCurve: 'continuous',
+        borderWidth: 1,
+        borderColor,
+        padding: spacing.md,
+        gap: spacing.sm,
+      }}
+    >
+      {/* Header */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: spacing.xs,
+        }}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+          <Icon
+            name="shield"
+            size={15}
+            color={
+              summary.status === 'verified'
+                ? colors.success
+                : summary.status === 'failed'
+                  ? colors.danger
+                  : colors.accent
+            }
+          />
+          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+            {`Hub Verified Runs @ ${sha8}`}
+          </Text>
+          {summary.status === 'verified' ? (
+            <Badge label="Verified by hub" tone="success" icon="check" />
+          ) : summary.status === 'running' ? (
+            <Badge label={`${summary.runningCount} running`} tone="accent" icon="refresh" />
+          ) : summary.status === 'failed' ? (
+            <Badge label={`${summary.failedRequiredCount} failed`} tone="danger" icon="x-circle" />
+          ) : summary.status === 'advisory_failed' ? (
+            <Badge label="Required passed" tone="warning" icon="check" />
+          ) : null}
+        </View>
+
+        {canTrigger ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={triggering}
+              onPress={() => void handleRun({ force: hasAnyRun })}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                minHeight: 32,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.full,
+                backgroundColor: hasAnyRun ? colors.surfaceRaised : colors.accent,
+                borderWidth: hasAnyRun ? 1 : 0,
+                borderColor: colors.border,
+                opacity: triggering ? 0.55 : pressed ? 0.8 : 1,
+              })}
+            >
+              {triggering ? (
+                <ActivityIndicator
+                  size="small"
+                  color={hasAnyRun ? colors.accent : colors.onAccent}
+                />
+              ) : (
+                <Icon
+                  name="refresh"
+                  size={12}
+                  color={hasAnyRun ? colors.accent : colors.onAccent}
+                />
+              )}
+              <Text
+                style={[
+                  typography.caption,
+                  {
+                    color: hasAnyRun ? colors.text : colors.onAccent,
+                    fontWeight: '700',
+                  },
+                ]}
+              >
+                {hasAnyRun ? 'Re-run all' : 'Verify head'}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+
+      {/* Suite rows or empty unconfigured notice */}
+      {summary.rows.length === 0 ? (
+        <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
+          No hub verification suites configured for this project yet. An admin can define check suites under Settings → Projects to verify exact commits and gate auto-merge.
+        </Text>
+      ) : (
+        <View style={{ gap: spacing.xs }}>
+          {summary.rows.map((row) => {
+            const run = row.latestRun;
+            const badge = run
+              ? verificationStateBadge(run.state)
+              : { label: 'Not run', tone: 'muted' as BadgeTone, icon: 'clock' as IconName };
+            const isExpanded = expandedSuite === row.suite;
+            const hasLogs = Boolean(run?.log_tail && run.log_tail.trim().length > 0);
+            const durationText = formatRunDuration(run?.duration_ms);
+            const cmdLine = (run?.command ?? row.command).join(' ');
+
+            return (
+              <View
+                key={row.suite}
+                style={{
+                  backgroundColor: colors.surfaceRaised,
+                  borderRadius: radius.sm,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor:
+                    run?.state === 'failed' || run?.state === 'error'
+                      ? colors.dangerBorder
+                      : run?.state === 'passed'
+                        ? colors.successBorder
+                        : colors.borderSubtle,
+                  padding: spacing.sm,
+                  gap: 6,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.xs,
+                      flexWrap: 'wrap',
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Text style={[typography.mono, { color: colors.text, fontWeight: '700', fontSize: 13 }]}>
+                      {row.suite}
+                    </Text>
+                    <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
+                    <Badge
+                      label={row.required ? 'Required' : 'Advisory'}
+                      tone={row.required ? 'neutral' : 'muted'}
+                    />
+                  </View>
+
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                    {durationText ? (
+                      <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                        {durationText}
+                      </Text>
+                    ) : null}
+                    {run?.exit_code != null && run.exit_code !== 0 ? (
+                      <Text style={[typography.mono, { color: colors.danger, fontSize: 11 }]}>
+                        {`exit ${run.exit_code}`}
+                      </Text>
+                    ) : null}
+                    {canTrigger ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={triggering}
+                        onPress={() => void handleRun({ suites: [row.suite], force: true })}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: radius.xs,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: colors.surface,
+                          opacity: triggering ? 0.5 : pressed ? 0.75 : 1,
+                        })}
+                      >
+                        <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                          Run
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {hasLogs ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setExpandedSuite(isExpanded ? null : row.suite)}
+                        style={({ pressed }) => ({
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 3,
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: radius.xs,
+                          backgroundColor: isExpanded ? colors.accentSoft : colors.surface,
+                          borderWidth: 1,
+                          borderColor: isExpanded ? colors.accentBorder : colors.border,
+                          opacity: pressed ? 0.75 : 1,
+                        })}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: isExpanded ? colors.accent : colors.textSecondary,
+                              fontWeight: '600',
+                            },
+                          ]}
+                        >
+                          {isExpanded ? 'Hide log' : 'Log'}
+                        </Text>
+                        <Icon
+                          name={isExpanded ? 'chevron-up' : 'chevron-down'}
+                          size={12}
+                          color={isExpanded ? colors.accent : colors.textMuted}
+                        />
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    selectable
+                    style={[typography.mono, { color: colors.textMuted, fontSize: 11, flex: 1 }]}
+                  >
+                    {cmdLine}
+                  </Text>
+                  {run ? (
+                    <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                      {`by ${run.requested_by} · `}
+                      <RelativeTime iso={run.finished_at ?? run.started_at ?? run.created_at} />
+                    </Text>
+                  ) : null}
+                </View>
+
+                {isExpanded && hasLogs && run ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.codeBg,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: colors.borderSubtle,
+                      padding: spacing.sm,
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                        Sanitized hub output tail
+                      </Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => void copyText(run.log_tail, `Copied ${row.suite} log`)}
+                        style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                      >
+                        <Icon name="copy" size={12} color={colors.accent} />
+                        <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                          Copy
+                        </Text>
+                      </Pressable>
+                    </View>
+                    <ScrollView
+                      horizontal
+                      style={{ maxHeight: 220 }}
+                      nestedScrollEnabled
+                    >
+                      <Text
+                        selectable
+                        style={[
+                          typography.mono,
+                          {
+                            color: colors.textSecondary,
+                            fontSize: 11.5,
+                            lineHeight: 16,
+                          },
+                        ]}
+                      >
+                        {run.log_tail}
+                      </Text>
+                    </ScrollView>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      )}
+    </View>
+  );
+}

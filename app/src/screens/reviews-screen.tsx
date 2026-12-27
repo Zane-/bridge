@@ -1,6 +1,6 @@
 import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -14,6 +14,7 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
+import { VerificationBadge } from '@/components/verification-panel';
 import {
   BUCKET_ORDER,
   classifyModel,
@@ -125,11 +126,17 @@ export function ReviewsScreen() {
     syncingGitHub,
     refreshAll,
     syncGitHub,
+    loadVerifications,
     copyText,
   } = useBridgeStore();
 
   const [scope, setScope] = useState<'prs' | 'all'>('prs');
   const [bucketFilter, setBucketFilter] = useState<BucketFilter>('all');
+
+  useEffect(() => {
+    if (!activeProjectSlug) return;
+    void loadVerifications({ project_slug: activeProjectSlug, limit: 100 });
+  }, [activeProjectSlug, loadVerifications]);
 
   const scopedEntries = useMemo(() => {
     return items
@@ -581,6 +588,10 @@ export function ReviewsScreen() {
                   </View>
 
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <VerificationBadge
+                      projectSlug={item.project_slug}
+                      sha={summary.head_sha ?? item.head_sha}
+                    />
                     {hasHeadDrift ? (
                       <Badge
                         label={`Reviewed ${reviewedSha8} → ${sha8}`}

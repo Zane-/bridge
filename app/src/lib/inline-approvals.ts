@@ -98,10 +98,26 @@ export function resolveInlineApproval(
 
   const byIdHit = index.byId.get(parsed.approvalId);
   if (byIdHit) {
-    return {
-      mode: parsed.kind === 'request' ? 'card' : 'audit_chip',
-      approval: byIdHit,
-    };
+    if (parsed.kind === 'request') {
+      // Scope body-ID card fallback strictly to the card's own project, channel, and original
+      // message/requester so quoting an `apr-…` ID in another thread cannot surface a live card
+      // or hide the poster's text.
+      const sameProject = byIdHit.project_slug === message.project_slug;
+      const sameChannel = byIdHit.channel === message.channel;
+      const matchesSeq = byIdHit.message_seq == null || byIdHit.message_seq === message.seq;
+      const trustedAuthor =
+        message.source === 'system' ||
+        message.author_id.toLowerCase() === byIdHit.requester_id.toLowerCase();
+      if (!sameProject || !sameChannel || !matchesSeq || !trustedAuthor) {
+        return null;
+      }
+      return { mode: 'card', approval: byIdHit };
+    }
+
+    if (byIdHit.project_slug !== message.project_slug) {
+      return null;
+    }
+    return { mode: 'audit_chip', approval: byIdHit };
   }
 
   return { mode: 'missing', approvalId: parsed.approvalId };

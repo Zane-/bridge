@@ -1271,7 +1271,7 @@ function AutopilotsScene({ active }: { active: boolean }) {
       style: r2,
     },
     {
-      trigger: 'Daily 09:00 cron',
+      trigger: 'Every 24h',
       action: 'Health Audit',
       status: 'SCHEDULED',
       tone: colors.accent,

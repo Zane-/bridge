@@ -95,7 +95,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '02 · VERIFIED RUNS',
         title: 'Hub-Side Test Suites & Merge Gates',
         subtitle:
-          'Define allowlisted verification suites per project, stream live test output as commits land, and require every required suite to pass before auto-merge.',
+          'Define allowlisted verification suites per project, run them automatically on new PR heads with an autopilot, and require every required suite to pass before auto-merge.',
         accent: 'success',
         scene: 'verify',
         highlights: [
@@ -105,9 +105,9 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
               'Each suite runs in a clean detached worktree at the pull request head SHA with fixed commands and timeouts.',
           },
           {
-            label: 'Live logs & smart suite reuse',
+            label: 'Live status & smart suite reuse',
             detail:
-              'Follow suite status and scrolling failure logs live while already-passing suites on the same commit are reused automatically.',
+              'Follow suite status live and inspect failure log tails while already-passing suites on the same commit are reused automatically.',
           },
           {
             label: 'Policy-enforced merge gates',
@@ -130,7 +130,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
           {
             label: 'Event & schedule triggers',
             detail:
-              'React automatically when PR heads update, verifications pass or fail, reviews request changes, or a cron schedule fires.',
+              'React automatically when PR heads update, verifications pass or fail, reviews request changes, or a recurring interval elapses.',
           },
           {
             label: 'Deterministic health audits',

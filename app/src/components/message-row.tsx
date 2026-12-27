@@ -50,6 +50,7 @@ const styles = StyleSheet.create({
   metaRow: {
     flex: 1,
     minWidth: 0,
+    minHeight: 28,
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
@@ -183,15 +184,23 @@ function MessageRowInner({
     );
   }
 
-  const rowBg = isVerifiedAdmin ? colors.humanSoft : colors.canvas;
+  const rowBg = highlighted
+    ? colors.accentSoft
+    : isVerifiedAdmin
+      ? colors.humanSoft
+      : colors.canvas;
   return (
     <View
       style={[
         styles.streamRow,
         {
-          backgroundColor: isVerifiedAdmin ? colors.humanSoft : 'transparent',
-          borderLeftWidth: isVerifiedAdmin ? 3 : 0,
-          borderLeftColor: isVerifiedAdmin ? colors.accent : 'transparent',
+          backgroundColor: highlighted
+            ? colors.accentSoft
+            : isVerifiedAdmin
+              ? colors.humanSoft
+              : 'transparent',
+          borderLeftWidth: highlighted || isVerifiedAdmin ? 3 : 0,
+          borderLeftColor: highlighted || isVerifiedAdmin ? colors.accent : 'transparent',
           borderBottomColor: colors.borderSubtle,
         },
       ]}

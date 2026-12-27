@@ -839,6 +839,10 @@ export type ReleaseScene =
   | 'runs'
   | 'projects'
   | 'decisions'
+  | 'diff'
+  | 'verify'
+  | 'autopilots'
+  | 'tokens'
   | 'generic';
 
 export interface ReleaseHighlight {

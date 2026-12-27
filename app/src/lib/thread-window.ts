@@ -44,6 +44,21 @@ export function toVisibleReplyIndex(allIndex: number, visibleStart: number): num
 }
 
 /**
+ * Maps a chronological `allIndex` into the FlatList's `data` index for both chronological (Web)
+ * and inverted (native iOS/Android) thread lists.
+ */
+export function toListIndex(
+  allIndex: number,
+  visibleStart: number,
+  visibleLength: number,
+  inverted: boolean,
+): number {
+  const visIdx = toVisibleReplyIndex(allIndex, visibleStart);
+  if (visIdx < 0 || visIdx >= visibleLength) return -1;
+  return inverted ? visibleLength - 1 - visIdx : visIdx;
+}
+
+/**
  * Builds a Map keyed by lowercased `agent_id` whose reference ONLY changes when an agent is
  * added/removed or its `display_name` / `avatar_url` changes.
  *

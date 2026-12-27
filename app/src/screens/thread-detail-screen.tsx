@@ -63,13 +63,14 @@ import {
   expandEarlierWindow,
   revealReplyIndex,
   THREAD_LOAD_OLDER_STEP,
-  toVisibleReplyIndex,
+  toListIndex,
 } from '@/lib/thread-window';
 import { useBridgeMedia, useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ApprovalRequest, ForumThread, Message } from '@/types/bridge';
 
 const THREAD_LIST_FOOTER = <View style={{ height: 48 }} />;
+const THREAD_INVERTED_BOTTOM_SPACER = <View style={{ height: spacing.xs }} />;
 
 /**
  * Isolated live-run & scoped-session header section so 2.5s active-run polling and session-route
@@ -345,6 +346,7 @@ export function ThreadDetailScreen({
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const isNative = Platform.OS !== 'web';
   const { agentProfilesById, caller } = useBridgeMedia();
   const {
     api,
@@ -576,6 +578,14 @@ export function ThreadDetailScreen({
     () => (effectiveVisibleStart > 0 ? replies.slice(effectiveVisibleStart) : replies),
     [effectiveVisibleStart, replies],
   );
+  // On native iOS/Android, render inverted (newest at index 0 = bottom) just like ChatScreen:
+  // - Jump to bottom is exact `scrollToOffset({ offset: 0 })` in 1 tap (zero guessing)
+  // - Live runs & opening post sit at ListFooterComponent (visual top) -> 0px shift while reading
+  // - Loading earlier replies appends at tail (visual top) -> 0px scroll jump
+  const listData = useMemo(
+    () => (isNative ? visibleReplies.slice().reverse() : visibleReplies),
+    [isNative, visibleReplies],
+  );
   visibleRepliesRef.current = visibleReplies;
   effectiveVisibleStartRef.current = effectiveVisibleStart;
   const hiddenReplyCount = effectiveVisibleStart;
@@ -649,9 +659,17 @@ export function ThreadDetailScreen({
     [resolveReplyName],
   );
 
-  const handleReplyPosted = useCallback((created: Message) => {
-    setFetchedReplies((prev) => [...prev, created]);
-  }, []);
+  const handleReplyPosted = useCallback(
+    (created: Message) => {
+      setFetchedReplies((prev) => [...prev, created]);
+      if (isNative) {
+        requestAnimationFrame(() => {
+          listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        });
+      }
+    },
+    [isNative],
+  );
 
   const handleTogglePin = useCallback(async () => {
     if (!thread) return;
@@ -749,15 +767,16 @@ export function ThreadDetailScreen({
         setVisibleStart(nextStart);
         return;
       }
-      const visIdx = toVisibleReplyIndex(allIndex, curStart);
-      pendingScrollIndexRef.current = visIdx;
+      const listIdx = toListIndex(allIndex, curStart, visibleRepliesRef.current.length, isNative);
+      if (listIdx < 0) return;
+      pendingScrollIndexRef.current = listIdx;
       listRef.current?.scrollToIndex({
-        index: visIdx,
+        index: listIdx,
         animated: true,
-        viewPosition: 0.25,
+        viewPosition: isNative ? 0.5 : 0.25,
       });
     },
-    [cancelJumpToBottom, flashHighlight],
+    [cancelJumpToBottom, flashHighlight, isNative],
   );
 
   // Execute deferred scroll right after expanding `visibleStart` to reveal an earlier reply.
@@ -766,20 +785,25 @@ export function ThreadDetailScreen({
     if (!pending) return undefined;
     if (pending.allIndex < effectiveVisibleStart) return undefined;
     pendingRevealTargetRef.current = null;
-    const visIdx = toVisibleReplyIndex(pending.allIndex, effectiveVisibleStart);
-    if (visIdx < 0 || visIdx >= visibleReplies.length) return undefined;
-    pendingScrollIndexRef.current = visIdx;
+    const listIdx = toListIndex(
+      pending.allIndex,
+      effectiveVisibleStart,
+      visibleReplies.length,
+      isNative,
+    );
+    if (listIdx < 0) return undefined;
+    pendingScrollIndexRef.current = listIdx;
     if (revealScrollTimerRef.current) clearTimeout(revealScrollTimerRef.current);
     revealScrollTimerRef.current = setTimeout(() => {
       revealScrollTimerRef.current = null;
       listRef.current?.scrollToIndex({
-        index: visIdx,
+        index: listIdx,
         animated: true,
-        viewPosition: 0.25,
+        viewPosition: isNative ? 0.5 : 0.25,
       });
     }, 90);
     return undefined;
-  }, [effectiveVisibleStart, visibleReplies.length]);
+  }, [effectiveVisibleStart, isNative, visibleReplies.length]);
 
   const handleSelectSearchMatch = useCallback(
     (match: ThreadSearchMatch) => {
@@ -789,12 +813,16 @@ export function ThreadDetailScreen({
         cancelJumpToBottom();
         flashHighlight(candidate.seq);
         pendingScrollIndexRef.current = null;
-        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        if (isNative) {
+          listRef.current?.scrollToEnd({ animated: true });
+        } else {
+          listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        }
         return;
       }
       scrollToAllReplyIndex(candidate.replyIndex, candidate.seq);
     },
-    [cancelJumpToBottom, flashHighlight, scrollToAllReplyIndex],
+    [cancelJumpToBottom, flashHighlight, isNative, scrollToAllReplyIndex],
   );
 
   // Jump straight to & highlight a searched reply when opened via `?highlightSeq=<seq>`.
@@ -806,7 +834,11 @@ export function ThreadDetailScreen({
     if (opMessage && opMessage.seq === initialHighlightSeq) {
       consumedInitialSeqRef.current = key;
       flashHighlight(initialHighlightSeq);
-      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+      if (isNative) {
+        listRef.current?.scrollToEnd({ animated: true });
+      } else {
+        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+      }
       return undefined;
     }
 
@@ -819,16 +851,17 @@ export function ThreadDetailScreen({
       return undefined;
     }
 
-    const visIdx = toVisibleReplyIndex(idx, effectiveVisibleStart);
+    const listIdx = toListIndex(idx, effectiveVisibleStart, visibleReplies.length, isNative);
+    if (listIdx < 0) return undefined;
     flashHighlight(initialHighlightSeq);
-    pendingScrollIndexRef.current = visIdx;
+    pendingScrollIndexRef.current = listIdx;
     if (initialScrollTimerRef.current) clearTimeout(initialScrollTimerRef.current);
     initialScrollTimerRef.current = setTimeout(() => {
       initialScrollTimerRef.current = null;
       listRef.current?.scrollToIndex({
-        index: visIdx,
+        index: listIdx,
         animated: true,
-        viewPosition: 0.25,
+        viewPosition: isNative ? 0.5 : 0.25,
       });
     }, 140);
     return undefined;
@@ -836,10 +869,12 @@ export function ThreadDetailScreen({
     effectiveVisibleStart,
     flashHighlight,
     initialHighlightSeq,
+    isNative,
     opMessage,
     replies,
     scrollToAllReplyIndex,
     threadId,
+    visibleReplies.length,
   ]);
 
   const lastReplySeq = visibleReplies.length > 0 ? visibleReplies[visibleReplies.length - 1].seq : null;
@@ -850,13 +885,18 @@ export function ThreadDetailScreen({
 
   const updateJumpBottomVisibility = useCallback(() => {
     if (jumpingToBottomRef.current) return;
+    if (isNative) {
+      const shouldShow = scrollOffsetRef.current > 220;
+      setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
+      return;
+    }
     const contentH = contentHeightRef.current;
     const viewportH = viewportHeightRef.current;
     if (contentH <= 0 || viewportH <= 0) return;
     const distFromBottom = contentH - (scrollOffsetRef.current + viewportH);
     const shouldShow = distFromBottom > 140;
     setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
-  }, []);
+  }, [isNative]);
 
   const handleListScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -864,6 +904,11 @@ export function ThreadDetailScreen({
       scrollOffsetRef.current = contentOffset.y;
       contentHeightRef.current = contentSize.height;
       viewportHeightRef.current = layoutMeasurement.height;
+      if (isNative) {
+        const shouldShow = contentOffset.y > 220;
+        setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
+        return;
+      }
       if (jumpingToBottomRef.current) {
         const dist = contentSize.height - (contentOffset.y + layoutMeasurement.height);
         if (lastReplyRenderedRef.current && dist <= 24) {
@@ -873,12 +918,13 @@ export function ThreadDetailScreen({
       }
       updateJumpBottomVisibility();
     },
-    [cancelJumpToBottom, updateJumpBottomVisibility],
+    [cancelJumpToBottom, isNative, updateJumpBottomVisibility],
   );
 
   const handleListContentSizeChange = useCallback(
     (_w: number, h: number) => {
       contentHeightRef.current = h;
+      if (isNative) return;
       if (jumpingToBottomRef.current) {
         listRef.current?.scrollToEnd({ animated: false });
         if (jumpSettleTimerRef.current) {
@@ -894,7 +940,7 @@ export function ThreadDetailScreen({
       }
       updateJumpBottomVisibility();
     },
-    [cancelJumpToBottom, updateJumpBottomVisibility],
+    [cancelJumpToBottom, isNative, updateJumpBottomVisibility],
   );
 
   const handleListLayout = useCallback(
@@ -913,8 +959,12 @@ export function ThreadDetailScreen({
   const handleScrollToTop = useCallback(() => {
     pendingScrollIndexRef.current = null;
     cancelJumpToBottom();
-    listRef.current?.scrollToOffset({ offset: 0, animated: true });
-  }, [cancelJumpToBottom]);
+    if (isNative) {
+      listRef.current?.scrollToEnd({ animated: true });
+    } else {
+      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+    }
+  }, [cancelJumpToBottom, isNative]);
 
   const handleScrollToLatest = useCallback(() => {
     pendingScrollIndexRef.current = null;
@@ -923,6 +973,12 @@ export function ThreadDetailScreen({
     }
     cancelJumpToBottom();
     setShowJumpBottom(false);
+
+    if (isNative) {
+      // On inverted native FlatList, offset 0 is always the exact newest reply at the bottom.
+      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+      return;
+    }
 
     const count = visibleRepliesRef.current.length;
     if (count === 0) {
@@ -955,7 +1011,7 @@ export function ThreadDetailScreen({
         listRef.current?.scrollToEnd({ animated: true });
       }
     });
-  }, [cancelJumpToBottom, updateJumpBottomVisibility]);
+  }, [cancelJumpToBottom, isNative, updateJumpBottomVisibility]);
 
   const handleLoadEarlierReplies = useCallback(() => {
     if (Platform.OS === 'ios') {
@@ -1037,7 +1093,11 @@ export function ThreadDetailScreen({
       if (currentOp && currentOp.seq === targetSeq) {
         cancelJumpToBottom();
         flashHighlight(targetSeq);
-        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        if (isNative) {
+          listRef.current?.scrollToEnd({ animated: true });
+        } else {
+          listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        }
         return;
       }
       const idx = repliesRef.current.findIndex((r) => r.seq === targetSeq);
@@ -1045,7 +1105,7 @@ export function ThreadDetailScreen({
         scrollToAllReplyIndex(idx, targetSeq);
       }
     },
-    [cancelJumpToBottom, flashHighlight, scrollToAllReplyIndex],
+    [cancelJumpToBottom, flashHighlight, isNative, scrollToAllReplyIndex],
   );
 
   const renderReply = useCallback(
@@ -1061,22 +1121,24 @@ export function ThreadDetailScreen({
       const inlineApprovalMode =
         resolved && resolved.mode !== 'missing' ? resolved.mode : null;
       return (
-        <MessageRow
-          item={reply}
-          displayName={displayName}
-          avatarUrl={agent?.avatar_url}
-          agentsById={agentProfilesById}
-          pinBusy={pinningSeq === reply.seq}
-          variant="card"
-          foldLong
-          highlighted={highlightedSeq === reply.seq}
-          inlineApproval={inlineApproval}
-          inlineApprovalMode={inlineApprovalMode}
-          onJumpToApprovalSeq={handleJumpToApprovalSeq}
-          onQuote={handleQuoteReply}
-          onReply={handleReplyToMessage}
-          onTogglePin={handleTogglePinReply}
-        />
+        <View style={{ paddingBottom: spacing.sm }}>
+          <MessageRow
+            item={reply}
+            displayName={displayName}
+            avatarUrl={agent?.avatar_url}
+            agentsById={agentProfilesById}
+            pinBusy={pinningSeq === reply.seq}
+            variant="card"
+            foldLong
+            highlighted={highlightedSeq === reply.seq}
+            inlineApproval={inlineApproval}
+            inlineApprovalMode={inlineApprovalMode}
+            onJumpToApprovalSeq={handleJumpToApprovalSeq}
+            onQuote={handleQuoteReply}
+            onReply={handleReplyToMessage}
+            onTogglePin={handleTogglePinReply}
+          />
+        </View>
       );
     },
     [
@@ -1121,16 +1183,29 @@ export function ThreadDetailScreen({
     void handleToggleLock();
   }, [handleToggleLock]);
 
+  // Never put `gap` on FlatList's contentContainerStyle: VirtualizedList sums cell onLayout
+  // heights without CSS gap, causing spacer jumps whenever off-screen rows unmount/remount.
   const listContentContainerStyle = useMemo(
-    () => ({
-      padding: spacing.lg,
-      paddingBottom: 64,
-      gap: spacing.sm,
-      maxWidth: 820,
-      width: '100%' as const,
-      alignSelf: 'center' as const,
-    }),
-    [],
+    () =>
+      isNative
+        ? {
+            flexGrow: 1,
+            justifyContent: 'flex-end' as const,
+            paddingHorizontal: spacing.lg,
+            paddingTop: 48,
+            paddingBottom: spacing.lg,
+            maxWidth: 820,
+            width: '100%' as const,
+            alignSelf: 'center' as const,
+          }
+        : {
+            padding: spacing.lg,
+            paddingBottom: 64,
+            maxWidth: 820,
+            width: '100%' as const,
+            alignSelf: 'center' as const,
+          },
+    [isNative],
   );
 
   const threadHeader = useMemo(() => {
@@ -1393,11 +1468,17 @@ export function ThreadDetailScreen({
           <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
             <FlatList
               ref={listRef}
+              key={isNative ? `${thread.id}:inv` : `${thread.id}:web`}
               style={{ flex: 1, minHeight: 0 }}
-              data={visibleReplies}
+              data={listData}
+              inverted={isNative}
               keyExtractor={keyExtractor}
               renderItem={renderReply}
-              ListHeaderComponent={threadHeader}
+              ListHeaderComponent={isNative ? THREAD_INVERTED_BOTTOM_SPACER : threadHeader}
+              ListFooterComponent={isNative ? threadHeader : THREAD_LIST_FOOTER}
+              maintainVisibleContentPosition={
+                isNative ? { minIndexForVisible: 0 } : undefined
+              }
               onScroll={handleListScroll}
               onContentSizeChange={handleListContentSizeChange}
               onLayout={handleListLayout}
@@ -1407,34 +1488,38 @@ export function ThreadDetailScreen({
                 const approxOffset = Math.max(0, info.averageItemLength * info.index);
                 listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
                 setTimeout(() => {
-                  if (jumpingToBottomRef.current) {
+                  if (!isNative && jumpingToBottomRef.current) {
                     listRef.current?.scrollToEnd({ animated: false });
                     return;
                   }
                   if (pendingScrollIndexRef.current === info.index) {
-                    if (info.index >= visibleRepliesRef.current.length - 1) {
+                    if (!isNative && info.index >= visibleRepliesRef.current.length - 1) {
                       listRef.current?.scrollToEnd({ animated: true });
                     } else {
                       listRef.current?.scrollToIndex({
                         index: info.index,
                         animated: true,
-                        viewPosition: 0.25,
+                        viewPosition: isNative ? 0.5 : 0.25,
                       });
                     }
                   }
                 }, 80);
               }}
               refreshControl={
-                <RefreshControl
-                  refreshing={refreshing}
-                  onRefresh={() => void handlePullRefresh()}
-                  tintColor={colors.accent}
-                />
+                isNative ? undefined : (
+                  <RefreshControl
+                    refreshing={refreshing}
+                    onRefresh={() => void handlePullRefresh()}
+                    tintColor={colors.accent}
+                  />
+                )
               }
               ListEmptyComponent={
-                <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  No replies yet. Start the discussion below.
-                </Text>
+                <View style={{ paddingVertical: spacing.md }}>
+                  <Text style={[typography.subhead, { color: colors.textMuted }]}>
+                    No replies yet. Start the discussion below.
+                  </Text>
+                </View>
               }
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
@@ -1443,7 +1528,6 @@ export function ThreadDetailScreen({
               windowSize={7}
               updateCellsBatchingPeriod={40}
               removeClippedSubviews={false}
-              ListFooterComponent={THREAD_LIST_FOOTER}
               contentContainerStyle={listContentContainerStyle}
             />
 

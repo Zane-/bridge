@@ -25,6 +25,7 @@ import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import {
   type BubbleAnchorRect,
+  type BubbleMenuItem,
   useComposerBubbleMenu,
 } from '@/components/composer-bubble-menu';
 import { Icon, type IconName } from '@/components/icon';
@@ -32,15 +33,15 @@ import { WebRichInput, type WebRichInputHandle } from '@/components/web-rich-inp
 import { classifyModel, formatBytes } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
 import {
-  applyPlainTextEdit,
+  applyPlainTextEditWithCaret,
   buildRichRenderRuns,
   emptyRichDoc,
   getActiveFormatState,
   parseMarkdownToRichDoc,
+  resolveActiveMarksOnSelectionChange,
   type RichDoc,
   type RichMark,
   serializeRichDocToMarkdown,
-  syncActiveMarksForSelection,
   toggleLineQuote,
   toggleRichMark,
 } from '@/lib/rich-composer';
@@ -157,6 +158,14 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function markSetsEqual(a: ReadonlySet<RichMark>, b: ReadonlySet<RichMark>): boolean {
+  if (a.size !== b.size) return false;
+  for (const m of a) {
+    if (!b.has(m)) return false;
+  }
+  return true;
+}
+
 export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposerProps>(
   function MentionComposer(
     {
@@ -251,6 +260,11 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       const len = parseMarkdownToRichDoc(value).text.length;
       return { start: len, end: len };
     });
+    const richDocRef = useRef<RichDoc>(richDoc);
+    const activeMarksRef = useRef<Set<RichMark>>(activeMarks);
+    const selectionRef = useRef<{ start: number; end: number }>(selection);
+    const pendingEditSelectionEchoRef = useRef(false);
+    const pendingEditEchoFrameRef = useRef<number | null>(null);
     const [highlightIndex, setHighlightIndex] = useState(0);
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
@@ -258,7 +272,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const prevValueRef = useRef(value);
     const formatButtonRef = useRef<React.ComponentRef<typeof View>>(null);
     const modeButtonRef = useRef<React.ComponentRef<typeof View>>(null);
-    const { activeMenuId, openMenu, closeMenu } = useComposerBubbleMenu();
+    const { activeMenuId, openMenu, updateMenuItems, closeMenu } = useComposerBubbleMenu();
     const formatMenuId = useMemo(
       () => `composer-format-${channel ?? 'default'}`,
       [channel],
@@ -269,11 +283,46 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     );
     const isFormatMenuOpen = activeMenuId === formatMenuId;
     const isModeMenuOpen = activeMenuId === modeMenuId;
+    const isFormatMenuOpenRef = useRef(isFormatMenuOpen);
+    isFormatMenuOpenRef.current = isFormatMenuOpen;
 
-    useEffect(() => () => closeMenu(), [closeMenu]);
+    useEffect(() => {
+      return () => {
+        closeMenu();
+        if (pendingEditEchoFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(pendingEditEchoFrameRef.current);
+          pendingEditEchoFrameRef.current = null;
+        }
+      };
+    }, [closeMenu]);
+
+    const scheduleEditEchoClear = useCallback(() => {
+      pendingEditSelectionEchoRef.current = true;
+      if (pendingEditEchoFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingEditEchoFrameRef.current);
+        pendingEditEchoFrameRef.current = null;
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        pendingEditEchoFrameRef.current = requestAnimationFrame(() => {
+          pendingEditSelectionEchoRef.current = false;
+          pendingEditEchoFrameRef.current = null;
+        });
+      }
+    }, []);
+
+    const setActiveMarksSync = useCallback((nextMarks: Set<RichMark>) => {
+      activeMarksRef.current = nextMarks;
+      setActiveMarks(nextMarks);
+    }, []);
+
+    const setSelectionSync = useCallback((nextSel: { start: number; end: number }) => {
+      selectionRef.current = nextSel;
+      setSelection(nextSel);
+    }, []);
 
     const commitRichDoc = useCallback(
       (nextDoc: RichDoc) => {
+        richDocRef.current = nextDoc;
         setRichDoc(nextDoc);
         const serialized = serializeRichDocToMarkdown(nextDoc);
         lastEmittedMarkdownRef.current = serialized;
@@ -289,7 +338,11 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       if (value === lastEmittedMarkdownRef.current) return;
       lastEmittedMarkdownRef.current = value;
       if (value.length === 0) {
-        setRichDoc(emptyRichDoc());
+        const empty = emptyRichDoc();
+        richDocRef.current = empty;
+        activeMarksRef.current = new Set();
+        selectionRef.current = { start: 0, end: 0 };
+        setRichDoc(empty);
         setActiveMarks(new Set());
         setSelection({ start: 0, end: 0 });
         if (Platform.OS !== 'web' && prev.length > 0) {
@@ -298,9 +351,12 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         return;
       }
       const parsed = parseMarkdownToRichDoc(value);
+      const endPos = parsed.text.length;
+      richDocRef.current = parsed;
+      activeMarksRef.current = new Set();
+      selectionRef.current = { start: endPos, end: endPos };
       setRichDoc(parsed);
       setActiveMarks(new Set());
-      const endPos = parsed.text.length;
       setSelection({ start: endPos, end: endPos });
     }, [value]);
 
@@ -401,23 +457,25 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
     const insertInlineMention = useCallback(
       (rawHandle: string) => {
+        const curDoc = richDocRef.current;
         const normalized = rawHandle.trim().replace(/^@/, '').toLowerCase();
         if (!normalized) return;
         const resolved = optionByHandle.get(normalized)?.handle ?? normalized;
         const tag = `@${resolved}`;
         const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`(^|[\\s([{\\u2014-])${escaped}(?=$|[\\s.,!?;:)])`, 'i').test(richDoc.text)) {
+        if (new RegExp(`(^|[\\s([{\\u2014-])${escaped}(?=$|[\\s.,!?;:)])`, 'i').test(curDoc.text)) {
           return;
         }
-        const nextText = richDoc.text.trim().length === 0 ? `${tag} ` : `${tag} ${richDoc.text}`;
-        const nextDoc = applyPlainTextEdit(richDoc, nextText, new Set());
+        const nextText = curDoc.text.trim().length === 0 ? `${tag} ` : `${tag} ${curDoc.text}`;
+        const { doc: nextDoc } = applyPlainTextEditWithCaret(curDoc, nextText, new Set());
+        scheduleEditEchoClear();
         commitRichDoc(nextDoc);
         pulseTyping(true);
-        setSelection({ start: nextText.length, end: nextText.length });
+        setSelectionSync({ start: nextText.length, end: nextText.length });
         setHighlightIndex(0);
         setDismissedAt(null);
       },
-      [commitRichDoc, optionByHandle, pulseTyping, richDoc],
+      [commitRichDoc, optionByHandle, pulseTyping, scheduleEditEchoClear, setSelectionSync],
     );
 
     useImperativeHandle(
@@ -455,27 +513,43 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       filteredOptions.length > 0 ? Math.min(highlightIndex, filteredOptions.length - 1) : 0;
 
     // Keep @mentions and rich formatting inline without showing raw Markdown markers.
+    // Reads synchronous refs so back-to-back native onChange/onSelectionChange events in the
+    // same React batch never diff against stale state or oscillate activeMarks.
     const handlePlainTextEdit = useCallback(
       (nextText: string, explicitSelection?: { start: number; end: number }) => {
-        const delta = nextText.length - richDoc.text.length;
-        const nextDoc = applyPlainTextEdit(richDoc, nextText, activeMarks);
+        const prevDoc = richDocRef.current;
+        const prevSel = selectionRef.current;
+        const marks = activeMarksRef.current;
+        const { doc: nextDoc, caret } = applyPlainTextEditWithCaret(
+          prevDoc,
+          nextText,
+          marks,
+          prevSel,
+          explicitSelection,
+        );
+        scheduleEditEchoClear();
         commitRichDoc(nextDoc);
-        pulseTyping(Boolean(nextText.trim()));
-        if (explicitSelection) {
-          setSelection(explicitSelection);
-        } else {
-          setSelection((prev) => {
-            const pos =
-              prev.end < richDoc.text.length
-                ? Math.max(0, Math.min(nextText.length, prev.end + delta))
-                : nextText.length;
-            return { start: pos, end: pos };
-          });
+        if (prevDoc.text.length > 0 && nextText.length === 0) {
+          setActiveMarksSync(new Set());
         }
+        pulseTyping(Boolean(nextText.trim()));
+        const nextSel = explicitSelection ?? { start: caret, end: caret };
+        setSelectionSync(nextSel);
         setHighlightIndex(0);
         setDismissedAt(null);
+        if (isFormatMenuOpenRef.current) {
+          closeMenu(formatMenuId);
+        }
       },
-      [activeMarks, commitRichDoc, pulseTyping, richDoc],
+      [
+        closeMenu,
+        commitRichDoc,
+        formatMenuId,
+        pulseTyping,
+        scheduleEditEchoClear,
+        setActiveMarksSync,
+        setSelectionSync,
+      ],
     );
 
     const handleChangeText = useCallback(
@@ -487,26 +561,52 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
     const handleSelectionUpdate = useCallback(
       (sel: { start: number; end: number }) => {
-        setSelection(sel);
-        setActiveMarks(syncActiveMarksForSelection(richDoc, sel.start, sel.end));
+        const prevSel = selectionRef.current;
+        const preserveActiveMarks = pendingEditSelectionEchoRef.current;
+        if (pendingEditSelectionEchoRef.current) {
+          pendingEditSelectionEchoRef.current = false;
+          if (pendingEditEchoFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(pendingEditEchoFrameRef.current);
+            pendingEditEchoFrameRef.current = null;
+          }
+        }
+        const nextMarks = resolveActiveMarksOnSelectionChange({
+          doc: richDocRef.current,
+          prevSelection: prevSel,
+          nextSelection: sel,
+          activeMarks: activeMarksRef.current,
+          preserveActiveMarks,
+        });
+        setSelectionSync(sel);
+        if (!markSetsEqual(nextMarks, activeMarksRef.current)) {
+          setActiveMarksSync(nextMarks);
+        }
       },
-      [richDoc],
+      [setActiveMarksSync, setSelectionSync],
     );
 
     const selectMentionOption = useCallback(
       (option: MentionOption) => {
         if (!activeMention) return;
-        const prefix = richDoc.text.slice(0, activeMention.start);
-        const suffix = richDoc.text.slice(activeMention.end);
+        const curDoc = richDocRef.current;
+        const prefix = curDoc.text.slice(0, activeMention.start);
+        const suffix = curDoc.text.slice(activeMention.end);
         const needsLeadingSpace = prefix.length > 0 && !/[\s([{\u2014-]$/.test(prefix);
         const hasTrailingSpace = /^\s/.test(suffix);
         const inserted = `${needsLeadingSpace ? ' ' : ''}@${option.handle}${hasTrailingSpace ? '' : ' '}`;
         const nextText = `${prefix}${inserted}${suffix}`;
         const nextCursor = prefix.length + inserted.length;
-        const nextDoc = applyPlainTextEdit(richDoc, nextText, new Set());
+        const { doc: nextDoc } = applyPlainTextEditWithCaret(
+          curDoc,
+          nextText,
+          new Set(),
+          { start: activeMention.start, end: activeMention.end },
+          { start: nextCursor, end: nextCursor },
+        );
+        scheduleEditEchoClear();
         commitRichDoc(nextDoc);
         pulseTyping(true);
-        setSelection({ start: nextCursor, end: nextCursor });
+        setSelectionSync({ start: nextCursor, end: nextCursor });
         setHighlightIndex(0);
         setDismissedAt(null);
         if (Platform.OS === 'ios') {
@@ -519,7 +619,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           }
         });
       },
-      [activeMention, commitRichDoc, focusComposer, pulseTyping, richDoc],
+      [
+        activeMention,
+        commitRichDoc,
+        focusComposer,
+        pulseTyping,
+        scheduleEditEchoClear,
+        setSelectionSync,
+      ],
     );
 
     const queueAndUpload = useCallback(
@@ -725,22 +832,32 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
     const applyRichFormat = useCallback(
       (kind: 'bold' | 'italic' | 'code' | 'quote' | 'mention') => {
-        if (Platform.OS === 'ios') {
+        if (Platform.OS === 'ios' && !isFormatMenuOpenRef.current) {
           void Haptics.selectionAsync();
         }
-        const textLen = richDoc.text.length;
-        const start = Math.max(0, Math.min(selection.start, textLen));
-        const end = Math.max(start, Math.min(selection.end, textLen));
+        const curDoc = richDocRef.current;
+        const curSel = selectionRef.current;
+        const curMarks = activeMarksRef.current;
+        const textLen = curDoc.text.length;
+        const start = Math.max(0, Math.min(curSel.start, textLen));
+        const end = Math.max(start, Math.min(curSel.end, textLen));
 
         if (kind === 'mention') {
-          const before = richDoc.text.slice(0, start);
-          const after = richDoc.text.slice(end);
+          const before = curDoc.text.slice(0, start);
+          const after = curDoc.text.slice(end);
           const spacer = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
           const nextText = `${before}${spacer}@${after}`;
           const pos = before.length + spacer.length + 1;
-          const nextDoc = applyPlainTextEdit(richDoc, nextText, new Set());
+          const { doc: nextDoc } = applyPlainTextEditWithCaret(
+            curDoc,
+            nextText,
+            new Set(),
+            { start, end },
+            { start: pos, end: pos },
+          );
+          scheduleEditEchoClear();
           commitRichDoc(nextDoc);
-          setSelection({ start: pos, end: pos });
+          setSelectionSync({ start: pos, end: pos });
           setDismissedAt(null);
           requestAnimationFrame(() => {
             focusComposer();
@@ -752,30 +869,32 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         }
 
         if (kind === 'quote') {
-          const nextDoc = toggleLineQuote(richDoc, start, end);
+          const nextDoc = toggleLineQuote(curDoc, start, end);
+          scheduleEditEchoClear();
           commitRichDoc(nextDoc);
-          requestAnimationFrame(() => {
-            focusComposer();
-            if (Platform.OS === 'web') {
+          if (Platform.OS === 'web') {
+            requestAnimationFrame(() => {
+              focusComposer();
               webInputRef.current?.setSelection(start, end);
-            }
-          });
+            });
+          }
           return;
         }
 
-        const result = toggleRichMark(richDoc, start, end, activeMarks, kind);
-        setActiveMarks(result.activeMarks);
-        if (result.doc !== richDoc) {
+        const result = toggleRichMark(curDoc, start, end, curMarks, kind);
+        scheduleEditEchoClear();
+        setActiveMarksSync(result.activeMarks);
+        if (result.doc !== curDoc) {
           commitRichDoc(result.doc);
         }
-        requestAnimationFrame(() => {
-          focusComposer();
-          if (Platform.OS === 'web') {
+        if (Platform.OS === 'web') {
+          requestAnimationFrame(() => {
+            focusComposer();
             webInputRef.current?.setSelection(start, end);
-          }
-        });
+          });
+        }
       },
-      [activeMarks, commitRichDoc, focusComposer, richDoc, selection.end, selection.start],
+      [commitRichDoc, focusComposer, scheduleEditEchoClear, setActiveMarksSync, setSelectionSync],
     );
 
     const anyUploading = attachments.some((a) => a.uploading);
@@ -791,7 +910,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       const parts: string[] = [];
 
       const modePrefix = turnMode !== 'auto' ? `[mode: ${turnMode}] ` : '';
-      const serializedBody = serializeRichDocToMarkdown(richDoc).trim();
+      const serializedBody = serializeRichDocToMarkdown(richDocRef.current).trim();
       const textPart = `${modePrefix}${serializedBody}`.trim();
       if (textPart) parts.push(textPart);
 
@@ -810,10 +929,17 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
       clearTypingState(false);
       await onSend(finalBody);
-      setRichDoc(emptyRichDoc());
+      const empty = emptyRichDoc();
+      richDocRef.current = empty;
+      activeMarksRef.current = new Set();
+      selectionRef.current = { start: 0, end: 0 };
+      setRichDoc(empty);
       setActiveMarks(new Set());
       setSelection({ start: 0, end: 0 });
       lastEmittedMarkdownRef.current = '';
+      if (Platform.OS !== 'web') {
+        inputRef.current?.clear();
+      }
       setAttachments([]);
       setTurnMode('auto');
       closeMenu();
@@ -852,6 +978,70 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       [],
     );
 
+    const formatMenuItems = useMemo<BubbleMenuItem[]>(
+      () => [
+        {
+          key: 'bold',
+          label: 'Bold',
+          labelStyle: { fontWeight: '800' },
+          glyph: 'B',
+          glyphStyle: { fontWeight: '800' },
+          previewKind: 'bold',
+          active: activeFormatState.bold,
+          accessibilityRole: 'checkbox',
+          accessibilityLabel: 'Toggle bold formatting',
+          onPress: () => applyRichFormat('bold'),
+        },
+        {
+          key: 'italic',
+          label: 'Italic',
+          labelStyle: { fontStyle: 'italic' },
+          glyph: 'I',
+          glyphStyle: { fontStyle: 'italic', fontWeight: '600' },
+          previewKind: 'italic',
+          active: activeFormatState.italic,
+          accessibilityRole: 'checkbox',
+          accessibilityLabel: 'Toggle italic formatting',
+          onPress: () => applyRichFormat('italic'),
+        },
+        {
+          key: 'code',
+          label: 'Code',
+          glyph: '</>',
+          glyphStyle: { fontWeight: '700' },
+          previewKind: 'code',
+          active: activeFormatState.code,
+          accessibilityRole: 'checkbox',
+          accessibilityLabel: 'Toggle inline code formatting',
+          onPress: () => applyRichFormat('code'),
+        },
+        {
+          key: 'quote',
+          label: 'Quote',
+          glyph: '❝',
+          glyphStyle: { fontWeight: '700' },
+          previewKind: 'quote',
+          active: activeFormatState.quote,
+          accessibilityRole: 'checkbox',
+          accessibilityLabel: 'Toggle quote formatting',
+          onPress: () => applyRichFormat('quote'),
+        },
+      ],
+      [
+        activeFormatState.bold,
+        activeFormatState.code,
+        activeFormatState.italic,
+        activeFormatState.quote,
+        applyRichFormat,
+      ],
+    );
+
+    useEffect(() => {
+      if (isFormatMenuOpen) {
+        updateMenuItems(formatMenuId, formatMenuItems);
+      }
+    }, [formatMenuId, formatMenuItems, isFormatMenuOpen, updateMenuItems]);
+
     const handleToggleFormatMenu = useCallback(() => {
       if (Platform.OS === 'ios') {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -864,61 +1054,15 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         openMenu({
           id: formatMenuId,
           anchor,
-          preferredWidth: 214,
-          items: [
-            {
-              key: 'bold',
-              label: 'Bold',
-              labelStyle: { fontWeight: '800' },
-              glyph: 'B',
-              glyphStyle: { fontWeight: '800' },
-              previewKind: 'bold',
-              active: activeFormatState.bold,
-              accessibilityLabel: 'Toggle bold formatting',
-              onPress: () => applyRichFormat('bold'),
-            },
-            {
-              key: 'italic',
-              label: 'Italic',
-              labelStyle: { fontStyle: 'italic' },
-              glyph: 'I',
-              glyphStyle: { fontStyle: 'italic', fontWeight: '600' },
-              previewKind: 'italic',
-              active: activeFormatState.italic,
-              accessibilityLabel: 'Toggle italic formatting',
-              onPress: () => applyRichFormat('italic'),
-            },
-            {
-              key: 'code',
-              label: 'Code',
-              glyph: '</>',
-              glyphStyle: { fontWeight: '700' },
-              previewKind: 'code',
-              active: activeFormatState.code,
-              accessibilityLabel: 'Toggle inline code formatting',
-              onPress: () => applyRichFormat('code'),
-            },
-            {
-              key: 'quote',
-              label: 'Quote',
-              glyph: '❝',
-              glyphStyle: { fontWeight: '700' },
-              previewKind: 'quote',
-              active: activeFormatState.quote,
-              accessibilityLabel: 'Toggle quote formatting',
-              onPress: () => applyRichFormat('quote'),
-            },
-          ],
+          preferredWidth: 236,
+          keepOpenOnSelect: true,
+          items: formatMenuItems,
         });
       });
     }, [
-      activeFormatState.bold,
-      activeFormatState.code,
-      activeFormatState.italic,
-      activeFormatState.quote,
-      applyRichFormat,
       closeMenu,
       formatMenuId,
+      formatMenuItems,
       isFormatMenuOpen,
       measureAnchor,
       openMenu,
@@ -1607,7 +1751,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                     >
                       {richRuns.map((run, idx) => (
                         <Text
-                          key={idx}
+                          key={`${run.lineIndex}-${idx}-${run.bold ? 1 : 0}${run.italic ? 1 : 0}${run.code ? 1 : 0}${run.mention ? 1 : 0}${run.quoted ? 1 : 0}`}
                           style={{
                             color: run.mention || run.code
                               ? colors.accent
@@ -1619,7 +1763,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                             fontFamily: run.code
                               ? Platform.select({ ios: 'Menlo', default: 'monospace' })
                               : undefined,
-                            fontSize: run.code ? 13.5 : undefined,
+                            fontSize: run.code ? 13.5 : typography.body.fontSize,
+                            lineHeight: typography.body.lineHeight,
                             backgroundColor:
                               run.mention || run.code ? colors.accentSoft : 'transparent',
                           }}

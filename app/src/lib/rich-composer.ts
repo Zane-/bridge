@@ -37,6 +37,25 @@ export interface ActiveFormatState {
   quote: boolean;
 }
 
+export interface TextSelection {
+  start: number;
+  end: number;
+}
+
+export interface PlainTextEditResult {
+  doc: RichDoc;
+  caret: number;
+}
+
+export interface SelectionSyncParams {
+  doc: RichDoc;
+  prevSelection: TextSelection;
+  nextSelection: TextSelection;
+  activeMarks: ReadonlySet<RichMark>;
+  /** True when `nextSelection` is an expected echo right after an edit or mark toggle. */
+  preserveActiveMarks: boolean;
+}
+
 const MARK_ORDER: Record<RichMark, number> = {
   bold: 0,
   italic: 1,
@@ -120,31 +139,74 @@ function countNewlines(s: string): number {
 }
 
 /**
- * Computes the minimal single-range plain-text edit and shifts/updates all rich spans
- * and quoted line indices accordingly.
+ * Computes the minimal single-range plain-text edit (using optional previous/next caret hints to
+ * disambiguate repeated characters), updates all rich spans and quoted line indices, and returns
+ * both the updated document and the exact post-edit caret offset.
  */
-export function applyPlainTextEdit(
+export function applyPlainTextEditWithCaret(
   doc: RichDoc,
   nextText: string,
   activeMarks: ReadonlySet<RichMark>,
-): RichDoc {
+  prevSelection?: TextSelection,
+  nextSelection?: TextSelection,
+): PlainTextEditResult {
   const prevText = doc.text;
-  if (nextText === prevText) return doc;
-  if (nextText.length === 0) return emptyRichDoc();
-
-  // Compute common prefix & suffix
-  const minLen = Math.min(prevText.length, nextText.length);
-  let prefix = 0;
-  while (prefix < minLen && prevText.charCodeAt(prefix) === nextText.charCodeAt(prefix)) {
-    prefix += 1;
+  if (nextText === prevText) {
+    const caret = nextSelection
+      ? Math.max(0, Math.min(nextText.length, nextSelection.end))
+      : prevSelection
+        ? Math.max(0, Math.min(nextText.length, prevSelection.end))
+        : nextText.length;
+    return { doc, caret };
   }
-  let suffix = 0;
+  if (nextText.length === 0) {
+    return { doc: emptyRichDoc(), caret: 0 };
+  }
+
+  // Compute maximum common prefix & suffix (independently first so repeated characters can be
+  // anchored cleanly at the real caret position).
+  const minLen = Math.min(prevText.length, nextText.length);
+  let maxPrefix = 0;
+  while (maxPrefix < minLen && prevText.charCodeAt(maxPrefix) === nextText.charCodeAt(maxPrefix)) {
+    maxPrefix += 1;
+  }
+  let maxSuffix = 0;
   while (
-    suffix < minLen - prefix &&
-    prevText.charCodeAt(prevText.length - 1 - suffix) ===
-      nextText.charCodeAt(nextText.length - 1 - suffix)
+    maxSuffix < minLen &&
+    prevText.charCodeAt(prevText.length - 1 - maxSuffix) ===
+      nextText.charCodeAt(nextText.length - 1 - maxSuffix)
   ) {
-    suffix += 1;
+    maxSuffix += 1;
+  }
+
+  let prefix: number;
+  let suffix: number;
+  if (maxPrefix + maxSuffix <= minLen) {
+    prefix = maxPrefix;
+    suffix = maxSuffix;
+  } else {
+    // Pure insertion or pure deletion inside a run of identical characters.
+    const minPrefix = minLen - maxSuffix;
+    let hint = maxPrefix;
+    if (nextText.length > prevText.length) {
+      const ins = nextText.length - prevText.length;
+      if (nextSelection) {
+        hint = nextSelection.start - ins;
+      } else if (prevSelection) {
+        hint = Math.min(prevSelection.start, prevSelection.end);
+      }
+    } else {
+      const del = prevText.length - nextText.length;
+      if (nextSelection) {
+        hint = Math.min(nextSelection.start, nextSelection.end);
+      } else if (prevSelection) {
+        const s = Math.min(prevSelection.start, prevSelection.end);
+        const e = Math.max(prevSelection.start, prevSelection.end);
+        hint = e > s ? s : s - del;
+      }
+    }
+    prefix = Math.max(minPrefix, Math.min(maxPrefix, hint));
+    suffix = minLen - prefix;
   }
 
   const editStart = prefix;
@@ -157,7 +219,7 @@ export function applyPlainTextEdit(
   const nextSpans: RichSpan[] = [];
   for (const span of doc.spans) {
     if (span.end <= editStart) {
-      // Completely before edit (Wait: insertion right at end handled by activeMarks!)
+      // Completely before edit (insertion right at end is handled by activeMarks)
       nextSpans.push(span);
     } else if (span.start >= editOldEnd) {
       // Completely after edit
@@ -169,10 +231,7 @@ export function applyPlainTextEdit(
     } else {
       // Overlaps edited range: keep untouched parts before & after the deleted slice
       const newStart = span.start < editStart ? span.start : editStart + insertedLen;
-      const newEnd =
-        span.end > editOldEnd
-          ? span.end + delta
-          : editStart;
+      const newEnd = span.end > editOldEnd ? span.end + delta : editStart;
       // If edit was strictly inside this span and inserted text, preserve continuity if mark is active
       if (span.start < editStart && span.end > editOldEnd) {
         if (insertedLen > 0 && activeMarks.has(span.mark)) {
@@ -193,7 +252,7 @@ export function applyPlainTextEdit(
     }
   }
 
-  // Apply active typing marks to newly inserted text (not across standalone newlines for code)
+  // Apply active typing marks to newly inserted text
   if (insertedLen > 0 && activeMarks.size > 0) {
     for (const mark of activeMarks) {
       nextSpans.push({ start: editStart, end: editStart + insertedLen, mark });
@@ -239,10 +298,27 @@ export function applyPlainTextEdit(
   }
 
   return {
-    text: nextText,
-    spans: normalizeSpans(nextSpans, nextText.length),
-    quotedLines: normalizeQuotedLines(Array.from(nextQuoted), nextLineCount),
+    doc: {
+      text: nextText,
+      spans: normalizeSpans(nextSpans, nextText.length),
+      quotedLines: normalizeQuotedLines(Array.from(nextQuoted), nextLineCount),
+    },
+    caret: editStart + insertedLen,
   };
+}
+
+/**
+ * Computes the minimal single-range plain-text edit and shifts/updates all rich spans
+ * and quoted line indices accordingly.
+ */
+export function applyPlainTextEdit(
+  doc: RichDoc,
+  nextText: string,
+  activeMarks: ReadonlySet<RichMark>,
+  prevSelection?: TextSelection,
+  nextSelection?: TextSelection,
+): RichDoc {
+  return applyPlainTextEditWithCaret(doc, nextText, activeMarks, prevSelection, nextSelection).doc;
 }
 
 function isRangeFullyCoveredByMark(
@@ -288,6 +364,38 @@ export function syncActiveMarksForSelection(
     }
   }
   return out;
+}
+
+/**
+ * Resolves the active typing marks after a native or DOM `onSelectionChange` callback without
+ * clobbering user-toggled marks during iOS `UITextView` same-batch edit/selection echoes or
+ * focus restorations.
+ */
+export function resolveActiveMarksOnSelectionChange({
+  doc,
+  prevSelection,
+  nextSelection,
+  activeMarks,
+  preserveActiveMarks,
+}: SelectionSyncParams): Set<RichMark> {
+  const isRange = nextSelection.start !== nextSelection.end;
+  if (isRange) {
+    return syncActiveMarksForSelection(doc, nextSelection.start, nextSelection.end);
+  }
+  // If native reported a caret past the current doc length, onSelectionChange arrived ahead of
+  // onChangeText — never overwrite active typing marks against stale text.
+  if (nextSelection.start > doc.text.length) {
+    return new Set(activeMarks);
+  }
+  // Preserve explicit typing marks when the selection change is an echo from typing/toggling or
+  // when the collapsed caret did not actually move.
+  if (
+    preserveActiveMarks ||
+    (nextSelection.start === prevSelection.start && nextSelection.end === prevSelection.end)
+  ) {
+    return new Set(activeMarks);
+  }
+  return syncActiveMarksForSelection(doc, nextSelection.start, nextSelection.end);
 }
 
 export function getActiveFormatState(

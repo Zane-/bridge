@@ -3,10 +3,12 @@ import test from 'node:test';
 
 import {
   applyPlainTextEdit,
+  applyPlainTextEditWithCaret,
   buildRichRenderRuns,
   emptyRichDoc,
   getActiveFormatState,
   parseMarkdownToRichDoc,
+  resolveActiveMarksOnSelectionChange,
   serializeRichDocToMarkdown,
   syncActiveMarksForSelection,
   toggleLineQuote,
@@ -98,4 +100,106 @@ test('syncActiveMarksForSelection & getActiveFormatState reflect caret position'
   const runs = buildRichRenderRuns(doc);
   assert.equal(runs[0]?.mention, true);
   assert.equal(runs[0]?.text, '@neon-mac');
+});
+
+test('iOS character-by-character typing with active code/bold/italic never shuffles marks', () => {
+  let doc = emptyRichDoc();
+  let marks = new Set<RichMark>();
+  let sel = { start: 0, end: 0 };
+
+  // Enable code + italic at empty caret
+  ({ doc, activeMarks: marks } = toggleRichMark(doc, 0, 0, marks, 'code'));
+  ({ doc, activeMarks: marks } = toggleRichMark(doc, 0, 0, marks, 'italic'));
+
+  const typed = 'Nznsndnsndahihowkwjsnbbs djsmd';
+  for (let i = 0; i < typed.length; i += 1) {
+    const nextText = doc.text + typed[i];
+    // Simulate iOS UITextView firing onChange followed immediately by onSelectionChange in same batch
+    const { doc: nextDoc, caret } = applyPlainTextEditWithCaret(doc, nextText, marks, sel);
+    doc = nextDoc;
+    const afterSel = { start: caret, end: caret };
+    marks = resolveActiveMarksOnSelectionChange({
+      doc,
+      prevSelection: afterSel,
+      nextSelection: afterSel,
+      activeMarks: marks,
+      preserveActiveMarks: true,
+    });
+    sel = afterSel;
+  }
+
+  // Every single character must carry uniform code + italic with zero fragmentation
+  assert.equal(doc.text, typed);
+  assert.deepEqual(doc.spans, [
+    { start: 0, end: typed.length, mark: 'italic' },
+    { start: 0, end: typed.length, mark: 'code' },
+  ]);
+  assert.equal(marks.has('code'), true);
+  assert.equal(marks.has('italic'), true);
+
+  // Toggle code off at collapsed caret, then verify refocus selection echo keeps code OFF
+  ({ doc, activeMarks: marks } = toggleRichMark(doc, sel.start, sel.end, marks, 'code'));
+  assert.equal(marks.has('code'), false);
+  marks = resolveActiveMarksOnSelectionChange({
+    doc,
+    prevSelection: sel,
+    nextSelection: sel,
+    activeMarks: marks,
+    preserveActiveMarks: false,
+  });
+  assert.equal(marks.has('code'), false);
+  assert.equal(marks.has('italic'), true);
+
+  // Typing more characters applies ONLY italic, no code bleed
+  const suffix = ' ok';
+  for (const ch of suffix) {
+    const { doc: nextDoc, caret } = applyPlainTextEditWithCaret(doc, doc.text + ch, marks, sel);
+    doc = nextDoc;
+    sel = { start: caret, end: caret };
+  }
+  assert.deepEqual(doc.spans, [
+    { start: 0, end: typed.length + suffix.length, mark: 'italic' },
+    { start: 0, end: typed.length, mark: 'code' },
+  ]);
+});
+
+test('onSelectionChange arriving ahead of onChangeText preserves active marks', () => {
+  const doc = emptyRichDoc();
+  const marks = new Set<RichMark>(['bold']);
+  const nextMarks = resolveActiveMarksOnSelectionChange({
+    doc,
+    prevSelection: { start: 0, end: 0 },
+    nextSelection: { start: 1, end: 1 },
+    activeMarks: marks,
+    preserveActiveMarks: false,
+  });
+  assert.equal(nextMarks.has('bold'), true);
+});
+
+test('repeated-character insertion and backspace use prevSelection caret hint cleanly', () => {
+  // "**a**a" with caret at index 1 (between bold 'a' and plain 'a')
+  let doc = parseMarkdownToRichDoc('**a**a');
+  const boldMarks = new Set<RichMark>(['bold']);
+
+  const inserted = applyPlainTextEditWithCaret(doc, 'aaa', boldMarks, { start: 1, end: 1 });
+  assert.equal(inserted.caret, 2);
+  assert.equal(serializeRichDocToMarkdown(inserted.doc), '**aa**a');
+
+  // Backspace from caret at 2 deletes the second bold 'a', not the trailing plain 'a'
+  const deleted = applyPlainTextEditWithCaret(inserted.doc, 'aa', boldMarks, { start: 2, end: 2 });
+  assert.equal(deleted.caret, 1);
+  assert.equal(serializeRichDocToMarkdown(deleted.doc), '**a**a');
+});
+
+test('genuine caret tap into another formatted span syncs activeMarks accurately', () => {
+  const doc = parseMarkdownToRichDoc('plain **bold** end');
+  const synced = resolveActiveMarksOnSelectionChange({
+    doc,
+    prevSelection: { start: doc.text.length, end: doc.text.length },
+    nextSelection: { start: 8, end: 8 },
+    activeMarks: new Set(),
+    preserveActiveMarks: false,
+  });
+  assert.equal(synced.has('bold'), true);
+  assert.equal(synced.has('code'), false);
 });

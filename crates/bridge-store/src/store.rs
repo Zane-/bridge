@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, dispatch, items, locks, messages, milestones,
+    approvals, attachments, autopilots, dispatch, files, items, locks, messages, milestones,
     notifications, projects, releases, reviews, runs, schema, search, skills, threads, tokens,
     verifications,
 };
@@ -1133,6 +1133,14 @@ impl BridgeStore for SqliteStore {
     async fn get_attachment(&self, id: &str) -> BridgeResult<StoredAttachment> {
         let id = id.to_string();
         self.with_conn(move |conn| attachments::get_attachment(conn, &id))
+            .await
+    }
+
+    async fn list_project_files(
+        &self,
+        query: bridge_core::ProjectFilesQuery,
+    ) -> BridgeResult<bridge_core::ProjectFilesResponse> {
+        self.with_conn(move |conn| files::list_project_files(conn, &query))
             .await
     }
 

@@ -8,6 +8,7 @@ mod board;
 mod dispatch;
 mod dispatch_config;
 mod events;
+mod files;
 mod handoff;
 mod item_diff;
 mod items;
@@ -56,6 +57,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(verifications::routes())
         .merge(autopilots::routes())
         .merge(skills::routes())
+        .merge(files::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/agents",

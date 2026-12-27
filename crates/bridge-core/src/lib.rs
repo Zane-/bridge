@@ -5,6 +5,7 @@ pub mod autopilot;
 pub mod config;
 pub mod diff;
 pub mod error;
+pub mod files;
 pub mod github_repo;
 pub mod handoff;
 pub mod model_catalog;
@@ -37,6 +38,10 @@ pub use diff::{
     ParsedDiff, parse_unified_diff,
 };
 pub use error::{BridgeError, BridgeResult};
+pub use files::{
+    DEFAULT_FILES_LIMIT, FileKind, FileRef, MAX_FILE_REFS, MAX_FILES_LIMIT, ProjectFile,
+    ProjectFilesQuery, ProjectFilesResponse, extract_attachment_ids,
+};
 pub use github_repo::{
     CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,
     is_valid_project_slug, slug_from_repo_name,

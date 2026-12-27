@@ -24,6 +24,7 @@ import {
 } from '@/components/live-run-card';
 import { ModalHeader } from '@/components/modal-header';
 import { RelativeTime } from '@/components/relative-time';
+import { formatSkillModeLabel } from '@/components/settings/project-skills-view';
 import { sanitizeHttpUrl } from '@/lib/format';
 import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
 import {
@@ -636,6 +637,62 @@ export function RunInspectorModal() {
             </Text>
           </View>
         );
+
+      case 'skills': {
+        const truncatedSet = new Set(ev.data.truncated ?? []);
+        const dropped = ev.data.dropped ?? 0;
+        return (
+          <View
+            key={ev.seq}
+            style={{
+              backgroundColor: colors.surface,
+              borderRadius: radius.sm,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              padding: spacing.sm + 2,
+              gap: 6,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: spacing.xs,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
+                <Icon name="sparkles" size={13} color={colors.accent} />
+                <Badge label={`Skills · ${formatSkillModeLabel(ev.data.mode)}`} tone="accent" />
+                {dropped > 0 ? (
+                  <Badge label={`+${dropped} omitted`} tone="warning" />
+                ) : null}
+              </View>
+              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                {clock}
+              </Text>
+            </View>
+            {ev.data.skills.length > 0 ? (
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
+                {ev.data.skills.map((name) => {
+                  const wasTruncated = truncatedSet.has(name);
+                  return (
+                    <Badge
+                      key={name}
+                      label={wasTruncated ? `${name} · truncated` : name}
+                      tone={wasTruncated ? 'warning' : 'neutral'}
+                    />
+                  );
+                })}
+              </View>
+            ) : (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                No skills fit within the prompt budget.
+              </Text>
+            )}
+          </View>
+        );
+      }
     }
   };
 
@@ -801,6 +858,30 @@ export function RunInspectorModal() {
                   <Badge label={`Cache ${formatTokenCount(run.cache_read_tokens)}`} tone="muted" />
                 ) : null}
               </View>
+
+              {/* Active Project Skills Chips */}
+              {summary.skillsUsed && (summary.skillsUsed.skills.length > 0 || summary.skillsUsed.dropped > 0) ? (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+                  <Badge
+                    label={`Skills · ${formatSkillModeLabel(summary.skillsUsed.mode)}`}
+                    tone="accent"
+                    icon="sparkles"
+                  />
+                  {summary.skillsUsed.skills.map((name) => {
+                    const wasTruncated = summary.skillsUsed!.truncated.includes(name);
+                    return (
+                      <Badge
+                        key={name}
+                        label={wasTruncated ? `${name} · truncated` : name}
+                        tone={wasTruncated ? 'warning' : 'neutral'}
+                      />
+                    );
+                  })}
+                  {summary.skillsUsed.dropped > 0 ? (
+                    <Badge label={`+${summary.skillsUsed.dropped} omitted`} tone="muted" />
+                  ) : null}
+                </View>
+              ) : null}
 
               {/* Linked Item, PR & Branch Context Strip */}
               {runContext && (runContext.linkedItem || runContext.branch) ? (

@@ -1111,7 +1111,111 @@ fn git_worktree_lifecycle_isolates_agents_and_preserves_dirty_work() {
     assert!(!cleanup_worktree_if_clean(&wt_root, &repo).expect("ignore unmanaged"));
     assert!(cleanup_worktree_if_clean(&wt_root, &wt1.path).expect("remove clean wt1"));
     assert!(!wt1.path.exists());
+    assert!(wt2.path.exists());
     assert!(cleanup_worktree_if_clean(&wt_root, &wt2.path).expect("remove clean wt2"));
+    assert!(!wt2.path.exists());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn typing_heartbeat_progress_and_custom_status_preservation() {
+    use bridge_core::{MessageRead, TypingIndicator};
+    use bridge_dispatch::{
+        AgentMessageProgress, classify_agent_message_progress, has_fresh_custom_typing,
+        post_ack_typing_status,
+    };
+
+    assert_eq!(
+        post_ack_typing_status(PermissionProfile::WorktreeEdit),
+        "working in worktree"
+    );
+    assert_eq!(
+        post_ack_typing_status(PermissionProfile::ReadReviewReply),
+        "working"
+    );
+
+    let mut trigger = sample_msg(
+        415,
+        "bridge",
+        "thread:1448cc98",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::Web,
+        "@all go",
+        vec!["all"],
+    );
+    assert_eq!(
+        classify_agent_message_progress(&[trigger.clone()], 415, "opus-mac"),
+        AgentMessageProgress::Unhandled
+    );
+
+    trigger.reads.push(MessageRead {
+        reader_id: "opus-mac".to_string(),
+        read_at: "2026-12-27T04:17:13.534Z".to_string(),
+    });
+    assert_eq!(
+        classify_agent_message_progress(&[trigger.clone()], 415, "opus-mac"),
+        AgentMessageProgress::Acked
+    );
+    assert_eq!(
+        classify_agent_message_progress(&[trigger.clone()], 415, "neon-mac"),
+        AgentMessageProgress::Unhandled
+    );
+
+    let reply = sample_msg(
+        417,
+        "bridge",
+        "thread:1448cc98",
+        "opus-mac",
+        Some(AgentRole::Agent),
+        MessageSource::Dispatched,
+        "Done!",
+        vec![],
+    );
+    assert_eq!(
+        classify_agent_message_progress(&[trigger, reply], 415, "opus-mac"),
+        AgentMessageProgress::Replied
+    );
+
+    let now: jiff::Timestamp = "2026-12-27T04:20:00Z".parse().unwrap();
+    let custom_fresh = TypingIndicator {
+        project_slug: "bridge".to_string(),
+        channel: "thread:1448cc98".to_string(),
+        agent_id: "neon-mac".to_string(),
+        status: Some("inspecting tuppence/card-proof".to_string()),
+        expires_at: "2026-12-27T04:20:25Z".to_string(),
+    };
+    assert!(has_fresh_custom_typing(
+        std::slice::from_ref(&custom_fresh),
+        "neon-mac",
+        now
+    ));
+    assert!(!has_fresh_custom_typing(
+        std::slice::from_ref(&custom_fresh),
+        "opus-mac",
+        now
+    ));
+
+    // Nearly expired custom status (<= 12s remaining) should allow heartbeat refresh.
+    let custom_expiring = TypingIndicator {
+        expires_at: "2026-12-27T04:20:10Z".to_string(),
+        ..custom_fresh.clone()
+    };
+    assert!(!has_fresh_custom_typing(
+        &[custom_expiring],
+        "neon-mac",
+        now
+    ));
+
+    // Generic dispatcher statuses should always be refreshed rather than skipped.
+    let generic_working = TypingIndicator {
+        status: Some("working in worktree".to_string()),
+        ..custom_fresh
+    };
+    assert!(!has_fresh_custom_typing(
+        &[generic_working],
+        "neon-mac",
+        now
+    ));
 }

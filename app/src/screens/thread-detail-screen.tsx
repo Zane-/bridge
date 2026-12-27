@@ -10,11 +10,13 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   FlatList,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
+  RefreshControl,
   Text,
   View,
 } from 'react-native';
@@ -126,6 +128,8 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     api,
     agents,
     caller,
+    connectionState,
+    refreshAll,
     threads,
     followedThreadIds,
     setThreadFollow,
@@ -146,12 +150,14 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const composerRef = useRef<ThreadComposerHandle>(null);
   const pinningSeqRef = useRef<number | null>(null);
   pinningSeqRef.current = pinningSeq;
+  const prevConnectionRef = useRef(connectionState);
 
   useEffect(() => {
     const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -164,23 +170,64 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     };
   }, []);
 
-  const loadDetail = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const detail = await api.getThread(threadId);
-      setFetchedThread(detail.thread);
-      setFetchedReplies(detail.replies ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load thread');
-    } finally {
-      setLoading(false);
-    }
-  }, [api, threadId]);
+  const loadDetail = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const detail = await api.getThread(threadId);
+        setFetchedThread(detail.thread);
+        setFetchedReplies(detail.replies ?? []);
+      } catch (err) {
+        if (!opts?.silent) {
+          setError(err instanceof Error ? err.message : 'Failed to load thread');
+        }
+      } finally {
+        if (!opts?.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [api, threadId],
+  );
 
   useEffect(() => {
     void loadDetail();
   }, [loadDetail]);
+
+  // Silently re-sync thread replies & read receipts when returning to foreground or reconnecting.
+  useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    let prevState: string = AppState.currentState ?? 'active';
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const wasBg = prevState !== 'active';
+      prevState = nextState;
+      if (wasBg && nextState === 'active') {
+        void loadDetail({ silent: true });
+      }
+    });
+    return () => sub.remove();
+  }, [loadDetail]);
+
+  useEffect(() => {
+    const prev = prevConnectionRef.current;
+    prevConnectionRef.current = connectionState;
+    if (prev !== 'live' && connectionState === 'live') {
+      void loadDetail({ silent: true });
+    }
+  }, [connectionState, loadDetail]);
+
+  const handlePullRefresh = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([loadDetail({ silent: true }), refreshAll().catch(() => {})]);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadDetail, refreshAll, refreshing]);
 
   const thread = useMemo(
     () => threads.find((t) => t.id === threadId) ?? fetchedThread,
@@ -193,7 +240,32 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     const bySeq = new Map<number, Message>();
     for (const m of fetchedReplies) bySeq.set(m.seq, m);
     for (const m of messages) {
-      if (m.channel === channel) bySeq.set(m.seq, m);
+      if (m.channel !== channel) continue;
+      const existing = bySeq.get(m.seq);
+      if (!existing) {
+        bySeq.set(m.seq, m);
+        continue;
+      }
+      // Union read receipts from both sources so a fresher fetch never loses reads to a staler cache.
+      const existingReads = existing.reads ?? [];
+      const incomingReads = m.reads ?? [];
+      if (existingReads.length === 0) {
+        bySeq.set(m.seq, m);
+      } else if (incomingReads.length === 0) {
+        bySeq.set(m.seq, { ...m, reads: existingReads });
+      } else {
+        const byReader = new Map<string, { reader_id: string; read_at: string }>();
+        for (const r of existingReads) byReader.set(r.reader_id.toLowerCase(), r);
+        for (const r of incomingReads) {
+          const key = r.reader_id.toLowerCase();
+          const prev = byReader.get(key);
+          if (!prev || r.read_at < prev.read_at) byReader.set(key, r);
+        }
+        const mergedReads = Array.from(byReader.values()).sort((a, b) =>
+          a.read_at.localeCompare(b.read_at),
+        );
+        bySeq.set(m.seq, { ...m, reads: mergedReads });
+      }
     }
     const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
     const op = sorted.find((m) => m.external_ref === opRef) ?? null;
@@ -600,21 +672,29 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             gap: spacing.sm,
           }}
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Back"
-            onPress={() => router.back()}
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              minHeight: MIN_TOUCH_TARGET,
-              paddingRight: spacing.sm,
-            }}
-          >
-            <Icon name="chevron-left" size={20} color={colors.accent} />
-            <Text style={[typography.headline, { color: colors.accent }]}>Back</Text>
-          </Pressable>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Back"
+              onPress={() => router.back()}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingRight: spacing.xs,
+              }}
+            >
+              <Icon name="chevron-left" size={20} color={colors.accent} />
+              <Text style={[typography.headline, { color: colors.accent }]}>Back</Text>
+            </Pressable>
+            {connectionState !== 'live' ? (
+              <Badge
+                label={connectionState === 'reconnecting' ? 'Syncing…' : 'Offline'}
+                tone={connectionState === 'reconnecting' ? 'warning' : 'danger'}
+              />
+            ) : null}
+          </View>
 
           {thread ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
@@ -785,6 +865,13 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             keyExtractor={keyExtractor}
             renderItem={renderReply}
             ListHeaderComponent={threadHeader}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={() => void handlePullRefresh()}
+                tintColor={colors.accent}
+              />
+            }
             ListEmptyComponent={
               <Text style={[typography.subhead, { color: colors.textMuted }]}>
                 No replies yet. Start the discussion below.

@@ -74,6 +74,12 @@ const PulsingDots = React.memo(function PulsingDots({ color }: { color: string }
   );
 });
 
+function normalizeTypingStatus(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'typing') return null;
+  return trimmed.replace(/\.+$/, '').replace(/…$/, '');
+}
+
 function formatTypingLabel(
   typers: TypingIndicator[],
   agentsById: Map<string, AgentPresence>,
@@ -84,24 +90,29 @@ function formatTypingLabel(
   if (typers.length === 1) {
     const first = typers[0];
     const name = resolveName(first.agent_id);
-    const rawStatus = first.status?.trim();
-    if (rawStatus && rawStatus.toLowerCase() !== 'typing') {
-      const cleaned = rawStatus.replace(/\.+$/, '').replace(/…$/, '');
+    const cleaned = normalizeTypingStatus(first.status);
+    if (cleaned) {
       return `${name} is ${cleaned}…`;
     }
     return `${name} is typing…`;
   }
 
+  const statuses = typers.map((t) => normalizeTypingStatus(t.status));
+  const firstStatus = statuses[0];
+  const allSameCustom = Boolean(firstStatus) && statuses.every((s) => s === firstStatus);
+  const allWorking = statuses.every((s) => Boolean(s));
+  const sharedVerb = allSameCustom ? firstStatus : allWorking ? 'working' : 'typing';
+
   if (typers.length === 2) {
     const n1 = resolveName(typers[0].agent_id);
     const n2 = resolveName(typers[1].agent_id);
-    return `${n1} and ${n2} are typing…`;
+    return `${n1} and ${n2} are ${sharedVerb}…`;
   }
 
   const n1 = resolveName(typers[0].agent_id);
   const n2 = resolveName(typers[1].agent_id);
   const extra = typers.length - 2;
-  return `${n1}, ${n2}, and ${extra} ${extra === 1 ? 'other' : 'others'} are typing…`;
+  return `${n1}, ${n2}, and ${extra} ${extra === 1 ? 'other' : 'others'} are ${sharedVerb}…`;
 }
 
 export interface TypingIndicatorBarProps {

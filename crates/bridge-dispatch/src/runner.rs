@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message,
-    PermissionProfile, Project, SessionRoute, SessionState, now_rfc3339, now_utc,
+    PermissionProfile, Project, SessionRoute, SessionState, TypingIndicator, now_rfc3339, now_utc,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -984,22 +984,44 @@ async fn execute_single_trigger(
         new_messages: &new_messages,
     });
 
-    // 7. Show an honest pre-ack "starting session" status until the agent acknowledges the
-    //    message itself, so we never claim "working..." before ack or overwrite the agent's
-    //    own `bridge_typing` status.
+    // 7. Keep an honest live typing heartbeat running for the entire turn:
+    //    - Before the agent calls `bridge_ack`: `"starting session"`.
+    //    - After `bridge_ack` (until the agent posts a reply or the turn exits):
+    //      `"working in worktree"` / `"working"`, preserving any fresh custom status
+    //      the agent itself set via `bridge_typing`.
     let typing_agent = Arc::clone(agent);
     let typing_trigger = trigger.clone();
     let typing_proj = project_slug.clone();
     let typing_ch = scope.reply_channel.clone();
+    let typing_working_status = post_ack_typing_status(turn_profile);
     let typing_task = tokio::spawn(async move {
+        let mut acked = false;
         loop {
-            typing_agent
-                .client
-                .set_typing(&typing_proj, &typing_ch, true, Some("starting session"))
-                .await;
-            tokio::time::sleep(Duration::from_secs(18)).await;
-            if message_already_handled_by_agent(&typing_agent, &typing_trigger).await {
-                break;
+            if acked {
+                let preserve_custom = typing_agent
+                    .client
+                    .list_typing(&typing_proj, &typing_ch)
+                    .await
+                    .is_ok_and(|list| {
+                        has_fresh_custom_typing(&list, &typing_agent.config.agent_id, now_utc())
+                    });
+                if !preserve_custom {
+                    typing_agent
+                        .client
+                        .set_typing(&typing_proj, &typing_ch, true, Some(typing_working_status))
+                        .await;
+                }
+            } else {
+                typing_agent
+                    .client
+                    .set_typing(&typing_proj, &typing_ch, true, Some("starting session"))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            match check_agent_message_progress(&typing_agent, &typing_trigger).await {
+                AgentMessageProgress::Replied => break,
+                AgentMessageProgress::Acked => acked = true,
+                AgentMessageProgress::Unhandled => {}
             }
         }
     });
@@ -1203,13 +1225,87 @@ async fn sleep_through_grace(
     tokio::time::sleep(delay).await;
 }
 
-async fn message_already_handled_by_agent(
+/// Progress state of an agent on a triggering message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMessageProgress {
+    /// Agent has neither acknowledged the triggering message nor posted a reply after it.
+    Unhandled,
+    /// Agent has acknowledged the triggering message via `bridge_ack`, but has not replied yet.
+    Acked,
+    /// Agent has already posted a reply (`seq > trigger_seq`) in the same channel.
+    Replied,
+}
+
+/// Classifies whether `agent_id` has acknowledged or replied to `trigger_seq` in `msgs`.
+#[must_use]
+pub fn classify_agent_message_progress(
+    msgs: &[Message],
+    trigger_seq: i64,
+    agent_id: &str,
+) -> AgentMessageProgress {
+    if msgs
+        .iter()
+        .any(|m| m.seq > trigger_seq && m.author_id.eq_ignore_ascii_case(agent_id))
+    {
+        return AgentMessageProgress::Replied;
+    }
+    if msgs.iter().any(|m| {
+        m.seq == trigger_seq
+            && m.reads
+                .iter()
+                .any(|r| r.reader_id.eq_ignore_ascii_case(agent_id))
+    }) {
+        return AgentMessageProgress::Acked;
+    }
+    AgentMessageProgress::Unhandled
+}
+
+/// Returns the dispatcher's truthful post-ack typing heartbeat label for `profile`.
+#[must_use]
+pub const fn post_ack_typing_status(profile: PermissionProfile) -> &'static str {
+    match profile {
+        PermissionProfile::WorktreeEdit => "working in worktree",
+        PermissionProfile::ReadReviewReply => "working",
+    }
+}
+
+/// Returns `true` when `agent_id` currently has a custom (non-generic) typing status that still
+/// has more than 12 seconds before expiry, so the dispatcher's heartbeat does not clobber it.
+#[must_use]
+pub fn has_fresh_custom_typing(
+    indicators: &[TypingIndicator],
+    agent_id: &str,
+    now: jiff::Timestamp,
+) -> bool {
+    const PRESERVE_THRESHOLD_SECS: i64 = 12;
+    indicators.iter().any(|ind| {
+        if !ind.agent_id.eq_ignore_ascii_case(agent_id) {
+            return false;
+        }
+        let Some(status) = ind.status.as_deref().map(str::trim) else {
+            return false;
+        };
+        if status.is_empty()
+            || status.eq_ignore_ascii_case("typing")
+            || status.eq_ignore_ascii_case("starting session")
+            || status.eq_ignore_ascii_case("working")
+            || status.eq_ignore_ascii_case("working in worktree")
+        {
+            return false;
+        }
+        ind.expires_at
+            .parse::<jiff::Timestamp>()
+            .is_ok_and(|exp| exp.as_second() - now.as_second() > PRESERVE_THRESHOLD_SECS)
+    })
+}
+
+async fn check_agent_message_progress(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
-) -> bool {
+) -> AgentMessageProgress {
     let agent_id = &agent.config.agent_id;
     let since = trigger.message.seq.saturating_sub(1);
-    if let Ok(msgs) = agent
+    match agent
         .client
         .read_messages(
             Some(&trigger.message.project_slug),
@@ -1219,21 +1315,24 @@ async fn message_already_handled_by_agent(
         )
         .await
     {
-        let handled = msgs.iter().any(|m| {
-            (m.seq == trigger.message.seq
-                && m.reads
-                    .iter()
-                    .any(|r| r.reader_id.eq_ignore_ascii_case(agent_id)))
-                || (m.seq > trigger.message.seq && m.author_id.eq_ignore_ascii_case(agent_id))
-        });
-        if handled {
-            info!(
-                agent = %agent_id,
-                seq = trigger.message.seq,
-                "interactive session already acked/replied during grace; standing down"
-            );
-            return true;
-        }
+        Ok(msgs) => classify_agent_message_progress(&msgs, trigger.message.seq, agent_id),
+        Err(_) => AgentMessageProgress::Unhandled,
+    }
+}
+
+async fn message_already_handled_by_agent(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+) -> bool {
+    let progress = check_agent_message_progress(agent, trigger).await;
+    if progress != AgentMessageProgress::Unhandled {
+        info!(
+            agent = %agent.config.agent_id,
+            seq = trigger.message.seq,
+            ?progress,
+            "interactive session already acked/replied during grace; standing down"
+        );
+        return true;
     }
     false
 }

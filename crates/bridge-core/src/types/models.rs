@@ -788,6 +788,129 @@ pub struct StoredAttachment {
     pub data: Vec<u8>,
 }
 
+/// High-level visual category for organizing project and thread files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentCategory {
+    /// Raster images, screenshots, and video captures.
+    Media,
+    /// HTML UI mockups and visual wireframe/mockup images.
+    Mockup,
+    /// Markdown specs, RFCs, and implementation plans.
+    Plan,
+    /// Other uploaded artifacts (PDFs, JSON logs, CSVs, plain text, binaries).
+    Artifact,
+}
+
+impl AttachmentCategory {
+    /// Canonical `snake_case` category identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Mockup => "mockup",
+            Self::Plan => "plan",
+            Self::Artifact => "artifact",
+        }
+    }
+
+    /// Parses a category query token (case-insensitive, allowing singular or plural).
+    #[must_use]
+    pub fn parse_token(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "media" | "image" | "images" | "screenshot" | "screenshots" => Some(Self::Media),
+            "mockup" | "mockups" | "html" | "wireframe" | "wireframes" => Some(Self::Mockup),
+            "plan" | "plans" | "doc" | "docs" | "rfc" | "rfcs" => Some(Self::Plan),
+            "artifact" | "artifacts" | "file" | "files" => Some(Self::Artifact),
+            _ => None,
+        }
+    }
+
+    /// Classifies an attachment from its MIME type and filename.
+    #[must_use]
+    pub fn classify(content_type: &str, filename: &str, is_image: bool) -> Self {
+        let ct = content_type.trim().to_ascii_lowercase();
+        let name = filename.trim().to_ascii_lowercase();
+        if ct == "text/html"
+            || std::path::Path::new(&name)
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|ext| matches!(ext, "html" | "htm"))
+            || name.contains("mockup")
+            || name.contains("wireframe")
+        {
+            return Self::Mockup;
+        }
+        if !is_image
+            && (ct == "text/markdown"
+                || std::path::Path::new(&name)
+                    .extension()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|ext| ext == "md")
+                || name.contains("plan")
+                || name.contains("rfc")
+                || name.contains("spec")
+                || name.contains("design"))
+        {
+            return Self::Plan;
+        }
+        if is_image || ct.starts_with("image/") || ct.starts_with("video/") {
+            return Self::Media;
+        }
+        Self::Artifact
+    }
+}
+
+/// One message or forum-thread opening post referencing an attachment URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentReference {
+    /// Channel (`"general"`, `"reviews"`, `"thread:<id>"`, `"item:<id>"`).
+    pub channel: String,
+    /// Message `seq` when referenced from a reply/channel message (`None` for a thread OP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_seq: Option<i64>,
+    /// Author of the referencing message or thread.
+    pub author_id: String,
+    /// Short single-line excerpt around the reference.
+    #[serde(default)]
+    pub snippet: String,
+    /// RFC 3339 timestamp of the referencing message or thread.
+    pub created_at: String,
+}
+
+/// Indexed attachment metadata enriched with category and referencing messages/threads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedAttachment {
+    /// Core attachment metadata.
+    #[serde(flatten)]
+    pub meta: AttachmentMeta,
+    /// Inferred visual category (`media`, `mockup`, `plan`, or `artifact`).
+    pub category: AttachmentCategory,
+    /// Referencing messages and forum-thread opening posts (newest first, capped).
+    #[serde(default)]
+    pub references: Vec<AttachmentReference>,
+}
+
+/// Filter parameters for [`crate::BridgeStore::list_attachments`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentFilter {
+    /// Restrict to a specific project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to attachments referenced in a specific channel or thread (e.g. `"thread:<id>"`).
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Restrict to a single category.
+    #[serde(default)]
+    pub category: Option<AttachmentCategory>,
+    /// Case-insensitive substring query across filename, uploader, MIME, channel, and snippets.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Maximum records returned (clamped `1..=200`).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// Live or recently-parked interactive `bridge_wait` listener tracked in memory on the Hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveWaiter {

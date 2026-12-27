@@ -1,17 +1,62 @@
 //! Authenticated file and image attachment upload & download REST handlers.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bridge_core::{AttachmentMeta, CreateAttachment, MAX_ATTACHMENT_BYTES};
+use bridge_core::{
+    AttachmentCategory, AttachmentFilter, AttachmentMeta, CreateAttachment, IndexedAttachment,
+    MAX_ATTACHMENT_BYTES,
+};
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
-use crate::routes::extract_caller;
+use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListAttachmentsQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/attachments` — searchable, categorized metadata index (no BLOB bytes read).
+pub async fn list_attachments(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<ListAttachmentsQuery>,
+) -> ApiResult<Json<Vec<IndexedAttachment>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let category = match clean_opt(query.category) {
+        Some(raw) => Some(AttachmentCategory::parse_token(&raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "unknown attachment category '{raw}' (expected media, mockup, plan, or artifact)"
+            ))
+        })?),
+        None => None,
+    };
+    let rows = state
+        .store
+        .list_attachments(AttachmentFilter {
+            project_slug: clean_opt(query.project),
+            channel: clean_opt(query.channel),
+            category,
+            query: clean_opt(query.q),
+            limit: query.limit,
+        })
+        .await?;
+    Ok(Json(rows))
+}
 
 /// Maximum JSON request body for `/api/attachments` (12 MiB to hold up to 8 MiB base64 payload).
 pub const MAX_ATTACHMENT_UPLOAD_BODY_BYTES: usize = 12 * 1024 * 1024;

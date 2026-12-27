@@ -108,9 +108,11 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/attachments",
-            post(attachments::upload_attachment).layer(DefaultBodyLimit::max(
-                attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES,
-            )),
+            get(attachments::list_attachments)
+                .post(attachments::upload_attachment)
+                .layer(DefaultBodyLimit::max(
+                    attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES,
+                )),
         )
         .route("/api/attachments/{id}", get(attachments::get_attachment))
         .route(

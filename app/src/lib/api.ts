@@ -29,6 +29,7 @@ import type {
   ForumThread,
   GithubRepoOptionsResponse,
   HandoffPacket,
+  IndexedAttachment,
   ItemDiffResponse,
   ItemKind,
   ItemStatus,
@@ -300,6 +301,14 @@ export function createBridgeApi(config: ApiClientConfig) {
       content_type?: string;
       data_base64: string;
     }) => request<AttachmentMeta>('POST', '/api/attachments', payload),
+
+    listAttachments: (params?: {
+      project?: string;
+      channel?: string;
+      category?: string;
+      q?: string;
+      limit?: number;
+    }) => request<IndexedAttachment[]>('GET', `/api/attachments${buildQuery(params)}`),
 
     listThreads: (params?: { project?: string; category?: string }) =>
       request<ForumThread[]>('GET', `/api/threads${buildQuery(params)}`),

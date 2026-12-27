@@ -1981,6 +1981,16 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Lists indexed attachment metadata with category classification and message/thread
+    /// references (never loading raw BLOB payloads).
+    async fn list_attachments(
+        &self,
+        filter: crate::AttachmentFilter,
+    ) -> BridgeResult<Vec<crate::IndexedAttachment>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.

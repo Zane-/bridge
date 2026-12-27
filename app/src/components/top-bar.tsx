@@ -10,6 +10,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 
 import { Avatar } from './avatar';
 import { ChatSearchInlineBar, ChatSearchTriggerButton } from './chat-search-bar';
+import { FilesViewModal } from './files-view-modal';
 import { Icon } from './icon';
 import { NotificationBellButton } from './notification-bell';
 import { ProjectPickerModal } from './project-picker-modal';
@@ -36,6 +37,7 @@ export function TopBar({
   const router = useRouter();
   const pathname = usePathname();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
 
   const chatSearchEnabled =
@@ -123,6 +125,32 @@ export function TopBar({
                 ) : null}
               </Pressable>
 
+              {/* Project-level searchable Files index (right of project switcher) */}
+              {activeProject?.slug ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Project files"
+                  onPress={() => setFilesOpen(true)}
+                  style={({ pressed }) => ({
+                    width: 36,
+                    height: 36,
+                    borderRadius: radius.full,
+                    backgroundColor:
+                      filesOpen || pressed ? colors.accentSoft : colors.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: filesOpen || pressed ? colors.accentBorder : colors.border,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  })}
+                >
+                  <Icon
+                    name="file"
+                    size={16}
+                    color={filesOpen ? colors.accent : colors.textSecondary}
+                  />
+                </Pressable>
+              ) : null}
+
               {/* Honest freshness status */}
               <View
                 style={{
@@ -209,6 +237,15 @@ export function TopBar({
       </View>
 
       <ProjectPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
+      {activeProject?.slug ? (
+        <FilesViewModal
+          visible={filesOpen}
+          onClose={() => setFilesOpen(false)}
+          projectSlug={activeProject.slug}
+          title={`${activeProject.name || activeProject.slug} Files`}
+          subtitle="Searchable index of mockups, plans, media, and artifacts"
+        />
+      ) : null}
     </>
   );
 }

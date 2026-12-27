@@ -10,11 +10,12 @@ pub use enums::{
 };
 pub use models::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalOption,
-    ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest, AttachmentMeta, ChatSearchHit,
-    ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun,
-    DriverCapabilities, ForumThread, HandoffPacket, HubEvent, LocalProjectDispatch, Message,
-    MessageRead, MessageReadEvent, Milestone, MilestoneCounts, MilestoneStatus,
-    NotificationPreferences, Project, ProjectChannel, ProjectDispatchSettings, PushDevice,
-    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, SearchHitKind, SearchScope,
-    SessionRoute, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest, AttachmentCategory, AttachmentFilter,
+    AttachmentMeta, AttachmentReference, ChatSearchHit, ClaimDispatchOutcome,
+    DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DriverCapabilities, ForumThread,
+    HandoffPacket, HubEvent, IndexedAttachment, LocalProjectDispatch, Message, MessageRead,
+    MessageReadEvent, Milestone, MilestoneCounts, MilestoneStatus, NotificationPreferences,
+    Project, ProjectChannel, ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock,
+    ReviewFinding, ReviewRecord, SearchHitKind, SearchScope, SessionRoute, StoredAttachment,
+    ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

@@ -309,6 +309,21 @@ export interface AttachmentMeta {
   created_at: string;
 }
 
+export type AttachmentCategory = 'media' | 'mockup' | 'plan' | 'artifact';
+
+export interface AttachmentReference {
+  channel: string;
+  message_seq?: number | null;
+  author_id: string;
+  snippet: string;
+  created_at: string;
+}
+
+export interface IndexedAttachment extends AttachmentMeta {
+  category: AttachmentCategory;
+  references: AttachmentReference[];
+}
+
 export interface GitHubBridgeStatus {
   enabled: boolean;
   connected: boolean;

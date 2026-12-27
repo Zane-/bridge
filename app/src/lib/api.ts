@@ -26,10 +26,10 @@ import type {
   DispatchModelCatalogResponse,
   DispatchRun,
   DispatchRunState,
+  FileKind,
   ForumThread,
   GithubRepoOptionsResponse,
   HandoffPacket,
-  IndexedAttachment,
   ItemDiffResponse,
   ItemKind,
   ItemStatus,
@@ -45,6 +45,7 @@ import type {
   ProjectChannel,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
+  ProjectFilesResponse,
   RedactedPushDevice,
   ReleasesResponse,
   ReviewFinding,
@@ -302,13 +303,23 @@ export function createBridgeApi(config: ApiClientConfig) {
       data_base64: string;
     }) => request<AttachmentMeta>('POST', '/api/attachments', payload),
 
-    listAttachments: (params?: {
-      project?: string;
-      channel?: string;
-      category?: string;
-      q?: string;
-      limit?: number;
-    }) => request<IndexedAttachment[]>('GET', `/api/attachments${buildQuery(params)}`),
+    listProjectFiles: (
+      projectSlug: string,
+      params?: {
+        channel?: string;
+        q?: string;
+        kind?: FileKind;
+        limit?: number;
+        offset?: number;
+      },
+      options?: { signal?: AbortSignal },
+    ) =>
+      request<ProjectFilesResponse>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/files${buildQuery(params)}`,
+        undefined,
+        options,
+      ),
 
     listThreads: (params?: { project?: string; category?: string }) =>
       request<ForumThread[]>('GET', `/api/threads${buildQuery(params)}`),

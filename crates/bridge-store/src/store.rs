@@ -1136,14 +1136,6 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
-    async fn list_attachments(
-        &self,
-        filter: bridge_core::AttachmentFilter,
-    ) -> BridgeResult<Vec<bridge_core::IndexedAttachment>> {
-        self.with_conn(move |conn| attachments::list_attachments(conn, &filter))
-            .await
-    }
-
     async fn create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {
         let thread = self
             .with_conn(move |conn| {

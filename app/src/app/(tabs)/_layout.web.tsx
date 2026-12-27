@@ -9,6 +9,7 @@ import {
   ChatSearchPaletteModal,
   ChatSearchTriggerButton,
 } from '@/components/chat-search-bar';
+import { FilesViewModal } from '@/components/files-view-modal';
 import { Icon, type IconName } from '@/components/icon';
 import { NotificationBellButton } from '@/components/notification-bell';
 import { ProjectPickerModal } from '@/components/project-picker-modal';
@@ -215,6 +216,7 @@ export default function WebTabLayout() {
     totalUnread,
   } = useBridgeStore();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
 
   const isChatTab = isTabActive(pathname, '/chat');
@@ -337,41 +339,78 @@ export default function WebTabLayout() {
               </View>
             </View>
 
-            {/* Project Switcher */}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Switch project"
-              onPress={() => setPickerOpen(true)}
-              style={({ pressed }) => ({
-                width: '100%',
+            {/* Project Switcher + Project Files button */}
+            <View
+              style={{
                 flexDirection: 'row',
                 alignItems: 'center',
-                justifyContent: 'space-between',
-                minHeight: MIN_TOUCH_TARGET,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                backgroundColor: colors.surfaceRaised,
-                borderWidth: 1,
-                borderColor: colors.border,
-                opacity: pressed ? 0.78 : 1,
-                gap: spacing.sm,
-              })}
+                gap: spacing.xs,
+                width: '100%',
+              }}
             >
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                  {activeProject?.name || activeProject?.slug || 'Select Project'}
-                </Text>
-                {activeProject?.repo ? (
-                  <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                    {activeProject.repo}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Switch project"
+                onPress={() => setPickerOpen(true)}
+                style={({ pressed }) => ({
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  opacity: pressed ? 0.78 : 1,
+                  gap: spacing.sm,
+                })}
+              >
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                    {activeProject?.name || activeProject?.slug || 'Select Project'}
                   </Text>
+                  {activeProject?.repo ? (
+                    <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                      {activeProject.repo}
+                    </Text>
+                  ) : null}
+                </View>
+                {projects.length > 1 ? (
+                  <Icon name="chevron-down" size={15} color={colors.textMuted} />
                 ) : null}
-              </View>
-              {projects.length > 1 ? (
-                <Icon name="chevron-down" size={15} color={colors.textMuted} />
+              </Pressable>
+
+              {activeProject?.slug ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Project files"
+                  onPress={() => setFilesOpen(true)}
+                  style={({ pressed }) => ({
+                    width: MIN_TOUCH_TARGET,
+                    height: MIN_TOUCH_TARGET,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    backgroundColor:
+                      filesOpen || pressed ? colors.accentSoft : colors.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: filesOpen || pressed ? colors.accentBorder : colors.border,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  })}
+                >
+                  <Icon
+                    name="file"
+                    size={17}
+                    color={filesOpen ? colors.accent : colors.textSecondary}
+                  />
+                </Pressable>
               ) : null}
-            </Pressable>
+            </View>
 
             {/* 4 Primary Nav Tabs — explicitly stacked vertically at 100% rail width */}
             <View
@@ -524,6 +563,15 @@ export default function WebTabLayout() {
 
       <ProjectPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
       <ChatSearchPaletteModal visible={searchOpen} onClose={() => setSearchOpen(false)} />
+      {activeProject?.slug ? (
+        <FilesViewModal
+          visible={filesOpen}
+          onClose={() => setFilesOpen(false)}
+          projectSlug={activeProject.slug}
+          title={`${activeProject.name || activeProject.slug} Files`}
+          subtitle="Searchable index of mockups, plans, media, and artifacts"
+        />
+      ) : null}
     </View>
   );
 }

@@ -111,7 +111,9 @@ export function TopBar({
                   borderWidth: 1,
                   borderColor: colors.border,
                   opacity: pressed ? 0.75 : 1,
-                  maxWidth: chatSearchEnabled ? 150 : 190,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: chatSearchEnabled ? 124 : 168,
                 })}
               >
                 <Text

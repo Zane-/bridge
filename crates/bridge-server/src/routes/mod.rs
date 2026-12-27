@@ -16,6 +16,7 @@ mod releases;
 mod repos;
 mod runs;
 mod search;
+mod skills;
 mod telemetry;
 mod verifications;
 mod workspace;
@@ -53,6 +54,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(milestones::routes())
         .merge(verifications::routes())
         .merge(autopilots::routes())
+        .merge(skills::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/agents",

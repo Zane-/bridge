@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, autopilots, dispatch, items, locks, messages, milestones,
-    notifications, projects, releases, reviews, runs, schema, search, threads, tokens,
+    notifications, projects, releases, reviews, runs, schema, search, skills, threads, tokens,
     verifications,
 };
 
@@ -1382,6 +1382,48 @@ impl BridgeStore for SqliteStore {
     async fn revoke_token(&self, token_id: &str) -> BridgeResult<TokenRecord> {
         let token_id = token_id.to_string();
         self.with_conn(move |conn| tokens::revoke_token(conn, &token_id))
+            .await
+    }
+
+    async fn list_project_skills(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<bridge_core::ProjectSkill>> {
+        let project = project_slug.map(ToString::to_string);
+        self.with_conn(move |conn| skills::list_project_skills(conn, project.as_deref()))
+            .await
+    }
+
+    async fn get_project_skill(
+        &self,
+        skill_id: &str,
+    ) -> BridgeResult<Option<bridge_core::ProjectSkill>> {
+        let id = skill_id.to_string();
+        self.with_conn(move |conn| skills::get_project_skill(conn, &id))
+            .await
+    }
+
+    async fn create_project_skill(
+        &self,
+        input: bridge_core::CreateProjectSkill,
+    ) -> BridgeResult<bridge_core::ProjectSkill> {
+        self.with_conn(move |conn| skills::create_project_skill(conn, &input))
+            .await
+    }
+
+    async fn update_project_skill(
+        &self,
+        skill_id: &str,
+        patch: bridge_core::UpdateProjectSkill,
+    ) -> BridgeResult<bridge_core::ProjectSkill> {
+        let id = skill_id.to_string();
+        self.with_conn(move |conn| skills::update_project_skill(conn, &id, &patch))
+            .await
+    }
+
+    async fn delete_project_skill(&self, skill_id: &str) -> BridgeResult<String> {
+        let id = skill_id.to_string();
+        self.with_conn(move |conn| skills::delete_project_skill(conn, &id))
             .await
     }
 

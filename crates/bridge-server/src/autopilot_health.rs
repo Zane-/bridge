@@ -9,9 +9,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use bridge_core::{
-    AgentPresence, AgentRole, ApprovalFilter, ApprovalState, AutopilotRule, AutopilotRunOutcome,
-    ItemFilter, ItemKind, ItemStatus, MessageSource, PostMessage, SYSTEM_AUTHOR_ID, WorkItem,
-    is_expired, model_family, now_utc, parse_timestamp,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AgentPresence, AgentRole, ApprovalFilter, ApprovalState,
+    AutopilotRule, AutopilotRunOutcome, ItemFilter, ItemKind, ItemStatus, MessageSource,
+    PostMessage, SYSTEM_AUTHOR_ID, WorkItem, is_expired, model_family, now_utc, parse_timestamp,
 };
 use jiff::Timestamp;
 
@@ -209,7 +209,10 @@ pub(crate) async fn execute_health_check(
             body: format!("[Autopilot: {}] {clear_summary}.", rule.name),
             mentions: Vec::new(),
             source: MessageSource::System,
-            external_ref: Some(format!("autopilot:{}:{trigger_ref}", rule.id)),
+            external_ref: Some(format!(
+                "{AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX}{}:{trigger_ref}",
+                rule.id
+            )),
         };
         return match state.store.post_message(post).await {
             Ok(msg) => (
@@ -257,7 +260,10 @@ pub(crate) async fn execute_health_check(
         body,
         mentions: mention_vec,
         source: MessageSource::System,
-        external_ref: Some(format!("autopilot:{}:{trigger_ref}", rule.id)),
+        external_ref: Some(format!(
+            "{AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX}{}:{trigger_ref}",
+            rule.id
+        )),
     };
 
     match state.store.post_message(post).await {

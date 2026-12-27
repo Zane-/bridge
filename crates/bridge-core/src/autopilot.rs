@@ -44,6 +44,10 @@ pub const MAX_AUTOPILOT_DESCRIPTION_CHARS: usize = 400;
 pub const MAX_AUTOPILOT_PROMPT_CHARS: usize = 1000;
 /// Maximum audit run entries retained per autopilot rule.
 pub const MAX_AUTOPILOT_RUNS_PER_RULE: usize = 200;
+/// Hub-controlled `external_ref` prefix attached to messages posted by
+/// [`AutopilotAction::HealthCheck`] so the dispatcher can reliably select
+/// [`crate::SkillMode::HealthCheck`] without scanning untrusted message body text.
+pub const AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX: &str = "autopilot-health:";
 
 /// Event or schedule condition that activates an [`AutopilotRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

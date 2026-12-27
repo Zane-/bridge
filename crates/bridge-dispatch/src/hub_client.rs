@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
     DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, ProjectDispatchSettings,
-    RunEventInput, SessionRoute, SessionState, TypingIndicator,
+    ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute, SessionState,
+    TypingIndicator,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -182,6 +183,35 @@ impl HubClient {
             .json()
             .await
             .context("decode /api/messages")
+    }
+
+    /// Fetches trusted skills (admin DB + default-branch `.bridge/skills/`) for `project_slug`.
+    ///
+    /// Returns an empty list on `404` so newer dispatchers stay compatible with older hubs.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or unexpected non-2xx status.
+    pub async fn list_project_skills(&self, project_slug: &str) -> Result<Vec<ProjectSkill>> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/projects/{}/skills",
+                self.base_url, project_slug
+            ))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/projects/{slug}/skills")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let parsed: ProjectSkillsResponse = ensure_ok(resp, "GET /api/projects/{slug}/skills")
+            .await?
+            .json()
+            .await
+            .context("decode /api/projects/{slug}/skills")?;
+        Ok(parsed.skills)
     }
 
     /// Fetches global dispatch pause control, active waiters, and persisted session routes.

@@ -20,6 +20,7 @@ mod search;
 mod store;
 mod threads;
 mod tokens;
+mod verifications;
 mod wakeups;
 
 pub use store::{EVENT_CHANNEL_CAPACITY, SqliteStore};

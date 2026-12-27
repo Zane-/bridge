@@ -328,6 +328,16 @@ impl WaitMatcher {
                 }
                 Ok(true)
             }
+            // Finished hub verification runs wake unscoped item-event listeners, so an agent
+            // waiting on `bridge_verify` resumes as soon as a suite passes or fails.
+            HubEvent::VerificationUpdated(run) => Ok(run.state.is_terminal()
+                && self.include_item_events
+                && self.mention.is_none()
+                && self.channel.is_none()
+                && self
+                    .project_slug
+                    .as_ref()
+                    .is_none_or(|p| *p == run.project_slug)),
             HubEvent::MessageUpdated(_)
             | HubEvent::LockChanged { .. }
             | HubEvent::AgentUpdated(_)

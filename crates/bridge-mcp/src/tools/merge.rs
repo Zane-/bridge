@@ -14,15 +14,17 @@
 //! work item passes [`check_auto_merge_policy`]: an `approved` review at the exact head from a
 //! different agent on a different model *family* than the author, no reviewer whose latest
 //! verdict at that head is `changes_requested`, and an item that is not blocked or draft. A
-//! global dispatch pause suspends auto-merge entirely. The same live-PR checks
+//! global dispatch pause suspends auto-merge entirely. When the admin configured
+//! `verify_suites`, every required suite must also have a passing hub run at the exact head
+//! (see [`check_verification_gate`]). The same live-PR checks
 //! and SHA-pinned merge apply, and a `[PR Auto-Merged]` audit is posted to `#merges`.
 
 use std::collections::BTreeMap;
 
 use bridge_core::{
     ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, ItemStatus,
-    MessageSource, PostMessage, PrMergeMethod, ReviewRecord, ReviewVerdict, WorkItem, is_expired,
-    now_utc,
+    MessageSource, PostMessage, PrMergeMethod, ReviewRecord, ReviewVerdict, VerificationFilter,
+    VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired, now_utc,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -425,7 +427,10 @@ const AUTO_MERGE_AUDIT_CHANNEL: &str = "merges";
 
 /// Resolves the auto-merge project and verifies the human-controlled gates: the project's
 /// admin-only `auto_merge` opt-in is on and global dispatch is not paused.
-async fn auto_merge_project(state: &McpState, args: &PrMergeArgs) -> BridgeResult<String> {
+async fn auto_merge_project(
+    state: &McpState,
+    args: &PrMergeArgs,
+) -> BridgeResult<(String, Vec<VerifySuite>)> {
     let project = args
         .project_slug
         .as_deref()
@@ -437,15 +442,14 @@ async fn auto_merge_project(state: &McpState, args: &PrMergeArgs) -> BridgeResul
                     .to_string(),
             )
         })?;
-    let enabled = state
+    let settings = state
         .store
         .list_project_dispatch_settings()
         .await?
         .into_iter()
         .find(|s| s.project_slug.eq_ignore_ascii_case(&project))
-        .and_then(|s| s.auto_merge)
-        .unwrap_or(false);
-    if !enabled {
+        .unwrap_or_default();
+    if settings.auto_merge != Some(true) {
         return Err(BridgeError::Conflict(format!(
             "auto-merge is off for project '{project}'; raise a merge_pr approval card and pass its approval_id"
         )));
@@ -457,7 +461,43 @@ async fn auto_merge_project(state: &McpState, args: &PrMergeArgs) -> BridgeResul
                 .to_string(),
         ));
     }
-    Ok(project)
+    Ok((project, settings.verify_suites.unwrap_or_default()))
+}
+
+/// Verifies that every `required` configured suite has a hub verification run at exactly
+/// `head_sha` whose **latest** attempt passed with the currently configured argv. Returns the
+/// verified suite names (empty when no suites are configured, which leaves the gate open).
+pub(crate) fn check_verification_gate(
+    suites: &[VerifySuite],
+    runs: &[VerificationRun],
+    head_sha: &str,
+    pr_number: u64,
+) -> BridgeResult<Vec<String>> {
+    let mut verified = Vec::new();
+    for suite in suites.iter().filter(|s| s.required) {
+        // `runs` is newest-first, so the first match is the latest attempt.
+        let latest = runs.iter().find(|r| {
+            r.suite == suite.name
+                && r.sha.eq_ignore_ascii_case(head_sha)
+                && r.command == suite.command
+        });
+        match latest.map(|r| r.state) {
+            Some(VerificationState::Passed) => verified.push(suite.name.clone()),
+            Some(state) => {
+                return Err(BridgeError::Conflict(format!(
+                    "auto-merge: PR #{pr_number} verification suite '{}' is {state} at {head_sha}; fix it and run bridge_verify again",
+                    suite.name
+                )));
+            }
+            None => {
+                return Err(BridgeError::Conflict(format!(
+                    "auto-merge: PR #{pr_number} has no hub verification for required suite '{}' at {head_sha}; run bridge_verify first",
+                    suite.name
+                )));
+            }
+        }
+    }
+    Ok(verified)
 }
 
 async fn auto_merge(
@@ -467,7 +507,7 @@ async fn auto_merge(
     head_sha: &str,
     source: MessageSource,
 ) -> BridgeResult<Value> {
-    let project = auto_merge_project(state, args).await?;
+    let (project, suites) = auto_merge_project(state, args).await?;
     let item = state
         .store
         .find_item_by_pr(&project, args.pr_number)
@@ -480,6 +520,20 @@ async fn auto_merge(
         })?;
     let reviews = state.store.list_reviews(&item.id).await?;
     let approval = check_auto_merge_policy(&item, &reviews, &caller.agent_id, head_sha)?;
+    let runs = if suites.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .store
+            .list_verification_runs(VerificationFilter {
+                project_slug: Some(project.clone()),
+                sha: Some(head_sha.to_string()),
+                suite: None,
+                limit: Some(200),
+            })
+            .await?
+    };
+    let verified = check_verification_gate(&suites, &runs, head_sha, args.pr_number)?;
 
     let live = state
         .hooks
@@ -524,6 +578,11 @@ async fn auto_merge(
         item.author_id,
         item.author_model.as_deref().unwrap_or("?"),
     );
+    let body = if verified.is_empty() {
+        body
+    } else {
+        format!("{body} Hub-verified at this head: {}.", verified.join(", "))
+    };
     post_audit(
         state,
         caller,
@@ -541,6 +600,7 @@ async fn auto_merge(
         "pull_request": merged,
         "merge_method": args.merge_method,
         "review": approval,
+        "verified_suites": verified,
         "sync": sync,
     }))
 }
@@ -933,5 +993,75 @@ mod tests {
         ] {
             assert!(check_pr_ready(&bad, 2, SHA).is_err());
         }
+    }
+
+    fn vsuite(name: &str, cmd: &str, required: bool) -> VerifySuite {
+        VerifySuite {
+            name: name.to_string(),
+            command: vec![cmd.to_string()],
+            timeout_secs: None,
+            required,
+            env: BTreeMap::new(),
+            link_paths: Vec::new(),
+        }
+    }
+
+    fn vrun(suite: &str, cmd: &str, sha: &str, state: VerificationState) -> VerificationRun {
+        VerificationRun {
+            id: format!("{suite}-{state}"),
+            project_slug: "bridge".to_string(),
+            sha: sha.to_string(),
+            suite: suite.to_string(),
+            command: vec![cmd.to_string()],
+            required: true,
+            state,
+            exit_code: None,
+            duration_ms: None,
+            log_tail: String::new(),
+            requested_by: "opus".to_string(),
+            created_at: String::new(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn verification_gate_requires_latest_passing_run_per_required_suite() {
+        let suites = [
+            vsuite("rust", "cargo", true),
+            vsuite("docs", "mdbook", false),
+        ];
+        // No suites configured -> open gate.
+        assert_eq!(
+            check_verification_gate(&[], &[], SHA, 1).unwrap(),
+            Vec::<String>::new()
+        );
+        // Missing run for a required suite.
+        assert!(check_verification_gate(&suites, &[], SHA, 1).is_err());
+        // Passing run -> verified; optional suite ignored even with no run.
+        let pass = [vrun("rust", "cargo", SHA, VerificationState::Passed)];
+        assert_eq!(
+            check_verification_gate(&suites, &pass, SHA, 1).unwrap(),
+            ["rust"]
+        );
+        // Newer failure shadows an older pass (newest-first ordering).
+        let shadowed = [
+            vrun("rust", "cargo", SHA, VerificationState::Failed),
+            vrun("rust", "cargo", SHA, VerificationState::Passed),
+        ];
+        assert!(check_verification_gate(&suites, &shadowed, SHA, 1).is_err());
+        // A pass with a since-changed argv or at another SHA doesn't count.
+        let stale_cmd = [vrun("rust", "make", SHA, VerificationState::Passed)];
+        assert!(check_verification_gate(&suites, &stale_cmd, SHA, 1).is_err());
+        let other_sha = [vrun(
+            "rust",
+            "cargo",
+            &"f".repeat(40),
+            VerificationState::Passed,
+        )];
+        assert!(check_verification_gate(&suites, &other_sha, SHA, 1).is_err());
+        // Still running is not passed.
+        let running = [vrun("rust", "cargo", SHA, VerificationState::Running)];
+        assert!(check_verification_gate(&suites, &running, SHA, 1).is_err());
     }
 }

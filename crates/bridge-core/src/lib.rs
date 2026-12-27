@@ -9,6 +9,7 @@ pub mod runs;
 pub mod store;
 pub mod time;
 pub mod types;
+pub mod verify;
 
 pub use auth::{
     TOKEN_PREFIX, extract_mentions, generate_token, hash_token, redact_webhook_url,
@@ -61,4 +62,9 @@ pub use types::{
     PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
     SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
     TokenRecord, TypingIndicator, WorkItem,
+};
+pub use verify::{
+    CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,
+    UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,
+    VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };

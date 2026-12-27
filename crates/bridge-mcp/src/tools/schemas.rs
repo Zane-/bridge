@@ -737,10 +737,45 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 36 Bridge MCP tool definitions.
+fn verify_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_verify",
+            "Run the project's admin-defined verification suites hub-side against an exact commit. The hub checks out the full 40-char sha in a throwaway detached worktree and runs each suite's fixed argv (no shell, cleared environment, timeout); suites are never read from the commit itself. Returns immediately with queued runs (reusing queued/running/passed runs at that sha unless force=true); poll bridge_verification_list for results. When suites are configured, auto-merge requires every required suite to have passed at the PR head.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Owning project slug." },
+                    "sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Full 40-char commit SHA to verify (e.g. the PR head)." },
+                    "suites": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional subset of configured suite names (default: all)." },
+                    "force": { "type": "boolean", "description": "Re-run even if a queued, running, or passed run already exists at this sha." }
+                },
+                "required": ["project_slug", "sha"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_verification_list",
+            "List hub verification runs for a project (newest first), optionally filtered by commit sha and suite, with state, exit code, duration, and log tail.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Owning project slug." },
+                    "sha": { "type": "string", "description": "Optional full commit SHA filter." },
+                    "suite": { "type": "string", "description": "Optional suite name filter." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum runs (default 50)." }
+                },
+                "required": ["project_slug"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Returns the complete deterministic list of all 38 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(36);
+    let mut defs = Vec::with_capacity(38);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -754,5 +789,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     defs.extend(approval_tool_definitions());
     defs.extend(milestone_tool_definitions());
     defs.extend(git_ops_tool_definitions());
+    defs.extend(verify_tool_definitions());
     defs
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use bridge_core::{
     BridgeError, BridgeResult, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, ReviewRecord,
-    WorkItem,
+    VerificationRun, VerifySuite, WorkItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -156,6 +156,24 @@ pub trait BridgeHooks: Send + Sync {
     ) -> BridgeResult<CreatedPullRequest> {
         let _ = (project, spec);
         Err(github_not_configured())
+    }
+
+    /// Starts executing already-queued verification `runs` (each paired with the admin-defined
+    /// suite it snapshots) for `project` at the exact commit `sha`, in the background.
+    ///
+    /// Returns once the work is scheduled; implementations update each run through
+    /// [`bridge_core::BridgeStore::update_verification_run`]. Callers are responsible for
+    /// authorization and for only passing admin-configured suites (see `bridge_verify`).
+    async fn start_verification(
+        &self,
+        project: &str,
+        sha: &str,
+        runs: Vec<(VerificationRun, VerifySuite)>,
+    ) -> BridgeResult<()> {
+        let _ = (project, sha, runs);
+        Err(BridgeError::Connector(
+            "hub verification runner is not configured on this server".to_string(),
+        ))
     }
 }
 

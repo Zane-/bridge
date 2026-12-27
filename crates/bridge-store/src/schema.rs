@@ -296,7 +296,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     lead_agent TEXT,
     updated_at TEXT NOT NULL,
     updated_by TEXT,
-    auto_merge INTEGER
+    auto_merge INTEGER,
+    verify_suites_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -410,6 +411,29 @@ CREATE TABLE IF NOT EXISTS milestones (
 
 CREATE INDEX IF NOT EXISTS idx_milestones_project_order
     ON milestones (project_slug, sort_order ASC, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS verification_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    suite TEXT NOT NULL,
+    command_json TEXT NOT NULL,
+    required INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT 'queued',
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    log_tail TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_verification_runs_project_sha
+    ON verification_runs (project_slug, sha, suite, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_verification_runs_project_created
+    ON verification_runs (project_slug, created_at DESC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -430,7 +454,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures `dispatch_project_settings` gains the admin `auto_merge` policy column.
+/// Ensures `dispatch_project_settings` gains the admin `auto_merge` and `verify_suites_json` columns.
 fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "dispatch_project_settings")?;
     if !columns.contains("auto_merge") {
@@ -439,6 +463,15 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.auto_merge", &err))?;
+    }
+    if !columns.contains("verify_suites_json") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN verify_suites_json TEXT",
+            [],
+        )
+        .map_err(|err| {
+            map_sqlite_err("migrate dispatch_project_settings.verify_suites_json", &err)
+        })?;
     }
     Ok(())
 }

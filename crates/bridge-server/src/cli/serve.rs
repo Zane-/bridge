@@ -116,6 +116,16 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         }
     }
 
+    // Verification jobs live in this process; any run left queued/running was orphaned.
+    match store_dyn
+        .fail_stale_verification_runs("[bridge] hub restarted before this run finished")
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => warn!(runs = n, "marked orphaned verification runs as errored"),
+        Err(err) => warn!(error = %err, "failed to clean up orphaned verification runs"),
+    }
+
     let gh_available = check_gh_available().await.is_some();
     let github_status = GitHubBridgeStatus {
         enabled: cfg.github.enabled || cfg.github.default_repo.is_some() || gh_available,

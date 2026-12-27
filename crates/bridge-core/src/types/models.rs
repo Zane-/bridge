@@ -89,6 +89,10 @@ pub struct ProjectDispatchSettings {
     /// Only settable through the admin-only REST settings endpoint, never by agents over MCP.
     #[serde(default)]
     pub auto_merge: Option<bool>,
+    /// Admin-defined hub verification suites (see [`crate::verify`]). Set only through the
+    /// admin-only REST settings endpoint; never read from the commit under test.
+    #[serde(default)]
+    pub verify_suites: Option<Vec<crate::verify::VerifySuite>>,
     /// RFC 3339 UTC timestamp of the last update.
     #[serde(default)]
     pub updated_at: Option<String>,
@@ -663,6 +667,8 @@ pub enum HubEvent {
         /// Deleted milestone ID.
         milestone_id: String,
     },
+    /// A hub verification run was queued, started, or finished.
+    VerificationUpdated(crate::verify::VerificationRun),
 }
 
 impl HubEvent {
@@ -684,6 +690,7 @@ impl HubEvent {
             Self::RunEvent { .. } => "run_event",
             Self::MilestoneUpdated(_) => "milestone_updated",
             Self::MilestoneDeleted { .. } => "milestone_deleted",
+            Self::VerificationUpdated(_) => "verification_updated",
         }
     }
 
@@ -702,6 +709,7 @@ impl HubEvent {
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),
             Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
+            Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
             Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
         }
     }

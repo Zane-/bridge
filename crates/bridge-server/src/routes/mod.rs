@@ -15,6 +15,7 @@ mod repos;
 mod runs;
 mod search;
 mod telemetry;
+mod verifications;
 mod workspace;
 
 use axum::Router;
@@ -48,6 +49,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(repos::routes())
         .merge(runs::routes())
         .merge(milestones::routes())
+        .merge(verifications::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/agents",

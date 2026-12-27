@@ -261,6 +261,18 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_runs_started_at
 CREATE INDEX IF NOT EXISTS idx_dispatch_runs_agent_started
     ON dispatch_runs (agent_id, started_at DESC);
 
+CREATE TABLE IF NOT EXISTS dispatch_run_events (
+    run_id TEXT NOT NULL REFERENCES dispatch_runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_run_events_ts
+    ON dispatch_run_events (ts);
+
 CREATE TABLE IF NOT EXISTS dispatch_agent_settings (
     agent_id TEXT PRIMARY KEY NOT NULL,
     enabled INTEGER,
@@ -392,7 +404,81 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_session_route_columns(conn)?;
+    ensure_dispatch_run_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `dispatch_runs` gains the run-events lifecycle, usage, and cancel columns.
+fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "dispatch_runs")?;
+    let migrations = [
+        (
+            "reply_channel",
+            "ALTER TABLE dispatch_runs ADD COLUMN reply_channel TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "permission_profile",
+            "ALTER TABLE dispatch_runs ADD COLUMN permission_profile TEXT NOT NULL DEFAULT 'read_review_reply'",
+        ),
+        (
+            "runtime",
+            "ALTER TABLE dispatch_runs ADD COLUMN runtime TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "streams_events",
+            "ALTER TABLE dispatch_runs ADD COLUMN streams_events INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "reply_message_seq",
+            "ALTER TABLE dispatch_runs ADD COLUMN reply_message_seq INTEGER",
+        ),
+        (
+            "input_tokens",
+            "ALTER TABLE dispatch_runs ADD COLUMN input_tokens INTEGER",
+        ),
+        (
+            "output_tokens",
+            "ALTER TABLE dispatch_runs ADD COLUMN output_tokens INTEGER",
+        ),
+        (
+            "cache_read_tokens",
+            "ALTER TABLE dispatch_runs ADD COLUMN cache_read_tokens INTEGER",
+        ),
+        (
+            "cost_micros",
+            "ALTER TABLE dispatch_runs ADD COLUMN cost_micros INTEGER",
+        ),
+        (
+            "duration_ms",
+            "ALTER TABLE dispatch_runs ADD COLUMN duration_ms INTEGER",
+        ),
+        (
+            "event_count",
+            "ALTER TABLE dispatch_runs ADD COLUMN event_count INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "cancel_requested_at",
+            "ALTER TABLE dispatch_runs ADD COLUMN cancel_requested_at TEXT",
+        ),
+        (
+            "cancel_requested_by",
+            "ALTER TABLE dispatch_runs ADD COLUMN cancel_requested_by TEXT",
+        ),
+    ];
+    for (column, ddl) in migrations {
+        if !columns.contains(column) {
+            conn.execute(ddl, [])
+                .map_err(|err| map_sqlite_err(&format!("migrate dispatch_runs.{column}"), &err))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_dispatch_runs_scope_started
+             ON dispatch_runs (scope_key, started_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_dispatch_runs_active
+             ON dispatch_runs (state) WHERE state IN ('queued', 'claimed', 'running');",
+    )
+    .map_err(|err| map_sqlite_err("create dispatch_runs run-event indexes", &err))?;
     Ok(())
 }
 

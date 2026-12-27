@@ -282,7 +282,9 @@ impl DiscordBridge {
             | HubEvent::AgentUpdated(_)
             | HubEvent::TypingUpdated { .. }
             | HubEvent::SessionUpdated(_)
-            | HubEvent::ApprovalUpdated(_) => Ok(None),
+            | HubEvent::ApprovalUpdated(_)
+            | HubEvent::RunUpdated(_)
+            | HubEvent::RunEvent { .. } => Ok(None),
         }
     }
 

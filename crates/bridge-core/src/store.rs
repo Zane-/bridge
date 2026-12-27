@@ -6,6 +6,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
+use crate::runs::{AgentRunStats, RunEvent, RunEventInput, RunUsage};
 use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
@@ -506,6 +507,32 @@ pub struct ClaimDispatch {
     /// When `true`, forces rotating the underlying `session_id` before starting this turn.
     #[serde(default)]
     pub force_rotate: bool,
+    /// Whether the driver streams live run events (recorded on the run for honest UI labels).
+    #[serde(default)]
+    pub streams_events: bool,
+}
+
+/// Query filter for [`BridgeStore::query_dispatch_runs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchRunFilter {
+    /// Restrict to a project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to an agent handle (case-insensitive).
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Restrict to a routing scope key.
+    #[serde(default)]
+    pub scope_key: Option<String>,
+    /// Restrict to one state.
+    #[serde(default)]
+    pub state: Option<DispatchRunState>,
+    /// Only unfinished runs (`queued`, `claimed`, `running`).
+    #[serde(default)]
+    pub active_only: bool,
+    /// Maximum rows (clamped to `1..=200`, default 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Completion update for [`BridgeStore::complete_dispatch_run`].
@@ -540,6 +567,9 @@ pub struct CompleteDispatchRun {
     /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
     #[serde(default)]
     pub expected_agent_id: Option<String>,
+    /// Final usage totals reported by the driver, if any.
+    #[serde(default)]
+    pub usage: Option<RunUsage>,
 }
 
 const fn default_true() -> bool {
@@ -1210,6 +1240,83 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<usize> {
         let _ = (exclude_worker_id, agent_id);
         Ok(0)
+    }
+
+    /// Fetches one dispatch run by id.
+    async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
+        let _ = run_id;
+        Ok(None)
+    }
+
+    /// Lists dispatch runs matching `filter`, newest first.
+    async fn query_dispatch_runs(
+        &self,
+        filter: DispatchRunFilter,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Sanitizes and appends `events` to a run (assigning per-run `seq`), applies `state` and
+    /// `usage` events to the run row, and returns the updated run plus the stored events.
+    /// `expected_agent_id` (non-admin callers) must own the run. Finished runs reject events.
+    async fn append_run_events(
+        &self,
+        run_id: &str,
+        events: Vec<RunEventInput>,
+        expected_agent_id: Option<&str>,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let _ = (run_id, events, expected_agent_id);
+        Err(crate::BridgeError::Storage(
+            "append_run_events is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists a run's events with `seq > after_seq` in ascending order, returning
+    /// `(events, has_more)`.
+    async fn list_run_events(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let _ = (run_id, after_seq, limit);
+        Ok((Vec::new(), false))
+    }
+
+    /// Records an operator's cancel request on an unfinished run (idempotent). Finished runs
+    /// return [`crate::BridgeError::Conflict`].
+    async fn request_run_cancel(
+        &self,
+        run_id: &str,
+        requested_by: &str,
+    ) -> BridgeResult<DispatchRun> {
+        let _ = (run_id, requested_by);
+        Err(crate::BridgeError::Storage(
+            "request_run_cancel is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Links an agent's newly posted message to its in-flight run on that reply channel
+    /// (first reply only). Returns the updated run when one was linked.
+    async fn link_run_reply(&self, message: &Message) -> BridgeResult<Option<DispatchRun>> {
+        let _ = message;
+        Ok(None)
+    }
+
+    /// Aggregates an agent's runs started at or after `since_iso`.
+    async fn agent_run_stats(
+        &self,
+        agent_id: &str,
+        since_iso: &str,
+        days: u32,
+    ) -> BridgeResult<AgentRunStats> {
+        let _ = since_iso;
+        Ok(AgentRunStats {
+            agent_id: agent_id.to_string(),
+            days,
+            ..AgentRunStats::default()
+        })
     }
 
     /// Lists all persisted per-agent auto-routing runtime overrides.

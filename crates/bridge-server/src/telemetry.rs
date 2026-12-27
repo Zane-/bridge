@@ -634,6 +634,19 @@ mod tests {
             error: None,
             started_at: format_timestamp(stale_ts),
             finished_at: None,
+            reply_channel: "reviews".to_string(),
+            permission_profile: bridge_core::PermissionProfile::ReadReviewReply,
+            runtime: "claude".to_string(),
+            streams_events: false,
+            reply_message_seq: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cost_usd: None,
+            duration_ms: None,
+            event_count: 0,
+            cancel_requested_at: None,
+            cancel_requested_by: None,
         };
         let summaries = BTreeMap::new();
         let results = compute_agent_telemetry(&TelemetryInputs {

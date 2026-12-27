@@ -989,6 +989,7 @@ async fn execute_single_trigger(
         trigger_author_role: trigger.message.author_role,
         worker_id: worker_id.to_string(),
         force_rotate,
+        streams_events: false,
     };
 
     let outcome = match agent.client.claim_dispatch(&claim).await {
@@ -1153,6 +1154,7 @@ async fn execute_single_trigger(
                 summary: output.summary,
                 error: None,
                 expected_agent_id: None,
+                usage: None,
             }
         }
         Err(DriverError::TimedOut { timeout_secs }) => {
@@ -1168,6 +1170,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(format!("turn timed out after {timeout_secs}s")),
                 expected_agent_id: None,
+                usage: None,
             }
         }
         Err(err) => {
@@ -1183,6 +1186,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(err.to_string()),
                 expected_agent_id: None,
+                usage: None,
             }
         }
     };

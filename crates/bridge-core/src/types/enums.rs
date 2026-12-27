@@ -480,6 +480,10 @@ pub enum DispatchRunState {
     TimedOut,
     /// Orphaned in-flight claim retired on recovery without replaying side effects.
     Retired,
+    /// Waiting for the route to free up before it can be claimed (queued steer follow-ups).
+    Queued,
+    /// Stopped early at an operator's request.
+    Cancelled,
 }
 
 impl DispatchRunState {
@@ -493,7 +497,19 @@ impl DispatchRunState {
             Self::Failed => "failed",
             Self::TimedOut => "timed_out",
             Self::Retired => "retired",
+            Self::Queued => "queued",
+            Self::Cancelled => "cancelled",
         }
+    }
+
+    /// `true` once the run can no longer change state (succeeded, failed, timed out,
+    /// cancelled, or retired).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::TimedOut | Self::Cancelled | Self::Retired
+        )
     }
 }
 
@@ -514,6 +530,8 @@ impl FromStr for DispatchRunState {
             "failed" => Ok(Self::Failed),
             "timed_out" => Ok(Self::TimedOut),
             "retired" => Ok(Self::Retired),
+            "queued" => Ok(Self::Queued),
+            "cancelled" => Ok(Self::Cancelled),
             other => Err(BridgeError::InvalidInput(format!(
                 "unknown dispatch run state: '{other}'"
             ))),

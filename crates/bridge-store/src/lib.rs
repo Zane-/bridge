@@ -13,6 +13,7 @@ mod notifications;
 mod projects;
 mod releases;
 mod reviews;
+mod runs;
 mod schema;
 mod search;
 mod store;

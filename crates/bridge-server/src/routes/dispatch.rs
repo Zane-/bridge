@@ -7,7 +7,7 @@ use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, SessionRoute, SessionState,
+    ProjectDispatchSettingsPatch, RunUsage, SessionRoute, SessionState,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -305,6 +305,8 @@ pub struct ClaimDispatchRequest {
     pub worker_id: String,
     #[serde(default)]
     pub force_rotate: bool,
+    #[serde(default)]
+    pub streams_events: bool,
 }
 
 /// `POST /api/dispatch/claim`
@@ -336,6 +338,7 @@ pub async fn claim_dispatch(
             trigger_author_role: body.trigger_author_role,
             worker_id: body.worker_id,
             force_rotate: body.force_rotate,
+            streams_events: body.streams_events,
         })
         .await?;
     Ok(Json(outcome))
@@ -357,6 +360,8 @@ pub struct CompleteRunRequest {
     pub summary: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub usage: Option<RunUsage>,
 }
 
 /// `POST /api/dispatch/runs/{id}/complete`
@@ -386,6 +391,7 @@ pub async fn complete_run(
             summary: body.summary,
             error: body.error,
             expected_agent_id,
+            usage: body.usage,
         })
         .await?;
     Ok(Json(json!({ "run": run, "route": route })))

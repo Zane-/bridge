@@ -7,19 +7,20 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalFilter,
+    AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRunStats, ApprovalFilter,
     ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ChatSearchHit,
     ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
     CreateApproval, CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken,
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchControl,
-    DispatchRouteFilter, DispatchRun, ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
-    MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource, NotificationPreferences,
-    PostMessage, Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
-    PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState,
-    SetTyping, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateItem, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    WorkItem, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent, ItemFilter,
+    MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource,
+    NotificationPreferences, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, PushDevice, ReadMessagesFilter, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
+    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, StoredAttachment,
+    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateItem,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -29,7 +30,7 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, dispatch, items, locks, messages, notifications, projects, releases,
-    reviews, schema, search, threads, tokens,
+    reviews, runs, schema, search, threads, tokens,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -168,6 +169,18 @@ impl SqliteStore {
     fn emit(&self, event: HubEvent) {
         debug!(event = event.event_name(), "broadcasting hub event");
         let _ = self.events.send(event);
+    }
+
+    /// Broadcasts stored run events as SSE `run_event`s scoped to the run's project/scope.
+    fn emit_run_events(&self, run: &DispatchRun, events: Vec<RunEvent>) {
+        for event in events {
+            self.emit(HubEvent::RunEvent {
+                project_slug: run.project_slug.clone(),
+                scope_key: run.scope_key.clone(),
+                agent_id: run.agent_id.clone(),
+                event,
+            });
+        }
     }
 
     /// Broadcasts `[Unblocked]` wakeup messages committed alongside an item resolution.
@@ -363,6 +376,13 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::MessagePosted(outcome.message.clone()));
             if let Some(updated_thread) = outcome.updated_thread {
                 self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+            if outcome.message.source != MessageSource::System {
+                match self.link_run_reply(&outcome.message).await {
+                    Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
+                    Ok(None) => {}
+                    Err(err) => debug!(error = %err, "failed to link run reply"),
+                }
             }
         }
         Ok(outcome.message)
@@ -676,11 +696,98 @@ impl BridgeStore for SqliteStore {
         &self,
         input: CompleteDispatchRun,
     ) -> BridgeResult<(DispatchRun, SessionRoute)> {
-        let (run, route) = self
+        let (run, route, events) = self
             .with_conn(move |conn| dispatch::complete_dispatch_run(conn, &input))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        self.emit_run_events(&run, events);
+        self.emit(HubEvent::RunUpdated(run.clone()));
+        if let Err(err) = self.with_conn(|conn| runs::prune_run_events(conn)).await {
+            debug!(error = %err, "failed to prune old run events");
+        }
         Ok((run, route))
+    }
+
+    async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
+        let id = run_id.to_string();
+        self.with_conn(move |conn| dispatch::fetch_run_by_id(conn, &id))
+            .await
+    }
+
+    async fn query_dispatch_runs(
+        &self,
+        filter: DispatchRunFilter,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        self.with_conn(move |conn| runs::query_dispatch_runs(conn, &filter))
+            .await
+    }
+
+    async fn append_run_events(
+        &self,
+        run_id: &str,
+        events: Vec<RunEventInput>,
+        expected_agent_id: Option<&str>,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let id = run_id.to_string();
+        let expected = expected_agent_id.map(ToString::to_string);
+        let before = self.get_dispatch_run(run_id).await?;
+        let (run, stored) = self
+            .with_conn(move |conn| runs::append_run_events(conn, &id, events, expected.as_deref()))
+            .await?;
+        self.emit_run_events(&run, stored.clone());
+        let run_changed = before.as_ref().is_none_or(|b| {
+            b.state != run.state
+                || b.input_tokens != run.input_tokens
+                || b.output_tokens != run.output_tokens
+                || b.cost_usd != run.cost_usd
+        });
+        if run_changed {
+            self.emit(HubEvent::RunUpdated(run.clone()));
+        }
+        Ok((run, stored))
+    }
+
+    async fn list_run_events(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let id = run_id.to_string();
+        self.with_conn(move |conn| runs::list_run_events(conn, &id, after_seq, limit))
+            .await
+    }
+
+    async fn request_run_cancel(
+        &self,
+        run_id: &str,
+        requested_by: &str,
+    ) -> BridgeResult<DispatchRun> {
+        let id = run_id.to_string();
+        let actor = requested_by.to_string();
+        let run = self
+            .with_conn(move |conn| runs::request_run_cancel(conn, &id, &actor))
+            .await?;
+        self.emit(HubEvent::RunUpdated(run.clone()));
+        Ok(run)
+    }
+
+    async fn link_run_reply(&self, message: &Message) -> BridgeResult<Option<DispatchRun>> {
+        let msg = message.clone();
+        self.with_conn(move |conn| runs::link_run_reply(conn, &msg))
+            .await
+    }
+
+    async fn agent_run_stats(
+        &self,
+        agent_id: &str,
+        since_iso: &str,
+        days: u32,
+    ) -> BridgeResult<AgentRunStats> {
+        let agent = agent_id.to_string();
+        let since = since_iso.to_string();
+        self.with_conn(move |conn| runs::agent_run_stats(conn, &agent, &since, days))
+            .await
     }
 
     async fn list_dispatch_runs(

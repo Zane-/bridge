@@ -10,6 +10,7 @@ mod items;
 mod notifications;
 mod releases;
 mod repos;
+mod runs;
 mod search;
 mod telemetry;
 mod workspace;
@@ -43,6 +44,7 @@ pub fn api_router() -> Router<AppState> {
             get(workspace::list_projects).post(workspace::upsert_project),
         )
         .merge(repos::routes())
+        .merge(runs::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/agents",

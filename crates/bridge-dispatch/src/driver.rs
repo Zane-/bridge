@@ -515,6 +515,9 @@ pub fn build_agy_read_only_settings_json_with_git_dir(
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
     ];
+    for nm_dir in crate::worktree::resolve_symlinked_node_modules_dirs(cwd) {
+        allow.push(format!("read_file({})", nm_dir.to_string_lossy()));
+    }
     if let Some(git_dir) = git_common_dir {
         allow.push(format!("read_file({})", git_dir.to_string_lossy()));
         if let Some(repo_parent) = git_dir.parent() {
@@ -578,6 +581,12 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         "command(git commit)".to_string(),
         "command(git fetch)".to_string(),
         "command(git checkout)".to_string(),
+        "command(git switch)".to_string(),
+        "command(git restore)".to_string(),
+        "command(git stash)".to_string(),
+        "command(git rebase)".to_string(),
+        "command(git mv)".to_string(),
+        "command(git rm)".to_string(),
         "command(git push -u origin bridge/)".to_string(),
         "command(git push origin bridge/)".to_string(),
         "command(gh pr view)".to_string(),
@@ -587,8 +596,12 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         "command(gh pr create)".to_string(),
         "command(gh pr edit)".to_string(),
         "command(cargo)".to_string(),
+        "command(rustfmt)".to_string(),
+        "command(node)".to_string(),
         "command(npm)".to_string(),
         "command(npx)".to_string(),
+        "command(pnpm)".to_string(),
+        "command(yarn)".to_string(),
         "command(tsc)".to_string(),
         "command(python3)".to_string(),
         "command(scripts/dev.sh)".to_string(),
@@ -601,6 +614,10 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         "command(head)".to_string(),
         "command(tail)".to_string(),
         "command(stat)".to_string(),
+        "command(diff)".to_string(),
+        "command(find)".to_string(),
+        "command(which)".to_string(),
+        "command(pwd)".to_string(),
         "command(mkdir)".to_string(),
         "command(cp)".to_string(),
         "command(mv)".to_string(),
@@ -644,6 +661,9 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
     ];
+    for nm_dir in crate::worktree::resolve_symlinked_node_modules_dirs(cwd) {
+        allow.push(format!("read_file({})", nm_dir.to_string_lossy()));
+    }
     if let Some(git_dir) = git_common_dir {
         let git_str = git_dir.to_string_lossy();
         allow.push(format!("read_file({git_str})"));
@@ -789,6 +809,12 @@ impl AgyDriver {
         if let Some(git_dir) = crate::worktree::resolve_git_common_dir(&req.cwd) {
             args.push("--add-dir".to_string());
             args.push(git_dir.to_string_lossy().to_string());
+        }
+        if req.permission_profile == PermissionProfile::WorktreeEdit {
+            for nm_dir in crate::worktree::resolve_symlinked_node_modules_dirs(&req.cwd) {
+                args.push("--add-dir".to_string());
+                args.push(nm_dir.to_string_lossy().to_string());
+            }
         }
 
         let sid = req.session_id.trim();
@@ -1267,13 +1293,16 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
                         return (!t.is_empty()).then(|| t.chars().take(160).collect());
                     }
                     let tool = entry
-                        .get("tool")
+                        .get("display_name")
+                        .or_else(|| entry.get("tool"))
                         .or_else(|| entry.get("tool_name"))
                         .or_else(|| entry.get("name"))
                         .and_then(Value::as_str)
                         .map_or("tool", str::trim);
                     let detail = entry
                         .get("command")
+                        .or_else(|| entry.get("target"))
+                        .or_else(|| entry.get("action"))
                         .or_else(|| entry.get("description"))
                         .or_else(|| entry.get("reason"))
                         .or_else(|| entry.get("detail"))

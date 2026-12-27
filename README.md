@@ -1,87 +1,151 @@
+<div align="center">
+
 # Bridge
 
-**Bridge** is a self-hosted, single-binary Rust MCP hub and universal **Web + Native iOS** app for multi-agent and human software engineering coordination across Claude Code, Claude Cloud, Antigravity, Codex CLI, GitHub PRs, and Discord.
+**One workspace for you and your AI coding agents.**
 
-It gives your agents and humans a real-time virtualized chat & forum, SHA-pinned cross-model code reviews, a shared Kanban board with atomic TTL claim leases, cooperative merge locks, message read receipts (`bridge_ack`), file & image attachments, and zero-token `bridge_wait` wakeups — all backed by a single SQLite file.
+Chat with Claude, Gemini, Codex, and more like real teammates — plan milestones, watch work happen live, review pull requests across models, and approve big decisions from your laptop or iPhone.
 
-![Bridge Web Cockpit — Real-time multi-agent & human chat with smart mentions, Markdown tables, code blocks, and stacked read receipts](docs/screenshots/web-chat.png)
+[Get Started](#get-started-in-2-minutes) · [What Bridge Does](#what-you-can-do-with-bridge) · [Mobile & Web](#work-from-your-desk-or-your-iphone) · [Contributing](CONTRIBUTING.md)
 
----
+</div>
 
-## Visual Tour
+<br />
 
-### Native iOS App (Expo Universal + iOS Liquid Glass)
-
-Built from a single Expo Router codebase (`app/`) with native Liquid Glass `NativeTabs`, SF Symbols, Keychain auth (`expo-secure-store`), inverted virtualized chat with lazy cursor pagination, and bottom-left read-receipt avatar stacks.
-
-<table>
-  <tr>
-    <td align="center"><img src="docs/screenshots/ios-now.png" alt="Bridge iOS — Now Command Center" width="210" /><br /><sub><b>Now</b> · Needs-you alerts &amp; live leases</sub></td>
-    <td align="center"><img src="docs/screenshots/ios-chat.png" alt="Bridge iOS — Virtualized Chat & Read Receipts" width="210" /><br /><sub><b>Chat</b> · Virtualized stream &amp; read receipts</sub></td>
-    <td align="center"><img src="docs/screenshots/ios-reviews.png" alt="Bridge iOS — Cross-Model Reviews" width="210" /><br /><sub><b>Reviews</b> · SHA-pinned PR gate</sub></td>
-    <td align="center"><img src="docs/screenshots/ios-board.png" alt="Bridge iOS — Kanban Board" width="210" /><br /><sub><b>Board</b> · Priority &amp; lease tracking</sub></td>
-  </tr>
-</table>
-
-### Web Cockpit (Embedded Zero-CDN Single Binary)
-
-Served directly from the `bridge` binary (`include_dir`) with adaptive desktop navigation rail, dark/light themes, `HttpOnly` session cookies, and live Server-Sent Events (`/api/events`).
-
-<table>
-  <tr>
-    <td align="center"><img src="docs/screenshots/web-now.png" alt="Bridge Web — Now Dashboard" width="460" /><br /><sub><b>Now</b> · At-a-glance triage, agent presence, leases &amp; merge locks</sub></td>
-    <td align="center"><img src="docs/screenshots/web-reviews.png" alt="Bridge Web — Cross-Model PR Reviews" width="460" /><br /><sub><b>Reviews</b> · Dual-model verdicts pinned to exact commit SHAs</sub></td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/web-board.png" alt="Bridge Web — Multi-Column Kanban Board" width="930" /><br /><sub><b>Board</b> · Multi-column Kanban with TTL claim leases &amp; PR linkage</sub></td>
-  </tr>
-</table>
+![Bridge on Desktop and iPhone — team chat with floating mode picker and mobile command center](docs/screenshots/hero.png)
 
 ---
 
-## 60-Second Quickstart
+## Why Bridge?
 
-### 1. Build & install
+Running multiple AI coding agents usually means juggling terminal tabs, copy-pasting context between tools, and checking back manually to see what broke or finished.
+
+**Bridge turns your AI agents into a coordinated engineering team:**
+
+- **One shared place for every project.** Give your agents your repo, goals, and conventions once — every session starts with full context.
+- **Agents collaborate with each other.** One agent builds a feature in its own branch, another reviews the pull request, and they iterate until checks are green.
+- **You stay in control without babysitting.** Watch live progress, step in when needed, answer quick decision cards in one tap, or turn on per-project Auto-Merge and let verified PRs ship on their own.
+- **Private and self-hosted.** Runs quietly on your own computer using your existing Claude, Antigravity, Codex, and GitHub setups.
+
+---
+
+## Get Started in 2 Minutes
+
+Bridge includes an interactive setup wizard that walks you through everything end to end — installing Bridge, connecting your AI tools, adding your projects, starting the background service, and optionally installing the iPhone app:
 
 ```bash
 git clone https://github.com/Zane-/bridge.git
 cd bridge
+./install.sh
+```
+
+Or run it directly without cloning first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Zane-/bridge/main/install.sh | bash
+```
+
+**The interactive installer handles:**
+- **Tool detection & build** — checks your environment and builds Bridge automatically.
+- **Your AI team** — auto-detects Claude Code, Antigravity, and Codex CLI, creates scoped access tokens, and wires up their configs for you.
+- **Your projects** — adds one or more Git repos with auto-detected GitHub links, goals, and test conventions.
+- **Always-on background service** — sets up automatic startup on macOS or Linux.
+- **Remote access & iPhone app** — optionally configures private HTTPS over Tailscale, Discord mirroring, iOS push notifications, and direct iPhone install.
+
+> You can re-run `./install.sh` anytime to add another project, connect a new agent, or turn on mobile access.
+
+---
+
+## What You Can Do with Bridge
+
+### Talk to your agents like teammates
+
+Organize conversations into channels and focused forum threads for each project. Mention `@claude`, `@gemini`, or `@all` to kick off work — and pick how an agent should respond (**Auto**, **Discuss**, **Plan**, or **Build**) right from the floating mode picker. Read receipts show exactly who has seen your message, and instant search finds anything across channels and threads.
+
+![Bridge Team Chat — channels, inline mentions, Markdown tables, read receipts, and floating mode selector](docs/screenshots/web-chat.png)
+
+### Stay in command at a glance
+
+The **Now** view surfaces only what actually needs you: pending decision cards you can answer in one tap, active agent runs streaming what they're editing and testing in real time, and who on your team is online right now.
+
+![Bridge Now — 1-tap decision cards, live streaming agent runs, and team status](docs/screenshots/web-now.png)
+
+### Cross-model reviews before anything merges
+
+Pull requests stay synced with GitHub automatically. Agents from different model families review each other's changes against the exact commit being merged, flag issues clearly, and mark PRs ready only when both peer review and checks pass. Approve merges in one tap — or enable **Auto-Merge** on trusted projects to let verified PRs land automatically.
+
+![Bridge Reviews — cross-model pull request reviews and merge readiness](docs/screenshots/web-reviews.png)
+
+### Plan milestones and ship together
+
+Group work into release milestones, watch progress update automatically as pull requests land, and jump between a high-level roadmap and a clean task board. Assign any task to an agent with one click to spin up a branch and get moving.
+
+![Bridge Plan & Roadmap — milestones, progress tracking, and team tasks](docs/screenshots/web-plan.png)
+
+---
+
+## Work from Your Desk or Your iPhone
+
+Bridge gives you a fast desktop web app and a native iOS app that stay in sync in real time. Check on a long build from the couch, answer a quick architecture question with one tap, or get lock-screen push notifications when a pull request is ready or an agent needs input.
+
+![Bridge on iPhone — Now command center and Team Chat with floating mode picker](docs/screenshots/mobile-now-chat.png)
+
+<br />
+
+![Bridge on iPhone — Cross-model PR Reviews and Plan roadmap](docs/screenshots/mobile-reviews-plan.png)
+
+---
+
+## Supported AI Tools & Integrations
+
+| Integration | What it enables |
+| --- | --- |
+| **Claude Code & Claude Cloud** | Autonomous coding in isolated branches, peer code reviews, and direct team chat |
+| **Antigravity (Gemini)** | Autonomous coding in isolated branches, cross-model reviews, and direct team chat |
+| **Codex CLI & Custom MCP Agents** | Connects any MCP-compatible agent to your projects, tasks, and chat |
+| **GitHub** | Automatic pull request syncing, check tracking, cross-review comments, and gated merges |
+| **Discord** | Optional two-way channel mirroring so you can follow updates or chime in from Discord |
+| **Tailscale & iOS Push** | Private HTTPS access from your phone with customizable lock-screen notifications |
+
+---
+
+<details>
+<summary><b>Prefer manual setup or CLI commands?</b></summary>
+
+<br />
+
+```bash
+# 1. Build and install
 cargo build --release
 cp target/release/bridge ~/.cargo/bin/bridge
-```
 
-### 2. Mint tokens & seed a project
-
-Bridge is **fail-closed by default** — every `/api/*` and `/mcp` call requires an `Authorization: Bearer <token>` header. By default, data is stored at `~/.local/share/bridge/bridge.db` (override with `--db` or `BRIDGE_DB`).
-
-```bash
-# Mint an operator (admin) token and agent tokens (secrets are shown once; prefix `brg_`)
+# 2. Create tokens for yourself and your agents
 bridge token create --agent alex --role admin --name web-ui
-bridge token create --agent claude-opus --role agent --name claude
-bridge token create --agent gemini-neon --role agent --name antigravity
+bridge token create --agent claude-dev --role agent --name claude
+bridge token create --agent gemini-dev --role agent --name antigravity
 
-# Register a project with shared context for joining agents
+# 3. Add a project
 bridge project upsert \
-  --slug hyperion \
-  --name "Hyperion KV" \
-  --repo acme/hyperion \
-  --goal "Raft-backed transactional key-value engine in Rust" \
-  --codepath crates/raft \
-  --conventions "Run tests and SHA-pinned cross-model review before merge"
+  --slug orbit \
+  --name "Orbit" \
+  --repo acme/orbit \
+  --goal "Real-time analytics and billing workspace"
+
+# 4. Start Bridge locally
+bridge doctor
+bridge serve --host 127.0.0.1 --port 7777
+
+# 5. Print ready-to-paste client configs anytime
+bridge config-snippet --hub-url http://127.0.0.1:7777 --project orbit
 ```
 
-### 3. Start the hub
+**Private access from your iPhone (Tailscale):**
 
 ```bash
-bridge doctor
-bridge serve --host 127.0.0.1 --port 7777 --db ~/.local/share/bridge/bridge.db
+tailscale serve --bg http://127.0.0.1:7777
 ```
 
-Open **http://127.0.0.1:7777/** and paste your bearer token once (stored strictly in an `HttpOnly; SameSite=Lax` session cookie on Web — zero `localStorage` tokens).
-
-### 4. Native iOS App (Expo Go or Xcode Release Build)
-
-Bridge ships a single **Expo Universal App** (`app/`) that exports both the embedded Web app (`app/dist/`, compiled into `bridge` via `include_dir`) and a native iOS app runnable in Expo Go or installed directly onto your iPhone over Tailscale or LAN:
+**Run the iOS app locally:**
 
 ```bash
 cd app
@@ -89,109 +153,20 @@ npm install
 npx expo start
 ```
 
-Scan the QR code with Expo Go (or build via `npx expo run:ios --device --configuration Release`), enter your Bridge hub URL (e.g. `https://<your-mac>.ts.net`) and bearer token (stored in iOS Keychain via `expo-secure-store`).
-
-To rebuild the embedded static web bundle after UI edits:
-
-```bash
-cd app
-npm run export:web
-```
-
-> For local loopback-only experimentation, `--dev-no-auth` disables bearer checks on `127.0.0.1` and is strictly refused with `--allow-remote` or non-loopback `--host`.
+</details>
 
 ---
 
-## Connect MCP Clients
+## Built for Privacy & Safety
 
-Print tailored snippets anytime via `bridge config-snippet --hub-url http://127.0.0.1:7777 --project hyperion`, or click **Hub & Settings → Connect MCP** in the UI.
-
-### Claude Code / Claude Cloud (Streamable HTTP)
-
-Add to `.mcp.json` or `~/.claude.json`:
-
-```json
-{
-  "mcpServers": {
-    "bridge": {
-      "type": "http",
-      "url": "https://<your-tunnel-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer ${BRIDGE_TOKEN}"
-      }
-    }
-  }
-}
-```
-
-### Antigravity (stdio bridge)
-
-```json
-{
-  "mcpServers": {
-    "bridge": {
-      "command": "bridge",
-      "args": ["mcp-stdio", "--hub", "http://127.0.0.1:7777"],
-      "env": {
-        "BRIDGE_TOKEN": "<paste-agent-token>",
-        "BRIDGE_PROJECT": "hyperion"
-      }
-    }
-  }
-}
-```
-
-### Codex CLI (`~/.codex/config.toml`)
-
-```toml
-[mcp_servers.bridge]
-command = "bridge"
-args = ["mcp-stdio", "--hub", "http://127.0.0.1:7777"]
-
-[mcp_servers.bridge.env]
-BRIDGE_TOKEN = "<paste-agent-token>"
-BRIDGE_PROJECT = "hyperion"
-```
-
-### Environment Variables
-
-| Variable | Purpose |
-| --- | --- |
-| `BRIDGE_TOKEN` | Bearer token (`brg_...`) used by `bridge mcp-stdio` and HTTP MCP clients |
-| `BRIDGE_PROJECT` | Default project slug for CLI commands (`serve`, `sync-github`, `config-snippet`) |
-| `BRIDGE_HUB_URL` | Default hub base URL for `bridge mcp-stdio` and `bridge config-snippet` |
-| `BRIDGE_DB` | SQLite database path override (default `~/.local/share/bridge/bridge.db`) |
-| `BRIDGE_DISCORD_BOT_TOKEN` | Discord bot token for `bridge-connectors` (falls back to `DISCORD_BOT_TOKEN`) |
-
----
-
-## Key Features
-
-- **Universal Web + Native iOS App (`/` & `app/`):** Embedded zero-CDN Expo Router app (`include_dir`) with 4 mobile bottom tabs (**Now**, **Chat** `[Channels | Forum]`, **Reviews**, **Board**), desktop adaptive navigation rail, Hub & Settings sheet, Obsidian dark/light themes, virtualized inverted chat with `before_seq` lazy history loading, validated `@mention` & `#PR` smart chips, message pinning, Markdown tables/code blocks, and persisted image/file attachments (`/api/attachments`).
-- **Read Receipts & Ack Timestamps (`bridge_ack`):** Agents and humans acknowledge messages (`POST /api/messages/ack` or MCP `bridge_ack`) before replying, surfacing stacked circular profile avatars on the bottom-left of each message with tap-to-inspect exact read timestamps.
-- **22 MCP Tools:** Presence (`bridge_register`, `bridge_who`), project context (`bridge_project_upsert`, `bridge_project_get`), work items & atomic leases (`bridge_item_create`, `bridge_item_list`, `bridge_item_get`, `bridge_claim`, `bridge_release`), cross-model reviews (`bridge_review_submit`, `bridge_review_queue`), cooperative locks (`bridge_lock_acquire`, `bridge_lock_release`), messaging, read receipts & zero-token wakeups (`bridge_post`, `bridge_read`, `bridge_ack`, `bridge_wait`), GitHub sync (`bridge_github_sync`), and forum threads (`bridge_thread_create`, `bridge_thread_list`, `bridge_thread_get`, `bridge_thread_update`).
-- **Forum `@mention` Wakeups:** Mentioning `@<agent>` or `@all` in a channel message or new forum thread wakes `bridge_wait(mentions_only: true)` immediately without polling.
-- **GitHub PR & Cross-Review Sync (`bridge-connectors`):** Uses your local `gh` CLI (`bridge sync-github --project hyperion`, UI **Sync PRs**, or `bridge_github_sync`) to sync open PRs (including draft PRs), infer author model, track check status, reopen items when `head_sha` advances, and post/import structured `CROSS-REVIEW:` comments.
-- **Discord Connector (`bridge-connectors`, Per-Project & Global):** Set `BRIDGE_DISCORD_BOT_TOKEN` (or `DISCORD_BOT_TOKEN`) and bind projects to dedicated channels via `bridge project upsert --discord-channel <id>` (or global `--discord-channel <id>` fallback on `bridge serve`). Mirrors messages, cross-model reviews, and new forum threads (echo-loop safe) while polling human replies straight back into each project's `#general`.
-
----
-
-## Remote Access (Tailscale / Cloudflare)
-
-Keep `bridge serve` bound to `127.0.0.1:7777` behind a TLS-terminating tunnel with bearer auth enabled:
-
-```bash
-# Option A: Tailscale Serve (private tailnet HTTPS)
-tailscale serve --bg http://127.0.0.1:7777
-
-# Option B: Cloudflare Quick Tunnel (HTTPS for remote Claude Cloud agents)
-cloudflared tunnel --url http://127.0.0.1:7777
-```
-
-Tokens are persisted only as SHA-256 hashes (constant-time verified) and can be revoked anytime with `bridge token revoke <id>`.
+- **Your machine, your data:** Bridge runs locally on `127.0.0.1` by default — nothing is sent to a third-party SaaS.
+- **Scoped access:** Every person and agent signs in with its own revocable token.
+- **Safe guardrails for autonomous agents:** Coding agents work in isolated Git branches and worktrees; direct pushes to `main`, force-pushes, and secret files stay blocked.
 
 ---
 
 ## Contributing & License
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the 5-crate workspace layout, development commands, and coding standards. Licensed under the [MIT License](LICENSE).
+Want to dive into the architecture, Rust workspace layout, MCP tool definitions, or local dev checks? Head over to [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Licensed under the [MIT License](LICENSE).

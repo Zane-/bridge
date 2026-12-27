@@ -1,75 +1,84 @@
-import React, { useEffect, useMemo, useRef } from 'react';
-import { Animated, Easing, Text, View } from 'react-native';
+import React, { useEffect, useMemo } from 'react';
+import { Text, View } from 'react-native';
+import Animated, {
+  Easing,
+  ReduceMotion,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withDelay,
+  withRepeat,
+  withSequence,
+  withTiming,
+} from 'react-native-reanimated';
 
 import { Avatar } from '@/components/avatar';
 import { useChannelTyping } from '@/state/bridge-store';
 import { spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, TypingIndicator } from '@/types/bridge';
 
-const PulsingDots = React.memo(function PulsingDots({ color }: { color: string }) {
-  const dot0 = useRef(new Animated.Value(0)).current;
-  const dot1 = useRef(new Animated.Value(0)).current;
-  const dot2 = useRef(new Animated.Value(0)).current;
+const DOT_EASE = Easing.inOut(Easing.ease);
+
+const PulsingDot = React.memo(function PulsingDot({
+  color,
+  delay,
+}: {
+  color: string;
+  delay: number;
+}) {
+  const reducedMotion = useReducedMotion();
+  const level = useSharedValue(0);
 
   useEffect(() => {
-    const makePulse = (val: Animated.Value, delay: number) =>
-      Animated.loop(
-        Animated.sequence([
-          Animated.delay(delay),
-          Animated.timing(val, {
-            toValue: 1,
-            duration: 320,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-          Animated.timing(val, {
-            toValue: 0,
-            duration: 360,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-          Animated.delay(Math.max(0, 480 - delay)),
-        ]),
-      );
+    if (reducedMotion) {
+      level.set(0.5);
+      return;
+    }
+    level.set(
+      withDelay(
+        delay,
+        withRepeat(
+          withSequence(
+            withTiming(1, { duration: 320, easing: DOT_EASE, reduceMotion: ReduceMotion.System }),
+            withTiming(0, { duration: 360, easing: DOT_EASE, reduceMotion: ReduceMotion.System }),
+            withDelay(360, withTiming(0, { duration: 1 })),
+          ),
+          -1,
+          false,
+        ),
+      ),
+    );
+  }, [delay, level, reducedMotion]);
 
-    const a0 = makePulse(dot0, 0);
-    const a1 = makePulse(dot1, 140);
-    const a2 = makePulse(dot2, 280);
-    a0.start();
-    a1.start();
-    a2.start();
-    return () => {
-      a0.stop();
-      a1.stop();
-      a2.stop();
+  const animStyle = useAnimatedStyle(() => {
+    const v = level.get();
+    return {
+      opacity: 0.32 + 0.68 * v,
+      transform: [{ translateY: reducedMotion ? 0 : -2.5 * v }],
     };
-  }, [dot0, dot1, dot2]);
+  });
 
   return (
+    <Animated.View
+      style={[
+        {
+          width: 4.5,
+          height: 4.5,
+          borderRadius: 2.25,
+          backgroundColor: color,
+        },
+        animStyle,
+      ]}
+    />
+  );
+});
+
+const PulsingDots = React.memo(function PulsingDots({ color }: { color: string }) {
+  return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, height: 14 }}>
-      {[dot0, dot1, dot2].map((val, idx) => (
-        <Animated.View
-          key={idx}
-          style={{
-            width: 4.5,
-            height: 4.5,
-            borderRadius: 2.25,
-            backgroundColor: color,
-            opacity: val.interpolate({
-              inputRange: [0, 1],
-              outputRange: [0.32, 1],
-            }),
-            transform: [
-              {
-                translateY: val.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [0, -2.5],
-                }),
-              },
-            ],
-          }}
-        />
-      ))}
+      <PulsingDot color={color} delay={0} />
+      <PulsingDot color={color} delay={140} />
+      <PulsingDot color={color} delay={280} />
     </View>
   );
 });
@@ -123,7 +132,8 @@ export interface TypingIndicatorBarProps {
 
 /**
  * Isolated live typing bar subscribed only to `BridgeTypingContext` so typing events
- * never re-render the parent screen or message list.
+ * never re-render the parent screen or message list. Fixed single-row height prevents
+ * layout jitter in threads while agents stream status updates.
  */
 export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
   channel,
@@ -147,11 +157,11 @@ export const TypingIndicatorBar = React.memo(function TypingIndicatorBar({
       accessibilityRole="text"
       accessibilityLiveRegion="polite"
       style={{
+        height: 32,
         flexDirection: 'row',
         alignItems: 'center',
         gap: spacing.xs + 2,
         paddingHorizontal: spacing.md,
-        paddingVertical: 6,
         backgroundColor: colors.surfaceMuted,
         borderTopWidth: 1,
         borderTopColor: colors.borderSubtle,
@@ -216,42 +226,45 @@ export const ChannelTypingDot = React.memo(function ChannelTypingDot({
 }) {
   const { colors } = useAppTheme();
   const typers = useChannelTyping(channel, projectSlug);
-  const pulse = useRef(new Animated.Value(0.45)).current;
+  const reducedMotion = useReducedMotion();
+  const pulse = useSharedValue(0.45);
 
   useEffect(() => {
-    if (typers.length === 0) return undefined;
-    const anim = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulse, {
-          toValue: 1,
-          duration: 500,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-        Animated.timing(pulse, {
-          toValue: 0.35,
-          duration: 500,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ]),
+    if (typers.length === 0) return;
+    if (reducedMotion) {
+      pulse.set(0.85);
+      return;
+    }
+    pulse.set(
+      withRepeat(
+        withSequence(
+          withTiming(1, { duration: 500, easing: DOT_EASE, reduceMotion: ReduceMotion.System }),
+          withTiming(0.35, { duration: 500, easing: DOT_EASE, reduceMotion: ReduceMotion.System }),
+        ),
+        -1,
+        false,
+      ),
     );
-    anim.start();
-    return () => anim.stop();
-  }, [pulse, typers.length]);
+  }, [pulse, reducedMotion, typers.length]);
+
+  const animStyle = useAnimatedStyle(() => ({
+    opacity: pulse.get(),
+  }));
 
   if (typers.length === 0) return null;
 
   return (
     <Animated.View
       accessibilityLabel="Typing activity"
-      style={{
-        width: 7,
-        height: 7,
-        borderRadius: 3.5,
-        backgroundColor: colors.accent,
-        opacity: pulse,
-      }}
+      style={[
+        {
+          width: 7,
+          height: 7,
+          borderRadius: 3.5,
+          backgroundColor: colors.accent,
+        },
+        animStyle,
+      ]}
     />
   );
 });

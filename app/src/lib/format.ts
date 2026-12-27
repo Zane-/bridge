@@ -192,6 +192,40 @@ export function classifyModel(
   return { label: compact, family: 'other' };
 }
 
+/**
+ * Formats a concise dynamic `@mention` hint from connected agents (e.g. `@all, @claude, @gemini`)
+ * so composer placeholders always reflect the user's own workspace roster instead of hardcoded names.
+ */
+export function formatMentionHint(
+  agents: ReadonlyArray<{ agent_id: string; display_name?: string | null; online?: boolean }>,
+  opts?: { includeAll?: boolean; includePr?: boolean },
+): string {
+  const parts: string[] = [];
+  if (opts?.includeAll !== false) {
+    parts.push('@all');
+  }
+  const sorted = [...agents].sort((a, b) => {
+    if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+    return (a.display_name || a.agent_id).localeCompare(b.display_name || b.agent_id);
+  });
+  const seen = new Set<string>();
+  for (const ag of sorted) {
+    const raw = (ag.display_name || ag.agent_id).trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+    const cleaned = raw.replace(/[^a-z0-9_-]/g, '');
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    parts.push(`@${cleaned}`);
+    if (seen.size >= 2) break;
+  }
+  if (seen.size === 0) {
+    parts.push('@agent');
+  }
+  if (opts?.includePr) {
+    parts.push('#PR');
+  }
+  return parts.join(', ');
+}
+
 export function formatStatusLabel(status: ItemStatus | string): string {
   return STATUS_LABELS[status as ItemStatus] ?? String(status).replace(/_/g, ' ');
 }

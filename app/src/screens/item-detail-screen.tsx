@@ -27,6 +27,7 @@ import { RichText } from '@/components/rich-text';
 import { formatItemDeepLink } from '@/lib/bridge-links';
 import {
   formatDurationRemaining,
+  formatMentionHint,
   formatRelativeTime,
   formatStatusLabel,
   formatVerdictLabel,
@@ -1600,7 +1601,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
               </View>
             ) : null}
 
-            {/* Task-Scoped Discussion Messages (mention @neon / @tuppence!) */}
+            {/* Task-Scoped Discussion Messages */}
             <View style={{ gap: spacing.sm }}>
               <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
                 {`Task Thread (${itemMessages.length})`}
@@ -1678,7 +1679,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             onChangeText={setCommentText}
             onSend={handleSendComment}
             sending={sendingComment}
-            placeholder="Message this task… (@neon, @tuppence)"
+            placeholder={`Message this task… (${formatMentionHint(agents, { includeAll: false })})`}
             sendLabel="Post task note"
             sendVariant="icon"
             bottomInset={insets.bottom}

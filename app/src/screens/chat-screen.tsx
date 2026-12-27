@@ -42,7 +42,7 @@ import {
 import { MessageRow } from '@/components/message-row';
 import { RichText } from '@/components/rich-text';
 import { ChannelTypingDot, TypingIndicatorBar } from '@/components/typing-indicator-bar';
-import { formatRelativeTime } from '@/lib/format';
+import { formatMentionHint, formatRelativeTime } from '@/lib/format';
 import {
   buildChannelApprovalIndex,
   collectMissingApprovalIds,
@@ -1160,7 +1160,7 @@ export function ChatScreen() {
               maxToRenderPerBatch={8}
               windowSize={isNative ? 7 : 9}
               updateCellsBatchingPeriod={50}
-              removeClippedSubviews={isNative}
+              removeClippedSubviews={false}
               maintainVisibleContentPosition={
                 isNative ? { minIndexForVisible: 0 } : undefined
               }
@@ -1257,7 +1257,7 @@ export function ChatScreen() {
           <IsolatedChannelComposer
             ref={channelComposerRef}
             channel={activeChannel}
-            placeholder={`Message #${activeChannel} (@all, @neon, @tuppence, #PR)…`}
+            placeholder={`Message #${activeChannel} (${formatMentionHint(agents, { includeAll: true, includePr: true })})…`}
             sendLabel="Send message"
             sendVariant="icon"
             bottomInset={0}
@@ -1601,7 +1601,7 @@ export function ChatScreen() {
                       <IsolatedChannelComposer
                         ref={threadComposerRef}
                         channel={`thread:${activeDesktopThread.id}`}
-                        placeholder="Write a reply… (@all, @neon, @tuppence)"
+                        placeholder={`Write a reply… (${formatMentionHint(agents, { includeAll: true })})`}
                         sendLabel="Post reply"
                         sendVariant="button"
                       />

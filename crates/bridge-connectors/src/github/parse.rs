@@ -90,6 +90,8 @@ pub(super) struct GhPrLifecycle {
         deserialize_with = "deserialize_null_default"
     )]
     pub(super) head_ref_oid: String,
+    #[serde(default, rename = "isDraft")]
+    pub(super) is_draft: bool,
 }
 
 impl GhPrLifecycle {

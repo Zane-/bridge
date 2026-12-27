@@ -15,6 +15,8 @@ use crate::helpers::{
     decode_json, encode_json, i64_to_u64, is_unique_violation, map_sqlite_err, parse_stored_enum,
     require_non_empty, u64_to_i64, usize_to_i64,
 };
+use crate::messages::PostedMessageOutcome;
+use crate::wakeups::{just_resolved, wake_unblocked_dependents};
 
 const MAX_BLOCKERS_PER_ITEM: usize = 20;
 const MAX_ACCEPTANCE_CRITERIA: usize = 30;
@@ -479,12 +481,13 @@ fn apply_update_fields(
     Ok(())
 }
 
-/// Applies a partial update patch to an existing work item.
+/// Applies a partial update patch to an existing work item. When the update resolves the item
+/// (merged/closed), also returns the `[Unblocked]` wakeups posted for its dependents.
 pub(crate) fn update_item(
     conn: &mut Connection,
     item_id: &str,
     patch: UpdateItem,
-) -> BridgeResult<WorkItem> {
+) -> BridgeResult<(WorkItem, Vec<PostedMessageOutcome>)> {
     let id = require_non_empty("item_id", item_id)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -502,6 +505,7 @@ pub(crate) fn update_item(
     let effective_pr = patch.pr_number.or(item.pr_number);
     reject_forged_pr_merge(effective_pr, patch.status, patch.from_github_sync)?;
 
+    let previous_status = item.status;
     apply_update_fields(&tx, &mut item, patch)?;
 
     let pr_number_i64 = item
@@ -553,9 +557,15 @@ pub(crate) fn update_item(
         return Err(map_sqlite_err("update work item", &err));
     }
 
+    let wakeups = if just_resolved(previous_status, item.status) {
+        wake_unblocked_dependents(&tx, &item)?
+    } else {
+        Vec::new()
+    };
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;
-    Ok(item)
+    Ok((item, wakeups))
 }
 
 /// Fetches a work item by ID.
@@ -699,8 +709,12 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
     Ok(item)
 }
 
-/// Atomically releases a claim lease on a work item and optionally transitions its status.
-pub(crate) fn release_item(conn: &mut Connection, input: &ReleaseItem) -> BridgeResult<WorkItem> {
+/// Atomically releases a claim lease on a work item and optionally transitions its status
+/// (posting `[Unblocked]` wakeups when that transition resolves the item).
+pub(crate) fn release_item(
+    conn: &mut Connection,
+    input: &ReleaseItem,
+) -> BridgeResult<(WorkItem, Vec<PostedMessageOutcome>)> {
     let item_id = require_non_empty("item_id", &input.item_id)?.to_string();
     let agent_id = require_non_empty("agent_id", &input.agent_id)?.to_string();
 
@@ -732,6 +746,7 @@ pub(crate) fn release_item(conn: &mut Connection, input: &ReleaseItem) -> Bridge
         }
     }
 
+    let previous_status = item.status;
     item.assignee_id = None;
     item.claimed_at = None;
     item.lease_expires_at = None;
@@ -749,7 +764,13 @@ pub(crate) fn release_item(conn: &mut Connection, input: &ReleaseItem) -> Bridge
     )
     .map_err(|err| map_sqlite_err("update released work item", &err))?;
 
+    let wakeups = if just_resolved(previous_status, item.status) {
+        wake_unblocked_dependents(&tx, &item)?
+    } else {
+        Vec::new()
+    };
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit release_item tx", &err))?;
-    Ok(item)
+    Ok((item, wakeups))
 }

@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use bridge_connectors::GitHubBridge;
-use bridge_core::{BridgeError, BridgeResult, BridgeStore, ReviewRecord, WorkItem, now_rfc3339};
-use bridge_mcp::BridgeHooks;
+use bridge_connectors::{GitHubBridge, PrMergeState};
+use bridge_core::{
+    BridgeError, BridgeResult, BridgeStore, PrMergeMethod, ReviewRecord, WorkItem, now_rfc3339,
+};
+use bridge_mcp::{BridgeHooks, PullRequestState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -230,6 +232,16 @@ impl GitHubBridgeHooks {
             .or_else(|| self.default_repo.clone());
         Ok(repo)
     }
+
+    async fn require_project_repo(&self, project_slug: &str) -> BridgeResult<String> {
+        self.resolve_project_repo(project_slug.trim())
+            .await?
+            .ok_or_else(|| {
+                BridgeError::InvalidInput(format!(
+                    "project '{project_slug}' has no configured GitHub repo (set project.repo or --github-repo)"
+                ))
+            })
+    }
 }
 
 #[async_trait]
@@ -301,6 +313,42 @@ impl BridgeHooks for GitHubBridgeHooks {
         } else {
             Ok(Some(trimmed.to_string()))
         }
+    }
+
+    async fn github_pr_state(
+        &self,
+        project: &str,
+        pr_number: u64,
+    ) -> BridgeResult<PullRequestState> {
+        let repo = self.require_project_repo(project).await?;
+        let state = self.bridge.pr_state(&repo, pr_number).await?;
+        Ok(to_hook_state(state))
+    }
+
+    async fn merge_github_pr(
+        &self,
+        project: &str,
+        pr_number: u64,
+        head_sha: &str,
+        method: PrMergeMethod,
+    ) -> BridgeResult<PullRequestState> {
+        let repo = self.require_project_repo(project).await?;
+        let state = self
+            .bridge
+            .merge_pr(&repo, pr_number, head_sha, method)
+            .await?;
+        Ok(to_hook_state(state))
+    }
+}
+
+fn to_hook_state(state: PrMergeState) -> PullRequestState {
+    PullRequestState {
+        repo: state.repo,
+        pr_number: state.pr_number,
+        open: state.open,
+        merged: state.merged,
+        is_draft: state.is_draft,
+        head_sha: state.head_sha,
     }
 }
 

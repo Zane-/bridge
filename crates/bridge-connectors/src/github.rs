@@ -8,8 +8,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateItem, ItemFilter, ItemKind, ItemStatus, Priority,
-    ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem, parse_timestamp,
+    BridgeError, BridgeResult, BridgeStore, CreateItem, ItemFilter, ItemKind, ItemStatus,
+    PrMergeMethod, Priority, ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem,
+    parse_timestamp,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -26,6 +27,24 @@ const PR_LIST_JSON_FIELDS: &str =
 const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,state,mergedAt";
 const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
 const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
+const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraft";
+
+/// Live GitHub state of one pull request, as read before (and returned after) a gated merge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrMergeState {
+    /// GitHub repository (`owner/repo`).
+    pub repo: String,
+    /// Pull request number.
+    pub pr_number: u64,
+    /// `true` while the PR is open (neither merged nor closed).
+    pub open: bool,
+    /// `true` once the PR is merged.
+    pub merged: bool,
+    /// `true` while the PR is a draft.
+    pub is_draft: bool,
+    /// Current head commit SHA on GitHub.
+    pub head_sha: String,
+}
 
 /// Summary returned by [`GitHubBridge::sync_open_prs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +208,98 @@ impl GitHubBridge {
             .to_string();
 
         Ok(url)
+    }
+
+    /// Reads the live state of `repo#pr_number` (open/merged/draft and current head SHA).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for a blank `repo` or zero `pr_number`, or
+    /// [`BridgeError::Connector`] when `gh pr view` fails or returns malformed JSON.
+    pub async fn pr_state(&self, repo: &str, pr_number: u64) -> BridgeResult<PrMergeState> {
+        let repo = validate_repo_and_pr(repo, pr_number)?;
+        let args = vec![
+            "pr".to_string(),
+            "view".to_string(),
+            pr_number.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--json".to_string(),
+            PR_MERGE_VIEW_JSON_FIELDS.to_string(),
+        ];
+        let output = self.runner.run("gh", &args, None).await?;
+        if !output.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "gh pr view failed for {repo}#{pr_number} (exit {}): {}",
+                output.status_code,
+                output.stderr.trim()
+            )));
+        }
+        let pr: GhPrLifecycle = serde_json::from_str(&output.stdout).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse gh pr view JSON for {repo}#{pr_number}: {err}"
+            ))
+        })?;
+        Ok(PrMergeState {
+            repo: repo.to_string(),
+            pr_number: pr.number,
+            open: !pr.is_merged() && !pr.is_closed_unmerged(),
+            merged: pr.is_merged(),
+            is_draft: pr.is_draft,
+            head_sha: pr.head_ref_oid,
+        })
+    }
+
+    /// Merges `repo#pr_number` only if GitHub's head is still exactly `expected_head_sha`.
+    ///
+    /// Re-reads the PR first (must be open, non-draft, head == `expected_head_sha`) and then runs
+    /// `gh pr merge --match-head-commit <sha>`, so a push that lands between the check and the
+    /// merge is rejected by GitHub. Never passes `--admin` (branch protection always applies) and
+    /// never deletes the head branch (Bridge reuses per-scope branches).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for malformed inputs, [`BridgeError::Conflict`]
+    /// when the PR is not open, is a draft, or its head moved, and [`BridgeError::Connector`]
+    /// when `gh` fails.
+    pub async fn merge_pr(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        expected_head_sha: &str,
+        method: PrMergeMethod,
+    ) -> BridgeResult<PrMergeState> {
+        let expected = expected_head_sha.trim().to_ascii_lowercase();
+        if !is_full_sha(&expected) {
+            return Err(BridgeError::InvalidInput(
+                "head_sha must be the full 40-character commit SHA".to_string(),
+            ));
+        }
+        let state = self.pr_state(repo, pr_number).await?;
+        ensure_mergeable(&state, &expected)?;
+
+        let args = vec![
+            "pr".to_string(),
+            "merge".to_string(),
+            pr_number.to_string(),
+            "--repo".to_string(),
+            state.repo.clone(),
+            format!("--{}", method.as_str()),
+            "--match-head-commit".to_string(),
+            expected.clone(),
+        ];
+        let output = self.runner.run("gh", &args, None).await?;
+        if !output.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "gh pr merge failed for {}#{pr_number} (exit {}): {}",
+                state.repo,
+                output.status_code,
+                output.stderr.trim()
+            )));
+        }
+        Ok(PrMergeState {
+            open: false,
+            merged: true,
+            ..state
+        })
     }
 
     async fn fetch_prs(
@@ -875,6 +986,49 @@ fn has_update(patch: &UpdateItem) -> bool {
         || patch.head_sha.is_some()
         || patch.checks_status.is_some()
         || patch.is_draft.is_some()
+}
+
+fn validate_repo_and_pr(repo: &str, pr_number: u64) -> BridgeResult<&str> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return Err(BridgeError::InvalidInput(
+            "repo must not be empty".to_string(),
+        ));
+    }
+    if pr_number == 0 {
+        return Err(BridgeError::InvalidInput(
+            "pr_number must be greater than zero".to_string(),
+        ));
+    }
+    Ok(repo)
+}
+
+/// Returns `true` when `sha` is a full 40-character lowercase-or-uppercase hex commit SHA.
+#[must_use]
+pub fn is_full_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn ensure_mergeable(state: &PrMergeState, expected_head_sha: &str) -> BridgeResult<()> {
+    let pr = format!("{}#{}", state.repo, state.pr_number);
+    if state.merged {
+        return Err(BridgeError::Conflict(format!("{pr} is already merged")));
+    }
+    if !state.open {
+        return Err(BridgeError::Conflict(format!("{pr} is closed")));
+    }
+    if state.is_draft {
+        return Err(BridgeError::Conflict(format!(
+            "{pr} is still a draft; mark it ready for review first"
+        )));
+    }
+    if !state.head_sha.eq_ignore_ascii_case(expected_head_sha) {
+        return Err(BridgeError::Conflict(format!(
+            "{pr} head moved: approved {expected_head_sha}, GitHub has {}",
+            state.head_sha
+        )));
+    }
+    Ok(())
 }
 
 fn sha_matches(full_or_a: &str, short_or_b: &str) -> bool {

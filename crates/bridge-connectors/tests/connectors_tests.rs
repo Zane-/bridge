@@ -11,7 +11,9 @@ use bridge_connectors::{
     is_bridge_mirror_message, normalize_reviewer_identity, parse_cross_review_comment,
     summarize_checks_status, truncate_discord_content,
 };
-use bridge_core::{BridgeStore, HubEvent, ItemStatus, MessageSource, ReviewVerdict};
+use bridge_core::{
+    BridgeError, BridgeStore, HubEvent, ItemStatus, MessageSource, PrMergeMethod, ReviewVerdict,
+};
 use common::InMemoryStore;
 use common::fake_runner::FakeCommandRunner;
 use common::fixtures::{
@@ -1010,4 +1012,94 @@ async fn discord_inbound_empty_channel_ingests_first_message_after_seed() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].project_slug, "bridge");
     assert_eq!(msgs[0].mentions, vec!["neon"]);
+}
+
+const MERGE_SHA: &str = "e413050aa1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+fn pr_state_json(state: &str, head: &str, draft: bool) -> String {
+    serde_json::json!({
+        "number": 2,
+        "state": state,
+        "mergedAt": null,
+        "headRefOid": head,
+        "isDraft": draft,
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn github_merge_pr_pins_head_sha_and_never_uses_admin() {
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(pr_state_json("OPEN", MERGE_SHA, false))),
+        Ok(ok_out(String::new())),
+    ]);
+    let bridge = GitHubBridge::new(InMemoryStore::new(), runner.clone());
+    let merged = bridge
+        .merge_pr(
+            "Zane-/bridge",
+            2,
+            &MERGE_SHA.to_uppercase(),
+            PrMergeMethod::Squash,
+        )
+        .await
+        .expect("merge succeeds");
+    assert!(merged.merged);
+    assert!(!merged.open);
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].args[..2], ["pr".to_string(), "view".to_string()]);
+    assert_eq!(
+        calls[1].args,
+        [
+            "pr",
+            "merge",
+            "2",
+            "--repo",
+            "Zane-/bridge",
+            "--squash",
+            "--match-head-commit",
+            MERGE_SHA,
+        ]
+        .map(str::to_string)
+    );
+    assert!(
+        !calls[1]
+            .args
+            .iter()
+            .any(|a| a == "--admin" || a == "--delete-branch")
+    );
+}
+
+#[tokio::test]
+async fn github_merge_pr_refuses_moved_head_drafts_closed_and_short_shas_without_merging() {
+    let other = "0".repeat(40);
+    for (label, view) in [
+        ("moved head", pr_state_json("OPEN", &other, false)),
+        ("draft", pr_state_json("OPEN", MERGE_SHA, true)),
+        ("closed", pr_state_json("CLOSED", MERGE_SHA, false)),
+        ("merged", pr_state_json("MERGED", MERGE_SHA, false)),
+    ] {
+        let runner = FakeCommandRunner::new(vec![Ok(ok_out(view))]);
+        let bridge = GitHubBridge::new(InMemoryStore::new(), runner.clone());
+        let err = bridge
+            .merge_pr("Zane-/bridge", 2, MERGE_SHA, PrMergeMethod::Merge)
+            .await
+            .expect_err(label);
+        assert!(matches!(err, BridgeError::Conflict(_)), "{label}: {err}");
+        assert_eq!(
+            runner.calls().len(),
+            1,
+            "{label}: must not reach gh pr merge"
+        );
+    }
+
+    let runner = FakeCommandRunner::new(Vec::new());
+    let bridge = GitHubBridge::new(InMemoryStore::new(), runner.clone());
+    let err = bridge
+        .merge_pr("Zane-/bridge", 2, "e413050", PrMergeMethod::Merge)
+        .await
+        .expect_err("short sha");
+    assert!(matches!(err, BridgeError::InvalidInput(_)));
+    assert_eq!(runner.calls().len(), 0);
 }

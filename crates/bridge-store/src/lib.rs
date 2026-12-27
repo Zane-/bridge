@@ -17,5 +17,6 @@ mod schema;
 mod store;
 mod threads;
 mod tokens;
+mod wakeups;
 
 pub use store::{EVENT_CHANNEL_CAPACITY, SqliteStore};

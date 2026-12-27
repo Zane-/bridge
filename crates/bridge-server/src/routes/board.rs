@@ -5,8 +5,8 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
     AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, Message, MessageReadEvent,
-    MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, SetTyping,
-    ThreadFilter, TypingIndicator, UpdateThread, extract_mentions, thread_channel,
+    MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, SYSTEM_AUTHOR_ID,
+    SetTyping, ThreadFilter, TypingIndicator, UpdateThread, extract_mentions, thread_channel,
     thread_op_external_ref,
 };
 use bridge_mcp::McpCaller;
@@ -243,6 +243,15 @@ pub async fn post_message(
     }
     let author_role = Some(caller.role);
     let _mirror_requested = body.mirror_to_discord.unwrap_or(false);
+    // Hub-generated messages (`source = system`, author `bridge`) are trusted by the dispatcher;
+    // never let REST callers forge them.
+    if body.source == Some(MessageSource::System)
+        || author_id.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID)
+    {
+        return Err(ApiError::bad_request(
+            "source 'system' and author 'bridge' are reserved for messages Bridge generates",
+        ));
+    }
 
     let msg = state
         .store

@@ -168,6 +168,13 @@ impl SqliteStore {
         debug!(event = event.event_name(), "broadcasting hub event");
         let _ = self.events.send(event);
     }
+
+    /// Broadcasts `[Unblocked]` wakeup messages committed alongside an item resolution.
+    fn emit_wakeups(&self, wakeups: Vec<messages::PostedMessageOutcome>) {
+        for outcome in wakeups {
+            self.emit(HubEvent::MessagePosted(outcome.message));
+        }
+    }
 }
 
 #[async_trait]
@@ -229,10 +236,11 @@ impl BridgeStore for SqliteStore {
 
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem> {
         let item_id = item_id.to_string();
-        let item = self
+        let (item, wakeups) = self
             .with_conn(move |conn| items::update_item(conn, &item_id, patch))
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
+        self.emit_wakeups(wakeups);
         Ok(item)
     }
 
@@ -266,10 +274,11 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn release_item(&self, input: ReleaseItem) -> BridgeResult<WorkItem> {
-        let item = self
+        let (item, wakeups) = self
             .with_conn(move |conn| items::release_item(conn, &input))
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
+        self.emit_wakeups(wakeups);
         Ok(item)
     }
 

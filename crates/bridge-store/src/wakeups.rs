@@ -1,0 +1,152 @@
+//! Blocker wakeups: when a work item closes, ping the owner of every item it was the last
+//! open blocker for, so work never stalls silently waiting on a dependency.
+//!
+//! The ping is an ordinary `[Unblocked]` message in `item:<dependent_id>` that `@`-mentions the
+//! dependent's claim holder (or its author when unclaimed). It is authored by the reserved
+//! [`SYSTEM_AUTHOR_ID`] with `source = system`, which the dispatcher routes as a read-only turn,
+//! and deduplicated by `wakeup:<dependent>:<blocker>` so re-closing a blocker never double-pings.
+
+use bridge_core::{
+    AgentRole, BridgeResult, ItemStatus, MessageSource, PostMessage, SYSTEM_AUTHOR_ID,
+    WAKEUP_EXTERNAL_REF_PREFIX, WorkItem,
+};
+use rusqlite::{Connection, params};
+
+use crate::helpers::map_sqlite_err;
+use crate::items::{ITEM_COLUMNS, fetch_item_by_id, row_to_item};
+use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
+
+/// Statuses that resolve a blocker.
+#[must_use]
+pub(crate) const fn resolves_blockers(status: ItemStatus) -> bool {
+    matches!(status, ItemStatus::Merged | ItemStatus::Closed)
+}
+
+/// Returns `true` when an update moved an item from an open status into a resolving one.
+#[must_use]
+pub(crate) const fn just_resolved(previous: ItemStatus, next: ItemStatus) -> bool {
+    !resolves_blockers(previous) && resolves_blockers(next)
+}
+
+fn dependents_of(tx: &Connection, blocker: &WorkItem) -> BridgeResult<Vec<WorkItem>> {
+    // `blocked_by_json` is a JSON array of item ID strings; match the quoted ID exactly.
+    let needle = format!("\"{}\"", blocker.id);
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM work_items
+         WHERE project_slug = ?1 AND id != ?2 AND instr(blocked_by_json, ?3) > 0
+         ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare wakeup dependents", &err))?;
+    let rows = stmt
+        .query_map(params![blocker.project_slug, blocker.id, needle], |row| {
+            Ok(row_to_item(row))
+        })
+        .map_err(|err| map_sqlite_err("query wakeup dependents", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let item = row.map_err(|err| map_sqlite_err("decode wakeup dependent", &err))??;
+        // Guard against substring false positives: require an exact element match.
+        if item.blocked_by.iter().any(|b| b == &blocker.id) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+/// `true` when every blocker of `item` is resolved (deleted/missing blockers count as resolved).
+fn all_blockers_resolved(tx: &Connection, item: &WorkItem) -> BridgeResult<bool> {
+    for blocker_id in &item.blocked_by {
+        if let Some(blocker) = fetch_item_by_id(tx, blocker_id)?
+            && !resolves_blockers(blocker.status)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn wakeup_owner(item: &WorkItem) -> Option<String> {
+    item.assignee_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(item.author_id.trim()).filter(|s| !s.is_empty()))
+        .filter(|owner| !owner.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID))
+        .map(ToString::to_string)
+}
+
+/// Neutralizes `@handle` text inside user-controlled titles (zero-width space after `@`) so a
+/// wakeup only ever pings the item's owner.
+fn defang_mentions(text: &str) -> String {
+    text.replace('@', "@\u{200B}")
+}
+
+fn wakeup_body(owner: &str, dependent: &WorkItem, blocker: &WorkItem) -> String {
+    let dependent_title = defang_mentions(&dependent.title);
+    let blocker_title = defang_mentions(&blocker.title);
+    let others = dependent.blocked_by.len().saturating_sub(1);
+    let resolved_line = if others == 0 {
+        format!(
+            "Its only blocker **{}** is now {}.",
+            blocker_title,
+            blocker.status.as_str()
+        )
+    } else {
+        format!(
+            "Its last open blocker **{}** is now {} (all {} blockers are resolved).",
+            blocker_title,
+            blocker.status.as_str(),
+            dependent.blocked_by.len()
+        )
+    };
+    format!(
+        "@{owner} [Unblocked] {title}\n{resolved_line}\nItem: {id} · Status: {status} · Priority: {priority}\nNext: pick it back up, or say what's still in the way.",
+        title = dependent_title,
+        id = dependent.id,
+        status = dependent.status.as_str(),
+        priority = dependent.priority.as_str(),
+    )
+}
+
+/// Posts one `[Unblocked]` wakeup for every open dependent that `blocker` was the last open
+/// blocker of. Must run inside the same write transaction that resolved `blocker`.
+pub(crate) fn wake_unblocked_dependents(
+    tx: &Connection,
+    blocker: &WorkItem,
+) -> BridgeResult<Vec<PostedMessageOutcome>> {
+    if !resolves_blockers(blocker.status) {
+        return Ok(Vec::new());
+    }
+    let mut posted = Vec::new();
+    for dependent in dependents_of(tx, blocker)? {
+        if resolves_blockers(dependent.status) || !all_blockers_resolved(tx, &dependent)? {
+            continue;
+        }
+        let Some(owner) = wakeup_owner(&dependent) else {
+            continue;
+        };
+        let outcome = insert_message_in_tx(
+            tx,
+            PostMessage {
+                project_slug: dependent.project_slug.clone(),
+                channel: format!("item:{}", dependent.id),
+                author_id: SYSTEM_AUTHOR_ID.to_string(),
+                author_display: Some("Bridge".to_string()),
+                author_role: Some(AgentRole::Agent),
+                body: wakeup_body(&owner, &dependent, blocker),
+                mentions: vec![owner],
+                source: MessageSource::System,
+                external_ref: Some(format!(
+                    "{WAKEUP_EXTERNAL_REF_PREFIX}{}:{}",
+                    dependent.id, blocker.id
+                )),
+            },
+        )?;
+        if outcome.is_new {
+            posted.push(outcome);
+        }
+    }
+    Ok(posted)
+}

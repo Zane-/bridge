@@ -610,6 +610,54 @@ impl FromStr for ApprovalKind {
     }
 }
 
+/// How an approval-gated pull request merge lands on the base branch.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrMergeMethod {
+    /// Merge commit (GitHub default).
+    #[default]
+    Merge,
+    /// Squash all commits into one.
+    Squash,
+    /// Rebase commits onto the base branch.
+    Rebase,
+}
+
+impl PrMergeMethod {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
+impl fmt::Display for PrMergeMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PrMergeMethod {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "merge" => Ok(Self::Merge),
+            "squash" => Ok(Self::Squash),
+            "rebase" => Ok(Self::Rebase),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown merge method: '{other}' (expected merge, squash, or rebase)"
+            ))),
+        }
+    }
+}
+
 /// Lifecycle state of a first-class [`super::ApprovalRequest`].
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,

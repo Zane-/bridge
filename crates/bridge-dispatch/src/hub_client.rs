@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
-    DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, SessionRoute,
-    SessionState, TypingIndicator,
+    DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, ProjectDispatchSettings,
+    SessionRoute, SessionState, TypingIndicator,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -50,6 +50,8 @@ struct DispatchStatusResponse {
     routes: Vec<SessionRoute>,
     #[serde(default)]
     agent_settings: Vec<AgentDispatchSettings>,
+    #[serde(default)]
+    project_settings: Vec<ProjectDispatchSettings>,
 }
 
 /// Snapshot returned by `GET /api/dispatch/status`.
@@ -63,6 +65,8 @@ pub struct DispatchSnapshot {
     pub routes: Vec<SessionRoute>,
     /// Live runtime-tunable per-agent overrides stored on the Hub.
     pub agent_settings: Vec<AgentDispatchSettings>,
+    /// Live runtime-tunable per-project overrides stored on the Hub (narrow `dispatch.toml`).
+    pub project_settings: Vec<ProjectDispatchSettings>,
 }
 
 impl HubClient {
@@ -204,6 +208,7 @@ impl HubClient {
             waiters: parsed.waiters,
             routes: parsed.routes,
             agent_settings: parsed.agent_settings,
+            project_settings: parsed.project_settings,
         })
     }
 

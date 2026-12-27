@@ -160,6 +160,14 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
             "/api/dispatch/agents/{agent_id}",
             patch(dispatch::update_agent_settings),
         )
+        .route(
+            "/api/dispatch/projects",
+            get(dispatch::list_project_settings),
+        )
+        .route(
+            "/api/dispatch/projects/{slug}",
+            patch(dispatch::update_project_settings),
+        )
         .route("/api/dispatch/pause", post(dispatch::set_dispatch_paused))
         .route("/api/dispatch/waiters", get(dispatch::list_waiters))
         .route("/api/dispatch/routes", get(dispatch::list_routes))

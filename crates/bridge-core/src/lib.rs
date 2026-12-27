@@ -45,7 +45,7 @@ pub use types::{
     DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
     ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource,
     NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
-    PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment,
+    ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

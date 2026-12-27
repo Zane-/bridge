@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::config::{AgentDispatchConfig, DispatchConfig};
+use crate::config::{AgentDispatchConfig, DispatchConfig, EffectiveProjectPolicy};
 use crate::driver::{AgentDriver, DriverError, DriverTurnRequest, driver_for_agent};
 use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
@@ -495,11 +495,17 @@ impl DispatcherRunner {
         }
         let cwd = DispatchConfig::expand_tilde(&proj_cfg.cwd);
 
-        let live_overrides = self
-            .hub
-            .get_dispatch_status(None)
-            .await
-            .map_or_else(|_| Vec::new(), |s| s.agent_settings);
+        let (live_overrides, project_overrides) =
+            self.hub.get_dispatch_status(None).await.map_or_else(
+                |_| (Vec::new(), Vec::new()),
+                |s| (s.agent_settings, s.project_settings),
+            );
+        let policy =
+            EffectiveProjectPolicy::resolve(proj_cfg, &msg.project_slug, &project_overrides);
+        if !policy.enabled && !self.dry_run {
+            debug!(project = %msg.project_slug, seq = msg.seq, "project paused by live settings");
+            return stats;
+        }
 
         let effective: Vec<_> = self
             .agents
@@ -511,6 +517,7 @@ impl DispatcherRunner {
                 )
             })
             .filter(|(_, cfg)| cfg.enabled || self.dry_run)
+            .filter(|(_, cfg)| policy.allows_agent(&cfg.agent_id))
             .collect();
         // Agents that could actually take a turn on this project.
         let roster: Vec<String> = effective
@@ -519,10 +526,9 @@ impl DispatcherRunner {
             .map(|(_, cfg)| cfg.agent_id.trim().to_string())
             .collect();
         // The lead only applies when it is one of them; otherwise `@all` fans out as before.
-        let lead = proj_cfg
+        let lead = policy
             .lead_agent
             .as_deref()
-            .map(str::trim)
             .filter(|lead| roster.iter().any(|a| a.eq_ignore_ascii_case(lead)));
 
         for (agent, effective_cfg) in &effective {
@@ -566,7 +572,7 @@ impl DispatcherRunner {
                         scope,
                         human_triggered,
                         lead_roster,
-                        proj_cfg,
+                        &policy,
                         &cwd,
                         tasks,
                         &mut stats,
@@ -587,13 +593,14 @@ impl DispatcherRunner {
         scope: ResolvedScope,
         human_triggered: bool,
         lead_roster: Option<Vec<String>>,
-        proj_cfg: &crate::config::ProjectDispatchConfig,
+        policy: &EffectiveProjectPolicy,
         cwd: &Path,
         tasks: &mut JoinSet<()>,
         stats: &mut DispatchStats,
     ) {
         let caps = agent.driver.capabilities();
-        let explicit_read_only = message_requests_read_only_mode(&msg.body);
+        let explicit_read_only =
+            message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only();
         let escalate_worktree = !explicit_read_only
             && resolve_turn_permission_profile_for_project(
                 agent.config.permission_profile,
@@ -601,9 +608,9 @@ impl DispatcherRunner {
                 human_triggered,
                 msg.source,
                 msg.author_role,
-                proj_cfg.allow_agent_worktree_edit,
+                policy.allow_agent_worktree_edit,
             ) == PermissionProfile::WorktreeEdit;
-        let allow_approval_gated_merge = escalate_worktree && proj_cfg.allow_approval_gated_merge;
+        let allow_approval_gated_merge = escalate_worktree && policy.allow_approval_gated_merge;
 
         if self.dry_run {
             info!(

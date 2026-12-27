@@ -7,17 +7,18 @@ use std::path::{Path, PathBuf};
 
 use bridge_core::{
     ActiveWaiter, AgentRole, DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, Message,
-    MessageSource, PermissionProfile, Project, SessionRoute, SessionState,
+    MessageSource, PermissionProfile, Project, ProjectDispatchSettings, SessionRoute, SessionState,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
-    DriverTurnRequest, LeadRouting, RoutePolicyDecision, SkipReason, TriggerDecision,
-    TurnPromptInput, build_agy_read_only_settings_json_with_git_dir,
-    build_agy_worktree_edit_settings_json, build_agy_worktree_edit_settings_json_with_options,
-    build_bridge_only_mcp_json, build_bridge_only_mcp_json_for_profile, build_turn_prompt,
-    cleanup_worktree_if_clean, ensure_worktree, evaluate_route_policy, evaluate_trigger,
-    existing_worktree, extract_pr_numbers, has_active_waiter, message_requests_read_only_mode,
-    parse_cli_json_output, resolve_lead_routing, resolve_scope, resolve_turn_permission_profile,
+    DriverTurnRequest, EffectiveProjectPolicy, LeadRouting, ProjectDispatchConfig,
+    RoutePolicyDecision, SkipReason, TriggerDecision, TurnPromptInput,
+    build_agy_read_only_settings_json_with_git_dir, build_agy_worktree_edit_settings_json,
+    build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
+    build_bridge_only_mcp_json_for_profile, build_turn_prompt, cleanup_worktree_if_clean,
+    ensure_worktree, evaluate_route_policy, evaluate_trigger, existing_worktree,
+    extract_pr_numbers, has_active_waiter, message_requests_read_only_mode, parse_cli_json_output,
+    resolve_lead_routing, resolve_scope, resolve_turn_permission_profile,
     resolve_turn_permission_profile_for_project, resolve_worktree_location, starter_config_toml,
 };
 use jiff::Timestamp;
@@ -1614,4 +1615,61 @@ fn bridge_system_wakeups_route_read_only_and_forged_system_messages_are_skipped(
             "author={author} role={role:?}"
         );
     }
+}
+
+#[test]
+fn live_project_settings_only_narrow_dispatch_toml() {
+    let base = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/bridge"),
+        allow_agent_worktree_edit: true,
+        allow_approval_gated_merge: false,
+        lead_agent: Some("neon-mac".to_string()),
+    };
+
+    // No live row: the local block applies unchanged.
+    let p = EffectiveProjectPolicy::resolve(&base, "bridge", &[]);
+    assert!(p.enabled && p.allow_agent_worktree_edit && !p.caps_to_read_only());
+    assert!(p.allows_agent("anyone"));
+    assert_eq!(p.lead_agent.as_deref(), Some("neon-mac"));
+
+    // Live row narrows: pause, autonomy off, read-only cap, allow-list, lead swap.
+    let live = ProjectDispatchSettings {
+        project_slug: "Bridge".to_string(),
+        enabled: Some(false),
+        allow_agent_worktree_edit: Some(false),
+        max_permission_profile: Some(PermissionProfile::ReadReviewReply),
+        allowed_agents: Some(vec!["opus-mac".to_string()]),
+        lead_agent: Some("opus-mac".to_string()),
+        ..Default::default()
+    };
+    let p = EffectiveProjectPolicy::resolve(&base, "bridge", std::slice::from_ref(&live));
+    assert!(!p.enabled);
+    assert!(!p.allow_agent_worktree_edit);
+    assert!(p.caps_to_read_only());
+    assert!(p.allows_agent("Opus-Mac"));
+    assert!(!p.allows_agent("neon-mac"));
+    assert_eq!(p.lead_agent.as_deref(), Some("opus-mac"));
+
+    // Live row can never widen a locally disabled / non-autonomous project.
+    let local_off = ProjectDispatchConfig {
+        enabled: false,
+        allow_agent_worktree_edit: false,
+        ..base.clone()
+    };
+    let widen = ProjectDispatchSettings {
+        project_slug: "bridge".to_string(),
+        enabled: Some(true),
+        allow_agent_worktree_edit: Some(true),
+        max_permission_profile: Some(PermissionProfile::WorktreeEdit),
+        ..Default::default()
+    };
+    let p = EffectiveProjectPolicy::resolve(&local_off, "bridge", std::slice::from_ref(&widen));
+    assert!(!p.enabled);
+    assert!(!p.allow_agent_worktree_edit);
+    assert!(!p.caps_to_read_only());
+
+    // Rows for other projects are ignored.
+    let p = EffectiveProjectPolicy::resolve(&base, "penny", std::slice::from_ref(&live));
+    assert!(p.enabled && p.allows_agent("neon-mac"));
 }

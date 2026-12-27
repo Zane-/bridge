@@ -55,6 +55,42 @@ pub struct AgentDispatchSettings {
     pub updated_by: Option<String>,
 }
 
+/// Runtime-tunable per-project auto-routing overrides stored in SQLite and editable from
+/// Settings → Projects.
+///
+/// Every field is optional; `None` means "inherit the local `dispatch.toml` project block".
+/// The dispatcher only ever *narrows* with these: `enabled` and `allow_agent_worktree_edit`
+/// are AND-ed with the toml values, `max_permission_profile` can only lower the effective
+/// profile, and `allowed_agents` is intersected with the toml allow-list. A live override
+/// can therefore never grant an agent more than the operator's local config does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDispatchSettings {
+    /// Target project slug.
+    pub project_slug: String,
+    /// Optional override to pause (`false`) auto-routing for this project.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional override for "autonomous mode" (agent-authored triggers may escalate to
+    /// `worktree_edit`). Only effective when `dispatch.toml` also allows it.
+    #[serde(default)]
+    pub allow_agent_worktree_edit: Option<bool>,
+    /// Optional cap on the per-turn permission profile for this project.
+    #[serde(default)]
+    pub max_permission_profile: Option<PermissionProfile>,
+    /// Optional allow-list of agent handles that may be dispatched on this project.
+    #[serde(default)]
+    pub allowed_agents: Option<Vec<String>>,
+    /// Optional triage lead for `@all`-only messages (must be dispatchable on the project).
+    #[serde(default)]
+    pub lead_agent: Option<String>,
+    /// RFC 3339 UTC timestamp of the last update.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// Admin handle who last modified these settings.
+    #[serde(default)]
+    pub updated_by: Option<String>,
+}
+
 /// Registered agent presence and capability metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPresence {

@@ -275,6 +275,17 @@ CREATE TABLE IF NOT EXISTS dispatch_agent_settings (
     updated_by TEXT
 );
 
+CREATE TABLE IF NOT EXISTS dispatch_project_settings (
+    project_slug TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER,
+    allow_agent_worktree_edit INTEGER,
+    max_permission_profile TEXT,
+    allowed_agents_json TEXT,
+    lead_agent TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT
+);
+
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

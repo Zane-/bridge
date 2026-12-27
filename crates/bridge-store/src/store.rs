@@ -14,10 +14,10 @@ use bridge_core::{
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchControl,
     DispatchRouteFilter, DispatchRun, ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
     MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource, NotificationPreferences,
-    PostMessage, Project, ProjectChannel, PushDevice, ReadMessagesFilter, RegisterAgent,
-    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
-    ReviewRecord, SessionRoute, SessionState, SetTyping, StoredAttachment, SubmitReview,
-    ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateItem,
+    PostMessage, Project, ProjectChannel, ProjectDispatchSettings, PushDevice, ReadMessagesFilter,
+    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
+    ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState, SetTyping, StoredAttachment,
+    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateItem,
     UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
     now_utc, rfc3339_after_secs_from,
 };
@@ -738,6 +738,21 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<AgentDispatchSettings> {
         let actor = updated_by.to_string();
         self.with_conn(move |conn| dispatch::upsert_agent_dispatch_settings(conn, settings, &actor))
+            .await
+    }
+
+    async fn list_project_dispatch_settings(&self) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+        self.with_conn(|conn| dispatch::list_project_dispatch_settings(conn))
+            .await
+    }
+
+    async fn put_project_dispatch_settings(
+        &self,
+        settings: ProjectDispatchSettings,
+        updated_by: &str,
+    ) -> BridgeResult<ProjectDispatchSettings> {
+        let actor = updated_by.to_string();
+        self.with_conn(move |conn| dispatch::put_project_dispatch_settings(conn, settings, &actor))
             .await
     }
 

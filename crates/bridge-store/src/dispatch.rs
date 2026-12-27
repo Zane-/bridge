@@ -4,7 +4,8 @@
 use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, SessionRoute, SessionState, now_rfc3339,
+    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings, SessionRoute,
+    SessionState, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -472,6 +473,179 @@ pub(crate) fn upsert_agent_dispatch_settings(
     .map_err(|err| map_sqlite_err("upsert dispatch_agent_settings", &err))?;
 
     Ok(merged)
+}
+
+const PROJECT_SETTINGS_COLUMNS: &str = "
+    project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
+    allowed_agents_json, lead_agent, updated_at, updated_by
+";
+
+fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSettings> {
+    let read = |idx: usize, col: &str| -> BridgeResult<Option<i64>> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))
+    };
+    let enabled = read(1, "enabled")?;
+    let allow_edit = read(2, "allow_agent_worktree_edit")?;
+    let profile_raw: Option<String> = row.get(3).map_err(|err| {
+        map_sqlite_err(
+            "read dispatch_project_settings.max_permission_profile",
+            &err,
+        )
+    })?;
+    let max_permission_profile = profile_raw
+        .as_deref()
+        .map(|raw| {
+            parse_stored_enum::<PermissionProfile>(
+                "dispatch_project_settings.max_permission_profile",
+                raw,
+            )
+        })
+        .transpose()?;
+    let agents_raw: Option<String> = row.get(4).map_err(|err| {
+        map_sqlite_err("read dispatch_project_settings.allowed_agents_json", &err)
+    })?;
+    let allowed_agents = agents_raw
+        .as_deref()
+        .map(|raw| decode_json::<Vec<String>>("dispatch_project_settings.allowed_agents_json", raw))
+        .transpose()?;
+    Ok(ProjectDispatchSettings {
+        project_slug: row
+            .get(0)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.project_slug", &err))?,
+        enabled: enabled.map(|v| v != 0),
+        allow_agent_worktree_edit: allow_edit.map(|v| v != 0),
+        max_permission_profile,
+        allowed_agents,
+        lead_agent: row
+            .get(5)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.lead_agent", &err))?,
+        updated_at: row
+            .get(6)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_at", &err))?,
+        updated_by: row
+            .get(7)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_by", &err))?,
+    })
+}
+
+pub(crate) fn list_project_dispatch_settings(
+    conn: &Connection,
+) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {PROJECT_SETTINGS_COLUMNS} FROM dispatch_project_settings
+             ORDER BY project_slug ASC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_project_dispatch_settings", &err))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_project_settings(row)))
+        .map_err(|err| map_sqlite_err("query list_project_dispatch_settings", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("read project settings row", &err))??);
+    }
+    Ok(out)
+}
+
+fn is_valid_agent_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= 64
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+/// Normalizes and validates a full per-project settings row: lowercase/dedupes agent handles,
+/// treats a blank `lead_agent` as unset, and requires the lead to be in `allowed_agents` when
+/// both are set.
+fn normalize_project_dispatch_settings(
+    mut settings: ProjectDispatchSettings,
+) -> BridgeResult<ProjectDispatchSettings> {
+    settings.project_slug =
+        require_non_empty("project_slug", &settings.project_slug)?.to_ascii_lowercase();
+    if let Some(list) = settings.allowed_agents.take() {
+        let mut set = std::collections::BTreeSet::new();
+        for raw in list {
+            let handle = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+            if handle.is_empty() {
+                continue;
+            }
+            if !is_valid_agent_handle(&handle) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "allowed_agents contains an invalid agent handle: {handle:?}"
+                )));
+            }
+            set.insert(handle);
+        }
+        if set.len() > 64 {
+            return Err(BridgeError::InvalidInput(
+                "allowed_agents may list at most 64 agents".to_string(),
+            ));
+        }
+        settings.allowed_agents = Some(set.into_iter().collect());
+    }
+    settings.lead_agent = settings
+        .lead_agent
+        .map(|raw| raw.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(lead) = settings.lead_agent.as_deref() {
+        if !is_valid_agent_handle(lead) {
+            return Err(BridgeError::InvalidInput(format!(
+                "lead_agent is not a valid agent handle: {lead:?}"
+            )));
+        }
+        if let Some(allowed) = settings.allowed_agents.as_ref()
+            && !allowed.iter().any(|a| a == lead)
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "lead_agent {lead:?} must be one of allowed_agents"
+            )));
+        }
+    }
+    Ok(settings)
+}
+
+pub(crate) fn put_project_dispatch_settings(
+    conn: &mut Connection,
+    settings: ProjectDispatchSettings,
+    updated_by: &str,
+) -> BridgeResult<ProjectDispatchSettings> {
+    let actor = require_non_empty("updated_by", updated_by)?.to_string();
+    let mut row = normalize_project_dispatch_settings(settings)?;
+    row.updated_at = Some(now_rfc3339());
+    row.updated_by = Some(actor);
+    let agents_json = row
+        .allowed_agents
+        .as_ref()
+        .map(|list| encode_json("dispatch_project_settings.allowed_agents_json", list))
+        .transpose()?;
+    conn.execute(
+        "INSERT INTO dispatch_project_settings (
+            project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
+            allowed_agents_json, lead_agent, updated_at, updated_by
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(project_slug) DO UPDATE SET
+            enabled = excluded.enabled,
+            allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
+            max_permission_profile = excluded.max_permission_profile,
+            allowed_agents_json = excluded.allowed_agents_json,
+            lead_agent = excluded.lead_agent,
+            updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by",
+        params![
+            row.project_slug,
+            row.enabled.map(i64::from),
+            row.allow_agent_worktree_edit.map(i64::from),
+            row.max_permission_profile.map(PermissionProfile::as_str),
+            agents_json,
+            row.lead_agent,
+            row.updated_at.as_deref().unwrap_or(""),
+            row.updated_by.as_deref(),
+        ],
+    )
+    .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;
+    Ok(row)
 }
 
 pub(crate) fn list_session_routes(

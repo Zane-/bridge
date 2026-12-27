@@ -311,3 +311,131 @@ async fn per_agent_dispatch_settings_rbac_merge_and_bootstrap() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn per_project_dispatch_settings_rbac_patch_semantics_and_bootstrap() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, agent_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+    server
+        .post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({ "slug": "bridge", "name": "Bridge" }),
+            StatusCode::OK,
+        )
+        .await?;
+
+    // Non-admins cannot change project dispatch policy (e.g. switch on autonomous mode).
+    assert_eq!(
+        server
+            .patch_status(
+                "/api/dispatch/projects/bridge",
+                Some(&agent_tok),
+                json!({ "allow_agent_worktree_edit": true }),
+            )
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    // Unknown projects are 404, unknown fields are rejected.
+    assert_eq!(
+        server
+            .patch_status(
+                "/api/dispatch/projects/nope",
+                Some(&admin_tok),
+                json!({ "enabled": false }),
+            )
+            .await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_ne!(
+        server
+            .patch_status(
+                "/api/dispatch/projects/bridge",
+                Some(&admin_tok),
+                json!({ "allow_merge": true }),
+            )
+            .await?,
+        StatusCode::OK
+    );
+
+    // Admin sets every knob; handles are normalized.
+    let saved: Value = server
+        .patch_json(
+            "/api/dispatch/projects/Bridge",
+            Some(&admin_tok),
+            json!({
+                "enabled": true,
+                "allow_agent_worktree_edit": false,
+                "max_permission_profile": "read_review_reply",
+                "allowed_agents": ["Opus-Mac", "@neon-mac", "opus-mac", " "],
+                "lead_agent": "@opus-mac"
+            }),
+        )
+        .await?
+        .json()
+        .await?;
+    assert_eq!(saved["project_slug"], "bridge");
+    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["allow_agent_worktree_edit"], false);
+    assert_eq!(saved["max_permission_profile"], "read_review_reply");
+    assert_eq!(saved["allowed_agents"], json!(["neon-mac", "opus-mac"]));
+    assert_eq!(saved["lead_agent"], "opus-mac");
+    assert_eq!(saved["updated_by"], "zane");
+
+    // Omitted fields are untouched; explicit null clears back to dispatch.toml.
+    let cleared: Value = server
+        .patch_json(
+            "/api/dispatch/projects/bridge",
+            Some(&admin_tok),
+            json!({ "max_permission_profile": null, "lead_agent": null }),
+        )
+        .await?
+        .json()
+        .await?;
+    assert_eq!(cleared["max_permission_profile"], Value::Null);
+    assert_eq!(cleared["lead_agent"], Value::Null);
+    assert_eq!(cleared["enabled"], true);
+    assert_eq!(cleared["allow_agent_worktree_edit"], false);
+    assert_eq!(cleared["allowed_agents"], json!(["neon-mac", "opus-mac"]));
+
+    // A lead outside the allow-list is rejected; an invalid handle too.
+    assert_eq!(
+        server
+            .patch_status(
+                "/api/dispatch/projects/bridge",
+                Some(&admin_tok),
+                json!({ "lead_agent": "codex" }),
+            )
+            .await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server
+            .patch_status(
+                "/api/dispatch/projects/bridge",
+                Some(&admin_tok),
+                json!({ "allowed_agents": ["bad handle!"] }),
+            )
+            .await?,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Surfaced in the list endpoint, dispatch status, and bootstrap.
+    let listed = server
+        .get_json("/api/dispatch/projects", Some(&agent_tok))
+        .await?;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let status = server
+        .get_json("/api/dispatch/status", Some(&admin_tok))
+        .await?;
+    assert_eq!(status["project_settings"][0]["project_slug"], "bridge");
+    let boot = server.get_json("/api/bootstrap", Some(&admin_tok)).await?;
+    assert_eq!(
+        boot["dispatch"]["project_settings"][0]["allowed_agents"],
+        json!(["neon-mac", "opus-mac"])
+    );
+
+    Ok(())
+}

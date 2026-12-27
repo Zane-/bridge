@@ -11,9 +11,10 @@ use crate::types::{
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
     ChatSearchHit, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
     ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, NotificationPreferences,
-    PermissionProfile, Priority, Project, ProjectChannel, PushDevice, ReleaseSeen, ResourceLock,
-    ReviewFinding, ReviewRecord, ReviewVerdict, SearchScope, SessionRoute, SessionState,
-    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    PermissionProfile, Priority, Project, ProjectChannel, ProjectDispatchSettings, PushDevice,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchScope,
+    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
+    WorkItem,
 };
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
@@ -1168,6 +1169,24 @@ pub trait BridgeStore: Send + Sync {
         let _ = (settings, updated_by);
         Err(crate::BridgeError::Storage(
             "upsert_agent_dispatch_settings is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists all persisted per-project auto-routing runtime overrides.
+    async fn list_project_dispatch_settings(&self) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+        Ok(Vec::new())
+    }
+
+    /// Replaces (full-row write, not a merge) the per-project auto-routing overrides for
+    /// `settings.project_slug`. Callers apply PATCH semantics before calling this.
+    async fn put_project_dispatch_settings(
+        &self,
+        settings: ProjectDispatchSettings,
+        updated_by: &str,
+    ) -> BridgeResult<ProjectDispatchSettings> {
+        let _ = (settings, updated_by);
+        Err(crate::BridgeError::Storage(
+            "put_project_dispatch_settings is not implemented for this store".to_string(),
         ))
     }
 

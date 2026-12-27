@@ -3,6 +3,7 @@
 mod approvals;
 mod assign;
 mod attachments;
+mod autopilots;
 mod board;
 mod dispatch;
 mod events;
@@ -50,6 +51,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(runs::routes())
         .merge(milestones::routes())
         .merge(verifications::routes())
+        .merge(autopilots::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/agents",

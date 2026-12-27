@@ -669,6 +669,15 @@ pub enum HubEvent {
     },
     /// A hub verification run was queued, started, or finished.
     VerificationUpdated(crate::verify::VerificationRun),
+    /// A project autopilot rule was created, updated, or fired.
+    AutopilotUpdated(crate::autopilot::AutopilotRule),
+    /// A project autopilot rule was deleted.
+    AutopilotDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted rule ID.
+        rule_id: String,
+    },
 }
 
 impl HubEvent {
@@ -691,6 +700,8 @@ impl HubEvent {
             Self::MilestoneUpdated(_) => "milestone_updated",
             Self::MilestoneDeleted { .. } => "milestone_deleted",
             Self::VerificationUpdated(_) => "verification_updated",
+            Self::AutopilotUpdated(_) => "autopilot_updated",
+            Self::AutopilotDeleted { .. } => "autopilot_deleted",
         }
     }
 
@@ -704,12 +715,14 @@ impl HubEvent {
             Self::LockChanged { project_slug, .. }
             | Self::TypingUpdated { project_slug, .. }
             | Self::RunEvent { project_slug, .. }
-            | Self::MilestoneDeleted { project_slug, .. } => Some(project_slug.as_str()),
+            | Self::MilestoneDeleted { project_slug, .. }
+            | Self::AutopilotDeleted { project_slug, .. } => Some(project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),
             Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
+            Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
             Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
         }
     }

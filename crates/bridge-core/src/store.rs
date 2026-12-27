@@ -1818,6 +1818,88 @@ pub trait BridgeStore: Send + Sync {
     /// Revokes a token by ID, returning the updated [`TokenRecord`].
     async fn revoke_token(&self, token_id: &str) -> BridgeResult<TokenRecord>;
 
+    // --- Project autopilots ---
+
+    /// Lists autopilot rules (scoped to `project_slug` when provided).
+    async fn list_autopilot_rules(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<crate::AutopilotRule>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single autopilot rule by ID.
+    async fn get_autopilot_rule(
+        &self,
+        rule_id: &str,
+    ) -> BridgeResult<Option<crate::AutopilotRule>> {
+        let _ = rule_id;
+        Ok(None)
+    }
+
+    /// Creates a new autopilot rule for a project.
+    async fn create_autopilot_rule(
+        &self,
+        input: crate::CreateAutopilotRule,
+    ) -> BridgeResult<crate::AutopilotRule> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_autopilot_rule is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Updates an existing autopilot rule.
+    async fn update_autopilot_rule(
+        &self,
+        rule_id: &str,
+        patch: crate::UpdateAutopilotRule,
+    ) -> BridgeResult<crate::AutopilotRule> {
+        let _ = (rule_id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_autopilot_rule is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Deletes an autopilot rule (and its audit runs), returning the owning project slug.
+    async fn delete_autopilot_rule(&self, rule_id: &str) -> BridgeResult<String> {
+        let _ = rule_id;
+        Err(crate::BridgeError::Storage(
+            "delete_autopilot_rule is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records one autopilot run audit entry (updating rule fire metadata when `outcome == Fired`).
+    async fn record_autopilot_run(
+        &self,
+        input: crate::RecordAutopilotRun,
+    ) -> BridgeResult<(crate::AutopilotRun, crate::AutopilotRule)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "record_autopilot_run is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists recent audit runs for `rule_id`, newest first.
+    async fn list_autopilot_runs(
+        &self,
+        rule_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::AutopilotRun>> {
+        let _ = (rule_id, limit);
+        Ok(Vec::new())
+    }
+
+    /// Returns `true` if `rule_id` already recorded a `Fired` run for `trigger_ref`.
+    async fn has_fired_autopilot_trigger_ref(
+        &self,
+        rule_id: &str,
+        trigger_ref: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (rule_id, trigger_ref);
+        Ok(false)
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.

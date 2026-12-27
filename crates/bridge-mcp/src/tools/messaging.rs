@@ -346,7 +346,9 @@ impl WaitMatcher {
             | HubEvent::RunUpdated(_)
             | HubEvent::RunEvent { .. }
             | HubEvent::MilestoneUpdated(_)
-            | HubEvent::MilestoneDeleted { .. } => Ok(false),
+            | HubEvent::MilestoneDeleted { .. }
+            | HubEvent::AutopilotUpdated(_)
+            | HubEvent::AutopilotDeleted { .. } => Ok(false),
         }
     }
 

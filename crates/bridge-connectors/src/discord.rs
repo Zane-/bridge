@@ -288,7 +288,9 @@ impl DiscordBridge {
             | HubEvent::RunEvent { .. }
             | HubEvent::MilestoneUpdated(_)
             | HubEvent::MilestoneDeleted { .. }
-            | HubEvent::VerificationUpdated(_) => Ok(None),
+            | HubEvent::VerificationUpdated(_)
+            | HubEvent::AutopilotUpdated(_)
+            | HubEvent::AutopilotDeleted { .. } => Ok(None),
         }
     }
 

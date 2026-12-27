@@ -4,6 +4,7 @@
 
 mod approvals;
 mod attachments;
+mod autopilots;
 mod dispatch;
 mod helpers;
 mod items;

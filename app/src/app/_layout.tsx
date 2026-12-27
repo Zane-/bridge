@@ -1,9 +1,10 @@
 import { Image } from 'expo-image';
-import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
+import * as Notifications from 'expo-notifications';
+import { DarkTheme, DefaultTheme, Stack, ThemeProvider, useRouter } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect } from 'react';
-import { ActivityIndicator, View } from 'react-native';
+import { ActivityIndicator, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -11,16 +12,59 @@ import { AuthGate } from '@/components/auth-gate';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { ToastHost } from '@/components/toast-host';
 import { WhatsNewModal } from '@/components/whats-new-modal';
+import {
+  configureForegroundNotificationHandler,
+  resolveNotificationDeepLink,
+} from '@/lib/notifications';
 import { BridgeStoreProvider, useBridgeStore } from '@/state/bridge-store';
 import { AppThemeProvider, useAppTheme } from '@/theme';
 
 const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
 
 void SplashScreen.preventAutoHideAsync().catch(() => {});
+configureForegroundNotificationHandler();
 
 function AppNavigator() {
   const { colors, mode } = useAppTheme();
-  const { authPhase } = useBridgeStore();
+  const router = useRouter();
+  const { authPhase, activeProjectSlug, selectProject, setActiveChannel } = useBridgeStore();
+
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || Platform.OS === 'web') return undefined;
+
+    const handleNotificationTap = (data: Record<string, unknown> | undefined) => {
+      const target = resolveNotificationDeepLink(data);
+      if (!target) return;
+      const navigate = () => {
+        if (target.channel) {
+          setActiveChannel(target.channel);
+        }
+        router.push(target.pathname as never);
+      };
+      if (target.projectSlug && target.projectSlug !== activeProjectSlug) {
+        void selectProject(target.projectSlug).finally(navigate);
+      } else {
+        navigate();
+      }
+    };
+
+    void Notifications.getLastNotificationResponseAsync()
+      .then((res) => {
+        if (res?.notification?.request?.content?.data) {
+          handleNotificationTap(
+            res.notification.request.content.data as Record<string, unknown>,
+          );
+        }
+      })
+      .catch(() => {});
+
+    const sub = Notifications.addNotificationResponseReceivedListener((res) => {
+      handleNotificationTap(
+        res.notification.request.content.data as Record<string, unknown> | undefined,
+      );
+    });
+    return () => sub.remove();
+  }, [activeProjectSlug, authPhase, router, selectProject, setActiveChannel]);
 
   useEffect(() => {
     if (authPhase !== 'checking') {

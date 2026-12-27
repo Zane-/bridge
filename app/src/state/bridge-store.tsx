@@ -22,6 +22,11 @@ import {
   loadStoredCredentials,
   saveStoredCredentials,
 } from '@/lib/auth-storage';
+import {
+  fetchNativePushRegistration,
+  syncAppIconBadge,
+  type PushPermissionState,
+} from '@/lib/notifications';
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { startWebSseStream } from '@/lib/sse';
 import type {
@@ -30,6 +35,7 @@ import type {
   AgentDispatchSettings,
   AgentPresence,
   AgentTelemetry,
+  ApnsStatus,
   ApprovalRequest,
   AttachmentMeta,
   BootstrapResponse,
@@ -43,8 +49,11 @@ import type {
   ItemStatus,
   Message,
   MessageReadEvent,
+  NotificationPreferences,
   Priority,
   Project,
+  ProjectChannel,
+  RedactedPushDevice,
   ReleaseNote,
   ResourceLock,
   ReviewFinding,
@@ -52,6 +61,7 @@ import type {
   ReviewSummary,
   ReviewVerdict,
   SessionRoute,
+  TestPushReport,
   TypingIndicator,
   WorkItem,
 } from '@/types/bridge';
@@ -91,6 +101,10 @@ interface BridgeStoreValue {
   threads: ForumThread[];
   approvals: ApprovalRequest[];
   followedThreadIds: string[];
+  customChannels: string[];
+  notificationPrefs: NotificationPreferences | null;
+  apnsStatus: ApnsStatus | null;
+  pushDevices: RedactedPushDevice[];
   dispatchControl: DispatchControl;
   sessionRoutes: SessionRoute[];
   activeWaiters: ActiveWaiter[];
@@ -134,6 +148,22 @@ interface BridgeStoreValue {
     tags: string[];
     pinned?: boolean;
   }) => Promise<ForumThread>;
+  createChannel: (name: string) => Promise<ProjectChannel>;
+  refreshNotificationSettings: () => Promise<void>;
+  updateNotificationPrefs: (
+    patch: Partial<
+      Pick<
+        NotificationPreferences,
+        'enabled' | 'direct_mentions' | 'followed_threads' | 'prs_merged' | 'needs_you'
+      >
+    >,
+  ) => Promise<NotificationPreferences>;
+  enableDevicePushNotifications: (promptIfNeeded?: boolean) => Promise<{
+    permission: PushPermissionState;
+    registered: boolean;
+    error?: string;
+  }>;
+  sendTestPush: () => Promise<TestPushReport>;
   updateThread: (
     id: string,
     patch: { pinned?: boolean; locked?: boolean },
@@ -502,6 +532,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRequest[]>([]);
   const [pendingApprovalsTotal, setPendingApprovalsTotal] = useState<number>(0);
   const [followedThreadIds, setFollowedThreadIds] = useState<string[]>([]);
+  const [customChannels, setCustomChannels] = useState<string[]>([]);
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences | null>(null);
+  const [apnsStatus, setApnsStatus] = useState<ApnsStatus | null>(null);
+  const [pushDevices, setPushDevices] = useState<RedactedPushDevice[]>([]);
   const [typingIndicators, setTypingIndicators] = useState<TypingIndicator[]>([]);
   const [dispatchControl, setDispatchControl] = useState<DispatchControl>(EMPTY_DISPATCH_CONTROL);
   const [sessionRoutes, setSessionRoutes] = useState<SessionRoute[]>([]);
@@ -536,6 +570,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [whatsNewInitialVersion, setWhatsNewInitialVersion] = useState<string | null>(null);
   const autoOpenedReleaseRef = useRef<string | null>(null);
   const pendingApprovalIdsRef = useRef<Set<string>>(new Set());
+  const currentPushTokenRef = useRef<string | null>(null);
 
   // Refs for synchronous access in SSE/API closures
   const serverUrlRef = useRef(serverUrl);
@@ -672,6 +707,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
       if (data.followed_thread_ids) {
         setFollowedThreadIds((prev) => reconcileByJson(prev, data.followed_thread_ids ?? []));
+      }
+      if (data.channels) {
+        setCustomChannels((prev) => reconcileByJson(prev, data.channels ?? []));
+      }
+      if (data.notification_prefs) {
+        setNotificationPrefs((prev) => reconcileByJson(prev, data.notification_prefs ?? null));
       }
       setTypingIndicators((prev) => pruneAndReconcileTyping(prev, data.typing ?? []));
       if (data.dispatch) {
@@ -1172,6 +1213,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const signOut = useCallback(async () => {
+    if (Platform.OS !== 'web' && currentPushTokenRef.current) {
+      const tok = currentPushTokenRef.current;
+      currentPushTokenRef.current = null;
+      await api.unregisterPushDevice(tok).catch(() => {});
+    }
     if (Platform.OS === 'web') {
       await api.clearSession().catch(() => {});
     } else {
@@ -1181,8 +1227,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }
     setCaller(null);
     setTypingIndicators([]);
+    setPushDevices([]);
     setAuthPhase('unauthenticated');
     setConnectionState('offline');
+    void syncAppIconBadge(0);
     showToast('Signed out', 'info');
   }, [api, showToast]);
 
@@ -1423,6 +1471,107 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     },
     [api, applyHubEvent, projects, showToast],
   );
+
+  const createChannelAction = useCallback(
+    async (rawName: string) => {
+      const slug = activeProjectRef.current || projects[0]?.slug;
+      if (!slug) throw new Error('No active project selected');
+      const created = await api.createChannel(slug, rawName);
+      setCustomChannels((prev) =>
+        prev.includes(created.name) ? prev : [...prev, created.name],
+      );
+      setActiveChannelState(created.name);
+      activeChannelRef.current = created.name;
+      showToast(`Created #${created.name}`, 'success');
+      return created;
+    },
+    [api, projects, showToast],
+  );
+
+  const refreshNotificationSettings = useCallback(async () => {
+    try {
+      const res = await api.getNotificationPrefs();
+      setNotificationPrefs(res.prefs);
+      setApnsStatus(res.apns);
+      setPushDevices(res.devices ?? []);
+    } catch {
+      // Non-fatal; Settings screen can retry.
+    }
+  }, [api]);
+
+  const updateNotificationPrefsAction = useCallback(
+    async (
+      patch: Partial<
+        Pick<
+          NotificationPreferences,
+          'enabled' | 'direct_mentions' | 'followed_threads' | 'prs_merged' | 'needs_you'
+        >
+      >,
+    ) => {
+      const res = await api.updateNotificationPrefs(patch);
+      setNotificationPrefs(res.prefs);
+      setApnsStatus(res.apns);
+      setPushDevices(res.devices ?? []);
+      if (Platform.OS === 'ios') {
+        void Haptics.selectionAsync();
+      }
+      return res.prefs;
+    },
+    [api],
+  );
+
+  const enableDevicePushNotifications = useCallback(
+    async (promptIfNeeded = true) => {
+      const result = await fetchNativePushRegistration(promptIfNeeded);
+      if (!result.registration) {
+        return {
+          permission: result.permission,
+          registered: false,
+          error: result.error,
+        };
+      }
+      try {
+        await api.registerPushDevice(result.registration);
+        currentPushTokenRef.current = result.registration.device_token;
+        await refreshNotificationSettings();
+        if (Platform.OS === 'ios') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        }
+        return { permission: result.permission, registered: true };
+      } catch (err) {
+        return {
+          permission: result.permission,
+          registered: false,
+          error: err instanceof Error ? err.message : 'Failed to register push token on Hub',
+        };
+      }
+    },
+    [api, refreshNotificationSettings],
+  );
+
+  const sendTestPushAction = useCallback(async () => {
+    const report = await api.sendTestPush();
+    if (report.sent > 0) {
+      showToast(`Test push delivered to ${report.sent} device(s)`, 'success');
+    } else if (!report.apns_configured) {
+      showToast('Hub APNs key not configured yet', 'warning');
+    } else {
+      showToast(report.details[0] || 'Push delivery failed', 'danger');
+    }
+    return report;
+  }, [api, showToast]);
+
+  // Silently refresh iOS APNs token registration after sign-in when permission is already granted.
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || Platform.OS === 'web') return;
+    void enableDevicePushNotifications(false);
+  }, [authPhase, enableDevicePushNotifications]);
+
+  // Keep iOS Home Screen icon badge synced with pending approvals / decisions needing Zane.
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || Platform.OS === 'web') return;
+    void syncAppIconBadge(pendingApprovalsTotal);
+  }, [authPhase, pendingApprovalsTotal]);
 
   const updateThread = useCallback(
     async (id: string, patch: { pinned?: boolean; locked?: boolean }) => {
@@ -1884,6 +2033,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       threads,
       approvals,
       followedThreadIds,
+      customChannels,
+      notificationPrefs,
+      apnsStatus,
+      pushDevices,
       dispatchControl,
       sessionRoutes,
       activeWaiters,
@@ -1917,6 +2070,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setTyping,
       uploadAttachment,
       createThread,
+      createChannel: createChannelAction,
+      refreshNotificationSettings,
+      updateNotificationPrefs: updateNotificationPrefsAction,
+      enableDevicePushNotifications,
+      sendTestPush: sendTestPushAction,
       updateThread,
       setThreadFollow: setThreadFollowAction,
       decideApproval: decideApprovalAction,
@@ -1966,6 +2124,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       threads,
       approvals,
       followedThreadIds,
+      customChannels,
+      notificationPrefs,
+      apnsStatus,
+      pushDevices,
       dispatchControl,
       sessionRoutes,
       activeWaiters,
@@ -1998,6 +2160,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setTyping,
       uploadAttachment,
       createThread,
+      createChannelAction,
+      refreshNotificationSettings,
+      updateNotificationPrefsAction,
+      enableDevicePushNotifications,
+      sendTestPushAction,
       updateThread,
       setThreadFollowAction,
       decideApprovalAction,

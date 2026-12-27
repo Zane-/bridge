@@ -26,6 +26,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { CreateChannelModal } from '@/components/create-channel-modal';
 import { Icon } from '@/components/icon';
 import {
   MentionComposer,
@@ -182,6 +183,7 @@ export function ChatScreen() {
     caller,
     messages,
     threads,
+    customChannels,
     activeProjectSlug,
     activeChannel,
     unreadByChannel,
@@ -197,6 +199,7 @@ export function ChatScreen() {
   } = useBridgeStore();
 
   const [mode, setMode] = useState<'channels' | 'forum'>('channels');
+  const [createChannelOpen, setCreateChannelOpen] = useState(false);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
 
@@ -257,6 +260,11 @@ export function ChatScreen() {
 
   const channels = useMemo(() => {
     const set = new Set<string>(DEFAULT_CHANNELS);
+    for (const ch of customChannels) {
+      if (ch && !ch.startsWith('item:') && !ch.startsWith('thread:')) {
+        set.add(ch);
+      }
+    }
     for (const msg of messages) {
       if (
         (!activeProjectSlug || msg.project_slug === activeProjectSlug) &&
@@ -268,7 +276,7 @@ export function ChatScreen() {
       }
     }
     return Array.from(set);
-  }, [messages, activeProjectSlug]);
+  }, [customChannels, messages, activeProjectSlug]);
 
   const channelMessages = useMemo(() => {
     return messages.filter(
@@ -673,30 +681,6 @@ export function ChatScreen() {
             );
           })}
         </View>
-
-        {mode === 'forum' ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Create new thread"
-            onPress={() => router.push('/new-thread')}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              minHeight: 38,
-              paddingHorizontal: spacing.md,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              backgroundColor: colors.accent,
-              opacity: pressed ? 0.82 : 1,
-            })}
-          >
-            <Icon name="plus" size={16} color={colors.onAccent} />
-            <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '600' }]}>
-              New Thread
-            </Text>
-          </Pressable>
-        ) : null}
       </View>
 
       {mode === 'channels' ? (
@@ -705,23 +689,26 @@ export function ChatScreen() {
           keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top + 54 : 0}
           style={{ flex: 1, minHeight: 0 }}
         >
-          {/* Channel Switcher Pills */}
+          {/* Channel Switcher Pills + New Channel Action */}
           <View
             style={{
               backgroundColor: colors.surfaceMuted,
               borderBottomWidth: 1,
               borderBottomColor: colors.borderSubtle,
+              flexDirection: 'row',
+              alignItems: 'center',
             }}
           >
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
-              style={{ flexGrow: 0, flexShrink: 0 }}
+              style={{ flex: 1, minWidth: 0 }}
               contentContainerStyle={{
-                paddingHorizontal: spacing.lg,
-                paddingRight: 20,
+                paddingLeft: spacing.lg,
+                paddingRight: spacing.sm,
                 paddingVertical: spacing.sm,
                 gap: spacing.sm,
+                alignItems: 'center',
               }}
             >
               {channels.map((ch) => {
@@ -785,6 +772,36 @@ export function ChatScreen() {
                 );
               })}
             </ScrollView>
+            <View
+              style={{
+                paddingLeft: spacing.xs,
+                paddingRight: spacing.md,
+                paddingVertical: spacing.sm,
+                borderLeftWidth: 1,
+                borderLeftColor: colors.borderSubtle,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Create new channel"
+                onPress={() => setCreateChannelOpen(true)}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  minHeight: 34,
+                  paddingHorizontal: spacing.sm + 2,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.accent,
+                  opacity: pressed ? 0.82 : 1,
+                })}
+              >
+                <Icon name="plus" size={13} color={colors.onAccent} />
+                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                  Channel
+                </Text>
+              </Pressable>
+            </View>
           </View>
 
           {/* Pinned Messages Strip */}
@@ -898,23 +915,26 @@ export function ChatScreen() {
       ) : (
         /* Forum View */
         <View style={{ flex: 1 }}>
-          {/* Category Filter Pills */}
+          {/* Category Filter Pills + New Thread Action */}
           <View
             style={{
               backgroundColor: colors.surfaceMuted,
               borderBottomWidth: 1,
               borderBottomColor: colors.borderSubtle,
+              flexDirection: 'row',
+              alignItems: 'center',
             }}
           >
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
-              style={{ flexGrow: 0, flexShrink: 0 }}
+              style={{ flex: 1, minWidth: 0 }}
               contentContainerStyle={{
-                paddingHorizontal: spacing.lg,
-                paddingRight: 20,
+                paddingLeft: spacing.lg,
+                paddingRight: spacing.sm,
                 paddingVertical: spacing.sm,
                 gap: spacing.sm,
+                alignItems: 'center',
               }}
             >
               {FORUM_CATEGORIES.map((cat) => {
@@ -951,6 +971,36 @@ export function ChatScreen() {
                 );
               })}
             </ScrollView>
+            <View
+              style={{
+                paddingLeft: spacing.xs,
+                paddingRight: spacing.md,
+                paddingVertical: spacing.sm,
+                borderLeftWidth: 1,
+                borderLeftColor: colors.borderSubtle,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Create new thread"
+                onPress={() => router.push('/new-thread')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  minHeight: 34,
+                  paddingHorizontal: spacing.sm + 2,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.accent,
+                  opacity: pressed ? 0.82 : 1,
+                })}
+              >
+                <Icon name="plus" size={13} color={colors.onAccent} />
+                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                  Thread
+                </Text>
+              </Pressable>
+            </View>
           </View>
 
           <View style={{ flex: 1, flexDirection: isDesktop ? 'row' : 'column' }}>
@@ -1214,6 +1264,12 @@ export function ChatScreen() {
           </View>
         </View>
       )}
+
+      <CreateChannelModal
+        visible={createChannelOpen}
+        existingChannels={channels}
+        onClose={() => setCreateChannelOpen(false)}
+      />
     </View>
   );
 }

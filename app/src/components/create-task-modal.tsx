@@ -22,21 +22,24 @@ const PRIORITIES: Priority[] = ['P0', 'P1', 'P2', 'P3'];
 export function CreateTaskModal({
   visible,
   initialParentId,
+  initialMilestoneId,
   onClose,
   onCreated,
 }: {
   visible: boolean;
   initialParentId?: string | null;
+  initialMilestoneId?: string | null;
   onClose: () => void;
   onCreated?: (item: WorkItem) => void;
 }) {
   const { colors } = useAppTheme();
-  const { items, activeProjectSlug, createItem, showToast } = useBridgeStore();
+  const { items, milestones, activeProjectSlug, createItem, showToast } = useBridgeStore();
 
   const [title, setTitle] = useState('');
   const [kind, setKind] = useState<ItemKind>('task');
   const [priority, setPriority] = useState<Priority>('P2');
   const [parentId, setParentId] = useState<string | null>(initialParentId ?? null);
+  const [milestoneId, setMilestoneId] = useState<string | null>(initialMilestoneId ?? null);
   const [description, setDescription] = useState('');
   const [acLines, setAcLines] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -47,10 +50,21 @@ export function CreateTaskModal({
       setKind('task');
       setPriority('P2');
       setParentId(initialParentId ?? null);
+      setMilestoneId(initialMilestoneId ?? null);
       setDescription('');
       setAcLines('');
     }
-  }, [visible, initialParentId]);
+  }, [visible, initialParentId, initialMilestoneId]);
+
+  const eligibleMilestones = useMemo(
+    () =>
+      milestones.filter(
+        (m) =>
+          (!activeProjectSlug || m.project_slug === activeProjectSlug) &&
+          m.status !== 'archived',
+      ),
+    [milestones, activeProjectSlug],
+  );
 
   const eligibleParents = useMemo(
     () =>
@@ -79,6 +93,7 @@ export function CreateTaskModal({
         priority,
         description: description.trim(),
         parent_id: parentId ?? undefined,
+        milestone_id: milestoneId ?? undefined,
         acceptance_criteria,
       });
       onClose();
@@ -251,6 +266,69 @@ export function CreateTaskModal({
                 </View>
               </View>
             </View>
+
+            {/* Optional Milestone */}
+            {eligibleMilestones.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                  MILESTONE (OPTIONAL)
+                </Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: 6 }}
+                >
+                  <Pressable
+                    onPress={() => setMilestoneId(null)}
+                    style={{
+                      paddingHorizontal: spacing.sm,
+                      paddingVertical: 6,
+                      borderRadius: radius.sm,
+                      backgroundColor: milestoneId === null ? colors.accentSoft : colors.surfaceRaised,
+                      borderWidth: 1,
+                      borderColor: milestoneId === null ? colors.accentBorder : colors.border,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        typography.caption,
+                        { color: milestoneId === null ? colors.accent : colors.textSecondary },
+                      ]}
+                    >
+                      Unscheduled
+                    </Text>
+                  </Pressable>
+                  {eligibleMilestones.map((m) => {
+                    const selected = milestoneId === m.id;
+                    return (
+                      <Pressable
+                        key={m.id}
+                        onPress={() => setMilestoneId(m.id)}
+                        style={{
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 6,
+                          borderRadius: radius.sm,
+                          maxWidth: 200,
+                          backgroundColor: selected ? colors.accentSoft : colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor: selected ? colors.accentBorder : colors.border,
+                        }}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            typography.caption,
+                            { color: selected ? colors.accent : colors.textSecondary },
+                          ]}
+                        >
+                          {m.title}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : null}
 
             {/* Optional Parent Task (1-level hierarchy) */}
             {eligibleParents.length > 0 ? (

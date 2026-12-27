@@ -69,6 +69,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const {
     api,
     items,
+    milestones,
     agents,
     reviewsByItem,
     reviewSummaries,
@@ -104,6 +105,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [editDesc, setEditDesc] = useState('');
   const [editStatus, setEditStatus] = useState<ItemStatus>('ready');
   const [editPriority, setEditPriority] = useState<Priority>('P2');
+  const [editMilestoneId, setEditMilestoneId] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Acceptance Criteria inline state
@@ -143,6 +145,19 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const parentItem = useMemo(
     () => (item?.parent_id ? items.find((i) => i.id === item.parent_id) ?? null : null),
     [items, item?.parent_id],
+  );
+
+  const projectMilestones = useMemo(
+    () =>
+      milestones.filter(
+        (m) => (!item?.project_slug || m.project_slug === item.project_slug) && m.status !== 'archived',
+      ),
+    [milestones, item?.project_slug],
+  );
+
+  const itemMilestone = useMemo(
+    () => (item?.milestone_id ? milestones.find((m) => m.id === item.milestone_id) ?? null : null),
+    [milestones, item?.milestone_id],
   );
 
   const subtasks = useMemo(
@@ -193,6 +208,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     setEditDesc(item.description);
     setEditStatus(item.status);
     setEditPriority(item.priority);
+    setEditMilestoneId(item.milestone_id ?? null);
     setEditing(true);
   };
 
@@ -200,11 +216,14 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     if (!item || savingEdit || !editTitle.trim()) return;
     setSavingEdit(true);
     try {
+      const clearMilestone = Boolean(item.milestone_id) && editMilestoneId === null;
       const updated = await updateItem(item.id, {
         title: editTitle.trim(),
         description: editDesc,
         status: editStatus,
         priority: editPriority,
+        milestone_id: editMilestoneId ?? undefined,
+        clear_milestone: clearMilestone || undefined,
       });
       setFetchedItem(updated);
       setEditing(false);
@@ -630,6 +649,60 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                     })}
                   </View>
                 </View>
+                {projectMilestones.length > 0 ? (
+                  <View style={{ gap: 6 }}>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>MILESTONE</Text>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                      <Pressable
+                        onPress={() => setEditMilestoneId(null)}
+                        style={{
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 5,
+                          borderRadius: radius.sm,
+                          backgroundColor: editMilestoneId === null ? colors.accentSoft : colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor: editMilestoneId === null ? colors.accentBorder : colors.border,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: editMilestoneId === null ? colors.accent : colors.textSecondary },
+                          ]}
+                        >
+                          Unscheduled
+                        </Text>
+                      </Pressable>
+                      {projectMilestones.map((m) => {
+                        const active = editMilestoneId === m.id;
+                        return (
+                          <Pressable
+                            key={m.id}
+                            onPress={() => setEditMilestoneId(m.id)}
+                            style={{
+                              paddingHorizontal: spacing.sm,
+                              paddingVertical: 5,
+                              borderRadius: radius.sm,
+                              backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                              borderWidth: 1,
+                              borderColor: active ? colors.accentBorder : colors.border,
+                            }}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                typography.caption,
+                                { color: active ? colors.accent : colors.textSecondary },
+                              ]}
+                            >
+                              {m.title}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
                 <TextInput
                   value={editDesc}
                   onChangeText={setEditDesc}
@@ -689,6 +762,9 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 <Badge label={formatStatusLabel(item.status)} tone="accent" />
                 {item.pr_number ? (
                   <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />
+                ) : null}
+                {itemMilestone ? (
+                  <Badge label={itemMilestone.title} tone="neutral" icon="sparkles" />
                 ) : null}
                 {item.external_id ? <Badge label={item.external_id} tone="muted" mono /> : null}
                 {item.external_readonly ? <Badge label="Mirrored" tone="muted" icon="lock" /> : null}

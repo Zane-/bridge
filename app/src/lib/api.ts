@@ -26,6 +26,8 @@ import type {
   MarkReleaseSeenResponse,
   Message,
   MessageReadEvent,
+  Milestone,
+  MilestoneStatus,
   NotificationPreferences,
   NotificationsSettingsResponse,
   Priority,
@@ -332,6 +334,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       parent_id?: string;
       blocked_by?: string[];
       acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+      milestone_id?: string;
     }) => request<WorkItem>('POST', '/api/items', payload),
 
     getItem: (id: string) =>
@@ -350,8 +353,54 @@ export function createBridgeApi(config: ApiClientConfig) {
         clear_parent?: boolean;
         blocked_by?: string[];
         acceptance_criteria?: AcceptanceCriterion[];
+        milestone_id?: string;
+        clear_milestone?: boolean;
       },
     ) => request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
+
+    listMilestones: (projectSlug: string) =>
+      request<Milestone[]>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/milestones`,
+      ),
+
+    getMilestone: (id: string) =>
+      request<Milestone>('GET', `/api/milestones/${encodeURIComponent(id)}`),
+
+    createMilestone: (
+      projectSlug: string,
+      payload: {
+        title: string;
+        description?: string;
+        status?: MilestoneStatus;
+        target_date?: string;
+        sort_order?: number;
+      },
+    ) =>
+      request<Milestone>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/milestones`,
+        payload,
+      ),
+
+    updateMilestone: (
+      id: string,
+      patch: {
+        title?: string;
+        description?: string;
+        status?: MilestoneStatus;
+        target_date?: string;
+        clear_target_date?: boolean;
+        sort_order?: number;
+      },
+    ) =>
+      request<Milestone>('PATCH', `/api/milestones/${encodeURIComponent(id)}`, patch),
+
+    deleteMilestone: (id: string) =>
+      request<{ deleted: boolean; milestone_id: string; unscheduled_items: number }>(
+        'DELETE',
+        `/api/milestones/${encodeURIComponent(id)}`,
+      ),
 
     getHandoff: (params: {
       project?: string;

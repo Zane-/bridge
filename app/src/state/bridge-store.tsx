@@ -57,6 +57,8 @@ import type {
   ItemStatus,
   Message,
   MessageReadEvent,
+  Milestone,
+  MilestoneStatus,
   NotificationPreferences,
   PendingChatJump,
   Priority,
@@ -109,6 +111,7 @@ interface BridgeStoreValue {
   activeProject: Project | null;
   agents: AgentPresence[];
   items: WorkItem[];
+  milestones: Milestone[];
   reviewsByItem: Record<string, ReviewRecord[]>;
   reviewSummaries: Record<string, ReviewSummary>;
   locks: ResourceLock[];
@@ -232,6 +235,7 @@ interface BridgeStoreValue {
     parent_id?: string;
     blocked_by?: string[];
     acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+    milestone_id?: string;
   }) => Promise<WorkItem>;
   updateItem: (
     id: string,
@@ -246,8 +250,29 @@ interface BridgeStoreValue {
       clear_parent?: boolean;
       blocked_by?: string[];
       acceptance_criteria?: AcceptanceCriterion[];
+      milestone_id?: string;
+      clear_milestone?: boolean;
     },
   ) => Promise<WorkItem>;
+  createMilestone: (payload: {
+    title: string;
+    description?: string;
+    status?: MilestoneStatus;
+    target_date?: string;
+    sort_order?: number;
+  }) => Promise<Milestone>;
+  updateMilestone: (
+    id: string,
+    patch: {
+      title?: string;
+      description?: string;
+      status?: MilestoneStatus;
+      target_date?: string;
+      clear_target_date?: boolean;
+      sort_order?: number;
+    },
+  ) => Promise<Milestone>;
+  deleteMilestone: (id: string) => Promise<{ unscheduled_items: number }>;
   copyHandoff: (params: {
     project?: string;
     channel?: string;
@@ -631,6 +656,15 @@ function groupReviewsByItem(reviews: ReviewRecord[]): Record<string, ReviewRecor
   return grouped;
 }
 
+function sortMilestones(list: Milestone[]): Milestone[] {
+  return [...list].sort((a, b) => {
+    if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+    const createdCmp = a.created_at.localeCompare(b.created_at);
+    if (createdCmp !== 0) return createdCmp;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export function BridgeStoreProvider({ children }: { children: React.ReactNode }) {
   const [authPhase, setAuthPhase] = useState<AuthPhase>('checking');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -643,6 +677,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [activeProjectSlug, setActiveProjectSlug] = useState<string>('');
   const [agents, setAgents] = useState<AgentPresence[]>([]);
   const [items, setItems] = useState<WorkItem[]>([]);
+  const [milestones, setMilestones] = useState<Milestone[]>([]);
   const [reviewsByItem, setReviewsByItem] = useState<Record<string, ReviewRecord[]>>({});
   const [reviewSummaries, setReviewSummaries] = useState<Record<string, ReviewSummary>>({});
   const [locks, setLocks] = useState<ResourceLock[]>([]);
@@ -789,6 +824,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         reconcileListByKey(prev, data.agents ?? [], (a) => a.agent_id, sameAgent),
       );
       setItems((prev) => reconcileByJson(prev, data.items ?? []));
+      if (data.milestones) {
+        setMilestones((prev) => reconcileByJson(prev, sortMilestones(data.milestones ?? [])));
+      } else if (!sameProject) {
+        setMilestones([]);
+      }
       setReviewsByItem((prev) => reconcileByJson(prev, groupReviewsByItem(data.reviews ?? [])));
       setReviewSummaries((prev) => reconcileByJson(prev, data.review_summaries ?? {}));
       setLocks((prev) => reconcileByJson(prev, data.locks ?? []));
@@ -905,6 +945,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             }
             setReviewSummaries(boot.review_summaries ?? {});
             setItems(boot.items ?? []);
+            if (boot.milestones) {
+              setMilestones(sortMilestones(boot.milestones));
+            }
             setReviewsByItem(groupReviewsByItem(boot.reviews ?? []));
             setLastSyncedAt(Date.now());
           })
@@ -1200,6 +1243,33 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             const merged = mergeRunEvents(prev[ev.run_id] ?? [], [ev]);
             return pruneRunEventBuckets(prev, ev.run_id, merged, keep);
           });
+          break;
+        }
+        case 'milestone_updated': {
+          const milestone = event.data;
+          if (!milestone?.id) return;
+          if (!activeProjectRef.current || milestone.project_slug === activeProjectRef.current) {
+            setMilestones((prev) => sortMilestones(upsertByKey(prev, milestone, (m) => m.id)));
+          }
+          break;
+        }
+        case 'milestone_deleted': {
+          const { project_slug, milestone_id } = event.data;
+          if (!milestone_id) return;
+          if (!activeProjectRef.current || project_slug === activeProjectRef.current) {
+            setMilestones((prev) => prev.filter((m) => m.id !== milestone_id));
+            setItems((prev) => {
+              let changed = false;
+              const next = prev.map((it) => {
+                if (it.milestone_id === milestone_id) {
+                  changed = true;
+                  return { ...it, milestone_id: null };
+                }
+                return it;
+              });
+              return changed ? next : prev;
+            });
+          }
           break;
         }
       }
@@ -1847,6 +1917,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       parent_id?: string;
       blocked_by?: string[];
       acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+      milestone_id?: string;
     }) => {
       const slug = activeProjectRef.current || 'bridge';
       const created = await api.createItem({
@@ -1874,6 +1945,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         clear_parent?: boolean;
         blocked_by?: string[];
         acceptance_criteria?: AcceptanceCriterion[];
+        milestone_id?: string;
+        clear_milestone?: boolean;
       },
     ) => {
       const updated = await api.updateItem(id, patch);
@@ -1881,6 +1954,62 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       return updated;
     },
     [api, applyHubEvent],
+  );
+
+  const createMilestoneAction = useCallback(
+    async (payload: {
+      title: string;
+      description?: string;
+      status?: MilestoneStatus;
+      target_date?: string;
+      sort_order?: number;
+    }) => {
+      const slug = activeProjectRef.current || 'bridge';
+      const created = await api.createMilestone(slug, payload);
+      applyHubEvent({ type: 'milestone_updated', data: created });
+      showToast(`Created milestone: ${created.title}`, 'success');
+      return created;
+    },
+    [api, applyHubEvent, showToast],
+  );
+
+  const updateMilestoneAction = useCallback(
+    async (
+      id: string,
+      patch: {
+        title?: string;
+        description?: string;
+        status?: MilestoneStatus;
+        target_date?: string;
+        clear_target_date?: boolean;
+        sort_order?: number;
+      },
+    ) => {
+      const updated = await api.updateMilestone(id, patch);
+      applyHubEvent({ type: 'milestone_updated', data: updated });
+      showToast(`Updated milestone: ${updated.title}`, 'success');
+      return updated;
+    },
+    [api, applyHubEvent, showToast],
+  );
+
+  const deleteMilestoneAction = useCallback(
+    async (id: string) => {
+      const slug = activeProjectRef.current || '';
+      const res = await api.deleteMilestone(id);
+      applyHubEvent({
+        type: 'milestone_deleted',
+        data: { project_slug: slug, milestone_id: res.milestone_id || id },
+      });
+      showToast(
+        res.unscheduled_items > 0
+          ? `Deleted milestone (${res.unscheduled_items} item${res.unscheduled_items === 1 ? '' : 's'} moved to Unscheduled)`
+          : 'Deleted milestone',
+        'info',
+      );
+      return { unscheduled_items: res.unscheduled_items };
+    },
+    [api, applyHubEvent, showToast],
   );
 
   const claimItem = useCallback(
@@ -2367,6 +2496,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeProject,
       agents,
       items,
+      milestones,
       reviewsByItem,
       reviewSummaries,
       locks,
@@ -2436,6 +2566,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       updateProjectDispatchSettings: updateProjectDispatchSettingsAction,
       createItem: createItemAction,
       updateItem: updateItemAction,
+      createMilestone: createMilestoneAction,
+      updateMilestone: updateMilestoneAction,
+      deleteMilestone: deleteMilestoneAction,
       copyHandoff: copyHandoffAction,
       claimItem,
       releaseItem,
@@ -2475,6 +2608,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeProject,
       agents,
       items,
+      milestones,
       reviewsByItem,
       reviewSummaries,
       locks,
@@ -2542,6 +2676,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       updateProjectDispatchSettingsAction,
       createItemAction,
       updateItemAction,
+      createMilestoneAction,
+      updateMilestoneAction,
+      deleteMilestoneAction,
       copyHandoffAction,
       claimItem,
       releaseItem,

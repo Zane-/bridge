@@ -201,8 +201,33 @@ export interface WorkItem {
   blocked_by?: string[];
   acceptance_criteria?: AcceptanceCriterion[];
   external_readonly?: boolean;
+  milestone_id?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type MilestoneStatus = 'planned' | 'active' | 'completed' | 'archived';
+
+export interface MilestoneCounts {
+  total: number;
+  done: number;
+  in_progress: number;
+  in_review: number;
+  blocked: number;
+}
+
+export interface Milestone {
+  id: string;
+  project_slug: string;
+  title: string;
+  description: string;
+  status: MilestoneStatus;
+  target_date?: string | null;
+  sort_order: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  counts: MilestoneCounts;
 }
 
 export interface ReviewQueueEntry extends WorkItem, ReviewSummary {}
@@ -643,6 +668,7 @@ export interface BootstrapResponse {
   active_project?: string | null;
   agents: AgentPresence[];
   items: WorkItem[];
+  milestones?: Milestone[];
   reviews: ReviewRecord[];
   review_summaries?: Record<string, ReviewSummary>;
   locks: ResourceLock[];
@@ -866,6 +892,14 @@ export type HubEvent =
         scope_key: string;
         agent_id: string;
         event: RunEvent;
+      };
+    }
+  | { type: 'milestone_updated'; data: Milestone }
+  | {
+      type: 'milestone_deleted';
+      data: {
+        project_slug: string;
+        milestone_id: string;
       };
     };
 

@@ -12,7 +12,12 @@ import { Icon } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { AgentRole, CreatedToken, TokenRecord } from '@/types/bridge';
+import type {
+  AgentRole,
+  CreatedToken,
+  DispatchModelCatalogResponse,
+  TokenRecord,
+} from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
 
@@ -22,7 +27,14 @@ const ROLE_OPTIONS: { value: AgentRole; label: string; hint: string }[] = [
   { value: 'read_only', label: 'Read-only', hint: 'Observe board, chats & diffs only' },
 ];
 
-const MODEL_PRESETS = ['claude-opus-5-5', 'gemini-neon-high', 'gpt-5'];
+const FALLBACK_MODEL_PRESETS = [
+  'claude-opus-5-6',
+  'fable',
+  'claude-sonnet-5-6',
+  'gemini-4-neon-high',
+  'gemini-4-neon-xhigh',
+  'claude-opus-5-5',
+];
 
 function roleBadgeTone(role: AgentRole): 'accent' | 'neutral' | 'muted' {
   if (role === 'admin') return 'accent';
@@ -35,6 +47,7 @@ export function TokensSettingsCard() {
   const { api, agents, copyText } = useBridgeStore();
 
   const [tokens, setTokens] = useState<TokenRecord[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<DispatchModelCatalogResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -81,6 +94,14 @@ export function TokensSettingsCard() {
       .finally(() => {
         if (mounted) setLoading(false);
       });
+    api
+      .getDispatchModels()
+      .then((cat) => {
+        if (mounted) setModelCatalog(cat);
+      })
+      .catch(() => {
+        // Non-fatal: fallback presets remain available.
+      });
     return () => {
       mounted = false;
       setCreatedToken(null);
@@ -88,17 +109,33 @@ export function TokensSettingsCard() {
   }, [api]);
 
   const modelSuggestions = useMemo(() => {
-    const seen = new Set<string>(MODEL_PRESETS);
-    const out = [...MODEL_PRESETS];
-    for (const agent of agents) {
-      const m = agent.model.trim();
-      if (m && !seen.has(m)) {
-        seen.add(m);
-        out.push(m);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (id: string) => {
+      const trimmed = id.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    };
+    const typedAgent = agentId.trim().toLowerCase();
+    const matchedAgent = typedAgent
+      ? modelCatalog?.agents.find((a) => a.agent_id.toLowerCase() === typedAgent)
+      : undefined;
+    if (matchedAgent && modelCatalog) {
+      const harness = modelCatalog.harnesses.find(
+        (h) => h.runtime.toLowerCase() === matchedAgent.runtime.toLowerCase(),
+      );
+      for (const m of harness?.models ?? []) add(m.id);
+    } else if (modelCatalog && modelCatalog.harnesses.length > 0) {
+      for (const h of modelCatalog.harnesses) {
+        for (const m of h.models.slice(0, 4)) add(m.id);
       }
     }
-    return out.slice(0, 6);
-  }, [agents]);
+    for (const preset of FALLBACK_MODEL_PRESETS) add(preset);
+    for (const agent of agents) add(agent.model);
+    return out.slice(0, 10);
+  }, [agentId, agents, modelCatalog]);
 
   const activeTokens = useMemo(
     () => tokens.filter((t) => !t.revoked_at),
@@ -542,7 +579,7 @@ export function TokensSettingsCard() {
             <TextInput
               value={model}
               onChangeText={setModel}
-              placeholder="e.g. claude-opus-5-5 or gemini-neon-high"
+              placeholder="e.g. claude-opus-5-6 or gemini-4-neon-high"
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}

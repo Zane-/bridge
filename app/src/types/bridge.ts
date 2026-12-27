@@ -513,6 +513,49 @@ export interface AutopilotRun {
   created_at: string;
 }
 
+export type TurnPhase = 'default' | 'plan' | 'implement' | 'review';
+
+export interface ModelSelection {
+  model: string;
+  effort?: string | null;
+}
+
+export interface AgentPhaseModelOverrides {
+  default?: ModelSelection | null;
+  plan?: ModelSelection | null;
+  implement?: ModelSelection | null;
+  review?: ModelSelection | null;
+}
+
+export interface HarnessModelOption {
+  id: string;
+  label: string;
+  description?: string | null;
+  supports_effort: boolean;
+  effort_levels: string[];
+}
+
+export interface HarnessCatalog {
+  runtime: string;
+  display_name: string;
+  source: string;
+  models: HarnessModelOption[];
+}
+
+export interface AgentHarnessInfo {
+  agent_id: string;
+  display_name?: string | null;
+  runtime: string;
+  default_model?: string | null;
+  default_effort?: string | null;
+  allowed_projects: string[];
+}
+
+export interface DispatchModelCatalogResponse {
+  agents: AgentHarnessInfo[];
+  harnesses: HarnessCatalog[];
+}
+
 export interface ProjectDispatchLocalBaseline {
   enabled: boolean;
   allow_agent_worktree_edit: boolean;
@@ -528,6 +571,7 @@ export interface ProjectDispatchSettings {
   lead_agent?: string | null;
   auto_merge?: boolean | null;
   verify_suites?: VerifySuite[] | null;
+  model_overrides?: Record<string, AgentPhaseModelOverrides> | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
@@ -543,6 +587,7 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'lead_agent'
     | 'auto_merge'
     | 'verify_suites'
+    | 'model_overrides'
   >
 >;
 

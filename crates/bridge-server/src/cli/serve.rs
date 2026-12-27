@@ -541,6 +541,26 @@ fn local_project_baseline(cfg: &DispatchConfig) -> BTreeMap<String, LocalProject
         .collect()
 }
 
+fn populate_dispatch_baseline(baseline: &DispatchBaseline, dispatch_cfg: &DispatchConfig) {
+    baseline.set(local_project_baseline(dispatch_cfg));
+    baseline.set_repo_paths(
+        dispatch_cfg
+            .projects
+            .iter()
+            .map(|(slug, p)| (slug.trim().to_ascii_lowercase(), p.cwd.clone()))
+            .collect(),
+    );
+    baseline.set_model_catalog(bridge_dispatch::curated_model_catalog_for_config(
+        dispatch_cfg,
+    ));
+    let baseline_refresh = baseline.clone();
+    let cfg_for_discovery = dispatch_cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let discovered = bridge_dispatch::discover_model_catalog(&cfg_for_discovery);
+        baseline_refresh.set_model_catalog(discovered);
+    });
+}
+
 fn maybe_spawn_embedded_dispatcher(
     args: &ServeArgs,
     local_addr: SocketAddr,
@@ -600,14 +620,7 @@ fn maybe_spawn_embedded_dispatcher(
         return None;
     }
 
-    baseline.set(local_project_baseline(&dispatch_cfg));
-    baseline.set_repo_paths(
-        dispatch_cfg
-            .projects
-            .iter()
-            .map(|(slug, p)| (slug.trim().to_ascii_lowercase(), p.cwd.clone()))
-            .collect(),
-    );
+    populate_dispatch_baseline(baseline, &dispatch_cfg);
     let seed_agents = dispatch_cfg.agents.clone();
     let runner = match DispatcherRunner::from_config(dispatch_cfg, false, &BTreeMap::new()) {
         Ok(r) => r,

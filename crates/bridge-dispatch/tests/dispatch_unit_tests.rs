@@ -425,6 +425,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         prompt: "SECRET_PROMPT_BODY $(rm -rf /)".to_string(),
         timeout_secs: 600,
         model: Some("claude-opus-4-6".to_string()),
+        effort: None,
         allowed_tools: vec![
             "Read".to_string(),
             "mcp__bridge__bridge_read".to_string(),
@@ -505,6 +506,7 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         prompt: "SECRET_PROMPT_BODY $(rm -rf /)".to_string(),
         timeout_secs: 600,
         model: None,
+        effort: None,
         allowed_tools: vec![],
         extra_args: vec![],
         hooks: TurnHooks::default(),
@@ -756,6 +758,7 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
         ),
         timeout_secs: 120,
         model: None,
+        effort: None,
         allowed_tools: bridge_dispatch::DEFAULT_CLAUDE_READ_REVIEW_TOOLS
             .iter()
             .map(|s| (*s).to_string())
@@ -1138,6 +1141,7 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
         prompt: "Build feature".to_string(),
         timeout_secs: 600,
         model: None,
+        effort: None,
         allowed_tools: bridge_dispatch::DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
             .iter()
             .map(|s| (*s).to_string())
@@ -1474,6 +1478,7 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
         prompt: "Merge approved PR".to_string(),
         timeout_secs: 600,
         model: None,
+        effort: None,
         allowed_tools: bridge_dispatch::DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
             .iter()
             .map(|s| (*s).to_string())
@@ -1719,4 +1724,235 @@ fn live_project_settings_only_narrow_dispatch_toml() {
     // Rows for other projects are ignored.
     let p = EffectiveProjectPolicy::resolve(&base, "penny", std::slice::from_ref(&live));
     assert!(p.enabled && p.allows_agent("neon-mac"));
+}
+
+#[test]
+fn resolve_turn_phase_covers_all_phases() {
+    use bridge_core::TurnPhase;
+    use bridge_dispatch::{resolve_scope, resolve_turn_phase};
+
+    let check = |channel: &str,
+                 body: &str,
+                 profile: PermissionProfile,
+                 category: Option<&str>,
+                 lead: bool,
+                 expected: TurnPhase| {
+        let msg = sample_msg(
+            1,
+            "bridge",
+            channel,
+            "zane",
+            Some(AgentRole::Admin),
+            MessageSource::Web,
+            body,
+            vec!["opus-mac"],
+        );
+        let scope = resolve_scope(&msg.channel, &msg.body);
+        assert_eq!(
+            resolve_turn_phase(&msg, &scope, profile, category, lead),
+            expected,
+            "channel={channel} body={body}"
+        );
+    };
+
+    // 1. Explicit composer modes win over everything else.
+    check(
+        "thread:t1",
+        "[mode: plan] @opus-mac design the rollout",
+        PermissionProfile::WorktreeEdit,
+        None,
+        false,
+        TurnPhase::Plan,
+    );
+    check(
+        "thread:t1",
+        "[mode: build] @opus-mac implement it",
+        PermissionProfile::ReadReviewReply,
+        Some("rfcs"),
+        false,
+        TurnPhase::Implement,
+    );
+    check(
+        "reviews",
+        "[mode: discuss] @opus-mac quick question",
+        PermissionProfile::WorktreeEdit,
+        None,
+        false,
+        TurnPhase::Default,
+    );
+
+    // 2. #reviews channel or explicit review phrase -> Review.
+    check(
+        "reviews",
+        "@opus-mac please review PR #42",
+        PermissionProfile::WorktreeEdit,
+        None,
+        false,
+        TurnPhase::Review,
+    );
+    check(
+        "thread:t2",
+        "@opus-mac can you re-review @ abc1234?",
+        PermissionProfile::WorktreeEdit,
+        None,
+        false,
+        TurnPhase::Review,
+    );
+
+    // 3. Lead triage and RFC/architecture threads -> Plan.
+    check(
+        "thread:t3",
+        "@all let's tackle this",
+        PermissionProfile::ReadReviewReply,
+        None,
+        true,
+        TurnPhase::Plan,
+    );
+    check(
+        "thread:t4",
+        "@opus-mac thoughts on the caching design?",
+        PermissionProfile::ReadReviewReply,
+        Some("rfcs"),
+        false,
+        TurnPhase::Plan,
+    );
+
+    // 4. WorktreeEdit coding turns -> Implement; plain chat -> Default.
+    check(
+        "thread:t5",
+        "@opus-mac fix the scroll bug",
+        PermissionProfile::WorktreeEdit,
+        None,
+        false,
+        TurnPhase::Implement,
+    );
+    check(
+        "thread:t5",
+        "@opus-mac fix the scroll bug",
+        PermissionProfile::ReadReviewReply,
+        None,
+        false,
+        TurnPhase::Default,
+    );
+}
+
+#[test]
+fn resolve_turn_model_selection_layers_overrides_over_fallback() {
+    use bridge_core::{AgentPhaseModelOverrides, ModelSelection, TurnPhase};
+    use bridge_dispatch::resolve_turn_model_selection;
+
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "opus-mac".to_string(),
+        AgentPhaseModelOverrides {
+            default: Some(ModelSelection {
+                model: "claude-sonnet-5-6".to_string(),
+                effort: Some("medium".to_string()),
+            }),
+            plan: Some(ModelSelection {
+                model: "fable".to_string(),
+                effort: Some("high".to_string()),
+            }),
+            implement: Some(ModelSelection {
+                model: "claude-opus-5-6".to_string(),
+                effort: Some("medium".to_string()),
+            }),
+            review: Some(ModelSelection {
+                model: "claude-opus-5-6".to_string(),
+                effort: Some("high".to_string()),
+            }),
+        },
+    );
+    let proj = ProjectDispatchSettings {
+        project_slug: "bridge".to_string(),
+        model_overrides: Some(overrides),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        resolve_turn_model_selection("Opus-Mac", TurnPhase::Plan, Some(&proj), Some("opus")),
+        (Some("fable".to_string()), Some("high".to_string()))
+    );
+    assert_eq!(
+        resolve_turn_model_selection("opus-mac", TurnPhase::Implement, Some(&proj), Some("opus")),
+        (
+            Some("claude-opus-5-6".to_string()),
+            Some("medium".to_string())
+        )
+    );
+    assert_eq!(
+        resolve_turn_model_selection("opus-mac", TurnPhase::Review, Some(&proj), Some("opus")),
+        (
+            Some("claude-opus-5-6".to_string()),
+            Some("high".to_string())
+        )
+    );
+    assert_eq!(
+        resolve_turn_model_selection("opus-mac", TurnPhase::Default, Some(&proj), Some("opus")),
+        (
+            Some("claude-sonnet-5-6".to_string()),
+            Some("medium".to_string())
+        )
+    );
+    assert_eq!(
+        resolve_turn_model_selection(
+            "neon-mac",
+            TurnPhase::Implement,
+            Some(&proj),
+            Some("gemini-4-neon-high")
+        ),
+        (Some("gemini-4-neon-high".to_string()), None)
+    );
+}
+
+#[test]
+fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
+    let claude = ClaudeDriver::new(None);
+    let agy = AgyDriver::new(None);
+    let req = DriverTurnRequest {
+        agent_id: "opus-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "thread:effort".to_string(),
+        reply_channel: "thread:effort".to_string(),
+        cwd: PathBuf::from("/tmp/bridge"),
+        permission_profile: PermissionProfile::ReadReviewReply,
+        allow_approval_gated_merge: false,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "tok".to_string(),
+        session_id: "sid-eff-1".to_string(),
+        resume_existing: false,
+        prompt: "Review PR".to_string(),
+        timeout_secs: 300,
+        model: Some("claude-opus-5-6".to_string()),
+        effort: Some("high".to_string()),
+        allowed_tools: vec!["Read".to_string()],
+        extra_args: vec![
+            "--effort".to_string(),
+            "low".to_string(),
+            "--effort=medium".to_string(),
+            "--verbose".to_string(),
+        ],
+        hooks: TurnHooks::default(),
+    };
+
+    let cspec = claude
+        .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+        .expect("claude spec");
+    assert_eq!(
+        cspec.args.iter().filter(|a| *a == "--effort").count(),
+        1,
+        "stale --effort in extra_args should be stripped when per-turn effort is set"
+    );
+    let pos = cspec.args.iter().position(|a| a == "--effort").unwrap();
+    assert_eq!(cspec.args[pos + 1], "high");
+    assert!(!cspec.args.iter().any(|a| a.starts_with("--effort=")));
+    assert!(cspec.args.contains(&"--verbose".to_string()));
+
+    let aspec = agy
+        .build_command_spec(&req, Path::new("/tmp/agy.json"))
+        .expect("agy spec");
+    assert_eq!(aspec.args.iter().filter(|a| *a == "--effort").count(), 1);
+    let apos = aspec.args.iter().position(|a| a == "--effort").unwrap();
+    assert_eq!(aspec.args[apos + 1], "high");
+    assert!(aspec.args.contains(&"--verbose".to_string()));
 }

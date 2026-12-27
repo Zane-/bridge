@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    ActiveWaiter, AgentRole, Message, MessageSource, PermissionProfile, SYSTEM_AUTHOR_ID,
-    SessionRoute, is_expired,
+    ActiveWaiter, AgentRole, Message, MessageSource, ModelSelection, PermissionProfile,
+    ProjectDispatchSettings, SYSTEM_AUTHOR_ID, SessionRoute, TurnPhase, is_expired,
 };
 use jiff::Timestamp;
 
@@ -90,6 +90,144 @@ pub fn message_requests_read_only_mode(body: &str) -> bool {
         || trimmed
             .get(..12)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[mode: plan]"))
+}
+
+fn explicit_composer_phase(body: &str) -> Option<TurnPhase> {
+    let trimmed = body.trim_start();
+    if trimmed
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[mode: plan]"))
+    {
+        return Some(TurnPhase::Plan);
+    }
+    if trimmed
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[mode: build]"))
+    {
+        return Some(TurnPhase::Implement);
+    }
+    if trimmed
+        .get(..15)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[mode: discuss]"))
+    {
+        return Some(TurnPhase::Default);
+    }
+    None
+}
+
+fn body_looks_like_review_request(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "re-review",
+        "rereview",
+        "cross-review",
+        "cross-model review",
+        "review pr",
+        "review #",
+        "ready for review",
+        "please review",
+        "can you review",
+        "could you review",
+        "needs review",
+        "review this pr",
+        "review the pr",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn body_looks_like_plan_request(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "draft a plan",
+        "propose a plan",
+        "outline a plan",
+        "write a plan",
+        "create a plan",
+        "write an rfc",
+        "draft an rfc",
+        "design plan",
+        "implementation plan",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Classifies a single dispatched turn into a [`TurnPhase`] (`plan`, `implement`, `review`, or
+/// `default`) for per-project model & effort selection.
+///
+/// Priority order:
+/// 1. Explicit composer directive (`[mode: plan]`, `[mode: build]`, `[mode: discuss]`).
+/// 2. Review scope/channel (`#reviews`, `pr:*`) or explicit review/re-review request phrase.
+/// 3. Lead triage or explicit planning thread/request (`rfcs` / `architecture` when read-only).
+/// 4. Worktree editing turn (`PermissionProfile::WorktreeEdit`) -> `Implement`.
+/// 5. Otherwise `Default`.
+#[must_use]
+pub fn resolve_turn_phase(
+    trigger_message: &Message,
+    scope: &ResolvedScope,
+    turn_profile: PermissionProfile,
+    thread_category: Option<&str>,
+    is_lead_triage: bool,
+) -> TurnPhase {
+    if let Some(explicit) = explicit_composer_phase(&trigger_message.body) {
+        return explicit;
+    }
+
+    let ch_lower = trigger_message.channel.trim().to_ascii_lowercase();
+    if ch_lower == "reviews"
+        || scope.scope_key.starts_with("pr:")
+        || body_looks_like_review_request(&trigger_message.body)
+    {
+        return TurnPhase::Review;
+    }
+
+    if is_lead_triage {
+        return TurnPhase::Plan;
+    }
+
+    if matches!(turn_profile, PermissionProfile::WorktreeEdit) {
+        return TurnPhase::Implement;
+    }
+
+    if let Some(cat) = thread_category.map(str::trim)
+        && (cat.eq_ignore_ascii_case("rfcs")
+            || cat.eq_ignore_ascii_case("rfc")
+            || cat.eq_ignore_ascii_case("architecture"))
+    {
+        return TurnPhase::Plan;
+    }
+
+    if body_looks_like_plan_request(&trigger_message.body) {
+        return TurnPhase::Plan;
+    }
+
+    TurnPhase::Default
+}
+
+/// Resolves the effective `(model, effort)` for a turn by layering the project's per-agent,
+/// per-phase override on top of the agent's baseline `dispatch.toml` model.
+#[must_use]
+pub fn resolve_turn_model_selection(
+    agent_id: &str,
+    phase: TurnPhase,
+    project_settings: Option<&ProjectDispatchSettings>,
+    fallback_model: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let key = agent_id.trim().to_ascii_lowercase();
+    if let Some(sel) = project_settings
+        .and_then(|ps| ps.model_overrides.as_ref())
+        .and_then(|map| map.get(&key))
+        .and_then(|overrides| overrides.resolve_for_phase(phase))
+    {
+        return (Some(sel.model.clone()), sel.effort.clone());
+    }
+    let fallback = fallback_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToString::to_string);
+    let _ = ModelSelection::default();
+    (fallback, None)
 }
 
 /// Resolves the effective [`PermissionProfile`] for a single dispatched turn on a project.

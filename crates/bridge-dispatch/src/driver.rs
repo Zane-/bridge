@@ -184,6 +184,8 @@ pub struct DriverTurnRequest {
     pub timeout_secs: u64,
     /// Optional model override.
     pub model: Option<String>,
+    /// Optional reasoning effort override forwarded as `--effort <level>`.
+    pub effort: Option<String>,
     /// Allowed tool patterns (used by `ClaudeDriver`).
     pub allowed_tools: Vec<String>,
     /// Extra CLI flags.
@@ -412,7 +414,17 @@ impl ClaudeDriver {
             args.push(model.to_string());
         }
 
-        args.extend(req.extra_args.iter().cloned());
+        let effort_override = req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty());
+        if let Some(effort) = effort_override {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
+        }
+
+        push_extra_args_filtering_effort(&mut args, &req.extra_args, effort_override.is_some());
 
         Ok(CommandSpec {
             program: self.binary.clone(),
@@ -420,6 +432,29 @@ impl ClaudeDriver {
             cwd: req.cwd.clone(),
             stdin_prompt: req.prompt.clone(),
         })
+    }
+}
+
+/// Appends `extra_args` into `args`, skipping any `--effort <val>` or `--effort=<val>` entry
+/// when an explicit per-turn `effort` override is already being emitted.
+fn push_extra_args_filtering_effort(
+    args: &mut Vec<String>,
+    extra_args: &[String],
+    skip_effort: bool,
+) {
+    let mut i = 0;
+    while i < extra_args.len() {
+        let trimmed = extra_args[i].trim();
+        if skip_effort && trimmed == "--effort" {
+            i += if i + 1 < extra_args.len() { 2 } else { 1 };
+            continue;
+        }
+        if skip_effort && trimmed.starts_with("--effort=") {
+            i += 1;
+            continue;
+        }
+        args.push(extra_args[i].clone());
+        i += 1;
     }
 }
 
@@ -772,7 +807,17 @@ impl AgyDriver {
             args.push(model.to_string());
         }
 
-        args.extend(req.extra_args.iter().cloned());
+        let effort_override = req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty());
+        if let Some(effort) = effort_override {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
+        }
+
+        push_extra_args_filtering_effort(&mut args, &req.extra_args, effort_override.is_some());
         // Go flag parser requires `--print=<prompt>` attached so arbitrary prompts never collide with flags.
         args.push(format!("--print={}", req.prompt));
 

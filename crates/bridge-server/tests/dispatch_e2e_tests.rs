@@ -439,3 +439,130 @@ async fn per_project_dispatch_settings_rbac_patch_semantics_and_bootstrap() -> R
 
     Ok(())
 }
+
+fn sample_model_catalog() -> bridge_core::DispatchModelCatalogResponse {
+    use bridge_core::{
+        AgentHarnessInfo, DispatchModelCatalogResponse, curated_agy_catalog, curated_claude_catalog,
+    };
+    DispatchModelCatalogResponse {
+        agents: vec![
+            AgentHarnessInfo {
+                agent_id: "opus-mac".to_string(),
+                display_name: Some("Tuppence".to_string()),
+                runtime: "claude".to_string(),
+                default_model: None,
+                default_effort: None,
+                allowed_projects: vec!["bridge".to_string()],
+            },
+            AgentHarnessInfo {
+                agent_id: "neon-mac".to_string(),
+                display_name: Some("Neon".to_string()),
+                runtime: "agy".to_string(),
+                default_model: None,
+                default_effort: None,
+                allowed_projects: vec!["bridge".to_string()],
+            },
+        ],
+        harnesses: vec![curated_claude_catalog(), curated_agy_catalog()],
+    }
+}
+
+#[tokio::test]
+async fn model_catalog_and_per_phase_overrides_validated() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    server
+        .dispatch_baseline
+        .set_model_catalog(sample_model_catalog());
+
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, agent_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    server
+        .post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({ "slug": "bridge", "name": "Bridge" }),
+            StatusCode::OK,
+        )
+        .await?;
+
+    // Any authenticated caller can fetch the validated per-harness model catalog.
+    let catalog = server
+        .get_json("/api/dispatch/models", Some(&agent_tok))
+        .await?;
+    assert_eq!(catalog["agents"].as_array().unwrap().len(), 2);
+    let claude_models = catalog["harnesses"][0]["models"].as_array().unwrap();
+    assert!(claude_models.iter().any(|m| m["id"] == "fable"));
+    assert!(claude_models.iter().any(|m| m["id"] == "claude-opus-5-6"));
+
+    // Invalid model name (e.g. `opus-5.6-high`) and effort on baked-tier agy model are rejected.
+    for bad_payload in [
+        json!({ "model_overrides": { "opus-mac": { "review": { "model": "opus-5.6-high" } } } }),
+        json!({ "model_overrides": { "neon-mac": { "review": { "model": "gemini-4-neon-high", "effort": "xhigh" } } } }),
+    ] {
+        assert_eq!(
+            server
+                .patch_status(
+                    "/api/dispatch/projects/bridge",
+                    Some(&admin_tok),
+                    bad_payload,
+                )
+                .await?,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // Valid per-phase overrides persist cleanly and survive round-trips.
+    let saved: Value = server
+        .patch_json(
+            "/api/dispatch/projects/bridge",
+            Some(&admin_tok),
+            json!({
+                "model_overrides": {
+                    "@Opus-Mac": {
+                        "plan": { "model": "fable", "effort": "high" },
+                        "implement": { "model": "claude-opus-5-6", "effort": "medium" },
+                        "review": { "model": "claude-opus-5-6", "effort": "high" }
+                    },
+                    "neon-mac": {
+                        "plan": { "model": "gemini-4-neon-xhigh" },
+                        "implement": { "model": "gemini-4-neon-medium" },
+                        "review": { "model": "gemini-4-neon-high" }
+                    }
+                }
+            }),
+        )
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        saved["model_overrides"]["opus-mac"]["plan"],
+        json!({ "model": "fable", "effort": "high" })
+    );
+    assert_eq!(
+        saved["model_overrides"]["opus-mac"]["implement"],
+        json!({ "model": "claude-opus-5-6", "effort": "medium" })
+    );
+    assert_eq!(
+        saved["model_overrides"]["opus-mac"]["review"],
+        json!({ "model": "claude-opus-5-6", "effort": "high" })
+    );
+    assert_eq!(
+        saved["model_overrides"]["neon-mac"]["plan"],
+        json!({ "model": "gemini-4-neon-xhigh" })
+    );
+
+    // Explicit null clears model_overrides back to inherited defaults.
+    let cleared: Value = server
+        .patch_json(
+            "/api/dispatch/projects/bridge",
+            Some(&admin_tok),
+            json!({ "model_overrides": null }),
+        )
+        .await?
+        .json()
+        .await?;
+    assert_eq!(cleared["model_overrides"], Value::Null);
+
+    Ok(())
+}

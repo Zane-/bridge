@@ -521,7 +521,8 @@ pub(crate) fn upsert_agent_dispatch_settings(
 
 const PROJECT_SETTINGS_COLUMNS: &str = "
     project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
-    allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge, verify_suites_json
+    allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge, verify_suites_json,
+    model_overrides_json
 ";
 
 fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSettings> {
@@ -565,6 +566,18 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
             )
         })
         .transpose()?;
+    let model_overrides_raw: Option<String> = row.get(10).map_err(|err| {
+        map_sqlite_err("read dispatch_project_settings.model_overrides_json", &err)
+    })?;
+    let model_overrides =
+        model_overrides_raw
+            .as_deref()
+            .map(|raw| {
+                decode_json::<
+                    std::collections::BTreeMap<String, bridge_core::AgentPhaseModelOverrides>,
+                >("dispatch_project_settings.model_overrides_json", raw)
+            })
+            .transpose()?;
     Ok(ProjectDispatchSettings {
         project_slug: row
             .get(0)
@@ -584,6 +597,7 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
             .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_by", &err))?,
         auto_merge: read(8, "auto_merge")?.map(|v| v != 0),
         verify_suites,
+        model_overrides,
         local: None,
     })
 }
@@ -669,6 +683,14 @@ fn normalize_project_dispatch_settings(
             Some(bridge_core::normalize_verify_suites(suites)?)
         };
     }
+    if let Some(overrides) = settings.model_overrides.take() {
+        let normalized = bridge_core::normalize_model_overrides(overrides)?;
+        settings.model_overrides = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+    }
     Ok(settings)
 }
 
@@ -714,12 +736,17 @@ pub(crate) fn patch_project_dispatch_settings(
         .as_ref()
         .map(|list| encode_json("dispatch_project_settings.verify_suites_json", list))
         .transpose()?;
+    let model_overrides_json = row
+        .model_overrides
+        .as_ref()
+        .map(|map| encode_json("dispatch_project_settings.model_overrides_json", map))
+        .transpose()?;
     tx.execute(
         "INSERT INTO dispatch_project_settings (
             project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
             allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge,
-            verify_suites_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            verify_suites_json, model_overrides_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(project_slug) DO UPDATE SET
             enabled = excluded.enabled,
             allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
@@ -729,7 +756,8 @@ pub(crate) fn patch_project_dispatch_settings(
             updated_at = excluded.updated_at,
             updated_by = excluded.updated_by,
             auto_merge = excluded.auto_merge,
-            verify_suites_json = excluded.verify_suites_json",
+            verify_suites_json = excluded.verify_suites_json,
+            model_overrides_json = excluded.model_overrides_json",
         params![
             row.project_slug,
             row.enabled.map(i64::from),
@@ -741,6 +769,7 @@ pub(crate) fn patch_project_dispatch_settings(
             row.updated_by.as_deref(),
             row.auto_merge.map(i64::from),
             suites_json,
+            model_overrides_json,
         ],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;

@@ -899,6 +899,7 @@ mod tests {
             prompt: "Scope: thread:live-test\nPlease inspect main.rs".to_string(),
             timeout_secs: 15,
             model: None,
+            effort: None,
             allowed_tools: Vec::new(),
             extra_args: Vec::new(),
             hooks: TurnHooks {

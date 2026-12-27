@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use bridge_core::{BridgeStore, LocalProjectDispatch, ProjectDispatchSettings};
+use bridge_core::{
+    BridgeStore, DispatchModelCatalogResponse, LocalProjectDispatch, ProjectDispatchSettings,
+};
 use bridge_mcp::{BridgeHooks, McpState};
 use tokio::sync::watch;
 
@@ -37,6 +39,7 @@ pub struct AppState {
 struct DispatchBaselineInner {
     projects: BTreeMap<String, LocalProjectDispatch>,
     repo_paths: BTreeMap<String, PathBuf>,
+    model_catalog: Option<DispatchModelCatalogResponse>,
 }
 
 /// Shared, read-mostly map of project slug → local `dispatch.toml` values and repo paths.
@@ -56,6 +59,24 @@ impl DispatchBaseline {
         if let Ok(mut guard) = self.0.write() {
             guard.repo_paths = repo_paths;
         }
+    }
+
+    /// Replaces the validated per-harness model catalog served by `GET /api/dispatch/models`.
+    pub fn set_model_catalog(&self, catalog: DispatchModelCatalogResponse) {
+        if let Ok(mut guard) = self.0.write() {
+            guard.model_catalog = Some(catalog);
+        }
+    }
+
+    /// Returns the validated per-harness model catalog (falling back to curated catalogs when
+    /// no embedded dispatcher is loaded).
+    #[must_use]
+    pub fn model_catalog(&self) -> DispatchModelCatalogResponse {
+        self.0
+            .read()
+            .ok()
+            .and_then(|g| g.model_catalog.clone())
+            .unwrap_or_else(DispatchModelCatalogResponse::curated_default)
     }
 
     /// Returns the configured local repo root for `project_slug`, if present in `dispatch.toml`.

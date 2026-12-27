@@ -1,5 +1,6 @@
 //! Core entity structs and real-time hub events.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use super::enums::{
     ItemStatus, MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 use crate::auth::redact_webhook_url;
+use crate::model_catalog::AgentPhaseModelOverrides;
 
 const fn default_one() -> u32 {
     1
@@ -93,6 +95,9 @@ pub struct ProjectDispatchSettings {
     /// admin-only REST settings endpoint; never read from the commit under test.
     #[serde(default)]
     pub verify_suites: Option<Vec<crate::verify::VerifySuite>>,
+    /// Per-agent, per-phase model and effort overrides (`agent_id` -> `{ default, plan, implement, review }`).
+    #[serde(default)]
+    pub model_overrides: Option<BTreeMap<String, AgentPhaseModelOverrides>>,
     /// RFC 3339 UTC timestamp of the last update.
     #[serde(default)]
     pub updated_at: Option<String>,

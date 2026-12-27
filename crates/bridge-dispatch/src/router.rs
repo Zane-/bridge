@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use bridge_core::{
     ActiveWaiter, AgentRole, Message, MessageSource, ModelSelection, PermissionProfile,
-    ProjectDispatchSettings, SYSTEM_AUTHOR_ID, SessionRoute, TurnPhase, is_expired,
+    ProjectDispatchSettings, SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, is_expired,
 };
 use jiff::Timestamp;
 
@@ -203,6 +203,61 @@ pub fn resolve_turn_phase(
     }
 
     TurnPhase::Default
+}
+
+/// Maps a resolved [`TurnPhase`] (from [`resolve_turn_phase`]) to a [`SkillMode`] so skill
+/// injection and per-phase model selection share one authoritative turn classifier.
+///
+/// Autopilot health-check system wakeups always map to [`SkillMode::HealthCheck`].
+#[must_use]
+pub fn skill_mode_for_turn_phase(
+    turn_phase: TurnPhase,
+    turn_profile: PermissionProfile,
+    trigger_message: &Message,
+) -> SkillMode {
+    if is_bridge_system_message(trigger_message) {
+        let body_lower = trigger_message.body.to_ascii_lowercase();
+        let is_health_audit = body_lower.contains("project health audit")
+            || body_lower.contains("health check")
+            || body_lower.contains("health_check")
+            || trigger_message
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("health"));
+        if is_health_audit {
+            return SkillMode::HealthCheck;
+        }
+    }
+
+    match turn_phase {
+        TurnPhase::Plan => SkillMode::Plan,
+        TurnPhase::Implement => SkillMode::Build,
+        TurnPhase::Review => SkillMode::Review,
+        TurnPhase::Default => match turn_profile {
+            PermissionProfile::WorktreeEdit => SkillMode::Build,
+            PermissionProfile::ReadReviewReply => SkillMode::Plan,
+        },
+    }
+}
+
+/// Classifies a turn's [`SkillMode`] by delegating to [`resolve_turn_phase`] and
+/// [`skill_mode_for_turn_phase`] (keeping skills aligned with per-phase model routing).
+#[must_use]
+pub fn infer_turn_skill_mode(
+    trigger_message: &Message,
+    scope: &ResolvedScope,
+    turn_profile: PermissionProfile,
+    thread_category: Option<&str>,
+    is_lead_triage: bool,
+) -> SkillMode {
+    let phase = resolve_turn_phase(
+        trigger_message,
+        scope,
+        turn_profile,
+        thread_category,
+        is_lead_triage,
+    );
+    skill_mode_for_turn_phase(phase, turn_profile, trigger_message)
 }
 
 /// Resolves the effective `(model, effort)` for a turn by layering the project's per-agent,

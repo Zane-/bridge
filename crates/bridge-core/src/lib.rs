@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
 pub mod runs;
+pub mod skill;
 pub mod store;
 pub mod time;
 pub mod types;
@@ -57,6 +58,13 @@ pub use model_family::{
 pub use runs::{
     AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
     RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,
+};
+pub use skill::{
+    CreateProjectSkill, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, MAX_SKILL_BODY_CHARS,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_PROJECT,
+    MAX_SKILLS_PROMPT_CHAR_BUDGET, ProjectSkill, ProjectSkillsResponse, SelectedSkills, SkillMode,
+    SkillSource, UpdateProjectSkill, ValidatedSkillSpec, parse_skill_markdown,
+    select_skills_for_mode, validate_skill_spec,
 };
 pub use store::{
     AcquireLock, ApprovalFilter, BridgeStore, ChatSearchQuery, ClaimDispatch, ClaimItem,

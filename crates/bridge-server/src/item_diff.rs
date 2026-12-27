@@ -137,7 +137,7 @@ fn base_refresh_due(repo: &Path, base_ref: &str) -> bool {
 
 /// Best-effort, throttled `git fetch` of `origin/<base_ref>` so the merge-base doesn't lag
 /// behind PRs merged through the GitHub API. Failures keep the existing local ref.
-async fn refresh_base_ref(repo: &Path, base_ref: &str) {
+pub(crate) async fn refresh_base_ref(repo: &Path, base_ref: &str) {
     if !base_refresh_due(repo, base_ref) {
         return;
     }

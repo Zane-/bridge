@@ -892,6 +892,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         prior_context: &prior,
         new_messages: &new_msgs,
         lead_roster: None,
+        skills_section: None,
     });
     assert!(prompt.contains("[FORUM THREAD CONTEXT]"));
     assert!(prompt.contains("Title: Migrate web to react native?"));
@@ -921,6 +922,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         prior_context: &[],
         new_messages: &[],
         lead_roster: None,
+        skills_section: None,
     });
     assert!(wt_prompt.contains("Worktree branch: bridge/neon-mac/thread-t1"));
     assert!(wt_prompt.contains("Working directory: /tmp/wt/bridge/neon-mac/thread-t1"));
@@ -947,6 +949,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         prior_context: &[],
         new_messages: &[],
         lead_roster: None,
+        skills_section: None,
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
@@ -968,6 +971,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         prior_context: &[],
         new_messages: &[],
         lead_roster: Some(&roster),
+        skills_section: None,
     });
     assert!(lead_prompt.contains("[LEAD TRIAGE]"));
     assert!(lead_prompt.contains("Other agents on this project: @neon-mac."));
@@ -2036,4 +2040,183 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
     );
     assert_eq!(parsed.denied_actions, vec!["Bash: command".to_string()]);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn skill_mode_aligns_with_resolve_turn_phase_including_thread_reviews() {
+    use bridge_core::SkillMode;
+    use bridge_dispatch::{ResolvedScope, infer_turn_skill_mode};
+
+    let thread_scope = ResolvedScope {
+        scope_key: "thread:t1".to_string(),
+        reply_channel: "thread:t1".to_string(),
+    };
+    let build_msg = sample_msg(
+        101,
+        "bridge",
+        "thread:t1",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::Web,
+        "@neon-mac implement project skills",
+        vec!["neon-mac"],
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &build_msg,
+            &thread_scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        SkillMode::Build
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &build_msg,
+            &thread_scope,
+            PermissionProfile::ReadReviewReply,
+            None,
+            false
+        ),
+        SkillMode::Plan
+    );
+
+    // Crucial fix from review #3167b81d: a review request inside a thread on a worktree_edit
+    // agent matches resolve_turn_phase -> TurnPhase::Review -> SkillMode::Review (NOT Build).
+    let thread_review_msg = sample_msg(
+        102,
+        "bridge",
+        "thread:t1",
+        "opus-mac",
+        Some(AgentRole::Agent),
+        MessageSource::Mcp,
+        "@neon-mac please review PR #49",
+        vec!["neon-mac"],
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &thread_review_msg,
+            &thread_scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        SkillMode::Review
+    );
+
+    let plan_msg = sample_msg(
+        103,
+        "bridge",
+        "thread:t1",
+        "zane",
+        Some(AgentRole::Admin),
+        MessageSource::Web,
+        "[mode: plan] @neon-mac design skills API",
+        vec!["neon-mac"],
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &plan_msg,
+            &thread_scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        SkillMode::Plan
+    );
+
+    let health_scope = ResolvedScope {
+        scope_key: "channel:general".to_string(),
+        reply_channel: "general".to_string(),
+    };
+    let health_msg = sample_msg(
+        104,
+        "bridge",
+        "general",
+        "bridge",
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "[Autopilot: Health Check] Project health audit for **bridge** (2 items):",
+        vec!["neon-mac"],
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &health_msg,
+            &health_scope,
+            PermissionProfile::ReadReviewReply,
+            None,
+            false
+        ),
+        SkillMode::HealthCheck
+    );
+}
+
+#[test]
+fn skills_prompt_injection_respects_mode_and_budget() {
+    use bridge_core::{ProjectSkill, SkillMode, SkillSource, select_skills_for_mode};
+
+    let review_msg = sample_msg(
+        105,
+        "bridge",
+        "reviews",
+        "opus-mac",
+        Some(AgentRole::Agent),
+        MessageSource::Mcp,
+        "@neon-mac please review PR #50",
+        vec!["neon-mac"],
+    );
+    let skills = vec![
+        ProjectSkill {
+            id: "admin-1".to_string(),
+            project_slug: "bridge".to_string(),
+            name: "review-checklist".to_string(),
+            description: "Strict cross-model review checklist".to_string(),
+            modes: vec![SkillMode::Review],
+            body: "Verify security invariants and test coverage.".to_string(),
+            enabled: true,
+            source: SkillSource::Admin,
+            path: None,
+            created_by: Some("zane".to_string()),
+            created_at: None,
+            updated_at: None,
+        },
+        ProjectSkill {
+            id: "repo:.bridge/skills/build-only/SKILL.md".to_string(),
+            project_slug: "bridge".to_string(),
+            name: "build-only".to_string(),
+            description: "Build playbook".to_string(),
+            modes: vec![SkillMode::Build],
+            body: "Run cargo fmt and clippy.".to_string(),
+            enabled: true,
+            source: SkillSource::Repo,
+            path: Some(".bridge/skills/build-only/SKILL.md".to_string()),
+            created_by: None,
+            created_at: None,
+            updated_at: None,
+        },
+    ];
+
+    let selected = select_skills_for_mode(&skills, SkillMode::Review, 2_000);
+    assert_eq!(selected.active_names, vec!["review-checklist"]);
+    let prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "neon-mac",
+        project: None,
+        thread: None,
+        project_slug: "bridge",
+        scope_key: "pr:50",
+        reply_channel: "reviews",
+        permission_profile: PermissionProfile::WorktreeEdit,
+        cwd: None,
+        worktree_branch: None,
+        allow_approval_gated_merge: false,
+        resumed: false,
+        prior_context: &[],
+        new_messages: &[review_msg],
+        lead_roster: None,
+        skills_section: Some(&selected.prompt_section),
+    });
+    assert!(prompt.contains("[PROJECT SKILLS (mode: review)]"));
+    assert!(prompt.contains("Verify security invariants and test coverage."));
+    assert!(!prompt.contains("Run cargo fmt and clippy."));
 }

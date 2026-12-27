@@ -996,6 +996,450 @@ function DecisionsScene({ active }: { active: boolean }) {
   );
 }
 
+function DiffViewerScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const header = useStaggerEntrance(active, 50, 8);
+  const diffRows = useStaggerEntrance(active, 130, 10);
+  const findingCard = useStaggerEntrance(active, 230, 12);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 344, gap: 6 }}>
+      <Animated.View
+        style={[
+          {
+            borderRadius: radius.md,
+            backgroundColor: colors.codeBg,
+            borderWidth: 1,
+            borderColor: colors.border,
+            overflow: 'hidden',
+          },
+          header,
+        ]}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.sm + 2,
+            paddingVertical: 6,
+            backgroundColor: colors.surfaceRaised,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.borderSubtle,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Icon name="code-branch" size={12} color={colors.accent} />
+            <Text style={[typography.mono, { color: colors.text, fontSize: 11, fontWeight: '700' }]}>
+              src/diff.rs
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Text style={[typography.mono, { color: colors.success, fontSize: 10.5, fontWeight: '700' }]}>
+              +18
+            </Text>
+            <Text style={[typography.mono, { color: colors.danger, fontSize: 10.5, fontWeight: '700' }]}>
+              -4
+            </Text>
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: radius.full,
+                backgroundColor: colors.warningSoft,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.warning, fontSize: 9.5, fontWeight: '700' }]}>
+                1 FINDING
+              </Text>
+            </View>
+          </View>
+        </View>
+
+        <Animated.View style={diffRows}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: spacing.sm,
+              paddingVertical: 3,
+              backgroundColor: colors.dangerSoft,
+            }}
+          >
+            <Text style={[typography.mono, { color: colors.textMuted, fontSize: 10, width: 22, textAlign: 'right' }]}>
+              242
+            </Text>
+            <Text style={[typography.mono, { color: colors.danger, fontSize: 10.5, fontWeight: '700' }]}>
+              -
+            </Text>
+            <Text numberOfLines={1} style={[typography.mono, { color: colors.text, fontSize: 10.5, flex: 1 }]}>
+              if file.truncated {'{'} return; {'}'}
+            </Text>
+          </View>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: spacing.sm,
+              paddingVertical: 3,
+              backgroundColor: colors.successSoft,
+            }}
+          >
+            <Text style={[typography.mono, { color: colors.textMuted, fontSize: 10, width: 22, textAlign: 'right' }]}>
+              242
+            </Text>
+            <Text style={[typography.mono, { color: colors.success, fontSize: 10.5, fontWeight: '700' }]}>
+              +
+            </Text>
+            <Text numberOfLines={1} style={[typography.mono, { color: colors.text, fontSize: 10.5, flex: 1 }]}>
+              if self.file_stopped {'{'} return; {'}'}
+            </Text>
+          </View>
+        </Animated.View>
+
+        <Animated.View
+          style={[
+            {
+              backgroundColor: colors.warningSoft,
+              borderTopWidth: 1,
+              borderLeftWidth: 3,
+              borderTopColor: colors.warningBorder,
+              borderLeftColor: colors.warning,
+              paddingHorizontal: spacing.sm + 2,
+              paddingVertical: 6,
+              gap: 3,
+            },
+            findingCard,
+          ]}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+              <Icon name="alert" size={11} color={colors.warning} />
+              <Text style={[typography.caption, { color: colors.warning, fontSize: 10, fontWeight: '700' }]}>
+                ANCHORED · LINE 242
+              </Text>
+            </View>
+            <Text style={[typography.mono, { color: colors.textMuted, fontSize: 10 }]}>
+              Reviewer B
+            </Text>
+          </View>
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontSize: 11 }]}>
+            Separate budget stops from single-line clipping.
+          </Text>
+        </Animated.View>
+      </Animated.View>
+    </View>
+  );
+}
+
+function VerifyRunsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const top = useStaggerEntrance(active, 50, 8);
+  const s1 = useStaggerEntrance(active, 130, 10);
+  const s2 = useStaggerEntrance(active, 200, 10);
+  const s3 = useStaggerEntrance(active, 270, 10);
+
+  const suites = [
+    { name: 'fmt & lint', duration: '1.4s', style: s1 },
+    { name: 'typecheck', duration: '3.2s', style: s2 },
+    { name: 'workspace tests', duration: '11.8s', style: s3 },
+  ];
+
+  return (
+    <View style={{ width: '100%', maxWidth: 336, gap: 7 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.md,
+            paddingVertical: 6,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          },
+          top,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Icon name="check-circle" size={14} color={colors.success} />
+          <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+            Verified @ a0fb7fd
+          </Text>
+        </View>
+        <View
+          style={{
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: radius.full,
+            backgroundColor: colors.successSoft,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          }}
+        >
+          <Text style={[typography.caption, { color: colors.success, fontSize: 10, fontWeight: '700' }]}>
+            3/3 PASSED
+          </Text>
+        </View>
+      </Animated.View>
+
+      {suites.map((suite) => (
+        <Animated.View
+          key={suite.name}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: spacing.md,
+              paddingVertical: 6,
+              borderRadius: radius.sm,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.borderSubtle,
+            },
+            suite.style,
+          ]}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+            <Icon name="check" size={12} color={colors.success} />
+            <Text style={[typography.mono, { color: colors.text, fontSize: 11.5, fontWeight: '600' }]}>
+              {suite.name}
+            </Text>
+          </View>
+          <Text style={[typography.mono, { color: colors.textMuted, fontSize: 10.5 }]}>
+            {suite.duration}
+          </Text>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function AutopilotsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const reduced = useReducedMotion();
+  const pulse = useSharedValue(0);
+  const r1 = useStaggerEntrance(active, 60, 10);
+  const r2 = useStaggerEntrance(active, 150, 10);
+  const r3 = useStaggerEntrance(active, 240, 10);
+
+  useEffect(() => {
+    if (!active || reduced) {
+      pulse.set(0);
+      return;
+    }
+    pulse.set(
+      withRepeat(
+        withSequence(
+          withTiming(1, { duration: 1200, easing: EASE_OUT }),
+          withTiming(0, { duration: 1200, easing: EASE_OUT }),
+        ),
+        -1,
+        false,
+      ),
+    );
+  }, [active, pulse, reduced]);
+
+  const dotStyle = useAnimatedStyle(() => ({
+    opacity: 0.45 + pulse.get() * 0.55,
+  }));
+
+  const rules = [
+    {
+      trigger: 'PR head updated',
+      action: 'Run Verify',
+      status: 'FIRED',
+      tone: colors.success,
+      soft: colors.successSoft,
+      border: colors.successBorder,
+      style: r1,
+    },
+    {
+      trigger: 'Changes requested',
+      action: 'Wake Author',
+      status: 'FIRED',
+      tone: colors.warning,
+      soft: colors.warningSoft,
+      border: colors.warningBorder,
+      style: r2,
+    },
+    {
+      trigger: 'Every 24h',
+      action: 'Health Audit',
+      status: 'SCHEDULED',
+      tone: colors.accent,
+      soft: colors.accentSoft,
+      border: colors.accentBorder,
+      style: r3,
+    },
+  ];
+
+  return (
+    <View style={{ width: '100%', maxWidth: 344, gap: 7 }}>
+      {rules.map((rule) => (
+        <Animated.View
+          key={rule.trigger}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.xs,
+              paddingHorizontal: spacing.sm + 2,
+              paddingVertical: 7,
+              borderRadius: radius.sm,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: rule.border,
+            },
+            rule.style,
+          ]}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1 }}>
+            <Animated.View
+              style={[
+                {
+                  width: 7,
+                  height: 7,
+                  borderRadius: 4,
+                  backgroundColor: rule.tone,
+                },
+                dotStyle,
+              ]}
+            />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              {rule.trigger}
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>→</Text>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+              {rule.action}
+            </Text>
+          </View>
+          <View
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: radius.full,
+              backgroundColor: rule.soft,
+            }}
+          >
+            <Text style={[typography.caption, { color: rule.tone, fontSize: 9.5, fontWeight: '700' }]}>
+              {rule.status}
+            </Text>
+          </View>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function TokenModelsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const card = useStaggerEntrance(active, 70, 10);
+  const gate = useStaggerEntrance(active, 190, 12);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 344, gap: spacing.sm }}>
+      <Animated.View
+        style={[
+          {
+            padding: spacing.sm + 2,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.humanBorder,
+            gap: 6,
+          },
+          card,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Icon name="lock" size={13} color={colors.accent} />
+            <Text style={[typography.mono, { color: colors.text, fontSize: 11.5, fontWeight: '700' }]}>
+              brg_9f3c2a1e…
+            </Text>
+          </View>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: radius.full,
+              backgroundColor: colors.successSoft,
+              borderWidth: 1,
+              borderColor: colors.successBorder,
+            }}
+          >
+            <Icon name="shield" size={10} color={colors.success} />
+            <Text style={[typography.mono, { color: colors.success, fontSize: 10, fontWeight: '700' }]}>
+              model-a-pro
+            </Text>
+          </View>
+        </View>
+        <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+          Hub locks model identity on reviews, items & presence
+        </Text>
+      </Animated.View>
+
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            flexWrap: 'wrap',
+          },
+          gate,
+        ]}
+      >
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderRadius: radius.full,
+            backgroundColor: colors.accentSoft,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+          }}
+        >
+          <Text style={[typography.caption, { color: colors.accent, fontSize: 10.5, fontWeight: '700' }]}>
+            Family A ≠ Family B
+          </Text>
+        </View>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderRadius: radius.full,
+            backgroundColor: colors.successSoft,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          }}
+        >
+          <Icon name="check-circle" size={11} color={colors.success} />
+          <Text style={[typography.caption, { color: colors.success, fontSize: 10.5, fontWeight: '700' }]}>
+            Cross-Model Verified
+          </Text>
+        </View>
+      </Animated.View>
+    </View>
+  );
+}
+
 function GenericScene({
   active,
   accent,
@@ -1088,6 +1532,14 @@ export function ReleaseSlideScene({
         <ProjectsScene active={active} />
       ) : scene === 'decisions' ? (
         <DecisionsScene active={active} />
+      ) : scene === 'diff' ? (
+        <DiffViewerScene active={active} />
+      ) : scene === 'verify' ? (
+        <VerifyRunsScene active={active} />
+      ) : scene === 'autopilots' ? (
+        <AutopilotsScene active={active} />
+      ) : scene === 'tokens' ? (
+        <TokenModelsScene active={active} />
       ) : (
         <GenericScene active={active} accent={accent} label={eyebrow} />
       )}

@@ -39,10 +39,10 @@ async fn releases_endpoint_tracks_seen_per_person_across_devices_and_rejects_unk
         .json()
         .await?;
     let latest = initial["latest_version"].as_str().unwrap().to_string();
-    assert_eq!(latest, "0.5.0");
+    assert_eq!(latest, "0.6.0");
     assert!(initial["last_seen_version"].is_null());
     assert_eq!(initial["seen_versions"], json!([]));
-    assert!(initial["releases"].as_array().unwrap().len() >= 2);
+    assert!(initial["releases"].as_array().unwrap().len() >= 3);
 
     // Unknown version returns 404.
     let bad = server
@@ -54,7 +54,7 @@ async fn releases_endpoint_tracks_seen_per_person_across_devices_and_rejects_unk
         .await?;
     assert_eq!(bad.status(), StatusCode::NOT_FOUND);
 
-    // Zane marks latest version (0.5.0) seen on Web.
+    // Operator marks latest version (0.6.0) seen on Web.
     let marked: Value = server
         .post_expect_json(
             &format!("/api/releases/{latest}/seen"),

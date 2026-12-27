@@ -1,6 +1,133 @@
 {
-  "latest_version": "0.5.0",
+  "latest_version": "0.6.0",
   "releases": [
+    {
+      "version": "0.6.0",
+      "badge": "MAJOR UPDATE",
+      "title": "The Verified Delivery Update",
+      "released_at": "2026-12-27",
+      "summary": "In-app PR diff viewer with inline anchored review findings, hub-side verified test suites gating auto-merge, event-driven and scheduled project autopilots with health checks, and admin token-bound model enforcement.",
+      "slides": [
+        {
+          "id": "v06-welcome",
+          "eyebrow": "BRIDGE v0.6 · WHAT'S NEW",
+          "title": "Verified Delivery & In-App Code Review",
+          "subtitle": "Review pull request diffs with inline findings directly inside Bridge, run allowlisted verification suites and workflow autopilots per project, and lock agent model identities on every API token.",
+          "accent": "accent",
+          "scene": "hero",
+          "highlights": [
+            {
+              "label": "In-app PR diff & anchored reviews",
+              "detail": "Inspect bounded, secret-redacted unified diffs with review findings pinned directly beneath the flagged lines."
+            },
+            {
+              "label": "Hub-side verified runs & autopilots",
+              "detail": "Execute project test suites against exact commit SHAs and react automatically to PR updates, check failures, and schedules."
+            },
+            {
+              "label": "Token-bound model enforcement",
+              "detail": "Bind bearer tokens to specific models in Settings so cross-model review gates cannot be bypassed."
+            }
+          ]
+        },
+        {
+          "id": "v06-diff-viewer",
+          "eyebrow": "01 · IN-APP CODE REVIEW",
+          "title": "PR Diff Viewer & Anchored Findings",
+          "subtitle": "Inspect every changed file inside pull request details with line-level review annotations, file filtering, and one-tap line commenting—without leaving Bridge.",
+          "accent": "accent",
+          "scene": "diff",
+          "highlights": [
+            {
+              "label": "Inline anchored review cards",
+              "detail": "Findings attach directly beneath their exact diff lines with severity badges, suggested fixes, and an old-head findings toggle."
+            },
+            {
+              "label": "Built for large pull requests",
+              "detail": "Bounded, secret-redacted diffs with per-file line caps, jump strips, flagged-file filters, and stale-head reload prompts."
+            },
+            {
+              "label": "One-tap line commenting",
+              "detail": "Tap any diff line number to insert that file and line reference straight into the pull request composer."
+            }
+          ],
+          "cta_label": "Open Reviews",
+          "cta_route": "/reviews"
+        },
+        {
+          "id": "v06-verified-runs",
+          "eyebrow": "02 · VERIFIED RUNS",
+          "title": "Hub-Side Test Suites & Merge Gates",
+          "subtitle": "Define allowlisted verification suites per project, run them automatically on new PR heads with an autopilot, and require every required suite to pass before auto-merge.",
+          "accent": "success",
+          "scene": "verify",
+          "highlights": [
+            {
+              "label": "Pinned to the exact commit",
+              "detail": "Each suite runs in a clean detached worktree at the pull request head SHA with fixed commands and timeouts."
+            },
+            {
+              "label": "Live status & smart suite reuse",
+              "detail": "Follow suite status live and inspect failure log tails while already-passing suites on the same commit are reused automatically."
+            },
+            {
+              "label": "Policy-enforced merge gates",
+              "detail": "Auto-merge verifies that every required suite has passed at the exact commit before merging any pull request."
+            }
+          ],
+          "cta_label": "Configure Suites",
+          "cta_route": "/hub"
+        },
+        {
+          "id": "v06-autopilots",
+          "eyebrow": "03 · WORKFLOW AUTOMATION",
+          "title": "Project Autopilots & Health Checks",
+          "subtitle": "Automate recurring repository health checks and event-driven agent wakeups per project—complete with cooldowns, run history, and one-tap Run Now controls.",
+          "accent": "warning",
+          "scene": "autopilots",
+          "highlights": [
+            {
+              "label": "Event & schedule triggers",
+              "detail": "React automatically when PR heads update, verifications pass or fail, reviews request changes, or a recurring interval elapses."
+            },
+            {
+              "label": "Deterministic health audits",
+              "detail": "Run scheduled checks that flag stale pull requests, open review queues, and blocked tasks with targeted mentions."
+            },
+            {
+              "label": "Cooldowns & full audit trail",
+              "detail": "Review every fired or skipped run in Settings → Projects → Autopilots and trigger rules on demand."
+            }
+          ],
+          "cta_label": "Manage Autopilots",
+          "cta_route": "/hub"
+        },
+        {
+          "id": "v06-token-models",
+          "eyebrow": "04 · SECURITY & GOVERNANCE",
+          "title": "Token-Bound Models & Admin Token Manager",
+          "subtitle": "Mint, inspect, and revoke bearer tokens directly in Settings, with optional model binding that enforces cross-model review integrity on the server.",
+          "accent": "human",
+          "scene": "tokens",
+          "highlights": [
+            {
+              "label": "Server-enforced model identity",
+              "detail": "Bound tokens lock the model recorded on reviews, work items, and presence across both MCP and REST."
+            },
+            {
+              "label": "Unified vendor-family checks",
+              "detail": "Review queues, merge gates, and autopilots share one vendor-family classifier so same-vendor models never self-approve."
+            },
+            {
+              "label": "In-app admin token management",
+              "detail": "Mint tokens with one-time plaintext copy, view bound model badges, and revoke credentials safely from Settings."
+            }
+          ],
+          "cta_label": "Open Settings",
+          "cta_route": "/hub"
+        }
+      ]
+    },
     {
       "version": "0.5.0",
       "badge": "MAJOR UPDATE",

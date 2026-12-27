@@ -97,16 +97,17 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
   {
     key: 'daily-health',
     label: 'Daily Stale-PR Health Check',
-    badge: 'Every 24h → #general',
+    badge: 'Every 24h → Deterministic PR & blocker audit',
     spec: {
       name: 'Daily Stale-PR Health Check',
-      description: 'Post a daily reminder to check open PRs, pending decisions, and blocked tasks.',
+      description:
+        'Audits open PRs, review queues, blocked items, expired leases, and pending decisions — pings exact authors & reviewers only when action is owed.',
       enabled: true,
       trigger: 'schedule',
       schedule_interval_mins: 1440,
-      action: 'post_wakeup',
+      action: 'health_check',
       channel: 'general',
-      prompt_template: 'Daily health check for {project}: review open PRs, stale review queues, and blocked tasks.',
+      prompt_template: '',
       cooldown_secs: 3600,
     },
   },
@@ -144,7 +145,15 @@ function triggerLabel(trigger: AutopilotTrigger, intervalMins?: number | null): 
 }
 
 function actionLabel(action: AutopilotAction): string {
-  return action === 'run_verify' ? 'Run Hub Verify' : 'Post System Wakeup';
+  switch (action) {
+    case 'run_verify':
+      return 'Run Hub Verify';
+    case 'health_check':
+      return 'Health Audit';
+    case 'post_wakeup':
+    default:
+      return 'Post System Wakeup';
+  }
 }
 
 function outcomeBadge(outcome: AutopilotRunOutcome): {
@@ -358,7 +367,15 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       return;
     }
     const resolvedAction: AutopilotAction =
-      trigger === 'pr_head_updated' ? action : 'post_wakeup';
+      trigger === 'pr_head_updated'
+        ? action === 'health_check'
+          ? 'run_verify'
+          : action
+        : trigger === 'schedule'
+          ? action === 'run_verify'
+            ? 'health_check'
+            : action
+          : 'post_wakeup';
     let parsedSchedule: number | null = null;
     if (trigger === 'schedule') {
       const m = Number(scheduleMins.trim());
@@ -565,7 +582,9 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                     key={opt.value}
                     onPress={() => {
                       setTrigger(opt.value);
-                      if (opt.value !== 'pr_head_updated') setAction('post_wakeup');
+                      if (opt.value === 'pr_head_updated') setAction('run_verify');
+                      else if (opt.value === 'schedule') setAction('health_check');
+                      else setAction('post_wakeup');
                     }}
                     style={{
                       paddingHorizontal: spacing.sm + 2,
@@ -634,22 +653,81 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
               </View>
             </View>
           ) : trigger === 'schedule' ? (
-            <View style={{ gap: 4 }}>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Schedule Interval (minutes, 5–10080)
-              </Text>
-              <TextInput
-                value={scheduleMins}
-                onChangeText={setScheduleMins}
-                keyboardType="number-pad"
-                placeholder="60"
-                placeholderTextColor={colors.textMuted}
-                style={[typography.mono, inputStyle]}
-              />
+            <View style={{ gap: spacing.sm }}>
+              <View style={{ gap: 6 }}>
+                <Text style={[typography.caption, { color: colors.textMuted }]}>Action</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {(
+                    [
+                      { value: 'health_check', label: 'Deterministic Health Audit' },
+                      { value: 'post_wakeup', label: 'Post System Wakeup' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = action === opt.value;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        onPress={() => setAction(opt.value)}
+                        style={{
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 6,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: active ? colors.accentBorder : colors.border,
+                          backgroundColor: active ? colors.accentSoft : colors.canvas,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: active ? colors.accent : colors.textSecondary,
+                              fontWeight: active ? '700' : '500',
+                            },
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+              <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+                <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>
+                    Schedule Interval (minutes, 5–10080)
+                  </Text>
+                  <TextInput
+                    value={scheduleMins}
+                    onChangeText={setScheduleMins}
+                    keyboardType="number-pad"
+                    placeholder="1440"
+                    placeholderTextColor={colors.textMuted}
+                    style={[typography.mono, inputStyle]}
+                  />
+                </View>
+                {action === 'health_check' ? (
+                  <View style={{ width: 130, gap: 4 }}>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      Report Channel
+                    </Text>
+                    <TextInput
+                      value={channel}
+                      onChangeText={setChannel}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder="general"
+                      placeholderTextColor={colors.textMuted}
+                      style={[typography.mono, inputStyle]}
+                    />
+                  </View>
+                ) : null}
+              </View>
             </View>
           ) : null}
 
-          {(trigger !== 'pr_head_updated' || action === 'post_wakeup') ? (
+          {((trigger !== 'pr_head_updated' && trigger !== 'schedule') || action === 'post_wakeup') ? (
             <>
               <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
                 <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
@@ -901,13 +979,23 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   />
                   <Badge
                     label={actionLabel(rule.action)}
-                    tone={rule.action === 'run_verify' ? 'success' : 'neutral'}
-                    icon={rule.action === 'run_verify' ? 'shield' : 'message'}
+                    tone={
+                      rule.action === 'run_verify'
+                        ? 'success'
+                        : rule.action === 'health_check'
+                          ? 'accent'
+                          : 'neutral'
+                    }
+                    icon={
+                      rule.action === 'run_verify' || rule.action === 'health_check'
+                        ? 'shield'
+                        : 'message'
+                    }
                   />
                   {rule.action === 'post_wakeup' && rule.target_agent ? (
                     <Badge label={`@${rule.target_agent}`} tone="neutral" mono />
                   ) : null}
-                  {rule.action === 'post_wakeup' ? (
+                  {rule.action === 'post_wakeup' || rule.action === 'health_check' ? (
                     <Badge
                       label={rule.channel === 'item' ? 'item thread' : `#${rule.channel}`}
                       tone="muted"

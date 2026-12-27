@@ -21,7 +21,7 @@ import type {
   ProjectDispatchSettingsPatch,
 } from '@/types/bridge';
 
-import { SettingsSectionCard } from './settings-primitives';
+import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 import { VerifySuitesEditor } from './verify-suites-editor';
 
 function OptionPill({
@@ -74,18 +74,22 @@ export function ProjectDetailView({
   project,
   settings,
   onBack,
+  onOpenAutopilots,
 }: {
   project: Project;
   settings?: ProjectDispatchSettings;
   onBack: () => void;
+  onOpenAutopilots: () => void;
 }) {
   const { colors } = useAppTheme();
   const {
     activeProjectSlug,
     agents,
+    autopilots,
     bridges,
     caller,
     syncingGitHub,
+    loadAutopilots,
     selectProject,
     syncGitHub,
     upsertProject,
@@ -93,6 +97,23 @@ export function ProjectDetailView({
     copyText,
     showToast,
   } = useBridgeStore();
+
+  useEffect(() => {
+    void loadAutopilots(project.slug);
+  }, [loadAutopilots, project.slug]);
+
+  const activeAutopilotsCount = useMemo(
+    () =>
+      autopilots.filter(
+        (r) => r.project_slug.toLowerCase() === project.slug.toLowerCase() && r.enabled,
+      ).length,
+    [autopilots, project.slug],
+  );
+  const totalAutopilotsCount = useMemo(
+    () =>
+      autopilots.filter((r) => r.project_slug.toLowerCase() === project.slug.toLowerCase()).length,
+    [autopilots, project.slug],
+  );
 
   const isActive = project.slug === activeProjectSlug;
   const isAdmin = caller?.role === 'admin';
@@ -774,6 +795,32 @@ export function ProjectDetailView({
           </Text>
         ) : null}
       </SettingsSectionCard>
+
+      {/* Project Autopilots Submenu Entry */}
+      <SettingsGroup
+        title="Automation"
+        footer="Configure event-driven verification, cross-review wakeups, and scheduled health checks for this project."
+      >
+        <SettingsRow
+          isFirst
+          icon="sparkles"
+          iconTone={activeAutopilotsCount > 0 ? 'accent' : 'neutral'}
+          title="Autopilots"
+          subtitle={
+            totalAutopilotsCount > 0
+              ? `${activeAutopilotsCount} active of ${totalAutopilotsCount} ${totalAutopilotsCount === 1 ? 'rule' : 'rules'}`
+              : 'Event-driven rules & one-tap automation recipes'
+          }
+          badge={
+            activeAutopilotsCount > 0
+              ? { label: `${activeAutopilotsCount} active`, tone: 'accent' }
+              : undefined
+          }
+          showChevron
+          onPress={onOpenAutopilots}
+          accessibilityLabel={`Configure Autopilots for ${project.name}`}
+        />
+      </SettingsGroup>
 
       {/* Admin-Defined Hub Verification Suites */}
       <VerifySuitesEditor

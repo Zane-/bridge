@@ -107,14 +107,28 @@ async fn delete_autopilot(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RunAutopilotBody {
+    #[serde(default)]
+    item_id: Option<String>,
+}
+
 async fn run_autopilot_now(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
+    body: Option<Json<RunAutopilotBody>>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
     require_admin(&caller)?;
-    let (run, rule) = trigger_rule_manually(&state, id.trim(), &caller.agent_id).await?;
+    let explicit_item = body.and_then(|Json(b)| clean_opt(b.item_id));
+    let (run, rule) = trigger_rule_manually(
+        &state,
+        id.trim(),
+        &caller.agent_id,
+        explicit_item.as_deref(),
+    )
+    .await?;
     Ok(Json(json!({
         "run": run,
         "rule": rule,

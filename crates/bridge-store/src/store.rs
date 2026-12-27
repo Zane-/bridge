@@ -470,6 +470,31 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn has_recorded_autopilot_outcome(
+        &self,
+        rule_id: &str,
+        trigger_ref: &str,
+        outcome: bridge_core::AutopilotRunOutcome,
+    ) -> BridgeResult<bool> {
+        let id = rule_id.to_string();
+        let tref = trigger_ref.to_string();
+        self.with_conn(move |conn| {
+            autopilots::has_recorded_autopilot_outcome(conn, &id, &tref, outcome)
+        })
+        .await
+    }
+
+    async fn last_autopilot_fired_at_for_scope(
+        &self,
+        rule_id: &str,
+        scope_key: &str,
+    ) -> BridgeResult<Option<String>> {
+        let id = rule_id.to_string();
+        let scope = scope_key.to_string();
+        self.with_conn(move |conn| autopilots::last_autopilot_fired_at_for_scope(conn, &id, &scope))
+            .await
+    }
+
     async fn get_item(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {
         let item_id = item_id.to_string();
         self.with_conn(move |conn| items::get_item(conn, &item_id))

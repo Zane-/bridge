@@ -464,6 +464,7 @@ CREATE TABLE IF NOT EXISTS autopilot_runs (
     rule_id TEXT NOT NULL REFERENCES autopilot_rules(id) ON DELETE CASCADE,
     project_slug TEXT NOT NULL,
     trigger_ref TEXT NOT NULL,
+    scope_key TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -474,6 +475,16 @@ CREATE INDEX IF NOT EXISTS idx_autopilot_runs_rule_created
 
 CREATE INDEX IF NOT EXISTS idx_autopilot_runs_dedupe
     ON autopilot_runs (rule_id, trigger_ref, outcome);
+
+CREATE INDEX IF NOT EXISTS idx_autopilot_runs_scope_fired
+    ON autopilot_runs (rule_id, scope_key, outcome, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS autopilot_fired_refs (
+    rule_id TEXT NOT NULL REFERENCES autopilot_rules(id) ON DELETE CASCADE,
+    trigger_ref TEXT NOT NULL,
+    fired_at TEXT NOT NULL,
+    PRIMARY KEY (rule_id, trigger_ref)
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

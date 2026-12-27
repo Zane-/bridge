@@ -324,6 +324,9 @@ pub struct AutopilotRun {
     pub project_slug: String,
     /// Stable deduplication key for the triggering event (e.g. `"pr:<item>:<sha>"`).
     pub trigger_ref: String,
+    /// Cooldown scope key (e.g. `"item:<id>"`, `"sha:<sha>"`, or `"project:<slug>"`).
+    #[serde(default)]
+    pub scope_key: String,
     /// Evaluation outcome.
     pub outcome: AutopilotRunOutcome,
     /// Human-readable summary of what happened.
@@ -341,6 +344,9 @@ pub struct RecordAutopilotRun {
     pub project_slug: String,
     /// Deduplication key.
     pub trigger_ref: String,
+    /// Cooldown scope key (e.g. `"item:<id>"`, `"sha:<sha>"`, or `"project:<slug>"`).
+    #[serde(default)]
+    pub scope_key: String,
     /// Evaluation outcome.
     pub outcome: AutopilotRunOutcome,
     /// Concise summary.
@@ -410,6 +416,13 @@ pub fn validate_autopilot_spec(
         )));
     }
 
+    if action == AutopilotAction::RunVerify && trigger != AutopilotTrigger::PrHeadUpdated {
+        return Err(BridgeError::InvalidInput(
+            "run_verify action is only allowed with pr_head_updated trigger (prevents failure retry loops)"
+                .to_string(),
+        ));
+    }
+
     let interval = match trigger {
         AutopilotTrigger::Schedule => {
             let mins = schedule_interval_mins.ok_or_else(|| {
@@ -421,12 +434,6 @@ pub fn validate_autopilot_spec(
                 return Err(BridgeError::InvalidInput(format!(
                     "schedule_interval_mins must be {MIN_SCHEDULE_INTERVAL_MINS}..={MAX_SCHEDULE_INTERVAL_MINS}"
                 )));
-            }
-            if action == AutopilotAction::RunVerify {
-                return Err(BridgeError::InvalidInput(
-                    "run_verify action requires a PR/verification trigger, not schedule"
-                        .to_string(),
-                ));
             }
             Some(mins)
         }
@@ -618,6 +625,21 @@ mod tests {
                 Some("opus-mac"),
                 None,
                 "Check stale PRs",
+                None,
+            )
+            .is_err()
+        );
+        // RunVerify is restricted to PrHeadUpdated (rejects verification_failed retry loop & schedule).
+        assert!(
+            validate_autopilot_spec(
+                "Retry loop",
+                "",
+                AutopilotTrigger::VerificationFailed,
+                None,
+                AutopilotAction::RunVerify,
+                None,
+                None,
+                "",
                 None,
             )
             .is_err()

@@ -1900,6 +1900,28 @@ pub trait BridgeStore: Send + Sync {
         Ok(false)
     }
 
+    /// Returns `true` if `rule_id` already recorded `outcome` for `trigger_ref` (used to collapse
+    /// repeated skip rows from incidental updates).
+    async fn has_recorded_autopilot_outcome(
+        &self,
+        rule_id: &str,
+        trigger_ref: &str,
+        outcome: crate::AutopilotRunOutcome,
+    ) -> BridgeResult<bool> {
+        let _ = (rule_id, trigger_ref, outcome);
+        Ok(false)
+    }
+
+    /// Returns the most recent `Fired` timestamp for `(rule_id, scope_key)`, if any.
+    async fn last_autopilot_fired_at_for_scope(
+        &self,
+        rule_id: &str,
+        scope_key: &str,
+    ) -> BridgeResult<Option<String>> {
+        let _ = (rule_id, scope_key);
+        Ok(None)
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.

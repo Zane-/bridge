@@ -18,7 +18,8 @@ const RULE_COLUMNS: &str = "id, project_slug, name, description, enabled, trigge
      cooldown_secs, created_by, last_fired_at, last_fire_summary, fire_count, \
      created_at, updated_at";
 
-const RUN_COLUMNS: &str = "id, rule_id, project_slug, trigger_ref, outcome, summary, created_at";
+const RUN_COLUMNS: &str =
+    "id, rule_id, project_slug, trigger_ref, scope_key, outcome, summary, created_at";
 
 fn row_to_rule(row: &Row<'_>) -> BridgeResult<AutopilotRule> {
     let get_str = |idx: usize, name: &str| -> BridgeResult<String> {
@@ -83,15 +84,16 @@ fn row_to_run(row: &Row<'_>) -> BridgeResult<AutopilotRun> {
         row.get(idx)
             .map_err(|err| map_sqlite_err(&format!("read autopilot_runs.{name}"), &err))
     };
-    let outcome_raw = get_str(4, "outcome")?;
+    let outcome_raw = get_str(5, "outcome")?;
     Ok(AutopilotRun {
         id: get_str(0, "id")?,
         rule_id: get_str(1, "rule_id")?,
         project_slug: get_str(2, "project_slug")?,
         trigger_ref: get_str(3, "trigger_ref")?,
+        scope_key: get_str(4, "scope_key")?,
         outcome: parse_stored_enum::<AutopilotRunOutcome>("autopilot_runs.outcome", &outcome_raw)?,
-        summary: get_str(5, "summary")?,
-        created_at: get_str(6, "created_at")?,
+        summary: get_str(6, "summary")?,
+        created_at: get_str(7, "created_at")?,
     })
 }
 
@@ -299,16 +301,18 @@ pub(crate) fn record_autopilot_run(
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
     let trigger_ref = input.trigger_ref.trim().to_string();
+    let scope_key = input.scope_key.trim().to_string();
     let summary = input.summary.trim().to_string();
 
     conn.execute(
-        "INSERT INTO autopilot_runs (id, rule_id, project_slug, trigger_ref, outcome, summary, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO autopilot_runs (id, rule_id, project_slug, trigger_ref, scope_key, outcome, summary, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             id,
             rule.id,
             rule.project_slug,
             trigger_ref,
+            scope_key,
             input.outcome.as_str(),
             summary,
             now,
@@ -317,6 +321,12 @@ pub(crate) fn record_autopilot_run(
     .map_err(|err| map_sqlite_err("insert autopilot_runs", &err))?;
 
     if input.outcome == AutopilotRunOutcome::Fired {
+        conn.execute(
+            "INSERT OR IGNORE INTO autopilot_fired_refs (rule_id, trigger_ref, fired_at)
+             VALUES (?1, ?2, ?3)",
+            params![rule.id, trigger_ref, now],
+        )
+        .map_err(|err| map_sqlite_err("insert autopilot_fired_refs", &err))?;
         conn.execute(
             "UPDATE autopilot_rules
              SET last_fired_at = ?2, last_fire_summary = ?3, fire_count = fire_count + 1, updated_at = ?2
@@ -399,14 +409,50 @@ pub(crate) fn has_fired_autopilot_trigger_ref(
     let exists: i64 = conn
         .query_row(
             "SELECT EXISTS(
-                SELECT 1 FROM autopilot_runs
-                WHERE rule_id = ?1 AND trigger_ref = ?2 AND outcome = 'fired'
+                SELECT 1 FROM autopilot_fired_refs
+                WHERE rule_id = ?1 AND trigger_ref = ?2
              )",
             params![rule_id.trim(), trigger_ref.trim()],
             |row| row.get(0),
         )
         .map_err(|err| map_sqlite_err("check autopilot trigger_ref dedupe", &err))?;
     Ok(exists != 0)
+}
+
+pub(crate) fn has_recorded_autopilot_outcome(
+    conn: &Connection,
+    rule_id: &str,
+    trigger_ref: &str,
+    outcome: AutopilotRunOutcome,
+) -> BridgeResult<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM autopilot_runs
+                WHERE rule_id = ?1 AND trigger_ref = ?2 AND outcome = ?3
+             )",
+            params![rule_id.trim(), trigger_ref.trim(), outcome.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check autopilot recorded outcome", &err))?;
+    Ok(exists != 0)
+}
+
+pub(crate) fn last_autopilot_fired_at_for_scope(
+    conn: &Connection,
+    rule_id: &str,
+    scope_key: &str,
+) -> BridgeResult<Option<String>> {
+    conn.query_row(
+        "SELECT created_at FROM autopilot_runs
+         WHERE rule_id = ?1 AND scope_key = ?2 AND outcome = 'fired'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1",
+        params![rule_id.trim(), scope_key.trim()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query last autopilot fired_at for scope", &err))
 }
 
 #[cfg(test)]
@@ -458,6 +504,7 @@ mod tests {
                 rule_id: created.id.clone(),
                 project_slug: "bridge".to_string(),
                 trigger_ref: "pr:1:abc".to_string(),
+                scope_key: "item:1".to_string(),
                 outcome: AutopilotRunOutcome::Fired,
                 summary: "Started 2 suites".to_string(),
             },
@@ -467,24 +514,45 @@ mod tests {
         assert_eq!(updated.fire_count, 1);
         assert!(updated.last_fired_at.is_some());
         assert!(has_fired_autopilot_trigger_ref(&conn, &created.id, "pr:1:abc").unwrap());
+        assert!(
+            last_autopilot_fired_at_for_scope(&conn, &created.id, "item:1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            last_autopilot_fired_at_for_scope(&conn, &created.id, "item:other")
+                .unwrap()
+                .is_none()
+        );
 
-        // Non-fired outcome updates summary without incrementing fire_count.
-        let (_, skipped) = record_autopilot_run(
-            &conn,
-            &RecordAutopilotRun {
-                rule_id: created.id.clone(),
-                project_slug: "bridge".to_string(),
-                trigger_ref: "pr:2:def".to_string(),
-                outcome: AutopilotRunOutcome::SkippedPaused,
-                summary: "Dispatcher paused".to_string(),
-            },
-        )
-        .unwrap();
-        assert_eq!(skipped.fire_count, 1);
-        assert!(!has_fired_autopilot_trigger_ref(&conn, &created.id, "pr:2:def").unwrap());
+        // Even after >200 subsequent skip rows prune autopilot_runs, fired dedupe stays intact!
+        for i in 0..=MAX_AUTOPILOT_RUNS_PER_RULE {
+            record_autopilot_run(
+                &conn,
+                &RecordAutopilotRun {
+                    rule_id: created.id.clone(),
+                    project_slug: "bridge".to_string(),
+                    trigger_ref: format!("pr:skip:{i}"),
+                    scope_key: "item:skip".to_string(),
+                    outcome: AutopilotRunOutcome::SkippedPaused,
+                    summary: "Dispatcher paused".to_string(),
+                },
+            )
+            .unwrap();
+        }
+        assert!(has_fired_autopilot_trigger_ref(&conn, &created.id, "pr:1:abc").unwrap());
+        assert!(
+            has_recorded_autopilot_outcome(
+                &conn,
+                &created.id,
+                "pr:skip:10",
+                AutopilotRunOutcome::SkippedPaused
+            )
+            .unwrap()
+        );
 
-        let runs = list_autopilot_runs(&conn, &created.id, 10).unwrap();
-        assert_eq!(runs.len(), 2);
+        let runs = list_autopilot_runs(&conn, &created.id, 250).unwrap();
+        assert_eq!(runs.len(), MAX_AUTOPILOT_RUNS_PER_RULE);
 
         let toggled = update_autopilot_rule(
             &conn,

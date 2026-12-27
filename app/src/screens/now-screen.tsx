@@ -12,6 +12,7 @@ import {
 import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { ConflictRadarCard } from '@/components/conflict-radar-card';
 import { Icon, type IconName } from '@/components/icon';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
@@ -576,6 +577,8 @@ export function NowScreen() {
               </Pressable>
             ) : null}
           </View>
+
+          <ConflictRadarCard activeRuns={liveActiveRuns} />
 
           <View style={{ gap: spacing.sm }}>
             {liveActiveRuns.map((run) => (

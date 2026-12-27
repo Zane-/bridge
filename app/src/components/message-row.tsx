@@ -291,7 +291,9 @@ function MessageRowInner({
         approval={inlineApproval}
         rawBody={item.body}
         foldLong={foldLong}
-        onJumpToApprovalSeq={onJumpToApprovalSeq}
+        onJumpToApprovalSeq={
+          inlineApproval.channel === item.channel ? onJumpToApprovalSeq : undefined
+        }
       />
     ) : (
       <RichText content={item.body} foldLong={foldLong} />

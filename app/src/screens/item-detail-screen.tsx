@@ -24,6 +24,7 @@ import { MentionComposer, type MentionComposerHandle } from '@/components/mentio
 import { InlineApprovalAuditChip } from '@/components/message-row';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
+import { VerificationPanel } from '@/components/verification-panel';
 import { formatItemDeepLink } from '@/lib/bridge-links';
 import {
   formatDurationRemaining,
@@ -1394,6 +1395,11 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   </Text>
                 ) : null}
               </View>
+            ) : null}
+
+            {/* Hub-Executed Verified Runs Panel */}
+            {item.head_sha ? (
+              <VerificationPanel projectSlug={item.project_slug} sha={item.head_sha} />
             ) : null}
 
             {/* Lease / Ownership Bar */}

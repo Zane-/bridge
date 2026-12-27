@@ -192,6 +192,34 @@ Tokens are persisted only as SHA-256 hashes (constant-time verified) and can be 
 
 ---
 
+## Passkey for Approval Cards (optional, off by default)
+
+A decision on a card is recorded for whoever holds the admin sign-in, and every program that runs as your user can read that token. With this section in the hub's config file, a decision can also carry a passkey signature (Touch ID or a security key) over the exact card, option, and note:
+
+1. Open Bridge at `http://localhost:<port>` (not at an IP address), then **Settings → Session & Server → Create passkey**. The hub returns the config text and stores nothing.
+2. Add the text to your config file and restart with `bridge serve --config <file>`:
+
+```toml
+[approval_proof]
+enabled = true
+required = false            # true: approving is refused without a listed passkey
+rp_id = "localhost"         # a `*.ts.net` HTTPS name also works, and then also on other devices
+origins = ["http://localhost:8420"]
+low_risk_action_kinds = []  # kinds that never need one, even with `required = true`
+
+[[approval_proof.keys]]
+label = "MacBook"
+credential_id = "..."
+public_key = "..."
+fingerprint = "..."
+```
+
+Cards then show **Confirmed with passkey** or **No passkey**, and `proof` in the API says the same. The hub checks the stored signature on every read, so a later change to the card or the decision in the database shows up. Rejecting never needs a passkey. With `required = true`, approve in a browser at one of the listed origins; the native app can still reject.
+
+**What this doesn't stop:** a program that runs as your user can also edit the config file or replace the hub. Keep the file out of agents' reach (for example owned by another user) if you need more than evidence.
+
+---
+
 ## Contributing & License
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the 5-crate workspace layout, development commands, and coding standards. Licensed under the [MIT License](LICENSE).

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
-use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore};
+use bridge_core::{AgentDispatchSettings, ApprovalProofPolicy, BridgeConfig, BridgeStore};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_store::SqliteStore;
 use tokio::net::TcpListener;
@@ -88,7 +88,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let cfg = resolve_serve_config(&args)?;
     let store = Arc::new(
         SqliteStore::open(&cfg.db_path)
-            .with_context(|| format!("failed to open SQLite DB '{}'", cfg.db_path.display()))?,
+            .with_context(|| format!("failed to open SQLite DB '{}'", cfg.db_path.display()))?
+            .with_approval_proof(ApprovalProofPolicy::from_config(&cfg.approval_proof)?),
     );
     let store_dyn: Arc<dyn BridgeStore> = store;
 

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod approval_proofs;
 mod approvals;
 mod attachments;
 mod dispatch;

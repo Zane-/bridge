@@ -22,6 +22,7 @@ import {
   loadStoredCredentials,
   saveStoredCredentials,
 } from '@/lib/auth-storage';
+import { type DecideApprovalOptions, proveDecision } from '@/lib/passkey';
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { startWebSseStream } from '@/lib/sse';
 import type {
@@ -139,7 +140,12 @@ interface BridgeStoreValue {
     patch: { pinned?: boolean; locked?: boolean },
   ) => Promise<ForumThread>;
   setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
-  decideApproval: (id: string, decision: string, note?: string) => Promise<ApprovalRequest>;
+  decideApproval: (
+    id: string,
+    decision: string,
+    note?: string,
+    options?: DecideApprovalOptions,
+  ) => Promise<ApprovalRequest>;
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
   syncGitHub: () => Promise<void>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
@@ -1503,8 +1509,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const decideApprovalAction = useCallback(
-    async (id: string, decision: string, note?: string) => {
-      const res = await api.decideApproval(id, decision, note);
+    async (id: string, decision: string, note?: string, options?: DecideApprovalOptions) => {
+      const proof = options?.approves
+        ? await proveDecision(api, id, decision, note, options.skipPasskey)
+        : undefined;
+      const res = await api.decideApproval(id, decision, note, proof);
       setApprovals((prev) => upsertByKey(prev, res.approval, (x) => x.id));
       showToast(`Decision recorded: ${res.approval.decision ?? res.approval.state}`, 'success');
       return res.approval;

@@ -303,6 +303,25 @@ CREATE TABLE IF NOT EXISTS approvals (
 CREATE INDEX IF NOT EXISTS idx_approvals_project_state_created
     ON approvals (project_slug, state, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS approval_challenges (
+    nonce TEXT PRIMARY KEY NOT NULL,
+    approval_id TEXT NOT NULL REFERENCES approvals(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approval_proofs (
+    approval_id TEXT PRIMARY KEY NOT NULL REFERENCES approvals(id) ON DELETE CASCADE,
+    nonce TEXT NOT NULL,
+    credential_id TEXT NOT NULL,
+    client_data_json TEXT NOT NULL,
+    authenticator_data TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    key_fingerprint TEXT NOT NULL,
+    sign_count INTEGER NOT NULL,
+    verified_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS thread_follows (
     thread_id TEXT NOT NULL REFERENCES forum_threads(id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL,

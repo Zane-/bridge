@@ -8,6 +8,7 @@ use super::enums::{
     AgentRole, ApprovalState, DispatchRunState, FindingSeverity, ItemKind, ItemStatus,
     MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
+use crate::approval_proof::ApprovalProofSummary;
 use crate::auth::redact_webhook_url;
 
 /// Runtime-tunable per-agent auto-routing overrides stored in SQLite and editable from Bridge Settings.
@@ -800,6 +801,9 @@ pub struct ApprovalRequest {
     pub created_at: String,
     /// RFC 3339 UTC last update timestamp.
     pub updated_at: String,
+    /// Passkey proof state of a decided card. Absent while the feature is off, or before a decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<ApprovalProofSummary>,
 }
 
 /// Per-user follow preference on a [`ForumThread`].

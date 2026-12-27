@@ -5,9 +5,10 @@ import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import { formatRelativeTime } from '@/lib/format';
+import { PasskeyError } from '@/lib/passkey';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { ApprovalOption, ApprovalRequest } from '@/types/bridge';
+import type { ApprovalOption, ApprovalProofSummary, ApprovalRequest } from '@/types/bridge';
 
 const COLLAPSE_CHAR_THRESHOLD = 240;
 const COLLAPSE_LINE_THRESHOLD = 5;
@@ -55,6 +56,19 @@ function approvalBadgeInfo(approval: ApprovalRequest): {
   }
 }
 
+function proofBadgeInfo(proof: ApprovalProofSummary): { label: string; tone: BadgeTone } {
+  switch (proof.verification_status) {
+    case 'verified':
+      return { label: 'Confirmed with passkey', tone: 'success' };
+    case 'unproven':
+      return { label: 'No passkey', tone: 'neutral' };
+    case 'invalid':
+      return { label: 'Passkey does not match', tone: 'danger' };
+    case 'key_not_pinned':
+      return { label: 'Passkey not listed', tone: 'warning' };
+  }
+}
+
 export function ApprovalCard({
   approval,
   compact = false,
@@ -68,6 +82,7 @@ export function ApprovalCard({
   const { agents, caller, decideApproval, cancelApproval, showToast } = useBridgeStore();
   const [note, setNote] = useState('');
   const [busyOption, setBusyOption] = useState<string | null>(null);
+  const [skippableOption, setSkippableOption] = useState<string | null>(null);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
 
   const requester = agents.find(
@@ -83,6 +98,9 @@ export function ApprovalCard({
 
   const optionSpecs = useMemo(() => resolveOptionSpecs(approval), [approval]);
   const badge = useMemo(() => approvalBadgeInfo(approval), [approval]);
+  // Refusing never needs a passkey, so only an approval says whether it had one.
+  const proofBadge =
+    approval.proof && approval.decision_approved ? proofBadgeInfo(approval.proof) : null;
 
   const detailsTrimmed = approval.details.trim();
   const detailsNeedExpansion =
@@ -91,13 +109,18 @@ export function ApprovalCard({
   const detailsCurrentlyCut = detailsNeedExpansion && !detailsExpanded;
   const decisionLockedByCutDetails = isPending && detailsCurrentlyCut;
 
-  const handleDecide = async (option: string) => {
+  const handleDecide = async (option: string, approves: boolean, skipPasskey = false) => {
     if (busyOption || decisionLockedByCutDetails) return;
     setBusyOption(option);
+    setSkippableOption(null);
     try {
-      await decideApproval(approval.id, option, note.trim() || undefined);
+      await decideApproval(approval.id, option, note.trim() || undefined, {
+        approves,
+        skipPasskey,
+      });
       setNote('');
     } catch (err) {
+      if (err instanceof PasskeyError && err.canSkip) setSkippableOption(option);
       showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
     } finally {
       setBusyOption(null);
@@ -150,6 +173,7 @@ export function ApprovalCard({
         </View>
         <View style={{ alignItems: 'flex-end', gap: 4 }}>
           <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
+          {proofBadge ? <Badge label={proofBadge.label} tone={proofBadge.tone} /> : null}
           {approval.used_at ? <Badge label="Used" tone="neutral" /> : null}
         </View>
       </View>
@@ -264,7 +288,7 @@ export function ApprovalCard({
                   key={spec.label}
                   accessibilityRole="button"
                   disabled={disabled}
-                  onPress={() => void handleDecide(spec.label)}
+                  onPress={() => void handleDecide(spec.label, spec.approves)}
                   style={({ pressed }) => ({
                     flexDirection: 'row',
                     alignItems: 'center',
@@ -299,6 +323,18 @@ export function ApprovalCard({
               );
             })}
           </View>
+          {skippableOption ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={busyOption !== null || decisionLockedByCutDetails}
+              onPress={() => void handleDecide(skippableOption, true, true)}
+              style={{ alignSelf: 'flex-start', paddingVertical: 4 }}
+            >
+              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                {`Choose "${skippableOption}" without a passkey`}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : isPending ? (
         <View

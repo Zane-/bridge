@@ -1,5 +1,6 @@
 //! Core domain model, authentication helpers, configuration, and storage trait for Bridge.
 
+pub mod approval_proof;
 pub mod auth;
 pub mod config;
 pub mod error;
@@ -8,6 +9,12 @@ pub mod store;
 pub mod time;
 pub mod types;
 
+pub use approval_proof::{
+    APPROVAL_PROOF_CHALLENGE_TTL_SECS, ApprovalProof, ApprovalProofChallenge, ApprovalProofConfig,
+    ApprovalProofInfo, ApprovalProofKeyConfig, ApprovalProofKeyInfo, ApprovalProofPolicy,
+    ApprovalProofStatus, ApprovalProofSummary, ProofDecision, ProofRejection, StartApprovalProof,
+    VerifiedAssertion, describe_proof_key, generate_proof_nonce, proof_key_toml,
+};
 pub use auth::{
     TOKEN_PREFIX, extract_mentions, generate_token, hash_token, redact_webhook_url,
     resolve_mentions_against_agents, validate_discord_webhook_url, validate_http_url,

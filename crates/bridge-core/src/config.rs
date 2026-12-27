@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::approval_proof::{ApprovalProofConfig, ApprovalProofPolicy};
 use crate::error::{BridgeError, BridgeResult};
 
 /// Default bind host (loopback only).
@@ -45,6 +46,8 @@ pub struct BridgeConfig {
     pub discord: DiscordConfig,
     /// GitHub bridge settings.
     pub github: GitHubConfig,
+    /// Optional passkey proof on approval cards.
+    pub approval_proof: ApprovalProofConfig,
 }
 
 impl Default for BridgeConfig {
@@ -57,6 +60,7 @@ impl Default for BridgeConfig {
             dev_no_auth: false,
             discord: DiscordConfig::default(),
             github: GitHubConfig::default(),
+            approval_proof: ApprovalProofConfig::default(),
         }
     }
 }
@@ -146,6 +150,8 @@ impl BridgeConfig {
                 "github.poll_interval_secs must be >= 1".to_string(),
             ));
         }
+
+        ApprovalProofPolicy::from_config(&self.approval_proof)?;
 
         Ok(())
     }

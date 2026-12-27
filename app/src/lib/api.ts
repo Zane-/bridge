@@ -4,11 +4,15 @@ import type {
   AcceptanceCriterion,
   AgentDispatchSettings,
   AgentTelemetryResponse,
+  ApprovalProof,
+  ApprovalProofChallenge,
+  ApprovalProofInfo,
   ApprovalRequest,
   ApprovalState,
   AttachmentMeta,
   BootstrapResponse,
   ConfigSnippetsResponse,
+  DescribeProofKeyResponse,
   DispatchBootstrapSnapshot,
   DispatchControl,
   ForumThread,
@@ -246,11 +250,28 @@ export function createBridgeApi(config: ApiClientConfig) {
     listApprovals: (params?: { project?: string; state?: ApprovalState; limit?: number }) =>
       request<ApprovalRequest[]>('GET', `/api/approvals${buildQuery(params)}`),
 
-    decideApproval: (id: string, decision: string, note?: string) =>
+    approvalProofInfo: () => request<ApprovalProofInfo>('GET', '/api/approval-proof'),
+
+    startApprovalProof: (id: string, decision: string, note?: string) =>
+      request<ApprovalProofChallenge>(
+        'POST',
+        `/api/approvals/${encodeURIComponent(id)}/proof/start`,
+        { decision, note },
+      ),
+
+    describeProofKey: (payload: {
+      label: string;
+      credential_id: string;
+      public_key: string;
+      rp_id: string;
+      origin: string;
+    }) => request<DescribeProofKeyResponse>('POST', '/api/approval-proof/describe-key', payload),
+
+    decideApproval: (id: string, decision: string, note?: string, proof?: ApprovalProof) =>
       request<{ approval: ApprovalRequest; audit_message_seq: number }>(
         'POST',
         `/api/approvals/${encodeURIComponent(id)}/decide`,
-        { decision, note },
+        { decision, note, proof },
       ),
 
     cancelApproval: (id: string) =>

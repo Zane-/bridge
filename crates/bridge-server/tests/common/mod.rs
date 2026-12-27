@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod passkey;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -89,7 +91,15 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn spawn(auth: AuthConfig, gh_responses: Vec<CommandOutput>) -> Result<Self> {
-        let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::open_in_memory()?);
+        Self::spawn_with_store(auth, gh_responses, SqliteStore::open_in_memory()?).await
+    }
+
+    pub async fn spawn_with_store(
+        auth: AuthConfig,
+        gh_responses: Vec<CommandOutput>,
+        store: SqliteStore,
+    ) -> Result<Self> {
+        let store: Arc<dyn BridgeStore> = Arc::new(store);
         let gh_runner = Arc::new(FakeCommandRunner::new(gh_responses));
         let gh_bridge = Arc::new(GitHubBridge::new(
             Arc::clone(&store),

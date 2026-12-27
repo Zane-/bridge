@@ -1,15 +1,16 @@
 //! Persistent SQLite operations for first-class approval/decision cards and forum thread follows.
 
 use bridge_core::{
-    ApprovalFilter, ApprovalOption, ApprovalOptionInput, ApprovalRequest, ApprovalState,
-    BridgeError, BridgeResult, CreateApproval, DEFAULT_APPROVAL_TTL_SECS, DecideApproval,
-    MAX_APPROVAL_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage, ThreadFollow, is_expired,
-    now_rfc3339, now_utc, rfc3339_after_secs_from,
+    ApprovalFilter, ApprovalOption, ApprovalOptionInput, ApprovalProofPolicy, ApprovalRequest,
+    ApprovalState, BridgeError, BridgeResult, CreateApproval, DEFAULT_APPROVAL_TTL_SECS,
+    DecideApproval, MAX_APPROVAL_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage, ProofDecision,
+    ThreadFollow, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
 
+use crate::approval_proofs;
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64};
 use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
 
@@ -161,6 +162,7 @@ fn row_to_approval(row: &Row<'_>) -> BridgeResult<ApprovalRequest> {
         updated_at: row
             .get(21)
             .map_err(|err| map_sqlite_err("read approvals.updated_at", &err))?,
+        proof: None,
     })
 }
 
@@ -476,6 +478,7 @@ pub(crate) fn create_approval(
         expires_at: Some(expires_at),
         created_at: now.clone(),
         updated_at: now,
+        proof: None,
     };
     insert_approval_row(&tx, &created, &options_json, &option_specs_json)?;
     tx.commit()
@@ -483,18 +486,25 @@ pub(crate) fn create_approval(
     Ok((created, posted))
 }
 
-pub(crate) fn get_approval(conn: &Connection, id: &str) -> BridgeResult<Option<ApprovalRequest>> {
+pub(crate) fn get_approval(
+    conn: &Connection,
+    id: &str,
+    policy: &ApprovalProofPolicy,
+) -> BridgeResult<Option<ApprovalRequest>> {
     let trimmed = id.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     expire_due_approvals(conn)?;
-    fetch_approval_by_id(conn, trimmed)
+    fetch_approval_by_id(conn, trimmed)?
+        .map(|found| approval_proofs::annotate(conn, found, policy))
+        .transpose()
 }
 
 pub(crate) fn list_approvals(
     conn: &Connection,
     filter: &ApprovalFilter,
+    policy: &ApprovalProofPolicy,
 ) -> BridgeResult<Vec<ApprovalRequest>> {
     expire_due_approvals(conn)?;
     let limit = filter.limit.unwrap_or(50).clamp(1, 200);
@@ -527,7 +537,7 @@ pub(crate) fn list_approvals(
     let mut out = Vec::new();
     for r in rows {
         let parsed = r.map_err(|err| map_sqlite_err("decode approval", &err))?;
-        out.push(parsed?);
+        out.push(approval_proofs::annotate(conn, parsed?, policy)?);
     }
     Ok(out)
 }
@@ -545,61 +555,80 @@ pub(crate) fn count_pending_approvals(conn: &Connection) -> BridgeResult<usize> 
     Ok(usize::try_from(count.max(0)).unwrap_or(0))
 }
 
-/// Atomically records the admin decision AND writes the immutable audit message inside the
-/// same `BEGIN IMMEDIATE` transaction so a decision can never commit without its audit record.
-pub(crate) fn decide_approval(
-    conn: &mut Connection,
-    input: &DecideApproval,
-) -> BridgeResult<(ApprovalRequest, PostedMessageOutcome)> {
-    let id = require_non_empty("approval_id", &input.approval_id)?.to_string();
-    let decision_raw = require_non_empty("decision", &input.decision)?;
-    let decided_by = require_non_empty("decided_by", &input.decided_by)?.to_string();
-    let note = input
-        .note
-        .as_deref()
-        .map(str::trim)
+pub(crate) fn normalize_note(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .map(ToString::to_string)
+}
 
-    let now_ts = now_utc();
-    let now = now_rfc3339();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin decide_approval tx", &err))?;
-
-    let existing = fetch_approval_by_id(&tx, &id)?
+/// Loads a card that can still be decided. A card past its expiry is refused here and is marked
+/// `expired` by the next read.
+pub(crate) fn fetch_decidable_approval(
+    conn: &Connection,
+    id: &str,
+) -> BridgeResult<ApprovalRequest> {
+    let existing = fetch_approval_by_id(conn, id)?
         .ok_or_else(|| BridgeError::NotFound(format!("approval '{id}'")))?;
-
     if existing.state != ApprovalState::Pending {
         return Err(BridgeError::Conflict(format!(
             "approval '{id}' is already {}",
             existing.state
         )));
     }
-    if check_expired_strict(existing.expires_at.as_deref(), now_ts)? {
-        tx.execute(
-            "UPDATE approvals SET state = 'expired', updated_at = ?1 WHERE id = ?2",
-            params![now, id],
-        )
-        .map_err(|err| map_sqlite_err("mark approval expired", &err))?;
-        tx.commit()
-            .map_err(|err| map_sqlite_err("commit expired approval tx", &err))?;
+    if check_expired_strict(existing.expires_at.as_deref(), now_utc())? {
         return Err(BridgeError::Conflict(format!(
             "approval '{id}' has expired"
         )));
     }
+    Ok(existing)
+}
 
-    let matched = existing
+pub(crate) fn match_option(
+    approval: &ApprovalRequest,
+    decision: &str,
+) -> BridgeResult<ApprovalOption> {
+    approval
         .option_specs
         .iter()
-        .find(|spec| spec.label.eq_ignore_ascii_case(decision_raw))
+        .find(|spec| spec.label.eq_ignore_ascii_case(decision))
         .cloned()
         .ok_or_else(|| {
             BridgeError::InvalidInput(format!(
-                "decision '{}' is not one of the allowed options: {:?}",
-                decision_raw, existing.options
+                "decision '{decision}' is not one of the allowed options: {:?}",
+                approval.options
             ))
-        })?;
+        })
+}
+
+/// Atomically records the admin decision AND writes the immutable audit message inside the
+/// same `BEGIN IMMEDIATE` transaction so a decision can never commit without its audit record.
+pub(crate) fn decide_approval(
+    conn: &mut Connection,
+    input: &DecideApproval,
+    policy: &ApprovalProofPolicy,
+) -> BridgeResult<(ApprovalRequest, PostedMessageOutcome)> {
+    let id = require_non_empty("approval_id", &input.approval_id)?.to_string();
+    let decision_raw = require_non_empty("decision", &input.decision)?;
+    let decided_by = require_non_empty("decided_by", &input.decided_by)?.to_string();
+    let note = normalize_note(input.note.as_deref());
+    let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin decide_approval tx", &err))?;
+
+    let existing = fetch_decidable_approval(&tx, &id)?;
+    let matched = match_option(&existing, decision_raw)?;
+    approval_proofs::accept_proof_in_tx(
+        &tx,
+        &existing,
+        ProofDecision {
+            decision: &matched.label,
+            approves: matched.approves,
+            note: note.as_deref(),
+        },
+        input.proof.as_ref(),
+        policy,
+    )?;
 
     let next_state = if matched.approves {
         ApprovalState::Approved
@@ -633,6 +662,7 @@ pub(crate) fn decide_approval(
 
     let result = fetch_approval_by_id(&tx, &id)?
         .ok_or_else(|| BridgeError::Storage("decided approval disappeared".to_string()))?;
+    let result = approval_proofs::annotate(&tx, result, policy)?;
 
     let audit_body = format_decision_audit_message(&result, &decided_by);
     let audit_outcome = insert_message_in_tx(
@@ -660,6 +690,7 @@ pub(crate) fn consume_approval(
     conn: &mut Connection,
     id: &str,
     actor_id: &str,
+    policy: &ApprovalProofPolicy,
 ) -> BridgeResult<ApprovalRequest> {
     let id = require_non_empty("approval_id", id)?.to_string();
     let actor = require_non_empty("actor_id", actor_id)?.to_string();
@@ -691,6 +722,8 @@ pub(crate) fn consume_approval(
             "approval '{id}' has expired and can no longer be consumed"
         )));
     }
+    let existing = approval_proofs::annotate(&tx, existing, policy)?;
+    approval_proofs::ensure_usable(&existing, policy)?;
 
     let changed = tx
         .execute(
@@ -708,6 +741,7 @@ pub(crate) fn consume_approval(
 
     let consumed = fetch_approval_by_id(&tx, &id)?
         .ok_or_else(|| BridgeError::Storage("consumed approval disappeared".to_string()))?;
+    let consumed = approval_proofs::annotate(&tx, consumed, policy)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit consume_approval tx", &err))?;
     Ok(consumed)
@@ -911,13 +945,17 @@ mod tests {
                 decided_by: "zane".to_string(),
                 decided_by_role: Some(AgentRole::Admin),
                 source: MessageSource::Web,
+                proof: None,
             },
+            &ApprovalProofPolicy::default(),
         )
         .unwrap_err();
         assert!(matches!(err, BridgeError::Conflict(_)));
 
         // expire_due_approvals also fails closed by expiring rows with unreadable timestamps.
-        let fetched = get_approval(&conn, &created.id).unwrap().unwrap();
+        let fetched = get_approval(&conn, &created.id, &ApprovalProofPolicy::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(fetched.state, ApprovalState::Expired);
     }
 }

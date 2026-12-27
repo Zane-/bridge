@@ -4,8 +4,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::approval_proof::{
+    ApprovalProof, ApprovalProofChallenge, ApprovalProofInfo, StartApprovalProof,
+};
 use crate::auth::redact_webhook_url;
-use crate::error::BridgeResult;
+use crate::error::{BridgeError, BridgeResult};
 use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome,
@@ -592,6 +595,9 @@ pub struct DecideApproval {
     /// Originating transport for the immutable audit message.
     #[serde(default = "default_approval_source")]
     pub source: MessageSource,
+    /// Optional passkey assertion for exactly this decision.
+    #[serde(default)]
+    pub proof: Option<ApprovalProof>,
 }
 
 /// Query filter for [`BridgeStore::list_approvals`].
@@ -1158,6 +1164,22 @@ pub trait BridgeStore: Send + Sync {
     async fn list_approvals(&self, filter: ApprovalFilter) -> BridgeResult<Vec<ApprovalRequest>> {
         let _ = filter;
         Ok(Vec::new())
+    }
+
+    /// Returns the public view of the passkey proof policy (switched off by default).
+    fn approval_proof_info(&self) -> ApprovalProofInfo {
+        ApprovalProofInfo::default()
+    }
+
+    /// Saves a single-use nonce for one decision and returns what the browser has to sign.
+    async fn start_approval_proof(
+        &self,
+        input: StartApprovalProof,
+    ) -> BridgeResult<ApprovalProofChallenge> {
+        let _ = input;
+        Err(BridgeError::InvalidInput(
+            "approval proofs are not implemented for this store".to_string(),
+        ))
     }
 
     /// Returns the exact count of unexpired `pending` approvals across all projects.

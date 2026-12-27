@@ -5,8 +5,8 @@ use std::str::FromStr;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
-    AgentRole, ApprovalFilter, ApprovalOptionInput, ApprovalRequest, ApprovalState, BridgeError,
-    CreateApproval, DecideApproval, MessageSource, ThreadFollow,
+    AgentRole, ApprovalFilter, ApprovalOptionInput, ApprovalProof, ApprovalRequest, ApprovalState,
+    BridgeError, CreateApproval, DecideApproval, MessageSource, ThreadFollow,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -124,6 +124,8 @@ pub struct DecideApprovalBody {
     pub decision: String,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub proof: Option<ApprovalProof>,
 }
 
 /// `POST /api/approvals/{id}/decide` (signed-in `Admin` ONLY)
@@ -148,6 +150,7 @@ pub async fn decide_approval(
             decided_by: caller.agent_id,
             decided_by_role: Some(caller.role),
             source: MessageSource::Web,
+            proof: body.proof,
         })
         .await?;
 

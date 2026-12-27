@@ -334,6 +334,53 @@ export interface ApprovalOption {
   approves: boolean;
 }
 
+export type ApprovalProofStatus = 'verified' | 'unproven' | 'invalid' | 'key_not_pinned';
+
+/** Proof state of a decided card. The hub checks the stored signature again on every read. */
+export interface ApprovalProofSummary {
+  verification_status: ApprovalProofStatus;
+  required: boolean;
+  verified_key_fingerprint?: string;
+  verified_key_label?: string;
+}
+
+/** What the browser's passkey returned, each field base64url without padding. */
+export interface ApprovalProof {
+  nonce: string;
+  credential_id: string;
+  client_data_json: string;
+  authenticator_data: string;
+  signature: string;
+}
+
+export interface ApprovalProofChallenge {
+  approval_id: string;
+  nonce: string;
+  challenge: string;
+  rp_id: string;
+  credential_ids: string[];
+  expires_at: string;
+}
+
+export interface ApprovalProofKeyInfo {
+  label: string;
+  fingerprint: string;
+}
+
+export interface ApprovalProofInfo {
+  enabled: boolean;
+  required: boolean;
+  rp_id: string;
+  origins: string[];
+  low_risk_action_kinds: string[];
+  keys: ApprovalProofKeyInfo[];
+}
+
+export interface DescribeProofKeyResponse {
+  key: { label: string; credential_id: string; public_key: string; fingerprint?: string };
+  config_toml: string;
+}
+
 export interface ApprovalRequest {
   id: string;
   project_slug: string;
@@ -354,6 +401,7 @@ export interface ApprovalRequest {
   decided_at?: string | null;
   used_at?: string | null;
   used_by?: string | null;
+  proof?: ApprovalProofSummary;
   expires_at?: string | null;
   created_at: string;
   updated_at: string;

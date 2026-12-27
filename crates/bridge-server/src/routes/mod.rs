@@ -1,5 +1,6 @@
 //! Protected REST and SSE route handlers mounted under `/api/*`.
 
+mod approval_proofs;
 mod approvals;
 mod attachments;
 mod board;
@@ -124,6 +125,15 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
         .route(
             "/api/approvals/{id}/decide",
             post(approvals::decide_approval),
+        )
+        .route(
+            "/api/approvals/{id}/proof/start",
+            post(approval_proofs::start_proof),
+        )
+        .route("/api/approval-proof", get(approval_proofs::get_proof_info))
+        .route(
+            "/api/approval-proof/describe-key",
+            post(approval_proofs::describe_key),
         )
         .route(
             "/api/approvals/{id}/consume",

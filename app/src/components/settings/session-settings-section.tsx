@@ -6,6 +6,7 @@ import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
+import { ApprovalProofSettings } from './approval-proof-settings';
 import { SettingsSectionCard } from './settings-primitives';
 
 export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => void }) {
@@ -113,6 +114,7 @@ export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => voi
           </Pressable>
         ) : null}
       </SettingsSectionCard>
+      <ApprovalProofSettings />
     </View>
   );
 }

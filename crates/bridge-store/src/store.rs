@@ -8,16 +8,17 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalFilter,
-    ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ClaimDispatch,
-    ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun, CreateApproval, CreateAttachment,
-    CreateItem, CreateThread, CreateToken, CreatedToken, DEFAULT_TYPING_TTL_SECS,
-    DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchControl, DispatchRouteFilter, DispatchRun,
-    ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message,
-    MessageReadEvent, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent,
-    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord,
-    SessionRoute, SessionState, SetTyping, StoredAttachment, SubmitReview, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateItem, UpdateThread, UpsertProject, WorkItem,
-    is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    ApprovalProofChallenge, ApprovalProofInfo, ApprovalProofPolicy, ApprovalRequest,
+    AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
+    ClaimItem, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateItem, CreateThread,
+    CreateToken, CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval,
+    DispatchControl, DispatchRouteFilter, DispatchRun, ForumThread, HubEvent, ItemFilter,
+    MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource,
+    PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReleaseSeen,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState, SetTyping,
+    StartApprovalProof, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateItem, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -26,8 +27,8 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, dispatch, items, locks, messages, projects, releases, reviews, schema,
-    threads, tokens,
+    approval_proofs, approvals, attachments, dispatch, items, locks, messages, projects, releases,
+    reviews, schema, threads, tokens,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -71,6 +72,7 @@ pub struct SqliteStore {
     events: broadcast::Sender<HubEvent>,
     typing: Arc<Mutex<BTreeMap<TypingKey, TypingIndicator>>>,
     waiters: Arc<Mutex<BTreeMap<String, ActiveWaiter>>>,
+    proof_policy: Arc<ApprovalProofPolicy>,
 }
 
 impl fmt::Debug for SqliteStore {
@@ -120,7 +122,15 @@ impl SqliteStore {
             events,
             typing: Arc::new(Mutex::new(BTreeMap::new())),
             waiters: Arc::new(Mutex::new(BTreeMap::new())),
+            proof_policy: Arc::default(),
         })
+    }
+
+    /// Applies the passkey proof policy from the startup config to every approval operation.
+    #[must_use]
+    pub fn with_approval_proof(mut self, policy: ApprovalProofPolicy) -> Self {
+        self.proof_policy = Arc::new(policy);
+        self
     }
 
     fn clear_typing_for(&self, project_slug: &str, channel: &str, agent_id: &str) {
@@ -832,12 +842,27 @@ impl BridgeStore for SqliteStore {
 
     async fn get_approval(&self, id: &str) -> BridgeResult<Option<ApprovalRequest>> {
         let id = id.to_string();
-        self.with_conn(move |conn| approvals::get_approval(conn, &id))
+        let policy = Arc::clone(&self.proof_policy);
+        self.with_conn(move |conn| approvals::get_approval(conn, &id, &policy))
             .await
     }
 
     async fn list_approvals(&self, filter: ApprovalFilter) -> BridgeResult<Vec<ApprovalRequest>> {
-        self.with_conn(move |conn| approvals::list_approvals(conn, &filter))
+        let policy = Arc::clone(&self.proof_policy);
+        self.with_conn(move |conn| approvals::list_approvals(conn, &filter, &policy))
+            .await
+    }
+
+    fn approval_proof_info(&self) -> ApprovalProofInfo {
+        self.proof_policy.info()
+    }
+
+    async fn start_approval_proof(
+        &self,
+        input: StartApprovalProof,
+    ) -> BridgeResult<ApprovalProofChallenge> {
+        let policy = Arc::clone(&self.proof_policy);
+        self.with_conn(move |conn| approval_proofs::start_proof(conn, &input, &policy))
             .await
     }
 
@@ -850,8 +875,9 @@ impl BridgeStore for SqliteStore {
         &self,
         input: DecideApproval,
     ) -> BridgeResult<(ApprovalRequest, Message)> {
+        let policy = Arc::clone(&self.proof_policy);
         let (decided, audit) = self
-            .with_conn(move |conn| approvals::decide_approval(conn, &input))
+            .with_conn(move |conn| approvals::decide_approval(conn, &input, &policy))
             .await?;
         self.emit(HubEvent::ApprovalUpdated(decided.clone()));
         if audit.is_new {
@@ -866,8 +892,9 @@ impl BridgeStore for SqliteStore {
     async fn consume_approval(&self, id: &str, actor_id: &str) -> BridgeResult<ApprovalRequest> {
         let id = id.to_string();
         let actor = actor_id.to_string();
+        let policy = Arc::clone(&self.proof_policy);
         let consumed = self
-            .with_conn(move |conn| approvals::consume_approval(conn, &id, &actor))
+            .with_conn(move |conn| approvals::consume_approval(conn, &id, &actor, &policy))
             .await?;
         self.emit(HubEvent::ApprovalUpdated(consumed.clone()));
         Ok(consumed)

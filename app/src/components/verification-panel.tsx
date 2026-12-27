@@ -29,6 +29,8 @@ export interface SuiteVerificationRow {
   suite: string;
   required: boolean;
   command: string[];
+  /** Current path filters of a configured suite. */
+  paths?: string[];
   latestRun: VerificationRun | null;
   staleRun: VerificationRun | null;
 }
@@ -61,6 +63,13 @@ function isRunStateFailed(state: VerificationState): boolean {
   return state === 'failed' || state === 'timed_out' || state === 'error';
 }
 
+/** Mirrors hub `VerifySuite::satisfied_by`: a skip only counts under the current path filters. */
+function runSatisfiesSuite(run: VerificationRun, paths?: string[]): boolean {
+  if (run.state === 'passed') return true;
+  if (run.state !== 'skipped' || !paths?.length) return false;
+  return run.log_tail === `[bridge] skipped: no changes match ${paths.join(', ')}`;
+}
+
 export function verificationStateBadge(state: VerificationState): {
   label: string;
   tone: BadgeTone;
@@ -77,6 +86,8 @@ export function verificationStateBadge(state: VerificationState): {
       return { label: 'Failed', tone: 'danger', icon: 'x-circle' };
     case 'timed_out':
       return { label: 'Timed out', tone: 'warning', icon: 'clock' };
+    case 'skipped':
+      return { label: 'Skipped', tone: 'muted', icon: 'check' };
     case 'error':
     default:
       return { label: 'Error', tone: 'danger', icon: 'alert' };
@@ -130,6 +141,7 @@ export function summarizeVerificationsForSha(
       suite: suite.name,
       required: suite.required,
       command: suite.command,
+      paths: suite.paths,
       latestRun: matchingRun,
       staleRun,
     });
@@ -175,9 +187,10 @@ export function summarizeVerificationsForSha(
     if (!row.latestRun && row.staleRun) {
       staleCount += 1;
     }
-    const st = row.latestRun?.state;
-    if (!st) continue;
-    if (st === 'passed') {
+    const run = row.latestRun;
+    if (!run) continue;
+    const st = run.state;
+    if (runSatisfiesSuite(run, row.paths)) {
       passedCount += 1;
       if (row.required) requiredPassedCount += 1;
     } else if (isRunStateActive(st)) {

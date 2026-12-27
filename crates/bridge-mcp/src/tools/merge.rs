@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use bridge_core::{
     ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, ItemStatus,
     MessageSource, PostMessage, PrMergeMethod, ReviewRecord, ReviewVerdict, VerificationFilter,
-    VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired, model_family, now_utc,
+    VerificationRun, VerifySuite, WorkItem, is_expired, model_family, now_utc,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -448,7 +448,8 @@ async fn auto_merge_project(
 }
 
 /// Verifies that every `required` configured suite has a hub verification run at exactly
-/// `head_sha` whose **latest** attempt passed with the currently configured argv. Returns the
+/// `head_sha` whose **latest** attempt passed (or was skipped under the suite's current path
+/// filters) with the currently configured argv. Returns the
 /// verified suite names (empty when no suites are configured, which leaves the gate open).
 pub(crate) fn check_verification_gate(
     suites: &[VerifySuite],
@@ -464,12 +465,12 @@ pub(crate) fn check_verification_gate(
                 && r.sha.eq_ignore_ascii_case(head_sha)
                 && r.command == suite.command
         });
-        match latest.map(|r| r.state) {
-            Some(VerificationState::Passed) => verified.push(suite.name.clone()),
-            Some(state) => {
+        match latest {
+            Some(run) if suite.satisfied_by(run) => verified.push(suite.name.clone()),
+            Some(run) => {
                 return Err(BridgeError::Conflict(format!(
-                    "auto-merge: PR #{pr_number} verification suite '{}' is {state} at {head_sha}; fix it and run bridge_verify again",
-                    suite.name
+                    "auto-merge: PR #{pr_number} verification suite '{}' is {} at {head_sha}; fix it and run bridge_verify again",
+                    suite.name, run.state
                 )));
             }
             None => {
@@ -632,6 +633,7 @@ async fn post_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bridge_core::VerificationState;
 
     const SHA: &str = "e413050aa1b2c3d4e5f60718293a4b5c6d7e8f90";
 
@@ -1006,6 +1008,8 @@ mod tests {
             required,
             env: BTreeMap::new(),
             link_paths: Vec::new(),
+            paths: Vec::new(),
+            npm_dirs: Vec::new(),
         }
     }
 
@@ -1026,6 +1030,24 @@ mod tests {
             started_at: None,
             finished_at: None,
         }
+    }
+
+    #[test]
+    fn verification_gate_accepts_skips_only_under_the_current_path_filters() {
+        let mut app = vsuite("app", "npm", true);
+        app.paths = vec!["app/**".to_string()];
+        let mut skipped = vrun("app", "npm", SHA, VerificationState::Skipped);
+        skipped.log_tail = app.skip_note();
+        let runs = [skipped];
+        assert_eq!(
+            check_verification_gate(std::slice::from_ref(&app), &runs, SHA, 1).unwrap(),
+            ["app"]
+        );
+        // Widening or removing the filters invalidates the recorded skip.
+        app.paths.push("scripts/**".to_string());
+        assert!(check_verification_gate(std::slice::from_ref(&app), &runs, SHA, 1).is_err());
+        app.paths.clear();
+        assert!(check_verification_gate(std::slice::from_ref(&app), &runs, SHA, 1).is_err());
     }
 
     #[test]

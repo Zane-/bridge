@@ -20,6 +20,8 @@ pub const MAX_VERIFY_ARGS: usize = 32;
 pub const MAX_VERIFY_ARG_CHARS: usize = 512;
 /// Maximum env overrides / link paths per suite.
 pub const MAX_VERIFY_ENV: usize = 16;
+/// Maximum hub-installed npm directories per suite.
+pub const MAX_VERIFY_NPM_DIRS: usize = 4;
 /// Default per-suite timeout (seconds).
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 900;
 /// Maximum per-suite timeout (seconds).
@@ -51,6 +53,14 @@ pub struct VerifySuite {
     /// present there and absent in the worktree (e.g. `app/node_modules`).
     #[serde(default)]
     pub link_paths: Vec<String>,
+    /// Path filters (`app/**` for a directory, otherwise an exact file). When non-empty, the hub
+    /// skips the suite for commits whose changes against the default branch match none of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Directories holding a `package-lock.json` (`"."` for the repo root) whose `node_modules`
+    /// the hub installs once per lockfile hash and reuses across runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub npm_dirs: Vec<String>,
 }
 
 impl VerifySuite {
@@ -58,6 +68,44 @@ impl VerifySuite {
     #[must_use]
     pub fn effective_timeout_secs(&self) -> u64 {
         self.timeout_secs.unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS)
+    }
+
+    /// `true` when any of `changed` matches the suite's path filters (always, without filters).
+    #[must_use]
+    pub fn applies_to(&self, changed: &[String]) -> bool {
+        self.paths.is_empty()
+            || changed.iter().any(|file| {
+                self.paths
+                    .iter()
+                    .any(|filter| match filter.strip_suffix("/**") {
+                        Some(dir) => file
+                            .strip_prefix(dir)
+                            .is_some_and(|rest| rest.starts_with('/')),
+                        None => file == filter,
+                    })
+            })
+    }
+
+    /// The log recorded on a [`VerificationState::Skipped`] run of this suite.
+    #[must_use]
+    pub fn skip_note(&self) -> String {
+        format!(
+            "[bridge] skipped: no changes match {}",
+            self.paths.join(", ")
+        )
+    }
+
+    /// `true` when `run` satisfies this suite for the merge gate: it passed, or the hub skipped
+    /// it under the suite's *current* path filters. Callers match suite name, SHA, and argv.
+    #[must_use]
+    pub fn satisfied_by(&self, run: &VerificationRun) -> bool {
+        match run.state {
+            VerificationState::Passed => true,
+            VerificationState::Skipped => {
+                !self.paths.is_empty() && run.log_tail == self.skip_note()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -163,6 +211,28 @@ pub fn normalize_verify_suites(suites: Vec<VerifySuite>) -> BridgeResult<Vec<Ver
                 )));
             }
         }
+        if suite.paths.len() > MAX_VERIFY_ENV || suite.npm_dirs.len() > MAX_VERIFY_NPM_DIRS {
+            return Err(BridgeError::InvalidInput(format!(
+                "suite {name:?} may set at most {MAX_VERIFY_ENV} paths and {MAX_VERIFY_NPM_DIRS} npm_dirs"
+            )));
+        }
+        for filter in &suite.paths {
+            check_len(&format!("suite {name:?} paths"), filter)?;
+            let base = filter.strip_suffix("/**").unwrap_or(filter);
+            if !is_safe_relative_path(base) || base.contains('*') {
+                return Err(BridgeError::InvalidInput(format!(
+                    "suite {name:?} path filter {filter:?} must be a relative file path or 'dir/**'"
+                )));
+            }
+        }
+        for dir in &suite.npm_dirs {
+            check_len(&format!("suite {name:?} npm_dirs"), dir)?;
+            if dir != "." && !is_safe_relative_path(dir) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "suite {name:?} npm_dir {dir:?} must be '.' or a relative directory"
+                )));
+            }
+        }
         out.push(suite);
     }
     Ok(out)
@@ -191,6 +261,8 @@ pub enum VerificationState {
     TimedOut,
     /// Could not run (checkout failed, program missing, hub restarted, ...).
     Error,
+    /// Not run: the commit changes nothing matching the suite's `paths`.
+    Skipped,
 }
 
 impl VerificationState {
@@ -204,6 +276,7 @@ impl VerificationState {
             Self::Failed => "failed",
             Self::TimedOut => "timed_out",
             Self::Error => "error",
+            Self::Skipped => "skipped",
         }
     }
 
@@ -225,6 +298,7 @@ impl FromStr for VerificationState {
             "failed" => Ok(Self::Failed),
             "timed_out" => Ok(Self::TimedOut),
             "error" => Ok(Self::Error),
+            "skipped" => Ok(Self::Skipped),
             other => Err(BridgeError::InvalidInput(format!(
                 "invalid verification state '{other}'"
             ))),
@@ -351,7 +425,30 @@ mod tests {
             required: true,
             env: BTreeMap::new(),
             link_paths: Vec::new(),
+            paths: Vec::new(),
+            npm_dirs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn path_filters_select_changes_and_validate() {
+        let mut app = suite("app", &["true"]);
+        app.paths = vec!["app/**".to_string(), "package.json".to_string()];
+        let changed = |files: &[&str]| files.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(app.applies_to(&changed(&["README.md", "app/src/a.ts"])));
+        assert!(app.applies_to(&changed(&["package.json"])));
+        assert!(!app.applies_to(&changed(&["apple/x.ts", "app", "web/package.json"])));
+        assert!(suite("all", &["true"]).applies_to(&[]));
+        assert!(normalize_verify_suites(vec![app.clone()]).is_ok());
+        for bad in ["../x", "app/*", "/app/**", "app/", "**"] {
+            app.paths = vec![bad.to_string()];
+            assert!(normalize_verify_suites(vec![app.clone()]).is_err(), "{bad}");
+        }
+        app.paths = Vec::new();
+        app.npm_dirs = vec![".".to_string()];
+        assert!(normalize_verify_suites(vec![app.clone()]).is_ok());
+        app.npm_dirs = vec!["../app".to_string()];
+        assert!(normalize_verify_suites(vec![app]).is_err());
     }
 
     #[test]

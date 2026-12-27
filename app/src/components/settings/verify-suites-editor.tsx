@@ -37,12 +37,15 @@ const PRESET_SUITES: VerifySuite[] = [
     link_paths: [],
   },
   {
-    name: 'app',
-    command: ['npm', '--prefix', 'app', 'run', 'typecheck'],
-    timeout_secs: 300,
+    name: 'app-typecheck',
+    // Calls tsc directly so a commit can't redefine the check in package.json.
+    command: ['node', 'app/node_modules/typescript/bin/tsc', '--noEmit', '--pretty', 'false', '-p', 'app'],
+    timeout_secs: 600,
     required: true,
     env: {},
-    link_paths: ['app/node_modules'],
+    link_paths: [],
+    paths: ['app/**'],
+    npm_dirs: ['app'],
   },
 ];
 
@@ -312,6 +315,18 @@ export function VerifySuitesEditor({
               <Text selectable style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
                 {suite.command.join(' ')}
               </Text>
+
+              {suite.paths && suite.paths.length > 0 ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  {`Only when these change: ${suite.paths.join(', ')}`}
+                </Text>
+              ) : null}
+
+              {suite.npm_dirs && suite.npm_dirs.length > 0 ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  {`Hub-cached node_modules: ${suite.npm_dirs.join(', ')}`}
+                </Text>
+              ) : null}
 
               {suite.link_paths && suite.link_paths.length > 0 ? (
                 <Text style={[typography.caption, { color: colors.textMuted }]}>

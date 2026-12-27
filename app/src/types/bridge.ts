@@ -404,6 +404,10 @@ export interface VerifySuite {
   required: boolean;
   env?: Record<string, string>;
   link_paths?: string[];
+  /** Path filters (`app/**` or an exact file); the suite is skipped when a commit matches none. */
+  paths?: string[];
+  /** Directories whose `node_modules` the hub installs once per lockfile hash. */
+  npm_dirs?: string[];
 }
 
 export type VerificationState =
@@ -412,7 +416,8 @@ export type VerificationState =
   | 'passed'
   | 'failed'
   | 'timed_out'
-  | 'error';
+  | 'error'
+  | 'skipped';
 
 export interface VerificationRun {
   id: string;

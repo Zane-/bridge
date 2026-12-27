@@ -22,7 +22,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BridgeError, BridgeResult, VerificationRun, VerificationState, VerifySuite};
+use crate::{BridgeError, BridgeResult, VerificationRun, VerifySuite};
 
 /// Maximum autopilot rules allowed per project.
 pub const MAX_AUTOPILOT_RULES_PER_PROJECT: usize = 24;
@@ -532,7 +532,7 @@ pub fn all_required_suites_passed_for_sha(
                 && r.suite.eq_ignore_ascii_case(&suite.name)
                 && r.command == suite.command
         });
-        if !matches!(latest, Some(r) if r.state == VerificationState::Passed) {
+        if !latest.is_some_and(|r| suite.satisfied_by(r)) {
             return false;
         }
     }
@@ -556,6 +556,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::VerificationState;
 
     fn make_suite(name: &str, cmd: &[&str], required: bool) -> VerifySuite {
         VerifySuite {
@@ -565,6 +566,8 @@ mod tests {
             required,
             env: BTreeMap::new(),
             link_paths: Vec::new(),
+            paths: Vec::new(),
+            npm_dirs: Vec::new(),
         }
     }
 

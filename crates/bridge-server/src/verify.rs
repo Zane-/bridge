@@ -4,7 +4,10 @@
 //! semaphore so verification never competes with itself for CPU. Each job:
 //! 1. makes sure the exact commit exists locally (`git fetch origin <sha>` if missing);
 //! 2. checks it out in a throwaway **detached** worktree under the system temp dir;
-//! 3. symlinks the suite's `link_paths` (e.g. `app/node_modules`) from the main checkout;
+//! 3. records a suite as `skipped` when it has `paths` filters and the commit changes nothing
+//!    matching them against the default branch; otherwise provides `node_modules` for its
+//!    `npm_dirs` from a lockfile-keyed hub cache and symlinks its `link_paths` from the main
+//!    checkout;
 //! 4. runs each suite's argv directly (no shell) with a cleared environment, in its own process
 //!    group, under a timeout (the whole group is killed on timeout);
 //! 5. publishes the live output tail every 2s while a suite runs (as `verification_updated`
@@ -25,6 +28,7 @@ use bridge_core::{
     BridgeStore, UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationRun, VerificationState,
     VerifySuite, is_full_commit_sha, tail_utf8,
 };
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -53,6 +57,10 @@ pub(crate) struct VerifyJob {
     pub store: Arc<dyn BridgeStore>,
     pub repo_dir: PathBuf,
     pub sha: String,
+    /// Default branch that path filters are evaluated against.
+    pub base_branch: String,
+    /// Root of the hub's dependency cache.
+    pub cache_dir: PathBuf,
     pub runs: Vec<(VerificationRun, VerifySuite)>,
 }
 
@@ -83,8 +91,17 @@ pub(crate) async fn run_job(gate: Arc<Semaphore>, job: VerifyJob) {
     info!(sha = %job.sha, runs = job.runs.len(), path = %worktree.display(), "verification job starting");
     match prepare_worktree(&job.repo_dir, &job.sha, &worktree).await {
         Ok(()) => {
+            let changed = if job.runs.iter().any(|(_, suite)| !suite.paths.is_empty()) {
+                changed_paths(&job.repo_dir, &job.base_branch, &job.sha).await
+            } else {
+                None
+            };
             for (run, suite) in &job.runs {
-                run_one(job.store.as_ref(), &job.repo_dir, &worktree, run, suite).await;
+                if changed.as_deref().is_some_and(|c| !suite.applies_to(c)) {
+                    skip_run(job.store.as_ref(), run, suite).await;
+                } else {
+                    run_one(&job, &worktree, run, suite).await;
+                }
             }
         }
         Err(message) => finish_all(&job, &message).await,
@@ -93,13 +110,19 @@ pub(crate) async fn run_job(gate: Arc<Semaphore>, job: VerifyJob) {
     info!(sha = %job.sha, "verification job finished");
 }
 
-async fn run_one(
-    store: &dyn BridgeStore,
-    repo_dir: &Path,
-    worktree: &Path,
-    run: &VerificationRun,
-    suite: &VerifySuite,
-) {
+async fn skip_run(store: &dyn BridgeStore, run: &VerificationRun, suite: &VerifySuite) {
+    let update = UpdateVerificationRun {
+        state: VerificationState::Skipped,
+        log_tail: Some(suite.skip_note()),
+        ..UpdateVerificationRun::default()
+    };
+    if let Err(err) = store.update_verification_run(&run.id, update).await {
+        warn!(run = %run.id, error = %err, "failed to record skipped verification run");
+    }
+}
+
+async fn run_one(job: &VerifyJob, worktree: &Path, run: &VerificationRun, suite: &VerifySuite) {
+    let store = job.store.as_ref();
     let running = UpdateVerificationRun {
         state: VerificationState::Running,
         ..UpdateVerificationRun::default()
@@ -108,23 +131,40 @@ async fn run_one(
         warn!(run = %run.id, error = %err, "failed to mark verification run as running");
         return;
     }
-    let link_log = link_paths(repo_dir, worktree, &suite.link_paths).await;
-    let live = LiveLog {
-        store,
-        run_id: &run.id,
-        prefix: &link_log,
-    };
-    let outcome = execute_suite(worktree, suite, Some(&live)).await;
-    let log = if link_log.is_empty() {
-        outcome.log
+    let mut prefix = String::new();
+    let mut failed_install = None;
+    for dir in &suite.npm_dirs {
+        let modules = NodeModules {
+            cache_dir: &job.cache_dir,
+            worktree,
+            dir,
+            staging_tag: &run.id,
+            install_command: &NPM_INSTALL,
+        };
+        match modules.provide(suite).await {
+            Ok(note) => prefix.push_str(&note),
+            Err(outcome) => {
+                failed_install = Some(outcome);
+                break;
+            }
+        }
+    }
+    let outcome = if let Some(outcome) = failed_install {
+        outcome
     } else {
-        format!("{link_log}{}", outcome.log)
+        prefix.push_str(&link_paths(&job.repo_dir, worktree, &suite.link_paths).await);
+        let live = LiveLog {
+            store,
+            run_id: &run.id,
+            prefix: &prefix,
+        };
+        execute_suite(worktree, suite, Some(&live)).await
     };
     let update = UpdateVerificationRun {
         state: outcome.state,
         exit_code: outcome.exit_code,
         duration_ms: Some(outcome.duration_ms),
-        log_tail: Some(log),
+        log_tail: Some(format!("{prefix}{}", outcome.log)),
     };
     if let Err(err) = store.update_verification_run(&run.id, update).await {
         warn!(run = %run.id, error = %err, "failed to record verification outcome");
@@ -147,10 +187,53 @@ async fn finish_all(job: &VerifyJob, message: &str) {
 
 /// Runs `git -C <repo> <args>` with a timeout, returning combined output on failure.
 async fn git(repo: &Path, args: &[&str]) -> Result<(), String> {
+    git_stdout(repo, args).await.map(drop)
+}
+
+/// Files `sha` changes relative to its merge base with the default branch. `None` means "unknown,
+/// run everything": the base can't be resolved or refreshed, or `sha` is already on it.
+///
+/// With an `origin` remote the tracking ref is refetched first, so a locally rewritten ref can't
+/// be used to hide changes from a path filter.
+async fn changed_paths(repo: &Path, base_branch: &str, sha: &str) -> Option<Vec<String>> {
+    let base_ref = if git(repo, &["remote", "get-url", "origin"]).await.is_ok() {
+        let tracking = format!("refs/remotes/origin/{base_branch}");
+        let refspec = format!("+refs/heads/{base_branch}:{tracking}");
+        git(repo, &["fetch", "--no-tags", "--quiet", "origin", &refspec])
+            .await
+            .ok()?;
+        tracking
+    } else {
+        format!("refs/heads/{base_branch}")
+    };
+    let merge_base = git_stdout(repo, &["merge-base", &base_ref, sha])
+        .await
+        .ok()?;
+    let merge_base = merge_base.trim();
+    if merge_base.eq_ignore_ascii_case(sha) {
+        return None;
+    }
+    let diff = git_stdout(
+        repo,
+        &["diff", "--name-only", "--no-renames", "-z", merge_base, sha],
+    )
+    .await
+    .ok()?;
+    Some(
+        diff.split('\0')
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+    )
+}
+
+/// Like [`git`], returning stdout on success.
+async fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo)
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
     let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
@@ -158,7 +241,7 @@ async fn git(repo: &Path, args: &[&str]) -> Result<(), String> {
         .map_err(|_| format!("git {} timed out", args.join(" ")))?
         .map_err(|err| format!("failed to run git: {err}"))?;
     if output.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(format!(
             "git {} failed: {}{}",
@@ -240,6 +323,170 @@ async fn symlink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
     Err(std::io::Error::other(
         "symlinks are only supported on unix hubs",
     ))
+}
+
+const NPM_INSTALL: [&str; 5] = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"];
+/// Cached `node_modules` trees kept (most recently used first).
+const NPM_CACHE_KEEP: usize = 5;
+const CACHE_STAMP: &str = ".last-used";
+
+/// The hub's default dependency cache root (`~/.cache/bridge/verify`).
+pub(crate) fn default_cache_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map_or_else(std::env::temp_dir, |home| {
+            PathBuf::from(home).join(".cache")
+        })
+        .join("bridge")
+        .join("verify")
+}
+
+/// One `npm_dirs` entry to provide in a verification worktree.
+struct NodeModules<'a> {
+    cache_dir: &'a Path,
+    worktree: &'a Path,
+    dir: &'a str,
+    /// Makes the staging directory unique.
+    staging_tag: &'a str,
+    install_command: &'a [&'a str],
+}
+
+fn install_error(started: Instant, message: &str) -> SuiteOutcome {
+    SuiteOutcome {
+        state: VerificationState::Error,
+        exit_code: None,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        log: format!("[bridge] node_modules: {message}\n"),
+    }
+}
+
+impl NodeModules<'_> {
+    /// Symlinks `<dir>/node_modules` to the cache entry for the commit's lockfile, installing it
+    /// first on a miss. Install scripts are disabled so the shared tree holds only package files.
+    /// Returns a log note, or the outcome to record for the run.
+    async fn provide(&self, suite: &VerifySuite) -> Result<String, SuiteOutcome> {
+        let started = Instant::now();
+        let dir = self.dir;
+        let fail = |message: String| install_error(started, &format!("{dir}: {message}"));
+        let source = self.worktree.join(dir);
+        // A commit may turn the directory into a symlink; never write outside the worktree.
+        let root = tokio::fs::canonicalize(self.worktree)
+            .await
+            .map_err(|err| fail(err.to_string()))?;
+        let real = tokio::fs::canonicalize(&source)
+            .await
+            .map_err(|err| fail(err.to_string()))?;
+        if !real.starts_with(&root) {
+            return Err(fail("directory resolves outside the worktree".to_string()));
+        }
+        for name in ["package.json", "package-lock.json"] {
+            let meta = tokio::fs::symlink_metadata(source.join(name)).await;
+            if !meta.is_ok_and(|m| m.is_file()) {
+                return Err(fail(format!("{name} is missing or not a regular file")));
+            }
+        }
+        let lock = tokio::fs::read(source.join("package-lock.json"))
+            .await
+            .map_err(|err| fail(err.to_string()))?;
+        let hash = hex::encode(Sha256::digest(&lock));
+        let npm_root = self.cache_dir.join("npm");
+        let entry = npm_root.join(&hash);
+        let cached = entry.join("node_modules");
+        let hit = tokio::fs::try_exists(&cached).await.unwrap_or(false);
+        if !hit {
+            let staging = npm_root.join(format!(".staging-{}", self.staging_tag));
+            let installed = self.install(suite, &source, &staging).await;
+            let stored = match installed {
+                Ok(()) => tokio::fs::rename(&staging, &entry)
+                    .await
+                    .map_err(|err| fail(format!("could not store cache entry: {err}"))),
+                Err(outcome) => Err(outcome),
+            };
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            // Another writer winning the rename is fine as long as the entry is there.
+            if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+                stored?;
+            }
+        }
+        let _ = tokio::fs::write(entry.join(CACHE_STAMP), b"").await;
+        // Suites of one job share the worktree, so an earlier one may have left a link here.
+        let link = source.join("node_modules");
+        if tokio::fs::symlink_metadata(&link)
+            .await
+            .is_ok_and(|m| m.is_symlink())
+        {
+            tokio::fs::remove_file(&link)
+                .await
+                .map_err(|err| fail(format!("could not replace node_modules link: {err}")))?;
+        }
+        symlink(&cached, &link)
+            .await
+            .map_err(|err| fail(format!("could not link cached node_modules: {err}")))?;
+        prune_cache(&npm_root, NPM_CACHE_KEEP).await;
+        Ok(format!(
+            "[bridge] node_modules for {dir}: {} (lockfile {})\n",
+            if hit { "cache hit" } else { "installed" },
+            &hash[..12]
+        ))
+    }
+
+    async fn install(
+        &self,
+        suite: &VerifySuite,
+        source: &Path,
+        staging: &Path,
+    ) -> Result<(), SuiteOutcome> {
+        let io = |err: std::io::Error| install_error(Instant::now(), &format!("npm cache: {err}"));
+        tokio::fs::create_dir_all(staging).await.map_err(io)?;
+        for name in ["package.json", "package-lock.json"] {
+            tokio::fs::copy(source.join(name), staging.join(name))
+                .await
+                .map_err(io)?;
+        }
+        let install = VerifySuite {
+            command: self
+                .install_command
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            ..suite.clone()
+        };
+        let outcome = execute_suite(staging, &install, None).await;
+        if outcome.state != VerificationState::Passed {
+            return Err(SuiteOutcome {
+                log: format!(
+                    "[bridge] `{}` failed for {}:\n{}",
+                    install.command.join(" "),
+                    self.dir,
+                    outcome.log
+                ),
+                ..outcome
+            });
+        }
+        // `npm ci` creates no directory for a package without dependencies.
+        tokio::fs::create_dir_all(staging.join("node_modules"))
+            .await
+            .map_err(io)
+    }
+}
+
+/// Removes all but the `keep` most recently used cache entries.
+async fn prune_cache(npm_root: &Path, keep: usize) {
+    let Ok(mut dir) = tokio::fs::read_dir(npm_root).await else {
+        return;
+    };
+    let mut entries = Vec::new();
+    while let Ok(Some(entry)) = dir.next_entry().await {
+        let stamp = tokio::fs::metadata(entry.path().join(CACHE_STAMP)).await;
+        if let Ok(used) = stamp.and_then(|m| m.modified()) {
+            entries.push((used, entry.path()));
+        }
+    }
+    entries.sort_by_key(|e| std::cmp::Reverse(e.0));
+    for (_, path) in entries.into_iter().skip(keep) {
+        if let Err(err) = tokio::fs::remove_dir_all(&path).await {
+            warn!(path = %path.display(), error = %err, "failed to prune npm cache entry");
+        }
+    }
 }
 
 /// Bounded in-order capture of a child's combined stdout/stderr.
@@ -500,7 +747,173 @@ mod tests {
             required: true,
             env: BTreeMap::from([("SUITE_VAR".to_string(), "hello".to_string())]),
             link_paths: Vec::new(),
+            paths: Vec::new(),
+            npm_dirs: Vec::new(),
         }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-verify-unit-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn node_modules_are_installed_once_per_lockfile() {
+        let root = temp_dir("npm");
+        let cache = root.join("cache");
+        let install = [
+            "sh",
+            "-c",
+            "mkdir -p node_modules && echo dep > node_modules/dep",
+        ];
+        let checkout = |name: &str, lock: &str| {
+            let app = root.join(name).join("app");
+            std::fs::create_dir_all(&app).expect("app dir");
+            std::fs::write(app.join("package.json"), "{}").expect("package.json");
+            std::fs::write(app.join("package-lock.json"), lock).expect("lockfile");
+            root.join(name)
+        };
+        let entries = || std::fs::read_dir(cache.join("npm")).expect("cache").count();
+        let mut notes = Vec::new();
+        for (name, lock) in [("a", "one"), ("b", "one"), ("c", "two")] {
+            let worktree = checkout(name, lock);
+            let modules = NodeModules {
+                cache_dir: &cache,
+                worktree: &worktree,
+                dir: "app",
+                staging_tag: name,
+                install_command: &install,
+            };
+            let note = modules.provide(&suite(&["true"], None)).await;
+            notes.push(note.expect("provide"));
+            assert!(worktree.join("app/node_modules/dep").exists());
+        }
+        assert!(notes[0].contains("installed"), "{notes:?}");
+        assert!(notes[1].contains("cache hit"), "{notes:?}");
+        assert!(notes[2].contains("installed"), "{notes:?}");
+
+        // A second suite in the same worktree reuses the link left by the first.
+        let again = NodeModules {
+            cache_dir: &cache,
+            worktree: &root.join("c"),
+            dir: "app",
+            staging_tag: "again",
+            install_command: &install,
+        };
+        let note = again.provide(&suite(&["true"], None)).await;
+        assert!(note.expect("provide twice").contains("cache hit"));
+
+        // A failed install fails the run and leaves no cache entry behind.
+        let worktree = checkout("d", "three");
+        let failing = NodeModules {
+            cache_dir: &cache,
+            worktree: &worktree,
+            dir: "app",
+            staging_tag: "d",
+            install_command: &["sh", "-c", "echo lock out of sync; exit 1"],
+        };
+        let outcome = failing
+            .provide(&suite(&["true"], None))
+            .await
+            .expect_err("install must fail");
+        assert_eq!(outcome.state, VerificationState::Failed);
+        assert!(outcome.log.contains("lock out of sync"), "{}", outcome.log);
+        assert_eq!(entries(), 2);
+
+        prune_cache(&cache.join("npm"), 1).await;
+        assert_eq!(entries(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn npm_dir_may_not_escape_the_worktree() {
+        let root = temp_dir("escape");
+        let worktree = root.join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+        std::fs::create_dir_all(root.join("outside")).expect("outside");
+        symlink(&root.join("outside"), &worktree.join("app"))
+            .await
+            .expect("symlink");
+        let modules = NodeModules {
+            cache_dir: &root.join("cache"),
+            worktree: &worktree,
+            dir: "app",
+            staging_tag: "x",
+            install_command: &["true"],
+        };
+        let outcome = modules
+            .provide(&suite(&["true"], None))
+            .await
+            .expect_err("must refuse");
+        assert!(
+            outcome.log.contains("outside the worktree"),
+            "{}",
+            outcome.log
+        );
+        assert!(!root.join("outside/node_modules").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Real-toolchain check of the Bridge `app-typecheck` preset against this repo's `HEAD`.
+    /// Needs `node`, `npm`, and registry access (or a warm npm cache), so it is opt-in:
+    /// `cargo test -p bridge-server --lib app_typecheck_preset -- --ignored`
+    #[tokio::test]
+    #[ignore = "installs the app's npm dependencies"]
+    async fn app_typecheck_preset_passes_on_head_and_reports_broken_typescript() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = temp_dir("app-preset");
+        let worktree = root.join("wt");
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"])
+            .await
+            .expect("head");
+        prepare_worktree(&repo, head.trim(), &worktree)
+            .await
+            .expect("worktree");
+        let preset = suite(
+            &[
+                "node",
+                "app/node_modules/typescript/bin/tsc",
+                "--noEmit",
+                "--pretty",
+                "false",
+                "-p",
+                "app",
+            ],
+            Some(600),
+        );
+        let modules = NodeModules {
+            cache_dir: &root.join("cache"),
+            worktree: &worktree,
+            dir: "app",
+            staging_tag: "preset",
+            install_command: &NPM_INSTALL,
+        };
+        let provided = modules.provide(&preset).await;
+        let clean = execute_suite(&worktree, &preset, None).await;
+        std::fs::write(
+            worktree.join("app/src/broken.ts"),
+            "export const n: number = 'no';\n",
+        )
+        .expect("write broken file");
+        let broken = execute_suite(&worktree, &preset, None).await;
+        cleanup_worktree(&repo, &worktree).await;
+        let _ = std::fs::remove_dir_all(&root);
+
+        provided.expect("npm ci");
+        assert_eq!(clean.state, VerificationState::Passed, "{}", clean.log);
+        assert_eq!(broken.state, VerificationState::Failed);
+        assert!(
+            broken.log.contains("src/broken.ts(1,14): error TS2322"),
+            "{}",
+            broken.log
+        );
     }
 
     #[tokio::test]

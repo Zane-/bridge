@@ -230,6 +230,8 @@ mod tests {
             required: true,
             env: std::collections::BTreeMap::new(),
             link_paths: Vec::new(),
+            paths: Vec::new(),
+            npm_dirs: Vec::new(),
         }
     }
 

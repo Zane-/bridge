@@ -17,6 +17,7 @@ import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
 import { MilestoneEditorModal } from '@/components/milestone-editor-modal';
 import { RoadmapView } from '@/components/roadmap-view';
+import { TasksView } from '@/components/tasks-view';
 import {
   BOARD_SEGMENTS,
   DESKTOP_KANBAN_COLUMNS,
@@ -73,7 +74,7 @@ export function BoardScreen() {
     refreshAll,
   } = useBridgeStore();
 
-  const [viewMode, setViewMode] = useState<'board' | 'roadmap'>('board');
+  const [viewMode, setViewMode] = useState<'tasks' | 'board' | 'milestones'>('tasks');
   const [manualSegment, setManualSegment] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [assignRunItem, setAssignRunItem] = useState<WorkItem | null>(null);
@@ -376,14 +377,17 @@ export function BoardScreen() {
         borderWidth: 1,
         borderColor: colors.border,
         padding: 3,
+        flex: isDesktop ? undefined : 1,
       }}
     >
       {(
         [
+          { key: 'tasks', label: 'Tasks' },
           { key: 'board', label: 'Board' },
           {
-            key: 'roadmap',
-            label: activeMilestonesCount > 0 ? `Roadmap (${activeMilestonesCount})` : 'Roadmap',
+            key: 'milestones',
+            label:
+              activeMilestonesCount > 0 ? `Milestones (${activeMilestonesCount})` : 'Milestones',
           },
         ] as const
       ).map((tab) => {
@@ -395,8 +399,11 @@ export function BoardScreen() {
             accessibilityState={{ selected: active }}
             onPress={() => setViewMode(tab.key)}
             style={({ pressed }) => ({
+              flex: isDesktop ? undefined : 1,
+              alignItems: 'center',
+              justifyContent: 'center',
               paddingHorizontal: spacing.md,
-              paddingVertical: 5,
+              paddingVertical: 6,
               borderRadius: radius.full,
               backgroundColor: active ? colors.surface : 'transparent',
               borderWidth: active ? 1 : 0,
@@ -405,6 +412,7 @@ export function BoardScreen() {
             })}
           >
             <Text
+              numberOfLines={1}
               style={[
                 typography.caption,
                 {
@@ -492,9 +500,18 @@ export function BoardScreen() {
               {`${projectItems.length} item${projectItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
             </Text>
           </View>
-          {newTaskButton}
+          {viewMode !== 'tasks' ? newTaskButton : null}
         </View>
-        {viewMode === 'roadmap' ? (
+        {viewMode === 'tasks' ? (
+          <TasksView
+            projectItems={projectItems}
+            milestoneById={milestoneById}
+            subtaskCountByParent={subtaskCountByParent}
+            canWrite={canWrite}
+            onNewTask={() => openNewTask(null)}
+            onAssignRun={(item) => setAssignRunItem(item)}
+          />
+        ) : viewMode === 'milestones' ? (
           <RoadmapView
             projectItems={projectItems}
             onNewMilestone={openNewMilestone}
@@ -568,7 +585,7 @@ export function BoardScreen() {
     );
   }
 
-  // Mobile: Board | Roadmap switcher + status segments + New Task pill
+  // Mobile: Tasks | Board | Milestones switcher (full-width row; New Task lives in the row below on Tasks)
   const activeDef = BOARD_SEGMENTS.find((s) => s.key === selectedSegment) ?? BOARD_SEGMENTS[0];
   const segmentItems = projectItems.filter((i) => activeDef.statuses.includes(i.status));
 
@@ -577,7 +594,7 @@ export function BoardScreen() {
       <View
         style={{
           backgroundColor: colors.surface,
-          borderBottomWidth: 1,
+          borderBottomWidth: viewMode === 'tasks' ? 0 : 1,
           borderBottomColor: colors.border,
         }}
       >
@@ -585,15 +602,12 @@ export function BoardScreen() {
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            justifyContent: 'space-between',
             paddingHorizontal: spacing.lg,
             paddingTop: spacing.sm,
-            paddingBottom: viewMode !== 'board' ? spacing.sm : 0,
-            gap: spacing.sm,
+            paddingBottom: viewMode === 'board' ? 0 : viewMode === 'tasks' ? 0 : spacing.sm,
           }}
         >
           {modeSwitcher}
-          {newTaskButton}
         </View>
         {viewMode === 'board' ? (
         <ScrollView
@@ -656,7 +670,16 @@ export function BoardScreen() {
         ) : null}
       </View>
 
-      {viewMode === 'roadmap' ? (
+      {viewMode === 'tasks' ? (
+        <TasksView
+          projectItems={projectItems}
+          milestoneById={milestoneById}
+          subtaskCountByParent={subtaskCountByParent}
+          canWrite={canWrite}
+          onNewTask={() => openNewTask(null)}
+          onAssignRun={(item) => setAssignRunItem(item)}
+        />
+      ) : viewMode === 'milestones' ? (
         <RoadmapView
           projectItems={projectItems}
           onNewMilestone={openNewMilestone}

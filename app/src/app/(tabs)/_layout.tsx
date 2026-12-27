@@ -48,10 +48,10 @@ export default function NativeTabLayout() {
 
       <NativeTabs.Trigger name="board">
         <NativeTabs.Trigger.Icon
-          sf={{ default: 'rectangle.split.3x1', selected: 'rectangle.split.3x1.fill' }}
-          md="view_kanban"
+          sf={{ default: 'list.bullet.rectangle', selected: 'list.bullet.rectangle.fill' }}
+          md="assignment"
         />
-        <NativeTabs.Trigger.Label>Plan</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Label>Work</NativeTabs.Trigger.Label>
       </NativeTabs.Trigger>
     </NativeTabs>
   );

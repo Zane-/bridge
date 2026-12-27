@@ -8,11 +8,11 @@ use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
-    ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome,
-    DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent, ItemKind, ItemStatus,
-    Message, MessageSource, PermissionProfile, Priority, Project, ReleaseSeen, ResourceLock,
-    ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute, SessionState, StoredAttachment,
-    ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
+    ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent,
+    ItemKind, ItemStatus, Message, MessageSource, PermissionProfile, Priority, Project,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
+    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
@@ -61,6 +61,10 @@ pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default expiry TTL for new approval cards (24 hours).
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 86_400;
+/// Maximum predefined options on a decision card (approval cards stay capped at 6).
+pub const MAX_DECISION_OPTIONS: usize = 10;
+/// Maximum characters of a decision card's free-form "Other" answer.
+pub const MAX_DECISION_OTHER_CHARS: usize = 1_000;
 
 /// Minimum allowed expiry TTL for approval cards (60 seconds).
 pub const MIN_APPROVAL_TTL_SECS: u64 = 60;
@@ -550,12 +554,30 @@ pub struct CreateApproval {
     /// Verified authorization role of the requester.
     #[serde(default)]
     pub requester_role: Option<AgentRole>,
+    /// Card kind (`approval` gate vs. `decision` question). Defaults to `approval`.
+    #[serde(default)]
+    pub kind: ApprovalKind,
     /// Action identifier (e.g. `"enable_dispatcher"`, `"accept_rfc"`, `"deploy_hub"`).
+    /// Optional for decision cards (defaults to `"decision"`).
+    #[serde(default)]
     pub action_kind: String,
     /// Concise approval title.
     pub title: String,
-    /// Exact target being acted upon.
+    /// Exact target being acted upon. Optional for decision cards (defaults to `channel`).
+    #[serde(default)]
     pub target: String,
+    /// Decision cards only: allow picking more than one option.
+    #[serde(default)]
+    pub multi_select: bool,
+    /// Decision cards only: minimum selections (defaults to 1).
+    #[serde(default)]
+    pub min_selections: Option<u32>,
+    /// Decision cards only: maximum selections (defaults to all options when multi-select).
+    #[serde(default)]
+    pub max_selections: Option<u32>,
+    /// Decision cards only: allow a free-form "Other" answer.
+    #[serde(default)]
+    pub allow_other: bool,
     /// Markdown details/impact summary.
     #[serde(default)]
     pub details: String,
@@ -579,8 +601,16 @@ pub struct CreateApproval {
 pub struct DecideApproval {
     /// Target [`ApprovalRequest`] ID.
     pub approval_id: String,
-    /// Chosen option label (must match one of `approval.options` case-insensitively).
+    /// Chosen option label (must match one of `approval.options` case-insensitively). On decision
+    /// cards this is accepted as a single pick when `selected_options` is empty.
+    #[serde(default)]
     pub decision: String,
+    /// Decision cards: every picked option label.
+    #[serde(default)]
+    pub selected_options: Vec<String>,
+    /// Decision cards: free-form "Other" answer (requires `allow_other`).
+    #[serde(default)]
+    pub other_text: Option<String>,
     /// Optional operator note.
     #[serde(default)]
     pub note: Option<String>,

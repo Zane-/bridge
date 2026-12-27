@@ -5,8 +5,8 @@ use std::str::FromStr;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
-    AgentRole, ApprovalFilter, ApprovalOptionInput, ApprovalRequest, ApprovalState, BridgeError,
-    CreateApproval, DecideApproval, MessageSource, ThreadFollow,
+    AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState,
+    BridgeError, CreateApproval, DecideApproval, MessageSource, ThreadFollow,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -69,9 +69,21 @@ pub struct CreateApprovalBody {
     pub project_slug: String,
     #[serde(default = "default_channel")]
     pub channel: String,
+    #[serde(default)]
+    pub kind: ApprovalKind,
+    #[serde(default)]
     pub action_kind: String,
     pub title: String,
+    #[serde(default)]
     pub target: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub min_selections: Option<u32>,
+    #[serde(default)]
+    pub max_selections: Option<u32>,
+    #[serde(default)]
+    pub allow_other: bool,
     #[serde(default)]
     pub details: String,
     #[serde(default)]
@@ -106,9 +118,14 @@ pub async fn create_approval(
             channel: body.channel,
             requester_id: caller.agent_id,
             requester_role: Some(caller.role),
+            kind: body.kind,
             action_kind: body.action_kind,
             title: body.title,
             target: body.target,
+            multi_select: body.multi_select,
+            min_selections: body.min_selections,
+            max_selections: body.max_selections,
+            allow_other: body.allow_other,
             details: body.details,
             options: body.options,
             ttl_secs: body.ttl_secs,
@@ -121,7 +138,15 @@ pub async fn create_approval(
 
 #[derive(Debug, Deserialize)]
 pub struct DecideApprovalBody {
+    /// Single chosen label (approval cards, or single-pick decision cards).
+    #[serde(default)]
     pub decision: String,
+    /// Decision cards: every picked option label.
+    #[serde(default)]
+    pub selected_options: Vec<String>,
+    /// Decision cards with `allow_other`: free-form answer.
+    #[serde(default)]
+    pub other_text: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -144,6 +169,8 @@ pub async fn decide_approval(
         .decide_approval(DecideApproval {
             approval_id: id.trim().to_string(),
             decision: body.decision,
+            selected_options: body.selected_options,
+            other_text: body.other_text,
             note: body.note,
             decided_by: caller.agent_id,
             decided_by_role: Some(caller.role),

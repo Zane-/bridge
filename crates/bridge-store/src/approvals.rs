@@ -1,10 +1,11 @@
 //! Persistent SQLite operations for first-class approval/decision cards and forum thread follows.
 
 use bridge_core::{
-    ApprovalFilter, ApprovalOption, ApprovalOptionInput, ApprovalRequest, ApprovalState,
-    BridgeError, BridgeResult, CreateApproval, DEFAULT_APPROVAL_TTL_SECS, DecideApproval,
-    MAX_APPROVAL_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage, ThreadFollow, is_expired,
-    now_rfc3339, now_utc, rfc3339_after_secs_from,
+    ApprovalFilter, ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalRequest,
+    ApprovalState, BridgeError, BridgeResult, CreateApproval, DEFAULT_APPROVAL_TTL_SECS,
+    DecideApproval, MAX_APPROVAL_TTL_SECS, MAX_DECISION_OPTIONS, MAX_DECISION_OTHER_CHARS,
+    MIN_APPROVAL_TTL_SECS, PostMessage, ThreadFollow, is_expired, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -16,14 +17,21 @@ use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
 const APPROVAL_COLUMNS: &str = "
     id, project_slug, channel, message_seq, requester_id, action_kind, title, target,
     details, options_json, option_specs_json, state, decision, decision_approved,
-    decision_note, decided_by, decided_at, used_at, used_by, expires_at, created_at, updated_at
+    decision_note, decided_by, decided_at, used_at, used_by, expires_at, created_at, updated_at,
+    kind, multi_select, min_selections, max_selections, allow_other, selected_options_json,
+    decision_text
 ";
 
 const MAX_APPROVAL_OPTIONS: usize = 6;
 const MAX_OPTION_LABEL_CHARS: usize = 80;
+const MAX_OPTION_DESCRIPTION_CHARS: usize = 500;
 const MAX_ACTION_KIND_CHARS: usize = 80;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TARGET_CHARS: usize = 400;
+/// Reserved label for the free-form answer on decision cards with `allow_other`.
+const OTHER_LABEL: &str = "Other";
+/// Default `action_kind` for decision cards that don't name one.
+const DEFAULT_DECISION_ACTION_KIND: &str = "decision";
 
 fn is_forbidden_char(ch: char) -> bool {
     ch.is_control() || matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
@@ -76,8 +84,48 @@ fn derive_legacy_option_specs(labels: &[String]) -> Vec<ApprovalOption> {
         .map(|label| ApprovalOption {
             label: label.clone(),
             approves: label.eq_ignore_ascii_case("approve"),
+            description: None,
+            recommended: false,
         })
         .collect()
+}
+
+/// Validates a multi-line free-text field (option descriptions, "Other" answers): newlines and
+/// tabs are allowed, other control / bidi-override characters are not.
+fn validate_multiline(field: &str, raw: &str, max_chars: usize) -> BridgeResult<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed
+        .chars()
+        .any(|ch| !matches!(ch, '\n' | '\r' | '\t') && is_forbidden_char(ch))
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' must not contain control characters"
+        )));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' exceeds maximum length of {max_chars} characters"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn read_bool(row: &Row<'_>, idx: usize, column: &str) -> BridgeResult<bool> {
+    let raw: i64 = row
+        .get(idx)
+        .map_err(|err| map_sqlite_err(&format!("read approvals.{column}"), &err))?;
+    Ok(raw != 0)
+}
+
+fn read_u32(row: &Row<'_>, idx: usize, column: &str) -> BridgeResult<u32> {
+    let raw: i64 = row
+        .get(idx)
+        .map_err(|err| map_sqlite_err(&format!("read approvals.{column}"), &err))?;
+    u32::try_from(raw)
+        .map_err(|_| BridgeError::Storage(format!("corrupt approvals.{column}: {raw}")))
 }
 
 fn row_to_approval(row: &Row<'_>) -> BridgeResult<ApprovalRequest> {
@@ -102,7 +150,25 @@ fn row_to_approval(row: &Row<'_>) -> BridgeResult<ApprovalRequest> {
     let decision_approved_raw: Option<i64> = row
         .get(13)
         .map_err(|err| map_sqlite_err("read approvals.decision_approved", &err))?;
+    let kind_raw: String = row
+        .get(22)
+        .map_err(|err| map_sqlite_err("read approvals.kind", &err))?;
+    let selected_json: String = row
+        .get(27)
+        .map_err(|err| map_sqlite_err("read approvals.selected_options_json", &err))?;
+    let selected_options: Vec<String> = serde_json::from_str(&selected_json).map_err(|err| {
+        BridgeError::Storage(format!("corrupt approvals.selected_options_json: {err}"))
+    })?;
     Ok(ApprovalRequest {
+        kind: parse_stored_enum::<ApprovalKind>("approvals.kind", &kind_raw)?,
+        multi_select: read_bool(row, 23, "multi_select")?,
+        min_selections: read_u32(row, 24, "min_selections")?,
+        max_selections: read_u32(row, 25, "max_selections")?,
+        allow_other: read_bool(row, 26, "allow_other")?,
+        selected_options,
+        decision_text: row
+            .get(28)
+            .map_err(|err| map_sqlite_err("read approvals.decision_text", &err))?,
         id: row
             .get(0)
             .map_err(|err| map_sqlite_err("read approvals.id", &err))?,
@@ -214,67 +280,177 @@ fn expire_due_approvals(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-fn normalize_options(raw: &[ApprovalOptionInput]) -> BridgeResult<Vec<ApprovalOption>> {
+fn plain_option(label: String, approves: bool) -> ApprovalOption {
+    ApprovalOption {
+        label,
+        approves,
+        description: None,
+        recommended: false,
+    }
+}
+
+/// Converts one requester-supplied option into its stored form for the given card kind.
+fn option_from_input(
+    entry: &ApprovalOptionInput,
+    kind: ApprovalKind,
+) -> BridgeResult<ApprovalOption> {
+    match (entry, kind) {
+        (ApprovalOptionInput::Label(label), ApprovalKind::Approval) => {
+            let clean = validate_single_line("option", label, MAX_OPTION_LABEL_CHARS)?;
+            if clean.eq_ignore_ascii_case("approve") {
+                Ok(plain_option(clean, true))
+            } else if clean.eq_ignore_ascii_case("reject") {
+                Ok(plain_option(clean, false))
+            } else {
+                Err(BridgeError::InvalidInput(format!(
+                    "custom approval option '{clean}' must explicitly declare 'approves: true|false' (pass {{\"label\": \"{clean}\", \"approves\": true|false}}), or use kind='decision' for an open question"
+                )))
+            }
+        }
+        (ApprovalOptionInput::Label(label), ApprovalKind::Decision) => Ok(plain_option(
+            validate_single_line("option", label, MAX_OPTION_LABEL_CHARS)?,
+            false,
+        )),
+        (ApprovalOptionInput::Structured(opt), _) => {
+            let label = validate_single_line("option.label", &opt.label, MAX_OPTION_LABEL_CHARS)?;
+            let approves = match (kind, opt.approves) {
+                (ApprovalKind::Approval, Some(approves)) => approves,
+                (ApprovalKind::Approval, None) => {
+                    return Err(BridgeError::InvalidInput(format!(
+                        "custom approval option '{label}' must explicitly declare 'approves: true|false'"
+                    )));
+                }
+                (ApprovalKind::Decision, Some(true)) => {
+                    return Err(BridgeError::InvalidInput(format!(
+                        "decision option '{label}' must not declare 'approves: true' (decision cards don't approve actions; use kind='approval')"
+                    )));
+                }
+                (ApprovalKind::Decision, _) => false,
+            };
+            let description = opt
+                .description
+                .as_deref()
+                .map(|d| validate_multiline("option.description", d, MAX_OPTION_DESCRIPTION_CHARS))
+                .transpose()?
+                .flatten();
+            if opt.recommended && description.is_none() {
+                return Err(BridgeError::InvalidInput(format!(
+                    "recommended option '{label}' must include a 'description' explaining why"
+                )));
+            }
+            Ok(ApprovalOption {
+                label,
+                approves,
+                description,
+                recommended: opt.recommended,
+            })
+        }
+    }
+}
+
+fn normalize_options(
+    raw: &[ApprovalOptionInput],
+    kind: ApprovalKind,
+    multi_select: bool,
+    allow_other: bool,
+) -> BridgeResult<Vec<ApprovalOption>> {
     if raw.is_empty() {
-        return Ok(vec![
-            ApprovalOption {
-                label: "Approve".to_string(),
-                approves: true,
-            },
-            ApprovalOption {
-                label: "Reject".to_string(),
-                approves: false,
-            },
-        ]);
+        return match kind {
+            ApprovalKind::Approval => Ok(vec![
+                plain_option("Approve".to_string(), true),
+                plain_option("Reject".to_string(), false),
+            ]),
+            ApprovalKind::Decision => Err(BridgeError::InvalidInput(
+                "decision cards require 'options' to choose from".to_string(),
+            )),
+        };
     }
     let mut specs: Vec<ApprovalOption> = Vec::with_capacity(raw.len());
     for entry in raw {
-        let spec = match entry {
-            ApprovalOptionInput::Structured(opt) => ApprovalOption {
-                label: validate_single_line("option.label", &opt.label, MAX_OPTION_LABEL_CHARS)?,
-                approves: opt.approves,
-            },
-            ApprovalOptionInput::Label(label) => {
-                let clean = validate_single_line("option", label, MAX_OPTION_LABEL_CHARS)?;
-                if clean.eq_ignore_ascii_case("approve") {
-                    ApprovalOption {
-                        label: clean,
-                        approves: true,
-                    }
-                } else if clean.eq_ignore_ascii_case("reject") {
-                    ApprovalOption {
-                        label: clean,
-                        approves: false,
-                    }
-                } else {
-                    return Err(BridgeError::InvalidInput(format!(
-                        "custom approval option '{clean}' must explicitly declare 'approves: true|false' (pass {{\"label\": \"{clean}\", \"approves\": true|false}})"
-                    )));
-                }
-            }
-        };
+        let spec = option_from_input(entry, kind)?;
+        if allow_other && spec.label.eq_ignore_ascii_case(OTHER_LABEL) {
+            return Err(BridgeError::InvalidInput(format!(
+                "'{OTHER_LABEL}' is reserved for the free-text answer when allow_other is true; rename that option"
+            )));
+        }
         if specs
             .iter()
             .any(|existing| existing.label.eq_ignore_ascii_case(&spec.label))
         {
             return Err(BridgeError::InvalidInput(format!(
-                "duplicate approval option '{}'",
+                "duplicate {kind} option '{}'",
                 spec.label
             )));
         }
         specs.push(spec);
     }
-    if specs.len() < 2 {
-        return Err(BridgeError::InvalidInput(
-            "approval options must contain at least 2 distinct non-empty choices".to_string(),
-        ));
-    }
-    if specs.len() > MAX_APPROVAL_OPTIONS {
+    let (min_options, max_options) = match kind {
+        ApprovalKind::Approval => (2, MAX_APPROVAL_OPTIONS),
+        // A single option plus "Other…" is still a real choice.
+        ApprovalKind::Decision => (if allow_other { 1 } else { 2 }, MAX_DECISION_OPTIONS),
+    };
+    if specs.len() < min_options {
         return Err(BridgeError::InvalidInput(format!(
-            "approval options cannot exceed {MAX_APPROVAL_OPTIONS} choices"
+            "{kind} options must contain at least {min_options} distinct non-empty choices"
         )));
     }
+    if specs.len() > max_options {
+        return Err(BridgeError::InvalidInput(format!(
+            "{kind} options cannot exceed {max_options} choices"
+        )));
+    }
+    if !multi_select && specs.iter().filter(|s| s.recommended).count() > 1 {
+        return Err(BridgeError::InvalidInput(
+            "at most one option may be recommended unless multi_select is true".to_string(),
+        ));
+    }
     Ok(specs)
+}
+
+/// Resolves the stored `(min_selections, max_selections)` for a new card.
+fn resolve_selection_limits(
+    input: &CreateApproval,
+    option_count: usize,
+) -> BridgeResult<(u32, u32)> {
+    match input.kind {
+        ApprovalKind::Approval => {
+            if input.multi_select
+                || input.allow_other
+                || input.min_selections.is_some()
+                || input.max_selections.is_some()
+            {
+                return Err(BridgeError::InvalidInput(
+                    "multi_select, allow_other, min_selections and max_selections are only valid on kind='decision' cards"
+                        .to_string(),
+                ));
+            }
+            Ok((1, 1))
+        }
+        ApprovalKind::Decision if !input.multi_select => {
+            if input.min_selections.is_some_and(|n| n != 1)
+                || input.max_selections.is_some_and(|n| n != 1)
+            {
+                return Err(BridgeError::InvalidInput(
+                    "single-choice decisions always take exactly 1 selection; set multi_select=true to change min/max_selections"
+                        .to_string(),
+                ));
+            }
+            Ok((1, 1))
+        }
+        ApprovalKind::Decision => {
+            let choices = u32::try_from(option_count)
+                .unwrap_or(u32::MAX)
+                .saturating_add(u32::from(input.allow_other));
+            let min = input.min_selections.unwrap_or(1);
+            let max = input.max_selections.unwrap_or(choices);
+            if min < 1 || min > max || max > choices {
+                return Err(BridgeError::InvalidInput(format!(
+                    "invalid selection limits: need 1 <= min_selections ({min}) <= max_selections ({max}) <= available choices ({choices})"
+                )));
+            }
+            Ok((min, max))
+        }
+    }
 }
 
 fn resolve_ttl_secs(ttl_secs: Option<u64>) -> BridgeResult<u64> {
@@ -292,37 +468,91 @@ fn resolve_ttl_secs(ttl_secs: Option<u64>) -> BridgeResult<u64> {
     Ok(ttl)
 }
 
-fn format_request_message(
-    id: &str,
-    action_kind: &str,
-    title: &str,
-    target: &str,
-    details: &str,
-    specs: &[ApprovalOption],
-    expires_at: &str,
-) -> String {
-    let choices = specs
+fn format_approval_request_message(approval: &ApprovalRequest) -> String {
+    let choices = approval
+        .option_specs
         .iter()
         .map(|s| {
             let tag = if s.approves { "approves" } else { "denies" };
-            format!("{} ({tag})", escape_backticks(&s.label))
+            let rec = if s.recommended { ", recommended" } else { "" };
+            format!("{} ({tag}{rec})", escape_backticks(&s.label))
         })
         .collect::<Vec<_>>()
         .join(" / ");
-    let mut body = format!(
+    format!(
         "[Approval Requested] {}\nApproval ID: {} · Action: {} · Target: {} · Choices: {} · Expires: {}",
-        escape_backticks(title),
-        escape_backticks(id),
-        escape_backticks(action_kind),
-        escape_backticks(target),
+        escape_backticks(&approval.title),
+        escape_backticks(&approval.id),
+        escape_backticks(&approval.action_kind),
+        escape_backticks(&approval.target),
         choices,
-        expires_at
+        approval.expires_at.as_deref().unwrap_or("never"),
+    )
+}
+
+/// Human-readable pick rule such as `one`, `exactly 2`, or `1–3`.
+fn pick_rule(approval: &ApprovalRequest) -> String {
+    let (min, max) = (approval.min_selections, approval.max_selections);
+    if !approval.multi_select || max == 1 {
+        "one".to_string()
+    } else if min == max {
+        format!("exactly {min}")
+    } else {
+        format!("{min}–{max}")
+    }
+}
+
+fn format_decision_request_message(approval: &ApprovalRequest) -> String {
+    let mut body = format!(
+        "[Decision Needed] {}\nDecision ID: {} · Pick: {} · Expires: {}",
+        escape_backticks(&approval.title),
+        escape_backticks(&approval.id),
+        pick_rule(approval),
+        approval.expires_at.as_deref().unwrap_or("never"),
     );
-    if !details.is_empty() {
-        body.push_str("\n\n");
-        body.push_str(details);
+    for spec in &approval.option_specs {
+        body.push_str("\n- **");
+        body.push_str(&escape_backticks(&spec.label));
+        body.push_str("**");
+        if spec.recommended {
+            body.push_str(" (recommended)");
+        }
+        if let Some(desc) = spec.description.as_deref() {
+            let safe = sanitize_single_line_for_audit(desc);
+            if !safe.is_empty() {
+                body.push_str(": ");
+                body.push_str(&safe);
+            }
+        }
+    }
+    if approval.allow_other {
+        body.push_str("\n- **");
+        body.push_str(OTHER_LABEL);
+        body.push_str("…** (free-text answer)");
     }
     body
+}
+
+fn format_request_message(approval: &ApprovalRequest) -> String {
+    let mut body = match approval.kind {
+        ApprovalKind::Approval => format_approval_request_message(approval),
+        ApprovalKind::Decision => format_decision_request_message(approval),
+    };
+    if !approval.details.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(&approval.details);
+    }
+    body
+}
+
+fn push_note(body: &mut String, approval: &ApprovalRequest) {
+    if let Some(ref note) = approval.decision_note {
+        let safe_note = sanitize_single_line_for_audit(note);
+        if !safe_note.is_empty() {
+            body.push_str("\nNote: ");
+            body.push_str(&safe_note);
+        }
+    }
 }
 
 fn format_decision_audit_message(approval: &ApprovalRequest, decided_by: &str) -> String {
@@ -330,6 +560,38 @@ fn format_decision_audit_message(approval: &ApprovalRequest, decided_by: &str) -
         .decision
         .as_deref()
         .unwrap_or(approval.state.as_str());
+    if approval.kind == ApprovalKind::Decision {
+        let picks = if approval.selected_options.is_empty() {
+            "none".to_string()
+        } else {
+            approval
+                .selected_options
+                .iter()
+                .map(|s| escape_backticks(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut body = format!(
+            "@{} [Decision Made] {} — {}\nDecision ID: {} · State: {} · Picks: {} · Decided by: {}",
+            approval.requester_id,
+            escape_backticks(&approval.title),
+            escape_backticks(decision_label),
+            escape_backticks(&approval.id),
+            approval.state.as_str(),
+            picks,
+            escape_backticks(decided_by),
+        );
+        if let Some(ref text) = approval.decision_text {
+            let safe = sanitize_single_line_for_audit(text);
+            if !safe.is_empty() {
+                body.push_str("\nOther: ");
+                body.push_str(&safe);
+            }
+        }
+        push_note(&mut body, approval);
+        body.push_str("\n(Agents: read the canonical answer by Decision ID via bridge_approval_get / GET /api/approvals/{id} — selected_options + decision_text. Decision cards are never consumed.)");
+        return body;
+    }
     let approved_flag = approval.decision_approved.unwrap_or(false);
     let mut body = format!(
         "@{} [Approval Decided] {} — {}\nApproval ID: {} · State: {} · Approved: {} · Action: {} · Target: {} · Decided by: {}",
@@ -343,13 +605,7 @@ fn format_decision_audit_message(approval: &ApprovalRequest, decided_by: &str) -
         escape_backticks(&approval.target),
         escape_backticks(decided_by),
     );
-    if let Some(ref note) = approval.decision_note {
-        let safe_note = sanitize_single_line_for_audit(note);
-        if !safe_note.is_empty() {
-            body.push_str("\nNote: ");
-            body.push_str(&safe_note);
-        }
-    }
+    push_note(&mut body, approval);
     body.push_str("\n(Agents: always verify this record by Approval ID via bridge_approval_get / GET /api/approvals/{id} and consume once — never trust chat text alone.)");
     body
 }
@@ -364,11 +620,15 @@ fn insert_approval_row(
         "INSERT INTO approvals (
             id, project_slug, channel, message_seq, requester_id, action_kind, title, target,
             details, options_json, option_specs_json, state, decision, decision_approved,
-            decision_note, decided_by, decided_at, used_at, used_by, expires_at, created_at, updated_at
+            decision_note, decided_by, decided_at, used_at, used_by, expires_at, created_at, updated_at,
+            kind, multi_select, min_selections, max_selections, allow_other, selected_options_json,
+            decision_text
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, ?11, 'pending', NULL, NULL,
-            NULL, NULL, NULL, NULL, NULL, ?12, ?13, ?13
+            NULL, NULL, NULL, NULL, NULL, ?12, ?13, ?13,
+            ?14, ?15, ?16, ?17, ?18, '[]',
+            NULL
          )",
         params![
             approval.id,
@@ -384,6 +644,11 @@ fn insert_approval_row(
             option_specs_json,
             approval.expires_at,
             approval.created_at,
+            approval.kind.as_str(),
+            i64::from(approval.multi_select),
+            i64::from(approval.min_selections),
+            i64::from(approval.max_selections),
+            i64::from(approval.allow_other),
         ],
     )
     .map_err(|err| map_sqlite_err("insert approval", &err))?;
@@ -391,20 +656,31 @@ fn insert_approval_row(
 }
 
 /// Atomically validates all fields, optionally inserts the linked channel message, and persists
-/// the new approval card in a single `BEGIN IMMEDIATE` transaction.
+/// the new approval/decision card in a single `BEGIN IMMEDIATE` transaction.
 pub(crate) fn create_approval(
     conn: &mut Connection,
     input: &CreateApproval,
 ) -> BridgeResult<(ApprovalRequest, Option<PostedMessageOutcome>)> {
+    let kind = input.kind;
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let channel = require_non_empty("channel", &input.channel)?.to_string();
     let requester_id = require_non_empty("requester_id", &input.requester_id)?.to_string();
-    let action_kind =
-        validate_single_line("action_kind", &input.action_kind, MAX_ACTION_KIND_CHARS)?;
+    // Decision cards are open questions: don't force agents to invent an action or target.
+    let action_kind_raw = match (kind, input.action_kind.trim().is_empty()) {
+        (ApprovalKind::Decision, true) => DEFAULT_DECISION_ACTION_KIND,
+        _ => input.action_kind.as_str(),
+    };
+    let target_raw = match (kind, input.target.trim().is_empty()) {
+        (ApprovalKind::Decision, true) => channel.as_str(),
+        _ => input.target.as_str(),
+    };
+    let action_kind = validate_single_line("action_kind", action_kind_raw, MAX_ACTION_KIND_CHARS)?;
     let title = validate_single_line("title", &input.title, MAX_TITLE_CHARS)?;
-    let target = validate_single_line("target", &input.target, MAX_TARGET_CHARS)?;
+    let target = validate_single_line("target", target_raw, MAX_TARGET_CHARS)?;
     let details = input.details.trim().to_string();
-    let option_specs = normalize_options(&input.options)?;
+    let option_specs =
+        normalize_options(&input.options, kind, input.multi_select, input.allow_other)?;
+    let (min_selections, max_selections) = resolve_selection_limits(input, option_specs.len())?;
     let options: Vec<String> = option_specs.iter().map(|s| s.label.clone()).collect();
     let options_json = serde_json::to_string(&options)
         .map_err(|err| BridgeError::Storage(format!("serialize approval options: {err}")))?;
@@ -417,56 +693,27 @@ pub(crate) fn create_approval(
     let expires_at = rfc3339_after_secs_from(now_ts, ttl_secs)?;
     let id = format!("apr-{}", Uuid::new_v4());
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin create_approval tx", &err))?;
-
-    let posted = if input.post_message {
-        let body = format_request_message(
-            &id,
-            &action_kind,
-            &title,
-            &target,
-            &details,
-            &option_specs,
-            &expires_at,
-        );
-        let outcome = insert_message_in_tx(
-            &tx,
-            PostMessage {
-                project_slug: project_slug.clone(),
-                channel: channel.clone(),
-                author_id: requester_id.clone(),
-                author_display: None,
-                author_role: input.requester_role,
-                body,
-                mentions: Vec::new(),
-                source: input.source,
-                external_ref: None,
-            },
-        )?;
-        if let Some(tid) = channel.strip_prefix("thread:") {
-            let _ = auto_follow_thread_if_unset(&tx, tid, &requester_id);
-        }
-        Some(outcome)
-    } else {
-        None
-    };
-
-    let created = ApprovalRequest {
+    let mut created = ApprovalRequest {
         id,
         project_slug,
         channel,
-        message_seq: posted.as_ref().map(|p| p.message.seq),
+        message_seq: None,
         requester_id,
+        kind,
         action_kind,
         title,
         target,
         details,
         options,
         option_specs,
+        multi_select: kind == ApprovalKind::Decision && input.multi_select,
+        min_selections,
+        max_selections,
+        allow_other: kind == ApprovalKind::Decision && input.allow_other,
         state: ApprovalState::Pending,
         decision: None,
+        selected_options: Vec::new(),
+        decision_text: None,
         decision_approved: None,
         decision_note: None,
         decided_by: None,
@@ -477,6 +724,35 @@ pub(crate) fn create_approval(
         created_at: now.clone(),
         updated_at: now,
     };
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_approval tx", &err))?;
+
+    let posted = if input.post_message {
+        let outcome = insert_message_in_tx(
+            &tx,
+            PostMessage {
+                project_slug: created.project_slug.clone(),
+                channel: created.channel.clone(),
+                author_id: created.requester_id.clone(),
+                author_display: None,
+                author_role: input.requester_role,
+                body: format_request_message(&created),
+                mentions: Vec::new(),
+                source: input.source,
+                external_ref: None,
+            },
+        )?;
+        if let Some(tid) = created.channel.strip_prefix("thread:") {
+            let _ = auto_follow_thread_if_unset(&tx, tid, &created.requester_id);
+        }
+        created.message_seq = Some(outcome.message.seq);
+        Some(outcome)
+    } else {
+        None
+    };
+
     insert_approval_row(&tx, &created, &options_json, &option_specs_json)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_approval tx", &err))?;
@@ -545,6 +821,177 @@ pub(crate) fn count_pending_approvals(conn: &Connection) -> BridgeResult<usize> 
     Ok(usize::try_from(count.max(0)).unwrap_or(0))
 }
 
+/// Validated outcome of a decide call, ready to persist.
+struct ResolvedDecision {
+    state: ApprovalState,
+    /// Human-readable summary stored in `decision` (approval: the label; decision: picks joined).
+    summary: String,
+    /// `Some(bool)` for approval cards, `None` for decision cards.
+    approved: Option<bool>,
+    /// Canonical picked labels in card order.
+    selected: Vec<String>,
+    other_text: Option<String>,
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Approval cards: exactly one option, which approves or denies.
+fn resolve_approval_choice(
+    existing: &ApprovalRequest,
+    input: &DecideApproval,
+) -> BridgeResult<ResolvedDecision> {
+    if non_empty_trimmed(input.other_text.as_deref()).is_some() {
+        return Err(BridgeError::InvalidInput(
+            "'other_text' is only valid on decision cards".to_string(),
+        ));
+    }
+    let picks: Vec<&str> = input
+        .selected_options
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let raw = match (non_empty_trimmed(Some(&input.decision)), picks.as_slice()) {
+        (Some(decision), []) => decision,
+        (Some(decision), [only]) if decision.eq_ignore_ascii_case(only) => decision,
+        (None, [only]) => only,
+        (None, []) => {
+            return Err(BridgeError::InvalidInput(
+                "'decision' must not be empty".to_string(),
+            ));
+        }
+        _ => {
+            return Err(BridgeError::InvalidInput(
+                "approval cards take exactly one choice".to_string(),
+            ));
+        }
+    };
+    let matched = existing
+        .option_specs
+        .iter()
+        .find(|spec| spec.label.eq_ignore_ascii_case(raw))
+        .ok_or_else(|| {
+            BridgeError::InvalidInput(format!(
+                "decision '{raw}' is not one of the allowed options: {:?}",
+                existing.options
+            ))
+        })?;
+    Ok(ResolvedDecision {
+        state: if matched.approves {
+            ApprovalState::Approved
+        } else {
+            ApprovalState::Rejected
+        },
+        summary: matched.label.clone(),
+        approved: Some(matched.approves),
+        selected: vec![matched.label.clone()],
+        other_text: None,
+    })
+}
+
+/// Decision cards: any picks within `min..=max` selections, optionally plus "Other" text
+/// (which counts as one selection).
+fn resolve_decision_picks(
+    existing: &ApprovalRequest,
+    input: &DecideApproval,
+) -> BridgeResult<ResolvedDecision> {
+    let mut raw_picks: Vec<&str> = input
+        .selected_options
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Back-compat: a plain `decision` label is a single pick.
+    if raw_picks.is_empty()
+        && let Some(decision) = non_empty_trimmed(Some(&input.decision))
+    {
+        raw_picks.push(decision);
+    }
+
+    let other_text = non_empty_trimmed(input.other_text.as_deref())
+        .map(|t| validate_multiline("other_text", t, MAX_DECISION_OTHER_CHARS))
+        .transpose()?
+        .flatten();
+    if other_text.is_some() && !existing.allow_other {
+        return Err(BridgeError::InvalidInput(
+            "this decision card doesn't accept an 'Other' answer".to_string(),
+        ));
+    }
+
+    let mut picked_other = false;
+    let mut chosen: Vec<&str> = Vec::new();
+    for raw in raw_picks {
+        if existing.allow_other && raw.eq_ignore_ascii_case(OTHER_LABEL) {
+            picked_other = true;
+            continue;
+        }
+        let spec = existing
+            .option_specs
+            .iter()
+            .find(|spec| spec.label.eq_ignore_ascii_case(raw))
+            .ok_or_else(|| {
+                BridgeError::InvalidInput(format!(
+                    "'{raw}' is not one of the options: {:?}",
+                    existing.options
+                ))
+            })?;
+        if chosen.iter().any(|c| c.eq_ignore_ascii_case(&spec.label)) {
+            return Err(BridgeError::InvalidInput(format!(
+                "option '{}' was selected more than once",
+                spec.label
+            )));
+        }
+        chosen.push(spec.label.as_str());
+    }
+    if picked_other && other_text.is_none() {
+        return Err(BridgeError::InvalidInput(format!(
+            "selecting '{OTHER_LABEL}' requires non-empty 'other_text'"
+        )));
+    }
+
+    // Canonical card order, independent of click order.
+    let selected: Vec<String> = existing
+        .option_specs
+        .iter()
+        .filter(|spec| chosen.contains(&spec.label.as_str()))
+        .map(|spec| spec.label.clone())
+        .collect();
+    let count = selected.len() + usize::from(other_text.is_some());
+    let min = usize::try_from(existing.min_selections).unwrap_or(1);
+    let max = usize::try_from(existing.max_selections).unwrap_or(usize::MAX);
+    if count == 0 {
+        return Err(BridgeError::InvalidInput(
+            "pick at least one option".to_string(),
+        ));
+    }
+    if count < min || count > max {
+        let rule = if max == 1 {
+            "exactly one answer".to_string()
+        } else if min == max {
+            format!("exactly {min} answers")
+        } else {
+            format!("between {min} and {max} answers")
+        };
+        return Err(BridgeError::InvalidInput(format!(
+            "this decision takes {rule} (got {count}; 'Other' counts as one)"
+        )));
+    }
+
+    let mut parts = selected.clone();
+    if other_text.is_some() {
+        parts.push(OTHER_LABEL.to_string());
+    }
+    Ok(ResolvedDecision {
+        state: ApprovalState::Decided,
+        summary: parts.join(" + "),
+        approved: None,
+        selected,
+        other_text,
+    })
+}
+
 /// Atomically records the admin decision AND writes the immutable audit message inside the
 /// same `BEGIN IMMEDIATE` transaction so a decision can never commit without its audit record.
 pub(crate) fn decide_approval(
@@ -552,7 +999,6 @@ pub(crate) fn decide_approval(
     input: &DecideApproval,
 ) -> BridgeResult<(ApprovalRequest, PostedMessageOutcome)> {
     let id = require_non_empty("approval_id", &input.approval_id)?.to_string();
-    let decision_raw = require_non_empty("decision", &input.decision)?;
     let decided_by = require_non_empty("decided_by", &input.decided_by)?.to_string();
     let note = input
         .note
@@ -589,39 +1035,31 @@ pub(crate) fn decide_approval(
         )));
     }
 
-    let matched = existing
-        .option_specs
-        .iter()
-        .find(|spec| spec.label.eq_ignore_ascii_case(decision_raw))
-        .cloned()
-        .ok_or_else(|| {
-            BridgeError::InvalidInput(format!(
-                "decision '{}' is not one of the allowed options: {:?}",
-                decision_raw, existing.options
-            ))
-        })?;
-
-    let next_state = if matched.approves {
-        ApprovalState::Approved
-    } else {
-        ApprovalState::Rejected
+    let resolved = match existing.kind {
+        ApprovalKind::Approval => resolve_approval_choice(&existing, input)?,
+        ApprovalKind::Decision => resolve_decision_picks(&existing, input)?,
     };
-    let decision_approved = i64::from(matched.approves);
+    let selected_json = serde_json::to_string(&resolved.selected).map_err(|err| {
+        BridgeError::Storage(format!("serialize approval selected_options: {err}"))
+    })?;
 
     let updated = tx
         .execute(
             "UPDATE approvals
              SET state = ?1, decision = ?2, decision_approved = ?3, decision_note = ?4,
-                 decided_by = ?5, decided_at = ?6, updated_at = ?6
+                 decided_by = ?5, decided_at = ?6, updated_at = ?6,
+                 selected_options_json = ?8, decision_text = ?9
              WHERE id = ?7 AND state = 'pending'",
             params![
-                next_state.as_str(),
-                matched.label,
-                decision_approved,
+                resolved.state.as_str(),
+                resolved.summary,
+                resolved.approved.map(i64::from),
                 note,
                 decided_by,
                 now,
-                id
+                id,
+                selected_json,
+                resolved.other_text,
             ],
         )
         .map_err(|err| map_sqlite_err("update decided approval", &err))?;
@@ -673,6 +1111,11 @@ pub(crate) fn consume_approval(
         .ok_or_else(|| BridgeError::NotFound(format!("approval '{id}'")))?;
     if !existing.requester_id.eq_ignore_ascii_case(&actor) {
         return Err(BridgeError::Forbidden);
+    }
+    if existing.kind == ApprovalKind::Decision {
+        return Err(BridgeError::Conflict(format!(
+            "'{id}' is a decision card; decision cards are never consumed — read selected_options / decision_text via bridge_approval_get"
+        )));
     }
     if existing.state != ApprovalState::Approved || existing.decision_approved != Some(true) {
         return Err(BridgeError::Conflict(format!(
@@ -882,9 +1325,14 @@ mod tests {
                 channel: "general".to_string(),
                 requester_id: "opus-mac".to_string(),
                 requester_role: Some(AgentRole::Agent),
+                kind: ApprovalKind::Approval,
                 action_kind: "test_action".to_string(),
                 title: "Test corrupt expiry".to_string(),
                 target: "bridge:test".to_string(),
+                multi_select: false,
+                min_selections: None,
+                max_selections: None,
+                allow_other: false,
                 details: String::new(),
                 options: Vec::new(),
                 ttl_secs: Some(300),
@@ -907,6 +1355,8 @@ mod tests {
             &DecideApproval {
                 approval_id: created.id.clone(),
                 decision: "Approve".to_string(),
+                selected_options: Vec::new(),
+                other_text: None,
                 note: None,
                 decided_by: "zane".to_string(),
                 decided_by_role: Some(AgentRole::Admin),
@@ -919,5 +1369,270 @@ mod tests {
         // expire_due_approvals also fails closed by expiring rows with unreadable timestamps.
         let fetched = get_approval(&conn, &created.id).unwrap().unwrap();
         assert_eq!(fetched.state, ApprovalState::Expired);
+    }
+
+    use bridge_core::ApprovalOptionSpec;
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn
+    }
+
+    fn opt(label: &str) -> ApprovalOptionInput {
+        ApprovalOptionInput::Label(label.to_string())
+    }
+
+    fn rec(label: &str, why: &str) -> ApprovalOptionInput {
+        ApprovalOptionInput::Structured(ApprovalOptionSpec {
+            label: label.to_string(),
+            approves: None,
+            description: Some(why.to_string()),
+            recommended: true,
+        })
+    }
+
+    fn decision_input(options: Vec<ApprovalOptionInput>) -> CreateApproval {
+        CreateApproval {
+            project_slug: "bridge".to_string(),
+            channel: "general".to_string(),
+            requester_id: "opus-mac".to_string(),
+            requester_role: Some(AgentRole::Agent),
+            kind: ApprovalKind::Decision,
+            action_kind: String::new(),
+            title: "Which features ship in v1?".to_string(),
+            target: String::new(),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: String::new(),
+            options,
+            ttl_secs: None,
+            post_message: true,
+            source: MessageSource::Mcp,
+        }
+    }
+
+    fn decide(
+        conn: &mut Connection,
+        id: &str,
+        picks: &[&str],
+        other: Option<&str>,
+    ) -> BridgeResult<(ApprovalRequest, PostedMessageOutcome)> {
+        decide_approval(
+            conn,
+            &DecideApproval {
+                approval_id: id.to_string(),
+                decision: String::new(),
+                selected_options: picks.iter().map(ToString::to_string).collect(),
+                other_text: other.map(ToString::to_string),
+                note: None,
+                decided_by: "zane".to_string(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            },
+        )
+    }
+
+    #[test]
+    fn multi_select_decision_records_picks_and_other_in_card_order() {
+        let mut conn = db();
+        let mut input = decision_input(vec![
+            opt("Streaming"),
+            rec("Replay", "shares the event schema"),
+            rec("Diff review", "biggest iPhone win"),
+        ]);
+        input.multi_select = true;
+        input.allow_other = true;
+        input.max_selections = Some(3);
+        let (card, posted) = create_approval(&mut conn, &input).unwrap();
+        assert_eq!(card.kind, ApprovalKind::Decision);
+        assert_eq!(card.action_kind, "decision");
+        assert_eq!(card.target, "general");
+        assert_eq!((card.min_selections, card.max_selections), (1, 3));
+        let body = posted.unwrap().message.body;
+        assert!(body.starts_with("[Decision Needed]"), "{body}");
+        assert!(body.contains("**Replay** (recommended): shares the event schema"));
+        assert!(body.contains("**Other…**"));
+
+        // Picks given out of order and in different case; Other counts as one selection.
+        let (decided, audit) = decide(
+            &mut conn,
+            &card.id,
+            &["diff review", "Streaming"],
+            Some("plan board"),
+        )
+        .unwrap();
+        assert_eq!(decided.state, ApprovalState::Decided);
+        assert_eq!(decided.decision_approved, None);
+        assert_eq!(decided.selected_options, vec!["Streaming", "Diff review"]);
+        assert_eq!(decided.decision_text.as_deref(), Some("plan board"));
+        assert_eq!(
+            decided.decision.as_deref(),
+            Some("Streaming + Diff review + Other")
+        );
+        assert!(audit.message.body.contains("[Decision Made]"));
+        assert!(audit.message.body.contains("Other: plan board"));
+
+        // Round-trips through SQLite.
+        let fetched = get_approval(&conn, &card.id).unwrap().unwrap();
+        assert_eq!(fetched.selected_options, decided.selected_options);
+        assert!(fetched.multi_select && fetched.allow_other);
+
+        // Decision cards are never consumed.
+        let err = consume_approval(&mut conn, &card.id, "opus-mac").unwrap_err();
+        assert!(matches!(err, BridgeError::Conflict(_)));
+    }
+
+    #[test]
+    fn decision_selection_limits_and_other_rules_are_enforced() {
+        let mut conn = db();
+        let mut input = decision_input(vec![opt("A"), opt("B"), opt("C")]);
+        input.multi_select = true;
+        input.min_selections = Some(2);
+        let (card, _) = create_approval(&mut conn, &input).unwrap();
+        assert_eq!((card.min_selections, card.max_selections), (2, 3));
+
+        let too_few = decide(&mut conn, &card.id, &["A"], None).unwrap_err();
+        assert!(matches!(too_few, BridgeError::InvalidInput(_)));
+        let dup = decide(&mut conn, &card.id, &["A", "a"], None).unwrap_err();
+        assert!(matches!(dup, BridgeError::InvalidInput(_)));
+        let unknown = decide(&mut conn, &card.id, &["A", "Z"], None).unwrap_err();
+        assert!(matches!(unknown, BridgeError::InvalidInput(_)));
+        let no_other = decide(&mut conn, &card.id, &["A"], Some("x")).unwrap_err();
+        assert!(matches!(no_other, BridgeError::InvalidInput(_)));
+        // Failed attempts leave the card pending.
+        assert_eq!(
+            get_approval(&conn, &card.id).unwrap().unwrap().state,
+            ApprovalState::Pending
+        );
+        decide(&mut conn, &card.id, &["C", "A"], None).unwrap();
+    }
+
+    #[test]
+    fn single_choice_decision_accepts_legacy_decision_field_and_other_alone() {
+        let mut conn = db();
+        let mut input = decision_input(vec![opt("Yes"), opt("No")]);
+        input.allow_other = true;
+        let (card, _) = create_approval(&mut conn, &input).unwrap();
+        assert_eq!((card.min_selections, card.max_selections), (1, 1));
+        // Two answers on a single-choice card is rejected.
+        assert!(decide(&mut conn, &card.id, &["Yes"], Some("but later")).is_err());
+        // "Other" pick without text is rejected.
+        assert!(decide(&mut conn, &card.id, &["Other"], None).is_err());
+
+        let (decided, _) = decide(&mut conn, &card.id, &["Other"], Some("Ask neon")).unwrap();
+        assert_eq!(decided.selected_options, Vec::<String>::new());
+        assert_eq!(decided.decision.as_deref(), Some("Other"));
+        assert_eq!(decided.decision_text.as_deref(), Some("Ask neon"));
+
+        // Legacy clients that only send `decision` still work for single picks.
+        let (card2, _) =
+            create_approval(&mut conn, &decision_input(vec![opt("Yes"), opt("No")])).unwrap();
+        let (decided2, _) = decide_approval(
+            &mut conn,
+            &DecideApproval {
+                approval_id: card2.id.clone(),
+                decision: "no".to_string(),
+                selected_options: Vec::new(),
+                other_text: None,
+                note: Some("not now".to_string()),
+                decided_by: "zane".to_string(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            },
+        )
+        .unwrap();
+        assert_eq!(decided2.selected_options, vec!["No"]);
+        assert_eq!(decided2.state, ApprovalState::Decided);
+    }
+
+    #[test]
+    fn create_rejects_invalid_decision_and_approval_shapes() {
+        let mut conn = db();
+        // Two recommendations on a single-choice decision.
+        let two_rec = decision_input(vec![rec("A", "a"), rec("B", "b")]);
+        assert!(create_approval(&mut conn, &two_rec).is_err());
+        // Recommended without a description.
+        let bare_rec = decision_input(vec![
+            ApprovalOptionInput::Structured(ApprovalOptionSpec {
+                label: "A".to_string(),
+                approves: None,
+                description: None,
+                recommended: true,
+            }),
+            opt("B"),
+        ]);
+        assert!(create_approval(&mut conn, &bare_rec).is_err());
+        // "Other" is reserved when allow_other is on.
+        let mut reserved = decision_input(vec![opt("A"), opt("other")]);
+        reserved.allow_other = true;
+        assert!(create_approval(&mut conn, &reserved).is_err());
+        // Decision options can't approve.
+        let approving = decision_input(vec![
+            ApprovalOptionInput::Structured(ApprovalOptionSpec {
+                label: "Ship".to_string(),
+                approves: Some(true),
+                description: None,
+                recommended: false,
+            }),
+            opt("Wait"),
+        ]);
+        assert!(create_approval(&mut conn, &approving).is_err());
+        // max_selections larger than available choices.
+        let mut too_many = decision_input(vec![opt("A"), opt("B")]);
+        too_many.multi_select = true;
+        too_many.max_selections = Some(3);
+        assert!(create_approval(&mut conn, &too_many).is_err());
+        // Decision-only flags on an approval card.
+        let mut gate = decision_input(Vec::new());
+        gate.kind = ApprovalKind::Approval;
+        gate.action_kind = "deploy".to_string();
+        gate.target = "hub".to_string();
+        gate.multi_select = true;
+        assert!(create_approval(&mut conn, &gate).is_err());
+        // Approval cards still need an explicit target.
+        gate.multi_select = false;
+        gate.target = String::new();
+        assert!(create_approval(&mut conn, &gate).is_err());
+        // Structured approval option without `approves` is rejected.
+        gate.target = "hub".to_string();
+        gate.options = vec![
+            ApprovalOptionInput::Structured(ApprovalOptionSpec {
+                label: "Ship".to_string(),
+                approves: None,
+                description: None,
+                recommended: false,
+            }),
+            opt("Reject"),
+        ];
+        assert!(create_approval(&mut conn, &gate).is_err());
+    }
+
+    #[test]
+    fn approval_cards_keep_single_choice_semantics() {
+        let mut conn = db();
+        let mut gate = decision_input(Vec::new());
+        gate.kind = ApprovalKind::Approval;
+        gate.action_kind = "deploy".to_string();
+        gate.target = "hub".to_string();
+        let (card, posted) = create_approval(&mut conn, &gate).unwrap();
+        assert!(
+            posted
+                .unwrap()
+                .message
+                .body
+                .starts_with("[Approval Requested]")
+        );
+        assert!(decide(&mut conn, &card.id, &["Approve", "Reject"], None).is_err());
+        assert!(decide(&mut conn, &card.id, &["Approve"], Some("x")).is_err());
+        let (decided, audit) = decide(&mut conn, &card.id, &["approve"], None).unwrap();
+        assert_eq!(decided.state, ApprovalState::Approved);
+        assert_eq!(decided.decision_approved, Some(true));
+        assert_eq!(decided.selected_options, vec!["Approve"]);
+        assert!(audit.message.body.contains("[Approval Decided]"));
+        let consumed = consume_approval(&mut conn, &card.id, "opus-mac").unwrap();
+        assert!(consumed.used_at.is_some());
     }
 }

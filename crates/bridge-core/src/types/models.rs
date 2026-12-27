@@ -5,10 +5,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::enums::{
-    AgentRole, ApprovalState, DispatchRunState, FindingSeverity, ItemKind, ItemStatus,
-    MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
+    AgentRole, ApprovalKind, ApprovalState, DispatchRunState, FindingSeverity, ItemKind,
+    ItemStatus, MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 use crate::auth::redact_webhook_url;
+
+const fn default_one() -> u32 {
+    1
+}
 
 /// Runtime-tunable per-agent auto-routing overrides stored in SQLite and editable from Bridge Settings.
 ///
@@ -722,23 +726,48 @@ pub struct ClaimDispatchOutcome {
     pub run: Option<DispatchRun>,
 }
 
-/// Structured approval choice declaring whether picking it constitutes approval.
+/// Structured card choice. On `approval` cards, `approves` declares whether picking it
+/// constitutes approval; on `decision` cards it is always `false` and carries no meaning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalOption {
     /// Human-readable choice label (single-line, no control characters, at most 80 chars).
     pub label: String,
     /// Explicitly declares whether choosing this option approves (`true`) or denies (`false`).
+    #[serde(default)]
     pub approves: bool,
+    /// Optional rationale / explanation rendered under the label (required when `recommended`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Requester recommends this option (decision cards may recommend several when multi-select).
+    #[serde(default)]
+    pub recommended: bool,
 }
 
-/// Input accepted for approval options: explicit `{ label, approves }` (required for custom
-/// options) or standard `"Approve"` / `"Reject"` string shorthand.
+/// Structured option as supplied by a requester. `approves` is mandatory for custom options on
+/// `approval` cards and must be omitted (or `false`) on `decision` cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOptionSpec {
+    /// Choice label.
+    pub label: String,
+    /// Whether choosing this option approves (approval cards only).
+    #[serde(default)]
+    pub approves: Option<bool>,
+    /// Optional rationale shown under the label.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Mark this option as the requester's recommendation.
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// Input accepted for card options: structured `{ label, approves?, description?, recommended? }`
+/// or a bare string (`"Approve"` / `"Reject"` on approval cards; any label on decision cards).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ApprovalOptionInput {
-    /// Explicit structured option declaring whether it approves.
-    Structured(ApprovalOption),
-    /// Standard shorthand string (`"Approve"` or `"Reject"` only).
+    /// Structured option.
+    Structured(ApprovalOptionSpec),
+    /// Shorthand label string.
     Label(String),
 }
 
@@ -756,6 +785,9 @@ pub struct ApprovalRequest {
     pub message_seq: Option<i64>,
     /// Agent or operator that raised the approval request.
     pub requester_id: String,
+    /// Card kind: `approval` (approve/deny gate, consumed once) or `decision` (operator answer).
+    #[serde(default)]
+    pub kind: ApprovalKind,
     /// Machine-readable action identifier (e.g. `"enable_dispatcher"`, `"accept_rfc"`, `"deploy_hub"`).
     pub action_kind: String,
     /// Short human-readable title.
@@ -770,11 +802,29 @@ pub struct ApprovalRequest {
     /// Structured options declaring whether each choice approves (`true`) or denies (`false`).
     #[serde(default)]
     pub option_specs: Vec<ApprovalOption>,
+    /// Decision cards: operator may pick more than one option.
+    #[serde(default)]
+    pub multi_select: bool,
+    /// Minimum number of selections (options plus "Other" text) required to decide.
+    #[serde(default = "default_one")]
+    pub min_selections: u32,
+    /// Maximum number of selections (options plus "Other" text) allowed.
+    #[serde(default = "default_one")]
+    pub max_selections: u32,
+    /// Decision cards: operator may answer with free-form "Other" text.
+    #[serde(default)]
+    pub allow_other: bool,
     /// Current lifecycle state.
     pub state: ApprovalState,
-    /// Chosen option string once decided.
+    /// Chosen option string once decided (decision cards: human-readable summary of all picks).
     #[serde(default)]
     pub decision: Option<String>,
+    /// Decision cards: canonical labels of every picked option, in card order.
+    #[serde(default)]
+    pub selected_options: Vec<String>,
+    /// Decision cards: free-form "Other" answer text, when given.
+    #[serde(default)]
+    pub decision_text: Option<String>,
     /// Explicit boolean indicating whether the chosen option approved (`Some(true)`) or denied (`Some(false)`).
     #[serde(default)]
     pub decision_approved: Option<bool>,

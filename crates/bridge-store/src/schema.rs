@@ -297,7 +297,14 @@ CREATE TABLE IF NOT EXISTS approvals (
     used_by TEXT,
     expires_at TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'approval',
+    multi_select INTEGER NOT NULL DEFAULT 0,
+    min_selections INTEGER NOT NULL DEFAULT 1,
+    max_selections INTEGER NOT NULL DEFAULT 1,
+    allow_other INTEGER NOT NULL DEFAULT 0,
+    selected_options_json TEXT NOT NULL DEFAULT '[]',
+    decision_text TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_approvals_project_state_created
@@ -434,6 +441,34 @@ fn ensure_approval_columns(conn: &Connection) -> BridgeResult<()> {
         ),
         ("used_at", "ALTER TABLE approvals ADD COLUMN used_at TEXT"),
         ("used_by", "ALTER TABLE approvals ADD COLUMN used_by TEXT"),
+        (
+            "kind",
+            "ALTER TABLE approvals ADD COLUMN kind TEXT NOT NULL DEFAULT 'approval'",
+        ),
+        (
+            "multi_select",
+            "ALTER TABLE approvals ADD COLUMN multi_select INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "min_selections",
+            "ALTER TABLE approvals ADD COLUMN min_selections INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "max_selections",
+            "ALTER TABLE approvals ADD COLUMN max_selections INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "allow_other",
+            "ALTER TABLE approvals ADD COLUMN allow_other INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "selected_options_json",
+            "ALTER TABLE approvals ADD COLUMN selected_options_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "decision_text",
+            "ALTER TABLE approvals ADD COLUMN decision_text TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -583,5 +618,16 @@ mod tests {
         assert!(apr_cols.contains("decision_approved"));
         assert!(apr_cols.contains("used_at"));
         assert!(apr_cols.contains("used_by"));
+        for col in [
+            "kind",
+            "multi_select",
+            "min_selections",
+            "max_selections",
+            "allow_other",
+            "selected_options_json",
+            "decision_text",
+        ] {
+            assert!(apr_cols.contains(col), "missing approvals.{col}");
+        }
     }
 }

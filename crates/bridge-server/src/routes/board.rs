@@ -522,8 +522,8 @@ pub async fn create_thread(
             title: body.title,
             body: body.body,
             category: body.category,
+            author_model: caller.effective_model(&author_id, body.author_model),
             author_id,
-            author_model: body.author_model,
             tags: body.tags,
             pinned: body.pinned,
         })

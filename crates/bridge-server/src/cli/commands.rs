@@ -35,6 +35,7 @@ pub(super) async fn run_token(action: TokenCmd) -> Result<()> {
             agent,
             role,
             name,
+            model,
             db,
         } => {
             let db_path = resolve_db_path(db.as_deref());
@@ -46,6 +47,7 @@ pub(super) async fn run_token(action: TokenCmd) -> Result<()> {
                     name: label,
                     agent_id: agent,
                     role: parsed_role,
+                    model,
                 })
                 .await?;
             println!("Token created (save this secret now — it will not be shown again):");
@@ -53,6 +55,9 @@ pub(super) async fn run_token(action: TokenCmd) -> Result<()> {
             println!("  name:    {}", created.record.name);
             println!("  agent:   {}", created.record.agent_id);
             println!("  role:    {}", created.record.role);
+            if let Some(model) = created.record.model.as_deref() {
+                println!("  model:   {model}");
+            }
             println!("  prefix:  {}", created.record.token_prefix);
             println!("  token:   {}", created.plaintext);
         }
@@ -70,8 +75,14 @@ pub(super) async fn run_token(action: TokenCmd) -> Result<()> {
                     .as_deref()
                     .map_or_else(|| "active".to_string(), |ts| format!("revoked({ts})"));
                 println!(
-                    "{}  agent={}  role={}  prefix={}  name=\"{}\"  status={}",
-                    tok.id, tok.agent_id, tok.role, tok.token_prefix, tok.name, status
+                    "{}  agent={}  role={}  model={}  prefix={}  name=\"{}\"  status={}",
+                    tok.id,
+                    tok.agent_id,
+                    tok.role,
+                    tok.model.as_deref().unwrap_or("-"),
+                    tok.token_prefix,
+                    tok.name,
+                    status
                 );
             }
         }

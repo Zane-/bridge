@@ -501,7 +501,18 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_session_route_columns(conn)?;
     ensure_dispatch_run_columns(conn)?;
     ensure_project_settings_columns(conn)?;
+    ensure_token_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `api_tokens` gains the admin-bound `model` column.
+fn ensure_token_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "api_tokens")?;
+    if !columns.contains("model") {
+        conn.execute("ALTER TABLE api_tokens ADD COLUMN model TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate api_tokens.model", &err))?;
+    }
     Ok(())
 }
 
@@ -966,6 +977,16 @@ mod tests {
                 expires_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE api_tokens (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT
             );",
         )
         .unwrap();
@@ -998,5 +1019,8 @@ mod tests {
         ] {
             assert!(apr_cols.contains(col), "missing approvals.{col}");
         }
+
+        let token_cols = table_columns(&conn, "api_tokens").unwrap();
+        assert!(token_cols.contains("model"), "missing api_tokens.model");
     }
 }

@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use bridge_core::{
     ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, ItemStatus,
     MessageSource, PostMessage, PrMergeMethod, ReviewRecord, ReviewVerdict, VerificationFilter,
-    VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired, now_utc,
+    VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired, model_family, now_utc,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -153,33 +153,6 @@ pub(crate) fn check_merge_card(
 
 fn same_handle(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
-}
-
-/// Model *family* of a recorded model id, so two models from the same vendor (e.g.
-/// `claude-opus-5-5` and `claude-sonnet-5-5`) never count as a cross-model pair. Mirrors the
-/// opposite-family rule in `bridge-server`'s `review_summary`. Unknown vendors fall back to the
-/// full lowercased id; blank/missing models yield `None`.
-fn model_family(model: Option<&str>) -> Option<String> {
-    let model = model
-        .map(|m| m.trim().to_ascii_lowercase())
-        .filter(|m| !m.is_empty())?;
-    let family = if ["claude", "opus", "sonnet", "haiku", "fable"]
-        .iter()
-        .any(|k| model.contains(k))
-    {
-        "anthropic"
-    } else if model.contains("gemini") || model.contains("gemma") {
-        "google"
-    } else if model.contains("gpt")
-        || model.contains("codex")
-        || model.contains("openai")
-        || ["o1", "o3", "o4"].iter().any(|p| model.starts_with(p))
-    {
-        "openai"
-    } else {
-        return Some(model);
-    };
-    Some(family.to_string())
 }
 
 /// Verifies that `item` may be merged at `head_sha` by `caller_id` under the project

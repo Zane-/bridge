@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod github_repo;
 pub mod handoff;
+pub mod model_family;
 pub mod runs;
 pub mod store;
 pub mod time;
@@ -35,6 +36,9 @@ pub use github_repo::{
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
     build_handoff_packet,
+};
+pub use model_family::{
+    MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
 pub use runs::{
     AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,

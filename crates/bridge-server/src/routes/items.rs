@@ -131,8 +131,8 @@ pub async fn create_item(
             status: body.status,
             priority: body.priority,
             description: body.description,
+            author_model: caller.effective_model(&author_id, body.author_model),
             author_id,
-            author_model: body.author_model,
             pr_number: body.pr_number,
             pr_url: body.pr_url,
             branch: body.branch,
@@ -311,8 +311,8 @@ pub async fn submit_review(
         .store
         .submit_review(SubmitReview {
             item_id: item_id.clone(),
+            reviewer_model: caller.effective_model(&reviewer_id, body.reviewer_model),
             reviewer_id,
-            reviewer_model: body.reviewer_model,
             head_sha: body.head_sha,
             verdict: body.verdict,
             summary: body.summary,

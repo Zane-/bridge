@@ -992,6 +992,10 @@ pub struct CreateToken {
     pub agent_id: String,
     /// Role granted to callers presenting this token.
     pub role: AgentRole,
+    /// Optional admin-bound model identifier. When set, the hub records this model for the
+    /// token's own reviews, items, and presence instead of trusting self-reported values.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Result returned once upon token creation.

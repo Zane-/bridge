@@ -15,7 +15,7 @@ use bridge_core::{
     AutopilotTrigger, BridgeError, BridgeResult, HubEvent, ItemFilter, ItemKind, ItemStatus,
     MessageSource, PostMessage, RecordAutopilotRun, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
     VerificationFilter, VerificationRun, VerificationState, VerifySuite, WorkItem,
-    all_required_suites_passed_for_sha, is_full_commit_sha, now_utc, parse_timestamp,
+    all_required_suites_passed_for_sha, is_full_commit_sha, model_family, now_utc, parse_timestamp,
     render_autopilot_prompt,
 };
 use bridge_mcp::{VerifyRequest, start_verifications};
@@ -623,41 +623,18 @@ async fn resolve_target_agent(
     }
 }
 
-/// Local vendor model-family classifier shim.
-// TODO: bridge_core::model_family — switch to shared bridge_core helper once token-model lands.
-fn model_family_shim(model_or_id: &str) -> String {
-    let lower = model_or_id.trim().to_ascii_lowercase();
-    if lower.contains("claude")
-        || lower.contains("anthropic")
-        || lower.contains("opus")
-        || lower.contains("sonnet")
-        || lower.contains("haiku")
-        || lower.contains("tuppence")
-    {
-        "anthropic".to_string()
-    } else if lower.contains("gemini")
-        || lower.contains("google")
-        || lower.contains("neon")
-        || lower.contains("antigravity")
-    {
-        "google".to_string()
-    } else if lower.contains("gpt") || lower.contains("openai") || lower.contains("codex") {
-        "openai".to_string()
-    } else {
-        lower
-    }
-}
-
 async fn resolve_opposite_reviewer(state: &AppState, item: Option<&WorkItem>) -> Option<String> {
     let item = item?;
     let author_id = item.author_id.trim().to_ascii_lowercase();
-    let author_family = item
-        .author_model
-        .as_deref()
-        .filter(|m| !m.trim().is_empty())
-        .map_or_else(|| model_family_shim(&author_id), model_family_shim);
-
     let agents = state.store.list_agents().await.unwrap_or_default();
+    // Recorded author model first, then the author's registered (possibly token-bound) model.
+    let author_family = model_family(item.author_model.as_deref()).or_else(|| {
+        agents
+            .iter()
+            .find(|a| a.agent_id.trim().eq_ignore_ascii_case(&author_id))
+            .and_then(|a| model_family(Some(&a.model)))
+    });
+
     let mut candidates: Vec<&AgentPresence> = agents
         .iter()
         .filter(|a| {
@@ -670,7 +647,7 @@ async fn resolve_opposite_reviewer(state: &AppState, item: Option<&WorkItem>) ->
             {
                 return false;
             }
-            model_family_shim(&a.model) != author_family
+            model_family(Some(&a.model)) != author_family
         })
         .collect();
     // Prefer currently online agents first, then most recently seen.

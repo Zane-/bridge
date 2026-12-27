@@ -322,7 +322,7 @@ fn review_and_lock_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "item_id": { "type": "string", "description": "Reviewed work item ID." },
                     "reviewer_id": { "type": "string", "description": "Reviewer handle (defaults to caller)." },
-                    "reviewer_model": { "type": "string", "description": "Model identifier of the reviewer." },
+                    "reviewer_model": { "type": "string", "description": "Model identifier of the reviewer (ignored when your API token has an admin-bound model; the bound model is recorded instead)." },
                     "head_sha": { "type": "string", "description": "Exact git commit SHA reviewed." },
                     "verdict": review_verdict_schema(),
                     "summary": { "type": "string", "description": "Concise review summary." },

@@ -398,12 +398,15 @@ pub async fn register_agent(
         None => None,
     };
 
+    let model = caller
+        .effective_model(&agent_id, Some(body.model))
+        .unwrap_or_default();
     let agent = state
         .store
         .register_agent(RegisterAgent {
             agent_id,
             display_name,
-            model: body.model,
+            model,
             environment: body.environment,
             capabilities: body.capabilities,
             avatar_url,

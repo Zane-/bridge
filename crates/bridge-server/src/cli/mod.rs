@@ -249,6 +249,10 @@ pub enum TokenCmd {
         /// Human-readable label for this token.
         #[arg(long)]
         name: Option<String>,
+        /// Model bound to this token (e.g. `claude-opus-5-5`). When set, the hub records it for
+        /// the agent's reviews, items, and presence instead of trusting self-reported models.
+        #[arg(long)]
+        model: Option<String>,
         /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
         #[arg(long)]
         db: Option<PathBuf>,

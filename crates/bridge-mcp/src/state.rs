@@ -25,6 +25,9 @@ pub struct McpCaller {
     /// Server-side permission profile enforced when `dispatched == true`.
     /// Missing or unrecognized headers fail closed to [`PermissionProfile::ReadReviewReply`].
     pub dispatched_profile: Option<PermissionProfile>,
+    /// Admin-bound model from the caller's API token, if any. When set, the hub records this
+    /// model for the caller's own reviews, items, and presence instead of self-reported values.
+    pub model: Option<String>,
 }
 
 impl McpCaller {
@@ -36,6 +39,28 @@ impl McpCaller {
             role,
             dispatched: false,
             dispatched_profile: None,
+            model: None,
+        }
+    }
+
+    /// Binds an admin-assigned token model to this caller (blank values are ignored).
+    #[must_use]
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Returns the model to record for `actor_id`: the caller's token-bound model when the
+    /// caller is acting as itself, otherwise the self-reported `supplied` value.
+    #[must_use]
+    pub fn effective_model(&self, actor_id: &str, supplied: Option<String>) -> Option<String> {
+        match &self.model {
+            Some(bound) if actor_id.trim().eq_ignore_ascii_case(self.agent_id.trim()) => {
+                Some(bound.clone())
+            }
+            _ => supplied,
         }
     }
 }
@@ -47,6 +72,7 @@ impl Default for McpCaller {
             role: AgentRole::Agent,
             dispatched: false,
             dispatched_profile: None,
+            model: None,
         }
     }
 }

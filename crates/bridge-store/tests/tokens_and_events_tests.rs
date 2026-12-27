@@ -40,6 +40,7 @@ async fn token_creation_constant_time_auth_and_revocation() {
             name: "Local Neon".to_string(),
             agent_id: "neon".to_string(),
             role: AgentRole::Agent,
+            model: None,
         })
         .await
         .expect("create token");

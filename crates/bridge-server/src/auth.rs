@@ -287,7 +287,7 @@ pub async fn auth_middleware(
     match state.store.authenticate_token(token).await {
         Ok(Some(record)) => {
             req.extensions_mut()
-                .insert(McpCaller::new(record.agent_id, record.role));
+                .insert(McpCaller::new(record.agent_id, record.role).with_model(record.model));
             next.run(req).await
         }
         Ok(None) => unauthorized_response("invalid or revoked bearer token"),

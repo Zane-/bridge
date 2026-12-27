@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 
 use bridge_core::{
-    ActiveWaiter, AgentPresence, DispatchRun, DispatchRunState, ItemStatus, Message, ResourceLock,
-    ReviewRecord, SessionRoute, SessionState, TypingIndicator, WorkItem, format_timestamp,
-    is_expired, parse_timestamp,
+    ActiveWaiter, AgentPresence, DispatchRun, DispatchRunState, ItemStatus, Message, ModelFamily,
+    ResourceLock, ReviewRecord, SessionRoute, SessionState, TypingIndicator, WorkItem,
+    format_timestamp, is_expired, known_model_family, parse_timestamp,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -177,20 +177,22 @@ fn non_empty_opt(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Review-summary slot (`neon` / `tuppence`) for an agent, using the shared model-family rules
+/// first and the handle only as a display hint when the model is unknown.
 fn agent_family_slot(model: &str, agent_id: &str) -> Option<&'static str> {
-    let probe = format!("{model} {agent_id}").to_ascii_lowercase();
-    if probe.contains("neon") || probe.contains("gemini") || probe.contains("antigravity") {
-        Some("neon")
-    } else if probe.contains("tuppence")
-        || probe.contains("opus")
-        || probe.contains("claude")
-        || probe.contains("sonnet")
-        || probe.contains("haiku")
-    {
-        Some("tuppence")
-    } else {
-        None
+    let slot_for = |family: ModelFamily| match family {
+        ModelFamily::Google => Some("neon"),
+        ModelFamily::Anthropic => Some("tuppence"),
+        ModelFamily::OpenAi => None,
+    };
+    if let Some(family) = known_model_family(model) {
+        return slot_for(family);
     }
+    let handle = agent_id.trim().to_ascii_lowercase();
+    if handle.contains("neon") {
+        return Some("neon");
+    }
+    known_model_family(&handle).and_then(slot_for)
 }
 
 fn count_pending_reviews_for_agent(

@@ -9,10 +9,13 @@ import {
   View,
 } from 'react-native';
 
+import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
+import { MilestoneEditorModal } from '@/components/milestone-editor-modal';
+import { RoadmapView } from '@/components/roadmap-view';
 import {
   BOARD_SEGMENTS,
   DESKTOP_KANBAN_COLUMNS,
@@ -23,7 +26,7 @@ import {
 } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { WorkItem } from '@/types/bridge';
+import type { Milestone, SessionRoute, WorkItem } from '@/types/bridge';
 
 function statusBadgeTone(status: WorkItem['status']): BadgeTone {
   switch (status) {
@@ -54,14 +57,36 @@ export function BoardScreen() {
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
-  const { items, agents, caller, activeProjectSlug, loading, refreshAll } = useBridgeStore();
+  const { items, milestones, agents, caller, sessionRoutes, activeProjectSlug, loading, refreshAll } =
+    useBridgeStore();
 
+  const [viewMode, setViewMode] = useState<'board' | 'roadmap'>('board');
   const [manualSegment, setManualSegment] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [assignRunItem, setAssignRunItem] = useState<WorkItem | null>(null);
+  const [createMilestoneId, setCreateMilestoneId] = useState<string | null>(null);
+  const [milestoneModalOpen, setMilestoneModalOpen] = useState(false);
+  const [editingMilestone, setEditingMilestone] = useState<Milestone | null>(null);
 
   useEffect(() => {
     setManualSegment(null);
   }, [activeProjectSlug]);
+
+  const milestoneById = useMemo(() => {
+    const map = new Map<string, Milestone>();
+    for (const m of milestones) map.set(m.id, m);
+    return map;
+  }, [milestones]);
+
+  const activeMilestonesCount = useMemo(
+    () =>
+      milestones.filter(
+        (m) =>
+          (!activeProjectSlug || m.project_slug === activeProjectSlug) &&
+          m.status !== 'archived',
+      ).length,
+    [milestones, activeProjectSlug],
+  );
 
   const projectItems = useMemo(() => {
     return items
@@ -94,6 +119,20 @@ export function BoardScreen() {
   const selectedSegment = manualSegment ?? defaultSegment;
   const canWrite = caller?.role !== 'read_only';
 
+  const routesByItemId = useMemo(() => {
+    const map = new Map<string, SessionRoute[]>();
+    for (const r of sessionRoutes) {
+      if (activeProjectSlug && r.project_slug !== activeProjectSlug) continue;
+      if (r.scope_key.startsWith('item:')) {
+        const iid = r.scope_key.slice(5);
+        const list = map.get(iid);
+        if (list) list.push(r);
+        else map.set(iid, [r]);
+      }
+    }
+    return map;
+  }, [activeProjectSlug, sessionRoutes]);
+
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
 
@@ -105,6 +144,10 @@ export function BoardScreen() {
     const acDone = ac.filter((c) => c.done).length;
     const subtasksCount = subtaskCountByParent[item.id] ?? 0;
     const blockersCount = item.blocked_by?.length ?? 0;
+    const itemRoutes = routesByItemId.get(item.id) ?? [];
+    const canDispatchRun =
+      canWrite && item.status !== 'merged' && item.status !== 'closed';
+    const itemMilestone = item.milestone_id ? milestoneById.get(item.milestone_id) : undefined;
 
     return (
       <Pressable
@@ -139,6 +182,9 @@ export function BoardScreen() {
             ) : (
               <Badge label={item.kind} tone="muted" />
             )}
+            {itemMilestone ? (
+              <Badge label={itemMilestone.title} tone="neutral" icon="sparkles" />
+            ) : null}
             {item.external_readonly ? <Badge label="Mirrored" tone="muted" icon="lock" /> : null}
           </View>
           <Badge label={formatStatusLabel(item.status)} tone={statusBadgeTone(item.status)} />
@@ -176,7 +222,32 @@ export function BoardScreen() {
           </View>
         ) : null}
 
-        {/* Who is working on this? */}
+        {/* Active Scoped Runs on this item */}
+        {itemRoutes.length > 0 ? (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+            {itemRoutes.map((route) => {
+              const runAgent = findAgent(route.agent_id);
+              const tone: BadgeTone =
+                route.state === 'working'
+                  ? 'accent'
+                  : route.state === 'needs_input'
+                    ? 'warning'
+                    : route.state === 'failed'
+                      ? 'danger'
+                      : 'neutral';
+              return (
+                <Badge
+                  key={route.id}
+                  label={`${runAgent?.display_name || route.agent_id}: ${route.state.replace('_', ' ')}`}
+                  tone={tone}
+                  icon="terminal"
+                />
+              );
+            })}
+          </View>
+        ) : null}
+
+        {/* Who is working on this? + 1-tap Assign & Run */}
         <View
           style={{
             flexDirection: 'row',
@@ -202,18 +273,117 @@ export function BoardScreen() {
                 : `Unclaimed · ${owner?.display_name || item.author_id}`}
             </Text>
           </View>
-          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-            {lease ? `lease ${lease}` : formatRelativeTime(item.updated_at)}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            {canDispatchRun ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Assign and run ${item.title}`}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  setAssignRunItem(item);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: spacing.sm,
+                  paddingVertical: 4,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.accentSoft,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Icon name="terminal" size={11} color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700', fontSize: 11 }]}>
+                  Run
+                </Text>
+              </Pressable>
+            ) : null}
+            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+              {lease ? `lease ${lease}` : formatRelativeTime(item.updated_at)}
+            </Text>
+          </View>
         </View>
       </Pressable>
     );
   };
 
+  const openNewTask = (milestoneId?: string | null) => {
+    setCreateMilestoneId(milestoneId ?? null);
+    setCreateOpen(true);
+  };
+
+  const openNewMilestone = () => {
+    setEditingMilestone(null);
+    setMilestoneModalOpen(true);
+  };
+
+  const openEditMilestone = (m: Milestone) => {
+    setEditingMilestone(m);
+    setMilestoneModalOpen(true);
+  };
+
+  const modeSwitcher = (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: colors.surfaceMuted,
+        borderRadius: radius.full,
+        borderWidth: 1,
+        borderColor: colors.border,
+        padding: 3,
+      }}
+    >
+      {(
+        [
+          { key: 'board', label: 'Board' },
+          {
+            key: 'roadmap',
+            label: activeMilestonesCount > 0 ? `Roadmap (${activeMilestonesCount})` : 'Roadmap',
+          },
+        ] as const
+      ).map((tab) => {
+        const active = viewMode === tab.key;
+        return (
+          <Pressable
+            key={tab.key}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            onPress={() => setViewMode(tab.key)}
+            style={({ pressed }) => ({
+              paddingHorizontal: spacing.md,
+              paddingVertical: 5,
+              borderRadius: radius.full,
+              backgroundColor: active ? colors.surface : 'transparent',
+              borderWidth: active ? 1 : 0,
+              borderColor: active ? colors.border : 'transparent',
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color: active ? colors.text : colors.textMuted,
+                  fontWeight: active ? '700' : '600',
+                },
+              ]}
+            >
+              {tab.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+
   const newTaskButton = canWrite ? (
     <Pressable
       accessibilityRole="button"
-      onPress={() => setCreateOpen(true)}
+      onPress={() => openNewTask(null)}
       style={({ pressed }) => ({
         flexDirection: 'row',
         alignItems: 'center',
@@ -232,6 +402,33 @@ export function BoardScreen() {
     </Pressable>
   ) : null;
 
+  const modals = (
+    <>
+      <CreateTaskModal
+        visible={createOpen}
+        initialMilestoneId={createMilestoneId}
+        onClose={() => {
+          setCreateOpen(false);
+          setCreateMilestoneId(null);
+        }}
+        onCreated={(item) => router.push(`/item/${encodeURIComponent(item.id)}`)}
+      />
+      <MilestoneEditorModal
+        visible={milestoneModalOpen}
+        milestone={editingMilestone}
+        onClose={() => {
+          setMilestoneModalOpen(false);
+          setEditingMilestone(null);
+        }}
+      />
+      <AssignRunModal
+        visible={assignRunItem !== null}
+        item={assignRunItem}
+        onClose={() => setAssignRunItem(null)}
+      />
+    </>
+  );
+
   if (isDesktop) {
     return (
       <View style={{ flex: 1, backgroundColor: colors.canvas }}>
@@ -245,13 +442,25 @@ export function BoardScreen() {
             backgroundColor: colors.surface,
             borderBottomWidth: 1,
             borderBottomColor: colors.border,
+            gap: spacing.md,
           }}
         >
-          <Text style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600' }]}>
-            {`${projectItems.length} item${projectItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
+            {modeSwitcher}
+            <Text style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600' }]}>
+              {`${projectItems.length} item${projectItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
+            </Text>
+          </View>
           {newTaskButton}
         </View>
+        {viewMode === 'roadmap' ? (
+          <RoadmapView
+            projectItems={projectItems}
+            onNewMilestone={openNewMilestone}
+            onEditMilestone={openEditMilestone}
+            onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
+          />
+        ) : (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator
@@ -312,16 +521,13 @@ export function BoardScreen() {
             );
           })}
         </ScrollView>
-        <CreateTaskModal
-          visible={createOpen}
-          onClose={() => setCreateOpen(false)}
-          onCreated={(item) => router.push(`/item/${encodeURIComponent(item.id)}`)}
-        />
+        )}
+        {modals}
       </View>
     );
   }
 
-  // Mobile: Segmented status bar + New Task pill + clean full-width cards
+  // Mobile: Board | Roadmap switcher + status segments + New Task pill
   const activeDef = BOARD_SEGMENTS.find((s) => s.key === selectedSegment) ?? BOARD_SEGMENTS[0];
   const segmentItems = projectItems.filter((i) => activeDef.statuses.includes(i.status));
 
@@ -341,13 +547,14 @@ export function BoardScreen() {
             justifyContent: 'space-between',
             paddingHorizontal: spacing.lg,
             paddingTop: spacing.sm,
+            paddingBottom: viewMode === 'roadmap' ? spacing.sm : 0,
+            gap: spacing.sm,
           }}
         >
-          <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-            {`${projectItems.length} ITEMS`}
-          </Text>
+          {modeSwitcher}
           {newTaskButton}
         </View>
+        {viewMode === 'board' ? (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -405,8 +612,17 @@ export function BoardScreen() {
             );
           })}
         </ScrollView>
+        ) : null}
       </View>
 
+      {viewMode === 'roadmap' ? (
+        <RoadmapView
+          projectItems={projectItems}
+          onNewMilestone={openNewMilestone}
+          onEditMilestone={openEditMilestone}
+          onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
+        />
+      ) : (
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         refreshControl={
@@ -447,12 +663,9 @@ export function BoardScreen() {
           segmentItems.map(renderWorkCard)
         )}
       </ScrollView>
+      )}
 
-      <CreateTaskModal
-        visible={createOpen}
-        onClose={() => setCreateOpen(false)}
-        onCreated={(item) => router.push(`/item/${encodeURIComponent(item.id)}`)}
-      />
+      {modals}
     </View>
   );
 }

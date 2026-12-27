@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 import type {
   AcceptanceCriterion,
   AgentDispatchSettings,
+  AgentRunStats,
   AgentTelemetryResponse,
   ApprovalRequest,
   ApprovalState,
@@ -10,33 +11,47 @@ import type {
   BootstrapResponse,
   ChatSearchResponse,
   ConfigSnippetsResponse,
+  CreateGithubRepoProjectInput,
+  CreateGithubRepoProjectResponse,
+  DecideApprovalInput,
   DispatchBootstrapSnapshot,
   DispatchControl,
+  DispatchRun,
+  DispatchRunState,
   ForumThread,
+  GithubRepoOptionsResponse,
   HandoffPacket,
   ItemKind,
   ItemStatus,
   MarkReleaseSeenResponse,
   Message,
   MessageReadEvent,
+  Milestone,
+  MilestoneStatus,
   NotificationPreferences,
   NotificationsSettingsResponse,
   Priority,
+  Project,
   ProjectChannel,
+  ProjectDispatchSettings,
+  ProjectDispatchSettingsPatch,
   RedactedPushDevice,
   ReleasesResponse,
   ReviewFinding,
   ReviewQueueEntry,
   ReviewRecord,
   ReviewVerdict,
+  RunDetailResponse,
   SearchScope,
   SessionResponse,
   SessionRoute,
   SessionState,
+  SteerMode,
   TestPushReport,
   ThreadDetailResponse,
   ThreadFollow,
   TypingIndicator,
+  UpsertProjectInput,
   WorkItem,
 } from '@/types/bridge';
 
@@ -290,12 +305,21 @@ export function createBridgeApi(config: ApiClientConfig) {
     listApprovals: (params?: { project?: string; state?: ApprovalState; limit?: number }) =>
       request<ApprovalRequest[]>('GET', `/api/approvals${buildQuery(params)}`),
 
-    decideApproval: (id: string, decision: string, note?: string) =>
-      request<{ approval: ApprovalRequest; audit_message_seq: number }>(
+    decideApproval: (
+      id: string,
+      decisionOrInput: string | DecideApprovalInput,
+      note?: string,
+    ) => {
+      const payload: DecideApprovalInput =
+        typeof decisionOrInput === 'string'
+          ? { decision: decisionOrInput, note }
+          : decisionOrInput;
+      return request<{ approval: ApprovalRequest; audit_message_seq: number }>(
         'POST',
         `/api/approvals/${encodeURIComponent(id)}/decide`,
-        { decision, note },
-      ),
+        payload,
+      );
+    },
 
     cancelApproval: (id: string) =>
       request<ApprovalRequest>('POST', `/api/approvals/${encodeURIComponent(id)}/cancel`, {}),
@@ -310,6 +334,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       parent_id?: string;
       blocked_by?: string[];
       acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+      milestone_id?: string;
     }) => request<WorkItem>('POST', '/api/items', payload),
 
     getItem: (id: string) =>
@@ -328,8 +353,54 @@ export function createBridgeApi(config: ApiClientConfig) {
         clear_parent?: boolean;
         blocked_by?: string[];
         acceptance_criteria?: AcceptanceCriterion[];
+        milestone_id?: string;
+        clear_milestone?: boolean;
       },
     ) => request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
+
+    listMilestones: (projectSlug: string) =>
+      request<Milestone[]>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/milestones`,
+      ),
+
+    getMilestone: (id: string) =>
+      request<Milestone>('GET', `/api/milestones/${encodeURIComponent(id)}`),
+
+    createMilestone: (
+      projectSlug: string,
+      payload: {
+        title: string;
+        description?: string;
+        status?: MilestoneStatus;
+        target_date?: string;
+        sort_order?: number;
+      },
+    ) =>
+      request<Milestone>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/milestones`,
+        payload,
+      ),
+
+    updateMilestone: (
+      id: string,
+      patch: {
+        title?: string;
+        description?: string;
+        status?: MilestoneStatus;
+        target_date?: string;
+        clear_target_date?: boolean;
+        sort_order?: number;
+      },
+    ) =>
+      request<Milestone>('PATCH', `/api/milestones/${encodeURIComponent(id)}`, patch),
+
+    deleteMilestone: (id: string) =>
+      request<{ deleted: boolean; milestone_id: string; unscheduled_items: number }>(
+        'DELETE',
+        `/api/milestones/${encodeURIComponent(id)}`,
+      ),
 
     getHandoff: (params: {
       project?: string;
@@ -368,6 +439,15 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<Record<string, unknown>>('POST', '/api/github/sync', {
         project_slug: projectSlug,
       }),
+
+    upsertProject: (payload: UpsertProjectInput) =>
+      request<Project>('POST', '/api/projects', payload),
+
+    getGithubRepoOptions: () =>
+      request<GithubRepoOptionsResponse>('GET', '/api/projects/github-repo/options'),
+
+    createProjectWithGithubRepo: (payload: CreateGithubRepoProjectInput) =>
+      request<CreateGithubRepoProjectResponse>('POST', '/api/projects/github-repo', payload),
 
     getDispatchStatus: (params?: { project?: string; agent_id?: string }) =>
       request<DispatchBootstrapSnapshot>('GET', `/api/dispatch/status${buildQuery(params)}`),
@@ -408,6 +488,16 @@ export function createBridgeApi(config: ApiClientConfig) {
         patch,
       ),
 
+    listProjectDispatchSettings: () =>
+      request<ProjectDispatchSettings[]>('GET', '/api/dispatch/projects'),
+
+    updateProjectDispatchSettings: (slug: string, patch: ProjectDispatchSettingsPatch) =>
+      request<ProjectDispatchSettings>(
+        'PATCH',
+        `/api/dispatch/projects/${encodeURIComponent(slug)}`,
+        patch,
+      ),
+
     getConfigSnippets: (project?: string) =>
       request<ConfigSnippetsResponse>('GET', `/api/config-snippets${buildQuery({ project })}`),
 
@@ -422,6 +512,37 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getAgentTelemetry: (project?: string) =>
       request<AgentTelemetryResponse>('GET', `/api/telemetry/agents${buildQuery({ project })}`),
+
+    listRuns: (params?: {
+      project?: string;
+      scope_key?: string;
+      agent_id?: string;
+      state?: DispatchRunState;
+      active?: boolean;
+      limit?: number;
+    }) => request<{ runs: DispatchRun[] }>('GET', `/api/runs${buildQuery(params)}`),
+
+    getRun: (id: string, params?: { after_seq?: number; limit?: number }) =>
+      request<RunDetailResponse>(
+        'GET',
+        `/api/runs/${encodeURIComponent(id)}${buildQuery(params)}`,
+      ),
+
+    cancelRun: (id: string) =>
+      request<{ run: DispatchRun }>('POST', `/api/runs/${encodeURIComponent(id)}/cancel`, {}),
+
+    steerRun: (id: string, payload: { text: string; mode: SteerMode }) =>
+      request<{ run: DispatchRun; queued_run?: DispatchRun | null; message?: Message }>(
+        'POST',
+        `/api/runs/${encodeURIComponent(id)}/steer`,
+        payload,
+      ),
+
+    getAgentStats: (agentId: string, days = 7) =>
+      request<AgentRunStats>(
+        'GET',
+        `/api/agents/${encodeURIComponent(agentId)}/stats${buildQuery({ days })}`,
+      ),
 
     getNotificationPrefs: () =>
       request<NotificationsSettingsResponse>('GET', '/api/notifications/prefs'),

@@ -15,6 +15,10 @@ pub const VALID_RELEASE_SCENES: &[&str] = &[
     "approvals",
     "tasks",
     "mockups",
+    "autonomy",
+    "runs",
+    "projects",
+    "decisions",
     "generic",
 ];
 
@@ -220,6 +224,12 @@ mod tests {
         let manifest = release_manifest().expect("embedded releases.json must be valid");
         validate_manifest(manifest).expect("embedded releases.json must pass validation");
         assert!(is_known_release_version(&manifest.latest_version).unwrap());
+        assert!(
+            manifest
+                .releases
+                .iter()
+                .any(|r| r.version == "0.5.0" && r.slides.len() >= 6)
+        );
         assert!(
             manifest
                 .releases

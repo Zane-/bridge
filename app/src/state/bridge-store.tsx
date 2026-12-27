@@ -16,6 +16,7 @@ import {
   BUNDLED_RELEASES,
 } from '@/data/releases';
 import { ApiError, type BridgeApiClient, createBridgeApi } from '@/lib/api';
+import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import {
   clearStoredCredentials,
   getDefaultServerUrl,
@@ -34,6 +35,7 @@ import type {
   ActiveWaiter,
   AgentDispatchSettings,
   AgentPresence,
+  AgentRunStats,
   AgentTelemetry,
   ApnsStatus,
   ApprovalRequest,
@@ -42,18 +44,28 @@ import type {
   BridgesStatusResponse,
   CallerInfo,
   ConnectionState,
+  CreateGithubRepoProjectInput,
+  CreateGithubRepoProjectResponse,
+  DecideApprovalInput,
   DispatchControl,
+  DispatchRun,
+  DispatchRunState,
   ForumThread,
+  GithubRepoOptionsResponse,
   HubEvent,
   ItemKind,
   ItemStatus,
   Message,
   MessageReadEvent,
+  Milestone,
+  MilestoneStatus,
   NotificationPreferences,
   PendingChatJump,
   Priority,
   Project,
   ProjectChannel,
+  ProjectDispatchSettings,
+  ProjectDispatchSettingsPatch,
   RedactedPushDevice,
   ReleaseNote,
   ResourceLock,
@@ -61,9 +73,13 @@ import type {
   ReviewRecord,
   ReviewSummary,
   ReviewVerdict,
+  RunDetailResponse,
+  RunEvent,
   SessionRoute,
+  SteerMode,
   TestPushReport,
   TypingIndicator,
+  UpsertProjectInput,
   WorkItem,
 } from '@/types/bridge';
 
@@ -95,6 +111,7 @@ interface BridgeStoreValue {
   activeProject: Project | null;
   agents: AgentPresence[];
   items: WorkItem[];
+  milestones: Milestone[];
   reviewsByItem: Record<string, ReviewRecord[]>;
   reviewSummaries: Record<string, ReviewSummary>;
   locks: ResourceLock[];
@@ -110,6 +127,9 @@ interface BridgeStoreValue {
   sessionRoutes: SessionRoute[];
   activeWaiters: ActiveWaiter[];
   agentDispatchSettings: AgentDispatchSettings[];
+  projectDispatchSettings: ProjectDispatchSettings[];
+  activeRuns: DispatchRun[];
+  inspectedRunId: string | null;
   agentTelemetry: AgentTelemetry[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
@@ -173,9 +193,18 @@ interface BridgeStoreValue {
     patch: { pinned?: boolean; locked?: boolean },
   ) => Promise<ForumThread>;
   setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
-  decideApproval: (id: string, decision: string, note?: string) => Promise<ApprovalRequest>;
+  decideApproval: (
+    id: string,
+    decisionOrInput: string | DecideApprovalInput,
+    note?: string,
+  ) => Promise<ApprovalRequest>;
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
-  syncGitHub: () => Promise<void>;
+  syncGitHub: (projectSlug?: string) => Promise<void>;
+  upsertProject: (payload: UpsertProjectInput) => Promise<Project>;
+  getGithubRepoOptions: () => Promise<GithubRepoOptionsResponse>;
+  createProjectWithGithubRepo: (
+    payload: CreateGithubRepoProjectInput,
+  ) => Promise<CreateGithubRepoProjectResponse>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
   updateAgentDispatchSettings: (
@@ -193,6 +222,10 @@ interface BridgeStoreValue {
       >
     >,
   ) => Promise<AgentDispatchSettings>;
+  updateProjectDispatchSettings: (
+    slug: string,
+    patch: ProjectDispatchSettingsPatch,
+  ) => Promise<ProjectDispatchSettings>;
   createItem: (payload: {
     title: string;
     kind: ItemKind;
@@ -202,6 +235,7 @@ interface BridgeStoreValue {
     parent_id?: string;
     blocked_by?: string[];
     acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+    milestone_id?: string;
   }) => Promise<WorkItem>;
   updateItem: (
     id: string,
@@ -216,8 +250,29 @@ interface BridgeStoreValue {
       clear_parent?: boolean;
       blocked_by?: string[];
       acceptance_criteria?: AcceptanceCriterion[];
+      milestone_id?: string;
+      clear_milestone?: boolean;
     },
   ) => Promise<WorkItem>;
+  createMilestone: (payload: {
+    title: string;
+    description?: string;
+    status?: MilestoneStatus;
+    target_date?: string;
+    sort_order?: number;
+  }) => Promise<Milestone>;
+  updateMilestone: (
+    id: string,
+    patch: {
+      title?: string;
+      description?: string;
+      status?: MilestoneStatus;
+      target_date?: string;
+      clear_target_date?: boolean;
+      sort_order?: number;
+    },
+  ) => Promise<Milestone>;
+  deleteMilestone: (id: string) => Promise<{ unscheduled_items: number }>;
   copyHandoff: (params: {
     project?: string;
     channel?: string;
@@ -251,6 +306,23 @@ interface BridgeStoreValue {
   openWhatsNew: (version?: string) => void;
   closeWhatsNew: (markSeen?: boolean, version?: string) => Promise<void>;
   refreshAgentTelemetry: () => Promise<void>;
+  openRunInspector: (runId: string) => void;
+  closeRunInspector: () => void;
+  listRuns: (params?: {
+    project?: string;
+    scope_key?: string;
+    agent_id?: string;
+    state?: DispatchRunState;
+    active?: boolean;
+    limit?: number;
+  }) => Promise<DispatchRun[]>;
+  fetchRunDetail: (
+    runId: string,
+    params?: { after_seq?: number; limit?: number },
+  ) => Promise<RunDetailResponse>;
+  cancelRun: (runId: string) => Promise<DispatchRun>;
+  steerRun: (runId: string, text: string, mode: SteerMode) => Promise<DispatchRun>;
+  getAgentStats: (agentId: string, days?: number) => Promise<AgentRunStats>;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -264,10 +336,20 @@ const EMPTY_DISPATCH_CONTROL: DispatchControl = {
   updated_by: null,
 };
 
+export type ResolvedBridgeNavigation =
+  | { kind: 'route'; href: string }
+  | { kind: 'channel'; channel: string; seq?: number }
+  | { kind: 'quick_ref'; target: QuickRefTarget }
+  | { kind: 'not_found'; message: string };
+
 interface BridgeMediaValue {
   serverUrl: string;
   authToken: string;
   setQuickRef: (target: QuickRefTarget) => void;
+  copyText: (text: string, label?: string) => Promise<void>;
+  setActiveChannel: (channel: string) => void;
+  showToast: (message: string, tone?: ToastItem['tone']) => void;
+  resolveBridgeTarget: (target: BridgeLinkTarget) => ResolvedBridgeNavigation;
 }
 
 interface BridgeTypingValue {
@@ -276,12 +358,71 @@ interface BridgeTypingValue {
   callerAgentId: string | null;
 }
 
+interface BridgeRunEventsValue {
+  runEventsByRunId: Record<string, RunEvent[]>;
+}
+
 const BridgeStoreContext = createContext<BridgeStoreValue | null>(null);
 const BridgeMediaContext = createContext<BridgeMediaValue | null>(null);
 const BridgeTypingContext = createContext<BridgeTypingValue | null>(null);
+const BridgeRunEventsContext = createContext<BridgeRunEventsValue | null>(null);
 
 const OLDER_MESSAGES_PAGE_SIZE = 40;
 const BOOTSTRAP_FULL_THRESHOLD = 60;
+const MAX_CACHED_RUN_EVENTS = 600;
+const MAX_CACHED_RUNS = 40;
+const MAX_CACHED_RUN_EVENT_BUCKETS = 24;
+
+function pruneRunEventBuckets(
+  prev: Record<string, RunEvent[]>,
+  updatedRunId: string,
+  nextEvents: RunEvent[],
+  keepIds: Set<string>,
+): Record<string, RunEvent[]> {
+  const next: Record<string, RunEvent[]> = { ...prev, [updatedRunId]: nextEvents };
+  const keys = Object.keys(next);
+  if (keys.length <= MAX_CACHED_RUN_EVENT_BUCKETS) return next;
+  const evictable = keys
+    .filter((id) => id !== updatedRunId && !keepIds.has(id))
+    .sort((a, b) => {
+      const aTs = next[a]?.[next[a]!.length - 1]?.ts ?? '';
+      const bTs = next[b]?.[next[b]!.length - 1]?.ts ?? '';
+      return aTs.localeCompare(bTs);
+    });
+  let overflow = keys.length - MAX_CACHED_RUN_EVENT_BUCKETS;
+  for (const id of evictable) {
+    if (overflow <= 0) break;
+    delete next[id];
+    overflow -= 1;
+  }
+  return next;
+}
+
+function isRunActiveState(state: DispatchRunState): boolean {
+  return state === 'queued' || state === 'claimed' || state === 'running';
+}
+
+function mergeRunList(existing: DispatchRun[], incoming: DispatchRun[]): DispatchRun[] {
+  if (incoming.length === 0) return existing;
+  const byId = new Map<string, DispatchRun>();
+  for (const r of existing) byId.set(r.id, r);
+  for (const r of incoming) byId.set(r.id, r);
+  const all = Array.from(byId.values()).sort((a, b) => b.started_at.localeCompare(a.started_at));
+  const active = all.filter((r) => isRunActiveState(r.state));
+  const terminal = all.filter((r) => !isRunActiveState(r.state)).slice(0, MAX_CACHED_RUNS);
+  return [...active, ...terminal];
+}
+
+function mergeRunEvents(existing: RunEvent[], incoming: RunEvent[]): RunEvent[] {
+  if (incoming.length === 0) return existing;
+  const bySeq = new Map<number, RunEvent>();
+  for (const ev of existing) bySeq.set(ev.seq, ev);
+  for (const ev of incoming) bySeq.set(ev.seq, ev);
+  const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return sorted.length > MAX_CACHED_RUN_EVENTS
+    ? sorted.slice(sorted.length - MAX_CACHED_RUN_EVENTS)
+    : sorted;
+}
 
 function upsertByKey<T>(list: T[], item: T, keyOf: (v: T) => string): T[] {
   const key = keyOf(item);
@@ -515,6 +656,15 @@ function groupReviewsByItem(reviews: ReviewRecord[]): Record<string, ReviewRecor
   return grouped;
 }
 
+function sortMilestones(list: Milestone[]): Milestone[] {
+  return [...list].sort((a, b) => {
+    if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+    const createdCmp = a.created_at.localeCompare(b.created_at);
+    if (createdCmp !== 0) return createdCmp;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export function BridgeStoreProvider({ children }: { children: React.ReactNode }) {
   const [authPhase, setAuthPhase] = useState<AuthPhase>('checking');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -527,6 +677,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [activeProjectSlug, setActiveProjectSlug] = useState<string>('');
   const [agents, setAgents] = useState<AgentPresence[]>([]);
   const [items, setItems] = useState<WorkItem[]>([]);
+  const [milestones, setMilestones] = useState<Milestone[]>([]);
   const [reviewsByItem, setReviewsByItem] = useState<Record<string, ReviewRecord[]>>({});
   const [reviewSummaries, setReviewSummaries] = useState<Record<string, ReviewSummary>>({});
   const [locks, setLocks] = useState<ResourceLock[]>([]);
@@ -545,6 +696,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [sessionRoutes, setSessionRoutes] = useState<SessionRoute[]>([]);
   const [activeWaiters, setActiveWaiters] = useState<ActiveWaiter[]>([]);
   const [agentDispatchSettings, setAgentDispatchSettings] = useState<AgentDispatchSettings[]>([]);
+  const [projectDispatchSettings, setProjectDispatchSettings] = useState<ProjectDispatchSettings[]>(
+    [],
+  );
+  const [activeRuns, setActiveRuns] = useState<DispatchRun[]>([]);
+  const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
+  const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
+  const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
+  activeRunsRef.current = activeRuns;
+  const inspectedRunIdRef = useRef<string | null>(inspectedRunId);
+  inspectedRunIdRef.current = inspectedRunId;
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
@@ -588,6 +749,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const connectionStateRef = useRef<ConnectionState>(connectionState);
   const lastRenderedSyncRef = useRef<number | null>(null);
   const messagesRef = useRef<Message[]>(messages);
+  const itemsRef = useRef<WorkItem[]>(items);
+  const threadsRef = useRef<ForumThread[]>(threads);
   const loadingOlderRef = useRef<Set<string>>(new Set());
   const ackedSeqsRef = useRef<Set<number>>(new Set());
   const callerRef = useRef<CallerInfo | null>(caller);
@@ -603,6 +766,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   viewingChatRef.current = viewingChatTab;
   connectionStateRef.current = connectionState;
   messagesRef.current = messages;
+  itemsRef.current = items;
+  threadsRef.current = threads;
 
   const markSynced = useCallback((force = false) => {
     const now = Date.now();
@@ -659,6 +824,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         reconcileListByKey(prev, data.agents ?? [], (a) => a.agent_id, sameAgent),
       );
       setItems((prev) => reconcileByJson(prev, data.items ?? []));
+      if (data.milestones) {
+        setMilestones((prev) => reconcileByJson(prev, sortMilestones(data.milestones ?? [])));
+      } else if (!sameProject) {
+        setMilestones([]);
+      }
       setReviewsByItem((prev) => reconcileByJson(prev, groupReviewsByItem(data.reviews ?? [])));
       setReviewSummaries((prev) => reconcileByJson(prev, data.review_summaries ?? {}));
       setLocks((prev) => reconcileByJson(prev, data.locks ?? []));
@@ -729,6 +899,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             reconcileByJson(prev, data.dispatch!.agent_settings ?? []),
           );
         }
+        if (data.dispatch.project_settings) {
+          setProjectDispatchSettings((prev) =>
+            reconcileByJson(prev, data.dispatch!.project_settings ?? []),
+          );
+        }
+        if (data.dispatch.active_runs) {
+          setActiveRuns((prev) => mergeRunList(prev, data.dispatch!.active_runs ?? []));
+        }
       }
       if (data.agent_telemetry) {
         setAgentTelemetry((prev) => reconcileByJson(prev, data.agent_telemetry ?? []));
@@ -767,6 +945,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             }
             setReviewSummaries(boot.review_summaries ?? {});
             setItems(boot.items ?? []);
+            if (boot.milestones) {
+              setMilestones(sortMilestones(boot.milestones));
+            }
             setReviewsByItem(groupReviewsByItem(boot.reviews ?? []));
             setLastSyncedAt(Date.now());
           })
@@ -1041,6 +1222,53 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
                 }
               })
               .catch(() => {});
+          }
+          break;
+        }
+        case 'run_updated': {
+          const run = event.data;
+          if (!run?.id) return;
+          setActiveRuns((prev) => mergeRunList(prev, [run]));
+          break;
+        }
+        case 'run_event': {
+          const payload = event.data;
+          const ev = payload?.event;
+          if (!ev?.run_id) return;
+          setRunEventsByRunId((prev) => {
+            const keep = new Set<string>(
+              activeRunsRef.current.filter((r) => isRunActiveState(r.state)).map((r) => r.id),
+            );
+            if (inspectedRunIdRef.current) keep.add(inspectedRunIdRef.current);
+            const merged = mergeRunEvents(prev[ev.run_id] ?? [], [ev]);
+            return pruneRunEventBuckets(prev, ev.run_id, merged, keep);
+          });
+          break;
+        }
+        case 'milestone_updated': {
+          const milestone = event.data;
+          if (!milestone?.id) return;
+          if (!activeProjectRef.current || milestone.project_slug === activeProjectRef.current) {
+            setMilestones((prev) => sortMilestones(upsertByKey(prev, milestone, (m) => m.id)));
+          }
+          break;
+        }
+        case 'milestone_deleted': {
+          const { project_slug, milestone_id } = event.data;
+          if (!milestone_id) return;
+          if (!activeProjectRef.current || project_slug === activeProjectRef.current) {
+            setMilestones((prev) => prev.filter((m) => m.id !== milestone_id));
+            setItems((prev) => {
+              let changed = false;
+              const next = prev.map((it) => {
+                if (it.milestone_id === milestone_id) {
+                  changed = true;
+                  return { ...it, milestone_id: null };
+                }
+                return it;
+              });
+              return changed ? next : prev;
+            });
           }
           break;
         }
@@ -1626,24 +1854,58 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, applyHubEvent],
   );
 
-  const syncGitHub = useCallback(async () => {
-    const slug = activeProjectRef.current;
-    if (!slug) return;
-    setSyncingGitHub(true);
-    try {
-      const report = await api.syncGitHub(slug);
-      const syncedCount = Number(report?.synced ?? 0);
-      await refreshAll(slug);
-      showToast(
-        syncedCount > 0 ? `Synced ${syncedCount} GitHub PRs` : 'GitHub PRs up to date',
-        'success',
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'GitHub sync failed', 'danger');
-    } finally {
-      setSyncingGitHub(false);
-    }
-  }, [api, refreshAll, showToast]);
+  const syncGitHub = useCallback(
+    async (projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current)?.trim();
+      if (!slug) return;
+      setSyncingGitHub(true);
+      try {
+        const report = await api.syncGitHub(slug);
+        const syncedCount = Number(report?.synced ?? 0);
+        await refreshAll(activeProjectRef.current || slug);
+        showToast(
+          syncedCount > 0 ? `Synced ${syncedCount} GitHub PRs` : 'GitHub PRs up to date',
+          'success',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'GitHub sync failed', 'danger');
+      } finally {
+        setSyncingGitHub(false);
+      }
+    },
+    [api, refreshAll, showToast],
+  );
+
+  const upsertProjectAction = useCallback(
+    async (payload: UpsertProjectInput) => {
+      const saved = await api.upsertProject(payload);
+      setProjects((prev) => upsertByKey(prev, saved, (p) => p.slug.toLowerCase()));
+      showToast(`Saved project "${saved.name}"`, 'success');
+      return saved;
+    },
+    [api, showToast],
+  );
+
+  const getGithubRepoOptionsAction = useCallback(async () => {
+    return api.getGithubRepoOptions();
+  }, [api]);
+
+  const createProjectWithGithubRepoAction = useCallback(
+    async (payload: CreateGithubRepoProjectInput) => {
+      const res = await api.createProjectWithGithubRepo(payload);
+      setProjects((prev) => upsertByKey(prev, res.project, (p) => p.slug.toLowerCase()));
+      if (res.clone_error) {
+        showToast(
+          `Created ${res.repo.full_name}, but local clone failed: ${res.clone_error}`,
+          'warning',
+        );
+      } else {
+        showToast(`Created ${res.repo.full_name} & project "${res.project.name}"`, 'success');
+      }
+      return res;
+    },
+    [api, showToast],
+  );
 
   const createItemAction = useCallback(
     async (payload: {
@@ -1655,6 +1917,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       parent_id?: string;
       blocked_by?: string[];
       acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+      milestone_id?: string;
     }) => {
       const slug = activeProjectRef.current || 'bridge';
       const created = await api.createItem({
@@ -1682,6 +1945,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         clear_parent?: boolean;
         blocked_by?: string[];
         acceptance_criteria?: AcceptanceCriterion[];
+        milestone_id?: string;
+        clear_milestone?: boolean;
       },
     ) => {
       const updated = await api.updateItem(id, patch);
@@ -1689,6 +1954,62 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       return updated;
     },
     [api, applyHubEvent],
+  );
+
+  const createMilestoneAction = useCallback(
+    async (payload: {
+      title: string;
+      description?: string;
+      status?: MilestoneStatus;
+      target_date?: string;
+      sort_order?: number;
+    }) => {
+      const slug = activeProjectRef.current || 'bridge';
+      const created = await api.createMilestone(slug, payload);
+      applyHubEvent({ type: 'milestone_updated', data: created });
+      showToast(`Created milestone: ${created.title}`, 'success');
+      return created;
+    },
+    [api, applyHubEvent, showToast],
+  );
+
+  const updateMilestoneAction = useCallback(
+    async (
+      id: string,
+      patch: {
+        title?: string;
+        description?: string;
+        status?: MilestoneStatus;
+        target_date?: string;
+        clear_target_date?: boolean;
+        sort_order?: number;
+      },
+    ) => {
+      const updated = await api.updateMilestone(id, patch);
+      applyHubEvent({ type: 'milestone_updated', data: updated });
+      showToast(`Updated milestone: ${updated.title}`, 'success');
+      return updated;
+    },
+    [api, applyHubEvent, showToast],
+  );
+
+  const deleteMilestoneAction = useCallback(
+    async (id: string) => {
+      const slug = activeProjectRef.current || '';
+      const res = await api.deleteMilestone(id);
+      applyHubEvent({
+        type: 'milestone_deleted',
+        data: { project_slug: slug, milestone_id: res.milestone_id || id },
+      });
+      showToast(
+        res.unscheduled_items > 0
+          ? `Deleted milestone (${res.unscheduled_items} item${res.unscheduled_items === 1 ? '' : 's'} moved to Unscheduled)`
+          : 'Deleted milestone',
+        'info',
+      );
+      return { unscheduled_items: res.unscheduled_items };
+    },
+    [api, applyHubEvent, showToast],
   );
 
   const claimItem = useCallback(
@@ -1755,9 +2076,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const decideApprovalAction = useCallback(
-    async (id: string, decision: string, note?: string) => {
+    async (
+      id: string,
+      decisionOrInput: string | DecideApprovalInput,
+      note?: string,
+    ) => {
       try {
-        const res = await api.decideApproval(id, decision, note);
+        const res = await api.decideApproval(id, decisionOrInput, note);
         applyHubEvent({ type: 'approval_updated', data: res.approval });
         if (Platform.OS === 'ios') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -1817,6 +2142,95 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
+  const openRunInspector = useCallback((runId: string) => {
+    setInspectedRunId(runId);
+  }, []);
+
+  const closeRunInspector = useCallback(() => {
+    setInspectedRunId(null);
+  }, []);
+
+  const listRunsAction = useCallback(
+    async (params?: {
+      project?: string;
+      scope_key?: string;
+      agent_id?: string;
+      state?: DispatchRunState;
+      active?: boolean;
+      limit?: number;
+    }) => {
+      const res = await api.listRuns(params);
+      const runs = res.runs ?? [];
+      if (runs.length > 0) {
+        setActiveRuns((prev) => mergeRunList(prev, runs));
+      }
+      return runs;
+    },
+    [api],
+  );
+
+  const fetchRunDetailAction = useCallback(
+    async (runId: string, params?: { after_seq?: number; limit?: number }) => {
+      const detail = await api.getRun(runId, params);
+      setActiveRuns((prev) => mergeRunList(prev, [detail.run]));
+      if (detail.events.length > 0) {
+        setRunEventsByRunId((prev) => {
+          const keep = new Set<string>(
+            activeRunsRef.current.filter((r) => isRunActiveState(r.state)).map((r) => r.id),
+          );
+          keep.add(detail.run.id);
+          if (inspectedRunIdRef.current) keep.add(inspectedRunIdRef.current);
+          const merged = mergeRunEvents(prev[detail.run.id] ?? [], detail.events);
+          return pruneRunEventBuckets(prev, detail.run.id, merged, keep);
+        });
+      }
+      return detail;
+    },
+    [api],
+  );
+
+  const cancelRunAction = useCallback(
+    async (runId: string) => {
+      const res = await api.cancelRun(runId);
+      setActiveRuns((prev) => mergeRunList(prev, [res.run]));
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
+      showToast('Cancel requested — stopping run…', 'info');
+      return res.run;
+    },
+    [api, showToast],
+  );
+
+  const steerRunAction = useCallback(
+    async (runId: string, text: string, mode: SteerMode) => {
+      const res = await api.steerRun(runId, { text, mode });
+      const updates = res.queued_run ? [res.run, res.queued_run] : [res.run];
+      setActiveRuns((prev) => mergeRunList(prev, updates));
+      if (res.message) {
+        setMessages((prev) => mergeMessages(prev, [res.message!]));
+      }
+      if (Platform.OS === 'ios') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
+      showToast(
+        mode === 'interrupt'
+          ? 'Interrupting run with your steering note…'
+          : 'Steering note queued for next turn',
+        'success',
+      );
+      return res.run;
+    },
+    [api, showToast],
+  );
+
+  const getAgentStatsAction = useCallback(
+    async (agentId: string, days = 7) => {
+      return api.getAgentStats(agentId, days);
+    },
+    [api],
+  );
+
   const updateAgentDispatchSettingsAction = useCallback(
     async (
       agentId: string,
@@ -1838,6 +2252,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         upsertByKey(prev, updated, (x) => x.agent_id.toLowerCase()),
       );
       showToast('Saved agent limits (applied live)', 'success');
+      return updated;
+    },
+    [api, showToast],
+  );
+
+  const updateProjectDispatchSettingsAction = useCallback(
+    async (slug: string, patch: ProjectDispatchSettingsPatch) => {
+      const updated = await api.updateProjectDispatchSettings(slug, patch);
+      setProjectDispatchSettings((prev) =>
+        upsertByKey(prev, updated, (x) => x.project_slug.toLowerCase()),
+      );
+      showToast('Saved project permissions (applied live)', 'success');
       return updated;
     },
     [api, showToast],
@@ -2070,6 +2496,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeProject,
       agents,
       items,
+      milestones,
       reviewsByItem,
       reviewSummaries,
       locks,
@@ -2085,6 +2512,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       sessionRoutes,
       activeWaiters,
       agentDispatchSettings,
+      projectDispatchSettings,
+      activeRuns,
+      inspectedRunId,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2127,11 +2557,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       decideApproval: decideApprovalAction,
       cancelApproval: cancelApprovalAction,
       syncGitHub,
+      upsertProject: upsertProjectAction,
+      getGithubRepoOptions: getGithubRepoOptionsAction,
+      createProjectWithGithubRepo: createProjectWithGithubRepoAction,
       setDispatchPaused: setDispatchPausedAction,
       resetSessionRoute: resetSessionRouteAction,
       updateAgentDispatchSettings: updateAgentDispatchSettingsAction,
+      updateProjectDispatchSettings: updateProjectDispatchSettingsAction,
       createItem: createItemAction,
       updateItem: updateItemAction,
+      createMilestone: createMilestoneAction,
+      updateMilestone: updateMilestoneAction,
+      deleteMilestone: deleteMilestoneAction,
       copyHandoff: copyHandoffAction,
       claimItem,
       releaseItem,
@@ -2150,6 +2587,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      openRunInspector,
+      closeRunInspector,
+      listRuns: listRunsAction,
+      fetchRunDetail: fetchRunDetailAction,
+      cancelRun: cancelRunAction,
+      steerRun: steerRunAction,
+      getAgentStats: getAgentStatsAction,
     }),
     [
       api,
@@ -2164,6 +2608,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeProject,
       agents,
       items,
+      milestones,
       reviewsByItem,
       reviewSummaries,
       locks,
@@ -2179,6 +2624,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       sessionRoutes,
       activeWaiters,
       agentDispatchSettings,
+      projectDispatchSettings,
+      activeRuns,
+      inspectedRunId,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2219,11 +2667,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       decideApprovalAction,
       cancelApprovalAction,
       syncGitHub,
+      upsertProjectAction,
+      getGithubRepoOptionsAction,
+      createProjectWithGithubRepoAction,
       setDispatchPausedAction,
       resetSessionRouteAction,
       updateAgentDispatchSettingsAction,
+      updateProjectDispatchSettingsAction,
       createItemAction,
       updateItemAction,
+      createMilestoneAction,
+      updateMilestoneAction,
+      deleteMilestoneAction,
       copyHandoffAction,
       claimItem,
       releaseItem,
@@ -2242,7 +2697,94 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      openRunInspector,
+      closeRunInspector,
+      listRunsAction,
+      fetchRunDetailAction,
+      cancelRunAction,
+      steerRunAction,
+      getAgentStatsAction,
     ],
+  );
+
+  const resolveBridgeTarget = useCallback(
+    (target: BridgeLinkTarget): ResolvedBridgeNavigation => {
+      switch (target.kind) {
+        case 'item': {
+          const needle = target.id.toLowerCase();
+          const matched = itemsRef.current.find(
+            (it) => it.id.toLowerCase() === needle || it.id.toLowerCase().startsWith(needle),
+          );
+          const resolvedId = matched?.id ?? (target.id.length >= 32 ? target.id : null);
+          if (resolvedId) {
+            return { kind: 'route', href: `/item/${encodeURIComponent(resolvedId)}` };
+          }
+          return { kind: 'not_found', message: `Task ${target.id} not found in current project` };
+        }
+        case 'thread': {
+          const needle = target.id.toLowerCase();
+          const matched = threadsRef.current.find(
+            (th) => th.id.toLowerCase() === needle || th.id.toLowerCase().startsWith(needle),
+          );
+          const resolvedId = matched?.id ?? (target.id.length >= 32 ? target.id : null);
+          if (resolvedId) {
+            const base = `/thread/${encodeURIComponent(resolvedId)}`;
+            return {
+              kind: 'route',
+              href: target.seq !== undefined ? `${base}?seq=${target.seq}` : base,
+            };
+          }
+          return { kind: 'not_found', message: `Thread ${target.id} not found in current project` };
+        }
+        case 'pr': {
+          const matched = itemsRef.current.find((it) => it.pr_number === target.prNumber);
+          if (matched) {
+            return { kind: 'route', href: `/item/${encodeURIComponent(matched.id)}` };
+          }
+          return { kind: 'quick_ref', target: { kind: 'pr', prNumber: target.prNumber } };
+        }
+        case 'message': {
+          const matched = messagesRef.current.find((m) => m.seq === target.seq);
+          if (!matched) {
+            return {
+              kind: 'not_found',
+              message: `Message #${target.seq} is not in loaded history`,
+            };
+          }
+          if (matched.channel.startsWith('thread:')) {
+            const tid = matched.channel.slice('thread:'.length);
+            return {
+              kind: 'route',
+              href: `/thread/${encodeURIComponent(tid)}?seq=${matched.seq}`,
+            };
+          }
+          if (matched.channel.startsWith('item:')) {
+            const iid = matched.channel.slice('item:'.length);
+            return {
+              kind: 'route',
+              href: `/item/${encodeURIComponent(iid)}`,
+            };
+          }
+          return {
+            kind: 'channel',
+            channel: matched.channel.replace(/^#/, ''),
+            seq: matched.seq,
+          };
+        }
+        case 'channel':
+          return {
+            kind: 'channel',
+            channel: target.channel,
+            ...(target.seq !== undefined ? { seq: target.seq } : {}),
+          };
+        case 'tab':
+          return {
+            kind: 'route',
+            href: target.tab === 'now' ? '/' : `/${target.tab}`,
+          };
+      }
+    },
+    [],
   );
 
   const mediaValue = useMemo<BridgeMediaValue>(
@@ -2250,8 +2792,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       serverUrl,
       authToken: token,
       setQuickRef,
+      copyText,
+      setActiveChannel,
+      showToast,
+      resolveBridgeTarget,
     }),
-    [serverUrl, token],
+    [serverUrl, token, copyText, setActiveChannel, showToast, resolveBridgeTarget],
   );
 
   const callerAgentId = caller?.agent_id ?? null;
@@ -2264,13 +2810,31 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [typingIndicators, activeProjectSlug, callerAgentId],
   );
 
+  const runEventsValue = useMemo<BridgeRunEventsValue>(
+    () => ({ runEventsByRunId }),
+    [runEventsByRunId],
+  );
+
   return (
     <BridgeMediaContext.Provider value={mediaValue}>
       <BridgeTypingContext.Provider value={typingValue}>
-        <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>
+        <BridgeRunEventsContext.Provider value={runEventsValue}>
+          <BridgeStoreContext.Provider value={value}>{children}</BridgeStoreContext.Provider>
+        </BridgeRunEventsContext.Provider>
       </BridgeTypingContext.Provider>
     </BridgeMediaContext.Provider>
   );
+}
+
+const EMPTY_RUN_EVENTS: RunEvent[] = [];
+
+export function useRunEvents(runId: string | null | undefined): RunEvent[] {
+  const ctx = useContext(BridgeRunEventsContext);
+  if (!ctx) {
+    throw new Error('useRunEvents must be used inside BridgeStoreProvider');
+  }
+  if (!runId) return EMPTY_RUN_EVENTS;
+  return ctx.runEventsByRunId[runId] ?? EMPTY_RUN_EVENTS;
 }
 
 export function useBridgeMedia(): BridgeMediaValue {

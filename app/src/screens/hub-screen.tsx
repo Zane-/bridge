@@ -49,6 +49,7 @@ export function HubScreen() {
   const {
     agents,
     agentTelemetry,
+    projects,
     activeProject,
     caller,
     connectionState,
@@ -396,9 +397,13 @@ export function HubScreen() {
               isFirst
               icon="code-branch"
               iconTone="accent"
-              title="Project & Integrations"
-              subtitle="Switcher, GitHub PR sync, codepaths, Discord"
-              value={activeProject?.name || 'Select'}
+              title="Projects"
+              subtitle="Projects list, create GitHub repos, permissions"
+              value={
+                projects.length > 1
+                  ? `${projects.length} projects`
+                  : activeProject?.name || 'Manage'
+              }
               showChevron
               onPress={() => setSelectedModule('project')}
             />

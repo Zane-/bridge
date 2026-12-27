@@ -11,6 +11,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate } from '@/components/auth-gate';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
+import { RunInspectorModal } from '@/components/run-inspector-modal';
 import { ToastHost } from '@/components/toast-host';
 import { WhatsNewModal } from '@/components/whats-new-modal';
 import {
@@ -144,6 +145,7 @@ function AppNavigator() {
             />
           </Stack>
           <QuickRefSheet />
+          <RunInspectorModal />
           <WhatsNewModal />
         </View>
       )}

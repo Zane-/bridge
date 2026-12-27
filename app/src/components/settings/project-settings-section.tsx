@@ -1,194 +1,200 @@
-import React from 'react';
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
+import React, { useMemo, useState } from 'react';
+import { Pressable, Text, View } from 'react-native';
 
-import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
+import type { Project, ProjectDispatchSettings } from '@/types/bridge';
 
-import { SettingsSectionCard } from './settings-primitives';
+import { ProjectCreateForm } from './project-create-form';
+import { ProjectDetailView } from './project-detail-view';
+import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
+
+type ProjectsSubView =
+  | { kind: 'list' }
+  | { kind: 'create' }
+  | { kind: 'detail'; slug: string };
+
+function buildProjectSubtitle(
+  project: Project,
+  settings?: ProjectDispatchSettings,
+): string {
+  const parts: string[] = [];
+  if (project.repo) parts.push(project.repo);
+  else parts.push(project.slug);
+
+  const hasLocal = settings?.local != null;
+  const effectiveEnabled = hasLocal
+    ? settings!.local!.enabled && (settings?.enabled ?? true)
+    : settings?.local === null
+      ? false
+      : settings?.enabled ?? null;
+  const effectiveAuto = hasLocal
+    ? settings!.local!.allow_agent_worktree_edit && (settings?.allow_agent_worktree_edit ?? true)
+    : settings?.local === null
+      ? false
+      : settings?.allow_agent_worktree_edit ?? null;
+  const effectiveLead = settings?.lead_agent || settings?.local?.lead_agent || null;
+
+  if (effectiveEnabled === false) {
+    parts.push('Dispatch off');
+  } else if (effectiveAuto === true) {
+    parts.push('Autonomous');
+  }
+
+  if (settings?.auto_merge === true) {
+    parts.push('Auto-merge');
+  }
+
+  if (settings?.max_permission_profile === 'read_review_reply') {
+    parts.push('Read-only cap');
+  }
+
+  if (effectiveLead) {
+    parts.push(`Lead: @${effectiveLead}`);
+  }
+
+  return parts.join(' · ');
+}
 
 export function ProjectSettingsSection() {
   const { colors } = useAppTheme();
-  const {
-    projects,
-    activeProject,
-    activeProjectSlug,
-    bridges,
-    syncingGitHub,
-    selectProject,
-    syncGitHub,
-    copyText,
-  } = useBridgeStore();
+  const { projects, activeProjectSlug, projectDispatchSettings } = useBridgeStore();
+  const [subView, setSubView] = useState<ProjectsSubView>({ kind: 'list' });
+
+  const settingsBySlug = useMemo(() => {
+    const map = new Map<string, ProjectDispatchSettings>();
+    for (const s of projectDispatchSettings) {
+      map.set(s.project_slug.toLowerCase(), s);
+    }
+    return map;
+  }, [projectDispatchSettings]);
+
+  const sortedProjects = useMemo(() => {
+    return [...projects].sort((a, b) => {
+      if (a.slug === activeProjectSlug) return -1;
+      if (b.slug === activeProjectSlug) return 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [projects, activeProjectSlug]);
+
+  if (subView.kind === 'create') {
+    return (
+      <ProjectCreateForm
+        onBack={() => setSubView({ kind: 'list' })}
+        onCreated={(created) => setSubView({ kind: 'detail', slug: created.slug })}
+      />
+    );
+  }
+
+  if (subView.kind === 'detail') {
+    const selectedProject = projects.find(
+      (p) => p.slug.toLowerCase() === subView.slug.toLowerCase(),
+    );
+    if (selectedProject) {
+      return (
+        <ProjectDetailView
+          project={selectedProject}
+          settings={settingsBySlug.get(selectedProject.slug.toLowerCase())}
+          onBack={() => setSubView({ kind: 'list' })}
+        />
+      );
+    }
+  }
 
   return (
     <View style={{ gap: spacing.md }}>
-      {projects.length > 1 ? (
-        <View style={{ gap: spacing.xs }}>
-          <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-            ACTIVE PROJECT
+      {/* Top Action Header */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+          flexWrap: 'wrap',
+        }}
+      >
+        <Text style={[typography.subhead, { color: colors.textMuted, flex: 1, minWidth: 160 }]}>
+          Select a project to configure permissions, autonomous mode, and integrations.
+        </Text>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Create new project"
+          onPress={() => setSubView({ kind: 'create' })}
+          style={({ pressed }) => ({
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            minHeight: 38,
+            paddingHorizontal: spacing.md,
+            borderRadius: radius.md,
+            borderCurve: 'continuous',
+            backgroundColor: colors.accent,
+            opacity: pressed ? 0.82 : 1,
+          })}
+        >
+          <Icon name="plus" size={15} color={colors.onAccent} />
+          <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+            New Project
           </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: spacing.sm, paddingRight: spacing.lg }}
-          >
-            {projects.map((p) => {
-              const active = p.slug === activeProjectSlug;
-              return (
-                <Pressable
-                  key={p.slug}
-                  accessibilityRole="button"
-                  onPress={() => {
-                    if (!active) void selectProject(p.slug);
-                  }}
-                  style={{
-                    minHeight: 36,
-                    paddingHorizontal: spacing.md,
-                    borderRadius: radius.full,
-                    justifyContent: 'center',
-                    backgroundColor: active ? colors.accentSoft : colors.surface,
-                    borderWidth: 1,
-                    borderColor: active ? colors.accentBorder : colors.border,
-                  }}
-                >
-                  <Text
-                    style={[
-                      typography.subhead,
-                      { color: active ? colors.accent : colors.textSecondary, fontWeight: '600' },
-                    ]}
-                  >
-                    {p.name}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
-      ) : null}
+        </Pressable>
+      </View>
 
-      {activeProject ? (
-        <SettingsSectionCard>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 160 }}>
-              <Text style={[typography.headline, { color: colors.text }]}>{activeProject.name}</Text>
-              <Text style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
-                {activeProject.repo || activeProject.slug}
-              </Text>
-            </View>
+      {/* Projects List Submenu */}
+      {sortedProjects.length > 0 ? (
+        <SettingsGroup
+          title={`All Projects (${sortedProjects.length})`}
+          footer="Tap any project to open its permissions, GitHub repo sync, and metadata settings."
+        >
+          {sortedProjects.map((project, idx) => {
+            const isActive = project.slug === activeProjectSlug;
+            const settings = settingsBySlug.get(project.slug.toLowerCase());
+            const hasLocal = settings?.local != null;
+            const effectiveEnabled = hasLocal
+              ? settings!.local!.enabled && (settings?.enabled ?? true)
+              : settings?.local === null
+                ? false
+                : settings?.enabled ?? null;
+            const effectiveAuto = hasLocal
+              ? settings!.local!.allow_agent_worktree_edit &&
+                (settings?.allow_agent_worktree_edit ?? true)
+              : settings?.local === null
+                ? false
+                : settings?.allow_agent_worktree_edit ?? null;
+            const badge = isActive
+              ? { label: 'Active', tone: 'accent' as const }
+              : effectiveAuto === true
+                ? { label: 'Auto', tone: 'success' as const }
+                : effectiveEnabled === false
+                  ? { label: 'Paused', tone: 'muted' as const }
+                  : undefined;
 
-            <Pressable
-              accessibilityRole="button"
-              disabled={syncingGitHub}
-              onPress={() => void syncGitHub()}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                minHeight: 38,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.md,
-                backgroundColor: colors.accent,
-                opacity: syncingGitHub ? 0.55 : pressed ? 0.8 : 1,
-              })}
-            >
-              {syncingGitHub ? (
-                <ActivityIndicator size="small" color={colors.onAccent} />
-              ) : (
-                <Icon name="refresh" size={15} color={colors.onAccent} />
-              )}
-              <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '600' }]}>
-                Sync GitHub PRs
-              </Text>
-            </Pressable>
-          </View>
-
-          {activeProject.goal ? (
-            <View style={{ gap: 4 }}>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>GOAL</Text>
-              <Text selectable style={[typography.body, { color: colors.textSecondary }]}>
-                {activeProject.goal}
-              </Text>
-            </View>
-          ) : null}
-
-          {activeProject.codepaths.length > 0 ? (
-            <View style={{ gap: 6 }}>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>CODEPATHS</Text>
-              <View style={{ gap: 6 }}>
-                {activeProject.codepaths.map((cp) => (
-                  <Pressable
-                    key={cp}
-                    onPress={() => void copyText(cp, 'Copied codepath')}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: spacing.sm,
-                      paddingHorizontal: spacing.md,
-                      paddingVertical: spacing.sm,
-                      borderRadius: radius.sm,
-                      backgroundColor: colors.codeBg,
-                      borderWidth: 1,
-                      borderColor: colors.borderSubtle,
-                      opacity: pressed ? 0.8 : 1,
-                    })}
-                  >
-                    <Text
-                      selectable
-                      numberOfLines={1}
-                      style={[typography.mono, { color: colors.textSecondary, flex: 1 }]}
-                    >
-                      {cp}
-                    </Text>
-                    <Icon name="copy" size={14} color={colors.textMuted} />
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-          ) : null}
-
-          {activeProject.conventions ? (
-            <View style={{ gap: 4 }}>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>CONVENTIONS</Text>
-              <Text selectable style={[typography.subhead, { color: colors.textSecondary }]}>
-                {activeProject.conventions}
-              </Text>
-            </View>
-          ) : null}
-
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-            <Badge
-              label={
-                bridges.github.connected
-                  ? `GitHub · ${bridges.github.repo || 'connected'}`
-                  : 'GitHub · inactive'
-              }
-              tone={bridges.github.connected ? 'success' : 'muted'}
-              icon="code-branch"
-            />
-            {activeProject.discord_channel_id || bridges.discord.channel_id ? (
-              <Badge
-                label={`Discord · ${activeProject.discord_channel_id || bridges.discord.channel_id}`}
-                tone={bridges.discord.connected ? 'accent' : 'neutral'}
-                icon="hash"
+            return (
+              <SettingsRow
+                key={project.slug}
+                isFirst={idx === 0}
+                icon="code-branch"
+                iconTone={isActive ? 'accent' : 'neutral'}
+                title={project.name}
+                subtitle={buildProjectSubtitle(project, settings)}
+                badge={badge}
+                showChevron
+                onPress={() => setSubView({ kind: 'detail', slug: project.slug })}
+                accessibilityLabel={`Open settings for ${project.name}`}
               />
-            ) : null}
-          </View>
-        </SettingsSectionCard>
+            );
+          })}
+        </SettingsGroup>
       ) : (
         <SettingsSectionCard>
-          <Text style={[typography.subhead, { color: colors.textMuted }]}>
-            No active project selected.
-          </Text>
+          <View style={{ alignItems: 'center', gap: spacing.sm, paddingVertical: spacing.md }}>
+            <Icon name="code-branch" size={24} color={colors.textMuted} />
+            <Text style={[typography.headline, { color: colors.text }]}>No projects yet</Text>
+            <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
+              Create your first Bridge project or provision a new GitHub repository right from here.
+            </Text>
+          </View>
         </SettingsSectionCard>
       )}
     </View>

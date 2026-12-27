@@ -1,0 +1,935 @@
+import * as Haptics from 'expo-haptics';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+
+import { Badge } from '@/components/badge';
+import { Icon } from '@/components/icon';
+import { formatRelativeTime } from '@/lib/format';
+import { useBridgeStore } from '@/state/bridge-store';
+import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
+import type {
+  Project,
+  ProjectDispatchSettings,
+  ProjectDispatchSettingsPatch,
+} from '@/types/bridge';
+
+import { SettingsSectionCard } from './settings-primitives';
+
+function OptionPill({
+  label,
+  selected,
+  disabled,
+  onPress,
+}: {
+  label: string;
+  selected: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const { colors } = useAppTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        paddingHorizontal: spacing.sm + 2,
+        paddingVertical: 6,
+        borderRadius: radius.sm,
+        borderWidth: 1,
+        borderColor: selected ? colors.accentBorder : colors.border,
+        backgroundColor: selected
+          ? colors.accentSoft
+          : pressed
+            ? colors.surfaceRaised
+            : colors.canvas,
+        opacity: disabled ? 0.5 : 1,
+      })}
+    >
+      <Text
+        style={[
+          typography.caption,
+          {
+            color: selected ? colors.accent : colors.textSecondary,
+            fontWeight: selected ? '700' : '500',
+          },
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+export function ProjectDetailView({
+  project,
+  settings,
+  onBack,
+}: {
+  project: Project;
+  settings?: ProjectDispatchSettings;
+  onBack: () => void;
+}) {
+  const { colors } = useAppTheme();
+  const {
+    activeProjectSlug,
+    agents,
+    bridges,
+    caller,
+    syncingGitHub,
+    selectProject,
+    syncGitHub,
+    upsertProject,
+    updateProjectDispatchSettings,
+    copyText,
+    showToast,
+  } = useBridgeStore();
+
+  const isActive = project.slug === activeProjectSlug;
+  const isAdmin = caller?.role === 'admin';
+
+  // Editable project metadata fields
+  const [name, setName] = useState(project.name);
+  const [repo, setRepo] = useState(project.repo ?? '');
+  const [defaultBranch, setDefaultBranch] = useState(project.default_branch || 'main');
+  const [goal, setGoal] = useState(project.goal ?? '');
+  const [conventions, setConventions] = useState(project.conventions ?? '');
+  const [codepathsText, setCodepathsText] = useState((project.codepaths ?? []).join('\n'));
+  const [discordChannelId, setDiscordChannelId] = useState(project.discord_channel_id ?? '');
+
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [savingPerms, setSavingPerms] = useState(false);
+  const [confirmAutoMergeOpen, setConfirmAutoMergeOpen] = useState(false);
+
+  // Sync form state whenever switching between projects or receiving fresh server updates
+  useEffect(() => {
+    setName(project.name);
+    setRepo(project.repo ?? '');
+    setDefaultBranch(project.default_branch || 'main');
+    setGoal(project.goal ?? '');
+    setConventions(project.conventions ?? '');
+    setCodepathsText((project.codepaths ?? []).join('\n'));
+    setDiscordChannelId(project.discord_channel_id ?? '');
+    setConfirmAutoMergeOpen(false);
+  }, [
+    project.slug,
+    project.name,
+    project.repo,
+    project.default_branch,
+    project.goal,
+    project.conventions,
+    project.codepaths,
+    project.discord_channel_id,
+  ]);
+
+  const parsedCodepaths = useMemo(
+    () =>
+      codepathsText
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [codepathsText],
+  );
+
+  const metaDirty =
+    name.trim() !== project.name ||
+    (repo.trim() || '') !== (project.repo ?? '') ||
+    (defaultBranch.trim() || 'main') !== (project.default_branch || 'main') ||
+    goal.trim() !== (project.goal ?? '') ||
+    conventions.trim() !== (project.conventions ?? '') ||
+    parsedCodepaths.join('\n') !== (project.codepaths ?? []).join('\n') ||
+    (discordChannelId.trim() || '') !== (project.discord_channel_id ?? '');
+
+  const agentIds = useMemo(
+    () =>
+      agents
+        .map((a) => a.agent_id)
+        .filter(Boolean)
+        .sort((a, b) => a.localeCompare(b)),
+    [agents],
+  );
+
+  const allowedAgentsOverride = settings?.allowed_agents ?? null;
+  const effectiveAllowedAgents = allowedAgentsOverride ?? agentIds;
+  const leadCandidateAgents = useMemo(() => {
+    if (!allowedAgentsOverride) return agentIds;
+    const set = new Set(allowedAgentsOverride.map((a) => a.toLowerCase()));
+    return agentIds.filter((a) => set.has(a.toLowerCase()));
+  }, [agentIds, allowedAgentsOverride]);
+
+  const patchPerms = async (patch: ProjectDispatchSettingsPatch) => {
+    if (!isAdmin || savingPerms) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    setSavingPerms(true);
+    try {
+      await updateProjectDispatchSettings(project.slug, patch);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Failed to update project permissions',
+        'danger',
+      );
+    } finally {
+      setSavingPerms(false);
+    }
+  };
+
+  const toggleAllowedAgent = (agentId: string) => {
+    const lower = agentId.toLowerCase();
+    const base = allowedAgentsOverride ?? agentIds;
+    const exists = base.some((a) => a.toLowerCase() === lower);
+    const next = exists
+      ? base.filter((a) => a.toLowerCase() !== lower)
+      : [...base, agentId];
+    const patch: ProjectDispatchSettingsPatch = { allowed_agents: next };
+    if (
+      exists &&
+      settings?.lead_agent &&
+      settings.lead_agent.toLowerCase() === lower
+    ) {
+      patch.lead_agent = null;
+    }
+    void patchPerms(patch);
+  };
+
+  const handleSaveMeta = async () => {
+    if (!metaDirty || savingMeta || !name.trim()) return;
+    setSavingMeta(true);
+    try {
+      await upsertProject({
+        slug: project.slug,
+        name: name.trim(),
+        repo: repo.trim() || null,
+        default_branch: defaultBranch.trim() || 'main',
+        goal: goal.trim(),
+        codepaths: parsedCodepaths,
+        conventions: conventions.trim(),
+        discord_channel_id: discordChannelId.trim() || null,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save project details', 'danger');
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const inputStyle = {
+    minHeight: 40,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.canvas,
+    color: colors.text,
+  };
+
+  const hasLocalBlock = settings?.local != null;
+  const localKnownMissing = settings?.local === null;
+  const localEnabled = settings?.local?.enabled ?? false;
+  const localAutonomous = settings?.local?.allow_agent_worktree_edit ?? false;
+  const localLead = settings?.local?.lead_agent ?? null;
+
+  const effectiveEnabled = hasLocalBlock
+    ? localEnabled && (settings?.enabled ?? true)
+    : settings?.enabled ?? false;
+  const effectiveAutonomous = hasLocalBlock
+    ? localAutonomous && (settings?.allow_agent_worktree_edit ?? true)
+    : settings?.allow_agent_worktree_edit ?? false;
+  const canToggleEnabled = isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localEnabled);
+  const canToggleAutonomous =
+    isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localAutonomous);
+  const effectiveAutoMerge = settings?.auto_merge === true;
+
+  const hasAnyOverride =
+    settings?.enabled != null ||
+    settings?.allow_agent_worktree_edit != null ||
+    settings?.max_permission_profile != null ||
+    settings?.allowed_agents != null ||
+    Boolean(settings?.lead_agent) ||
+    settings?.auto_merge != null;
+
+  return (
+    <View style={{ gap: spacing.md }}>
+      {/* Submenu Back Header */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+          flexWrap: 'wrap',
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Back to Projects"
+          onPress={onBack}
+          style={({ pressed }) => ({
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            minHeight: MIN_TOUCH_TARGET,
+            paddingRight: spacing.md,
+            opacity: pressed ? 0.7 : 1,
+          })}
+        >
+          <Icon name="chevron-left" size={18} color={colors.accent} />
+          <Text style={[typography.headline, { color: colors.accent }]}>Projects</Text>
+        </Pressable>
+
+        {isActive ? (
+          <Badge label="Active Project" tone="accent" icon="check" />
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void selectProject(project.slug)}
+            style={({ pressed }) => ({
+              minHeight: 34,
+              paddingHorizontal: spacing.md,
+              borderRadius: radius.full,
+              justifyContent: 'center',
+              backgroundColor: colors.accentSoft,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              opacity: pressed ? 0.78 : 1,
+            })}
+          >
+            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+              Switch to Project
+            </Text>
+          </Pressable>
+        )}
+      </View>
+
+      {/* Project Overview & Sync Actions */}
+      <SettingsSectionCard>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: spacing.sm,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
+            <Text style={[typography.title, { color: colors.text, fontSize: 19 }]}>
+              {project.name}
+            </Text>
+            <Text selectable style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
+              {project.repo ? `${project.repo} · ${project.slug}` : project.slug}
+            </Text>
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            disabled={syncingGitHub}
+            onPress={() => void syncGitHub(project.slug)}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              minHeight: 38,
+              paddingHorizontal: spacing.md,
+              borderRadius: radius.md,
+              backgroundColor: colors.accent,
+              opacity: syncingGitHub ? 0.55 : pressed ? 0.8 : 1,
+            })}
+          >
+            {syncingGitHub ? (
+              <ActivityIndicator size="small" color={colors.onAccent} />
+            ) : (
+              <Icon name="refresh" size={15} color={colors.onAccent} />
+            )}
+            <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '600' }]}>
+              Sync GitHub PRs
+            </Text>
+          </Pressable>
+        </View>
+
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+          <Badge
+            label={
+              project.repo
+                ? `GitHub · ${project.repo}`
+                : isActive && bridges.github.connected
+                  ? `GitHub · ${bridges.github.repo || 'connected'}`
+                  : 'GitHub · unlinked'
+            }
+            tone={project.repo || (isActive && bridges.github.connected) ? 'success' : 'muted'}
+            icon="code-branch"
+          />
+          {project.discord_channel_id ? (
+            <Badge
+              label={`Discord · ${project.discord_channel_id}`}
+              tone={isActive && bridges.discord.connected ? 'accent' : 'neutral'}
+              icon="hash"
+            />
+          ) : null}
+          <Badge label={`Branch · ${project.default_branch || 'main'}`} tone="neutral" />
+          {effectiveAutoMerge ? (
+            <Badge label="Auto-Merge ON" tone="warning" icon="shield" />
+          ) : null}
+        </View>
+      </SettingsSectionCard>
+
+      {/* Permissions & Auto-Dispatch Controls */}
+      <SettingsSectionCard>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: spacing.xs,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <Icon name="shield" size={16} color={colors.accent} />
+            <Text style={[typography.headline, { color: colors.text }]}>
+              Permissions & Auto-Dispatch
+            </Text>
+          </View>
+          {savingPerms ? (
+            <ActivityIndicator size="small" color={colors.accent} />
+          ) : hasAnyOverride ? (
+            <Badge label="Live Override" tone="accent" />
+          ) : (
+            <Badge label="Using dispatch.toml" tone="muted" />
+          )}
+        </View>
+
+        <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
+          {localKnownMissing
+            ? `Not configured in dispatch.toml yet — add a [projects.${project.slug}] block on the Hub host to enable auto-dispatch.`
+            : isAdmin
+              ? 'Changes apply live on the next message without restarting the Hub. Overrides can narrow dispatch.toml permissions and never widen local security caps.'
+              : 'Read-only view — sign in as an admin to change project permissions.'}
+        </Text>
+
+        {/* Auto-Dispatch Enabled */}
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: spacing.md,
+            paddingTop: spacing.xs,
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+          }}
+        >
+          <View style={{ flex: 1, gap: 2 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Auto-dispatch enabled
+              </Text>
+              {hasLocalBlock && !localEnabled ? (
+                <Badge label="Off in toml" tone="muted" />
+              ) : settings?.enabled == null ? (
+                <Badge label="toml default" tone="muted" />
+              ) : null}
+            </View>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {hasLocalBlock && !localEnabled
+                ? 'Disabled in dispatch.toml — enable locally first (live overrides can only narrow)'
+                : 'Allow Bridge to wake agents automatically on mentions in this project'}
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            {isAdmin && settings?.enabled != null ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={savingPerms}
+                onPress={() => void patchPerms({ enabled: null })}
+                style={{ paddingHorizontal: 6, paddingVertical: 4 }}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted }]}>Reset</Text>
+              </Pressable>
+            ) : null}
+            <Switch
+              value={effectiveEnabled}
+              disabled={!canToggleEnabled}
+              onValueChange={(next) => void patchPerms({ enabled: next })}
+              trackColor={{ false: colors.border, true: colors.accent }}
+            />
+          </View>
+        </View>
+
+        {/* Autonomous Mode (allow_agent_worktree_edit) */}
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: spacing.md,
+            paddingTop: spacing.sm,
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+          }}
+        >
+          <View style={{ flex: 1, gap: 2 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Autonomous mode (agent-to-agent edits)
+              </Text>
+              {hasLocalBlock && !localAutonomous ? (
+                <Badge label="Off in toml" tone="muted" />
+              ) : settings?.allow_agent_worktree_edit == null ? (
+                <Badge label="toml default" tone="muted" />
+              ) : null}
+            </View>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {hasLocalBlock && !localAutonomous
+                ? 'Disabled in dispatch.toml — set allow_agent_worktree_edit = true locally first'
+                : 'Let peer agent @mentions and wakeups edit isolated worktrees (PR merges require human approval unless Auto-Merge is enabled below)'}
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            {isAdmin && settings?.allow_agent_worktree_edit != null ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={savingPerms}
+                onPress={() => void patchPerms({ allow_agent_worktree_edit: null })}
+                style={{ paddingHorizontal: 6, paddingVertical: 4 }}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted }]}>Reset</Text>
+              </Pressable>
+            ) : null}
+            <Switch
+              value={effectiveAutonomous}
+              disabled={!canToggleAutonomous}
+              onValueChange={(next) => void patchPerms({ allow_agent_worktree_edit: next })}
+              trackColor={{ false: colors.border, true: colors.accent }}
+            />
+          </View>
+        </View>
+
+        {/* Auto-Merge Reviewed PRs (admin opt-in, confirm-gated) */}
+        <View
+          style={{
+            gap: spacing.sm,
+            paddingTop: spacing.sm,
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.md,
+            }}
+          >
+            <View style={{ flex: 1, gap: 2 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                  Auto-merge reviewed PRs
+                </Text>
+                <Badge
+                  label={effectiveAutoMerge ? 'Enabled' : 'Off · card required'}
+                  tone={effectiveAutoMerge ? 'warning' : 'muted'}
+                />
+              </View>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Let agents merge via hub-enforced cross-model review without waiting on a human approval card. Requires an exact-head approval from a different model family, no open change requests, and checks not failing/pending. Pausing dispatch suspends auto-merge; every merge is audited to #merges.
+              </Text>
+            </View>
+            <Switch
+              value={effectiveAutoMerge || confirmAutoMergeOpen}
+              disabled={!isAdmin || savingPerms}
+              onValueChange={(next) => {
+                if (next) {
+                  setConfirmAutoMergeOpen(true);
+                } else {
+                  setConfirmAutoMergeOpen(false);
+                  if (effectiveAutoMerge) {
+                    void patchPerms({ auto_merge: null });
+                  }
+                }
+              }}
+              trackColor={{ false: colors.border, true: colors.warning }}
+            />
+          </View>
+
+          {confirmAutoMergeOpen && !effectiveAutoMerge && isAdmin ? (
+            <View
+              style={{
+                padding: spacing.md,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.warningSoft,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+                gap: spacing.sm,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Icon name="alert" size={15} color={colors.warning} />
+                <Text style={[typography.subhead, { color: colors.warning, fontWeight: '700' }]}>
+                  {`Enable autonomous merges for ${project.name}?`}
+                </Text>
+              </View>
+              <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
+                Agents will be able to merge PRs pinned to the exact reviewed head SHA without a human approval card once an opposite-model reviewer approves and checks are not failing/pending. Branch protection still applies, pausing dispatch suspends auto-merge, and you can turn this off anytime.
+              </Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingPerms}
+                  onPress={() => setConfirmAutoMergeOpen(false)}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    justifyContent: 'center',
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingPerms}
+                  onPress={() => {
+                    setConfirmAutoMergeOpen(false);
+                    void patchPerms({ auto_merge: true });
+                  }}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    justifyContent: 'center',
+                    backgroundColor: colors.warning,
+                    opacity: savingPerms ? 0.5 : pressed ? 0.82 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                    Enable Auto-Merge
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </View>
+
+        {/* Permission Profile Cap */}
+        <View
+          style={{
+            gap: spacing.xs,
+            paddingTop: spacing.sm,
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+          }}
+        >
+          <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+            Max permission profile
+          </Text>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            Cap every dispatched turn on this project to Read &amp; Reply or Worktree Edit
+          </Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, paddingTop: 2 }}>
+            <OptionPill
+              label="Default (toml)"
+              selected={settings?.max_permission_profile == null}
+              disabled={!isAdmin || savingPerms}
+              onPress={() => void patchPerms({ max_permission_profile: null })}
+            />
+            <OptionPill
+              label="Read & Reply"
+              selected={settings?.max_permission_profile === 'read_review_reply'}
+              disabled={!isAdmin || savingPerms}
+              onPress={() => void patchPerms({ max_permission_profile: 'read_review_reply' })}
+            />
+            <OptionPill
+              label="Worktree Edit"
+              selected={settings?.max_permission_profile === 'worktree_edit'}
+              disabled={!isAdmin || savingPerms}
+              onPress={() => void patchPerms({ max_permission_profile: 'worktree_edit' })}
+            />
+          </View>
+        </View>
+
+        {/* Allowed Agents */}
+        {agentIds.length > 0 ? (
+          <View
+            style={{
+              gap: spacing.xs,
+              paddingTop: spacing.sm,
+              borderTopWidth: 1,
+              borderTopColor: colors.borderSubtle,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: spacing.sm,
+              }}
+            >
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Allowed agents
+              </Text>
+              {isAdmin && allowedAgentsOverride !== null ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingPerms}
+                  onPress={() => void patchPerms({ allowed_agents: null })}
+                >
+                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                    Reset to all
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+              {agentIds.map((agentId) => {
+                const selected = effectiveAllowedAgents.some(
+                  (a) => a.toLowerCase() === agentId.toLowerCase(),
+                );
+                return (
+                  <OptionPill
+                    key={agentId}
+                    label={`@${agentId}`}
+                    selected={selected}
+                    disabled={!isAdmin || savingPerms}
+                    onPress={() => toggleAllowedAgent(agentId)}
+                  />
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
+
+        {/* Lead Agent for @all Triage */}
+        {leadCandidateAgents.length > 0 ? (
+          <View
+            style={{
+              gap: spacing.xs,
+              paddingTop: spacing.sm,
+              borderTopWidth: 1,
+              borderTopColor: colors.borderSubtle,
+            }}
+          >
+            <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+              Triage lead for @all
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              When set, @all-only messages wake just the lead agent to answer or hand off (Default inherits dispatch.toml)
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, paddingTop: 2 }}>
+              <OptionPill
+                label={localLead ? `Default (@${localLead})` : 'Default (toml)'}
+                selected={!settings?.lead_agent}
+                disabled={!isAdmin || savingPerms}
+                onPress={() => void patchPerms({ lead_agent: null })}
+              />
+              {leadCandidateAgents.map((agentId) => (
+                <OptionPill
+                  key={agentId}
+                  label={`@${agentId}`}
+                  selected={
+                    Boolean(settings?.lead_agent) &&
+                    settings?.lead_agent?.toLowerCase() === agentId.toLowerCase()
+                  }
+                  disabled={!isAdmin || savingPerms}
+                  onPress={() => void patchPerms({ lead_agent: agentId })}
+                />
+              ))}
+            </View>
+          </View>
+        ) : null}
+
+        {settings?.updated_at ? (
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {`Updated ${formatRelativeTime(settings.updated_at)}${settings.updated_by ? ` by ${settings.updated_by}` : ''}`}
+          </Text>
+        ) : null}
+      </SettingsSectionCard>
+
+      {/* Project Metadata & Codepaths Editor */}
+      <SettingsSectionCard>
+        <Text style={[typography.headline, { color: colors.text }]}>
+          Project Details &amp; Codepaths
+        </Text>
+
+        <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+          <View style={{ flex: 1, minWidth: 160, gap: 5 }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Name
+            </Text>
+            <TextInput
+              value={name}
+              onChangeText={setName}
+              editable={!savingMeta}
+              style={[typography.body, inputStyle]}
+            />
+          </View>
+          <View style={{ flex: 1, minWidth: 120, gap: 5 }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Default Branch
+            </Text>
+            <TextInput
+              value={defaultBranch}
+              onChangeText={setDefaultBranch}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!savingMeta}
+              style={[typography.mono, inputStyle]}
+            />
+          </View>
+        </View>
+
+        <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+          <View style={{ flex: 1, minWidth: 160, gap: 5 }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              GitHub Repo
+            </Text>
+            <TextInput
+              value={repo}
+              onChangeText={setRepo}
+              placeholder="owner/repo"
+              placeholderTextColor={colors.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!savingMeta}
+              style={[typography.mono, inputStyle]}
+            />
+          </View>
+          <View style={{ flex: 1, minWidth: 140, gap: 5 }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Discord Channel ID
+            </Text>
+            <TextInput
+              value={discordChannelId}
+              onChangeText={setDiscordChannelId}
+              placeholder="Optional"
+              placeholderTextColor={colors.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!savingMeta}
+              style={[typography.mono, inputStyle]}
+            />
+          </View>
+        </View>
+
+        <View style={{ gap: 5 }}>
+          <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+            Goal
+          </Text>
+          <TextInput
+            value={goal}
+            onChangeText={setGoal}
+            multiline
+            editable={!savingMeta}
+            style={[typography.body, inputStyle, { minHeight: 64, textAlignVertical: 'top' }]}
+          />
+        </View>
+
+        <View style={{ gap: 5 }}>
+          <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+            Conventions
+          </Text>
+          <TextInput
+            value={conventions}
+            onChangeText={setConventions}
+            multiline
+            editable={!savingMeta}
+            style={[typography.body, inputStyle, { minHeight: 64, textAlignVertical: 'top' }]}
+          />
+        </View>
+
+        <View style={{ gap: 6 }}>
+          <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+            Codepaths (one per line)
+          </Text>
+          <TextInput
+            value={codepathsText}
+            onChangeText={setCodepathsText}
+            autoCapitalize="none"
+            autoCorrect={false}
+            multiline
+            editable={!savingMeta}
+            style={[typography.mono, inputStyle, { minHeight: 58, textAlignVertical: 'top' }]}
+          />
+          {project.codepaths.length > 0 ? (
+            <View style={{ gap: 6, paddingTop: 2 }}>
+              {project.codepaths.map((cp) => (
+                <Pressable
+                  key={cp}
+                  onPress={() => void copyText(cp, 'Copied codepath')}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: spacing.sm,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.xs + 2,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.codeBg,
+                    borderWidth: 1,
+                    borderColor: colors.borderSubtle,
+                    opacity: pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text
+                    selectable
+                    numberOfLines={1}
+                    style={[typography.mono, { color: colors.textSecondary, flex: 1, fontSize: 12 }]}
+                  >
+                    {cp}
+                  </Text>
+                  <Icon name="copy" size={14} color={colors.textMuted} />
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
+        </View>
+
+        <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={!metaDirty || savingMeta || !name.trim()}
+            onPress={() => void handleSaveMeta()}
+            style={({ pressed }) => ({
+              minHeight: 40,
+              paddingHorizontal: spacing.lg,
+              borderRadius: radius.md,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              backgroundColor: colors.accent,
+              opacity: !metaDirty || savingMeta || !name.trim() ? 0.45 : pressed ? 0.82 : 1,
+            })}
+          >
+            {savingMeta ? (
+              <ActivityIndicator size="small" color={colors.onAccent} />
+            ) : (
+              <Icon name="check" size={15} color={colors.onAccent} />
+            )}
+            <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+              Save Changes
+            </Text>
+          </Pressable>
+        </View>
+      </SettingsSectionCard>
+    </View>
+  );
+}

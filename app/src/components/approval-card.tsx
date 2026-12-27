@@ -7,7 +7,7 @@ import { Icon } from '@/components/icon';
 import { RichText } from '@/components/rich-text';
 import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
-import { radius, spacing, typography, useAppTheme } from '@/theme';
+import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ApprovalOption, ApprovalRequest } from '@/types/bridge';
 
 const COLLAPSE_CHAR_THRESHOLD = 240;
@@ -26,11 +26,19 @@ function resolveOptionSpecs(approval: ApprovalRequest): ApprovalOption[] {
 function approvalBadgeInfo(approval: ApprovalRequest): {
   label: string;
   tone: BadgeTone;
-  icon?: 'alert' | 'check';
+  icon?: 'alert' | 'check' | 'sparkles';
 } {
+  const isDecision = approval.kind === 'decision';
   switch (approval.state) {
     case 'pending':
-      return { label: 'Needs decision', tone: 'warning', icon: 'alert' };
+      if (isDecision) {
+        return {
+          label: approval.multi_select ? 'Choose options' : 'Decision needed',
+          tone: 'accent',
+          icon: 'sparkles',
+        };
+      }
+      return { label: 'Needs approval', tone: 'warning', icon: 'alert' };
     case 'approved':
       return {
         label: approval.decision || 'Approved',
@@ -43,8 +51,15 @@ function approvalBadgeInfo(approval: ApprovalRequest): {
         tone: 'danger',
       };
     case 'decided':
-      // Legacy neutral decided cards never show green/check so a non-approving choice cannot
-      // be mistaken for an approval.
+      if (isDecision) {
+        return {
+          label: 'Decided',
+          tone: 'accent',
+          icon: 'check',
+        };
+      }
+      // Legacy neutral decided approval cards never show green/check so a non-approving choice
+      // cannot be mistaken for an approval.
       return {
         label: approval.decision || 'Decided',
         tone: 'neutral',
@@ -54,6 +69,24 @@ function approvalBadgeInfo(approval: ApprovalRequest): {
     case 'expired':
       return { label: 'Expired', tone: 'neutral' };
   }
+}
+
+function selectionLimitHint(
+  multiSelect: boolean,
+  minSelections: number,
+  maxSelections: number | null,
+): string | null {
+  if (!multiSelect) return null;
+  if (maxSelections !== null && maxSelections > 0) {
+    if (minSelections === maxSelections) {
+      return `Choose exactly ${minSelections} ${minSelections === 1 ? 'option' : 'options'}`;
+    }
+    return `Choose ${minSelections}–${maxSelections} options`;
+  }
+  if (minSelections > 1) {
+    return `Choose at least ${minSelections} options`;
+  }
+  return 'Select one or more options';
 }
 
 export function ApprovalCard({
@@ -72,9 +105,17 @@ export function ApprovalCard({
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const submittingRef = useRef(false);
 
+  // Interactive selection state for `kind === 'decision'` cards (single or multi-select + Other)
+  const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
+  const [otherSelected, setOtherSelected] = useState(false);
+  const [otherText, setOtherText] = useState('');
+
   const requester = agents.find(
     (a) => a.agent_id.toLowerCase() === approval.requester_id.toLowerCase(),
   );
+  const isDecision = approval.kind === 'decision';
+  const isMultiSelect = isDecision && Boolean(approval.multi_select);
+  const allowOther = isDecision && Boolean(approval.allow_other);
   const isPending = approval.state === 'pending';
   const isAdmin = caller?.role === 'admin';
   const canCancel =
@@ -86,6 +127,24 @@ export function ApprovalCard({
   const optionSpecs = useMemo(() => resolveOptionSpecs(approval), [approval]);
   const badge = useMemo(() => approvalBadgeInfo(approval), [approval]);
 
+  const minSelections = isDecision ? Math.max(1, approval.min_selections ?? 1) : 1;
+  const maxSelections =
+    isDecision && isMultiSelect
+      ? approval.max_selections && approval.max_selections > 0
+        ? Math.max(minSelections, approval.max_selections)
+        : null
+      : 1;
+
+  const trimmedOther = otherText.trim();
+  const hasOtherValue = allowOther && otherSelected && trimmedOther.length > 0;
+  const totalPickedCount = selectedLabels.length + (hasOtherValue ? 1 : 0);
+  const activeSlotCount = selectedLabels.length + (allowOther && otherSelected ? 1 : 0);
+  const atMaxSelections = maxSelections !== null && activeSlotCount >= maxSelections;
+  const isValidDecisionSelection =
+    totalPickedCount >= minSelections &&
+    (maxSelections === null || totalPickedCount <= maxSelections) &&
+    (!otherSelected || trimmedOther.length > 0);
+
   const detailsTrimmed = approval.details.trim();
   const detailsNeedExpansion =
     detailsTrimmed.length > COLLAPSE_CHAR_THRESHOLD ||
@@ -93,13 +152,75 @@ export function ApprovalCard({
   const detailsCurrentlyCut = detailsNeedExpansion && !detailsExpanded;
   const decisionLockedByCutDetails = isPending && detailsCurrentlyCut;
 
-  const handleDecide = async (option: string) => {
+  const limitHint = useMemo(
+    () => selectionLimitHint(isMultiSelect, minSelections, maxSelections),
+    [isMultiSelect, minSelections, maxSelections],
+  );
+
+  const handleToggleOption = (label: string) => {
+    if (busyOption !== null) return;
+    if (!isMultiSelect) {
+      setSelectedLabels([label]);
+      setOtherSelected(false);
+      return;
+    }
+    setSelectedLabels((prev) => {
+      if (prev.includes(label)) {
+        return prev.filter((item) => item !== label);
+      }
+      if (maxSelections !== null && prev.length + (otherSelected ? 1 : 0) >= maxSelections) {
+        return prev;
+      }
+      return [...prev, label];
+    });
+  };
+
+  const handleToggleOther = () => {
+    if (busyOption !== null) return;
+    if (!isMultiSelect) {
+      setSelectedLabels([]);
+      setOtherSelected((prev) => !prev);
+      return;
+    }
+    if (otherSelected) {
+      setOtherSelected(false);
+      return;
+    }
+    if (maxSelections !== null && selectedLabels.length >= maxSelections) {
+      return;
+    }
+    setOtherSelected(true);
+  };
+
+  const handleDecideApproval = async (option: string) => {
     if (submittingRef.current || busyOption || decisionLockedByCutDetails) return;
     submittingRef.current = true;
     setBusyOption(option);
     try {
       await decideApproval(approval.id, option, note.trim() || undefined);
       setNote('');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
+    } finally {
+      submittingRef.current = false;
+      setBusyOption(null);
+    }
+  };
+
+  const handleConfirmDecision = async () => {
+    if (submittingRef.current || busyOption || decisionLockedByCutDetails || !isValidDecisionSelection) return;
+    submittingRef.current = true;
+    setBusyOption('__confirm__');
+    try {
+      await decideApproval(approval.id, {
+        selected_options: selectedLabels,
+        other_text: hasOtherValue ? trimmedOther : undefined,
+        note: note.trim() || undefined,
+      });
+      setNote('');
+      setSelectedLabels([]);
+      setOtherSelected(false);
+      setOtherText('');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
     } finally {
@@ -122,6 +243,17 @@ export function ApprovalCard({
     }
   };
 
+  const cardBorderColor = isPending
+    ? isDecision
+      ? colors.accentBorder
+      : colors.warningBorder
+    : colors.border;
+
+  const decidedSelections =
+    approval.selected_options && approval.selected_options.length > 0
+      ? approval.selected_options
+      : [];
+
   return (
     <View
       style={{
@@ -129,7 +261,7 @@ export function ApprovalCard({
         borderRadius: radius.md,
         borderCurve: 'continuous',
         borderWidth: 1,
-        borderColor: isPending ? colors.warningBorder : colors.border,
+        borderColor: cardBorderColor,
         padding: compact ? spacing.md : spacing.lg,
         gap: spacing.sm,
       }}
@@ -145,18 +277,26 @@ export function ApprovalCard({
       >
         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
           <Text style={[typography.headline, { color: colors.text }]}>{approval.title}</Text>
-          <View style={{ gap: 2 }}>
-            <Text style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
-              {`Action: ${approval.action_kind}`}
-            </Text>
-            <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
-              {`Target: ${approval.target}`}
-            </Text>
-          </View>
+          {isDecision ? (
+            approval.target?.trim() ? (
+              <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
+                {`Scope: ${approval.target}`}
+              </Text>
+            ) : null
+          ) : (
+            <View style={{ gap: 2 }}>
+              <Text style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
+                {`Action: ${approval.action_kind}`}
+              </Text>
+              <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
+                {`Target: ${approval.target}`}
+              </Text>
+            </View>
+          )}
         </View>
         <View style={{ alignItems: 'flex-end', gap: 4 }}>
           <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
-          {approval.used_at ? <Badge label="Used" tone="neutral" /> : null}
+          {!isDecision && approval.used_at ? <Badge label="Used" tone="neutral" /> : null}
         </View>
       </View>
 
@@ -248,67 +388,354 @@ export function ApprovalCard({
               </Text>
             </View>
           ) : null}
-          <TextInput
-            value={note}
-            onChangeText={setNote}
-            placeholder="Optional note…"
-            placeholderTextColor={colors.textMuted}
-            editable={busyOption === null}
-            style={{
-              backgroundColor: colors.canvas,
-              color: colors.text,
-              borderRadius: radius.sm,
-              borderWidth: 1,
-              borderColor: colors.border,
-              paddingHorizontal: spacing.md,
-              paddingVertical: 8,
-              fontSize: 13,
-            }}
-          />
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-            {optionSpecs.map((spec) => {
-              const isBusy = busyOption === spec.label;
-              const disabled = busyOption !== null || decisionLockedByCutDetails;
-              return (
-                <Pressable
-                  key={spec.label}
-                  accessibilityRole="button"
-                  disabled={disabled}
-                  onPress={() => void handleDecide(spec.label)}
-                  style={({ pressed }) => ({
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: 8,
-                    borderRadius: radius.sm,
-                    backgroundColor: spec.approves ? colors.accent : colors.dangerSoft,
-                    borderWidth: 1,
-                    borderColor: spec.approves ? colors.accent : colors.dangerBorder,
-                    opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
-                  })}
-                >
-                  {isBusy ? (
-                    <ActivityIndicator
-                      size="small"
-                      color={spec.approves ? colors.onAccent : colors.danger}
-                    />
-                  ) : null}
-                  <Text
-                    style={[
-                      typography.caption,
-                      {
-                        color: spec.approves ? colors.onAccent : colors.danger,
-                        fontWeight: '700',
-                      },
-                    ]}
+
+          {isDecision ? (
+            <View style={{ gap: spacing.xs }}>
+              {limitHint ? (
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                  {limitHint}
+                </Text>
+              ) : null}
+
+              {/* Selectable option cards (radio for single-select, checkbox for multi-select) */}
+              {optionSpecs.map((spec) => {
+                const isSelected = selectedLabels.includes(spec.label);
+                const disabledByMax = isMultiSelect && !isSelected && atMaxSelections;
+                const disabled = busyOption !== null || decisionLockedByCutDetails || disabledByMax;
+
+                return (
+                  <Pressable
+                    key={spec.label}
+                    accessibilityRole={isMultiSelect ? 'checkbox' : 'radio'}
+                    accessibilityState={{ checked: isSelected, disabled }}
+                    disabled={disabled}
+                    onPress={() => handleToggleOption(spec.label)}
+                    style={({ pressed }) => ({
+                      minHeight: 48,
+                      flexDirection: 'row',
+                      alignItems: 'flex-start',
+                      gap: spacing.sm,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: spacing.sm,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      backgroundColor: isSelected ? colors.accentSoft : colors.canvas,
+                      borderWidth: isSelected ? 1.5 : 1,
+                      borderColor: isSelected
+                        ? colors.accent
+                        : spec.recommended
+                          ? colors.accentBorder
+                          : colors.border,
+                      opacity: disabled ? 0.45 : pressed ? 0.82 : 1,
+                    })}
                   >
-                    {spec.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+                    {/* Radio / Checkbox indicator */}
+                    <View
+                      style={{
+                        width: 20,
+                        height: 20,
+                        marginTop: 2,
+                        borderRadius: isMultiSelect ? 6 : 10,
+                        borderWidth: 1.5,
+                        borderColor: isSelected ? colors.accent : colors.textMuted,
+                        backgroundColor: isSelected
+                          ? isMultiSelect
+                            ? colors.accent
+                            : 'transparent'
+                          : 'transparent',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      {isSelected ? (
+                        isMultiSelect ? (
+                          <Icon name="check" size={12} color={colors.onAccent} />
+                        ) : (
+                          <View
+                            style={{
+                              width: 10,
+                              height: 10,
+                              borderRadius: 5,
+                              backgroundColor: colors.accent,
+                            }}
+                          />
+                        )
+                      ) : null}
+                    </View>
+
+                    {/* Label + Recommended badge + Description */}
+                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.headline,
+                            {
+                              color: colors.text,
+                              fontSize: 14,
+                              flexShrink: 1,
+                            },
+                          ]}
+                        >
+                          {spec.label}
+                        </Text>
+                        {spec.recommended ? (
+                          <Badge label="Recommended" tone="accent" icon="sparkles" />
+                        ) : null}
+                      </View>
+                      {spec.description ? (
+                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                          {spec.description}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </Pressable>
+                );
+              })}
+
+              {/* Optional "Other…" card + custom text input */}
+              {allowOther ? (
+                <View
+                  style={{
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    backgroundColor: otherSelected ? colors.accentSoft : colors.canvas,
+                    borderWidth: otherSelected ? 1.5 : 1,
+                    borderColor: otherSelected ? colors.accent : colors.border,
+                    overflow: 'hidden',
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole={isMultiSelect ? 'checkbox' : 'radio'}
+                    accessibilityState={{
+                      checked: otherSelected,
+                      disabled:
+                        busyOption !== null ||
+                        decisionLockedByCutDetails ||
+                        (isMultiSelect && !otherSelected && atMaxSelections),
+                    }}
+                    disabled={
+                      busyOption !== null ||
+                      decisionLockedByCutDetails ||
+                      (isMultiSelect && !otherSelected && atMaxSelections)
+                    }
+                    onPress={handleToggleOther}
+                    style={({ pressed }) => ({
+                      minHeight: 46,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.sm,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: spacing.sm,
+                      opacity:
+                        busyOption !== null ||
+                        decisionLockedByCutDetails ||
+                        (isMultiSelect && !otherSelected && atMaxSelections)
+                          ? 0.45
+                          : pressed
+                            ? 0.82
+                            : 1,
+                    })}
+                  >
+                    <View
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: isMultiSelect ? 6 : 10,
+                        borderWidth: 1.5,
+                        borderColor: otherSelected ? colors.accent : colors.textMuted,
+                        backgroundColor: otherSelected
+                          ? isMultiSelect
+                            ? colors.accent
+                            : 'transparent'
+                          : 'transparent',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      {otherSelected ? (
+                        isMultiSelect ? (
+                          <Icon name="check" size={12} color={colors.onAccent} />
+                        ) : (
+                          <View
+                            style={{
+                              width: 10,
+                              height: 10,
+                              borderRadius: 5,
+                              backgroundColor: colors.accent,
+                            }}
+                          />
+                        )
+                      ) : null}
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[typography.headline, { color: colors.text, fontSize: 14 }]}>
+                        Other…
+                      </Text>
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>
+                        {isMultiSelect
+                          ? 'Add a custom option alongside or instead of the choices above'
+                          : 'Specify a custom direction'}
+                      </Text>
+                    </View>
+                  </Pressable>
+                  {otherSelected ? (
+                    <View style={{ paddingHorizontal: spacing.md, paddingBottom: spacing.sm }}>
+                      <TextInput
+                        value={otherText}
+                        onChangeText={setOtherText}
+                        placeholder="Describe your preferred option…"
+                        placeholderTextColor={colors.textMuted}
+                        editable={busyOption === null}
+                        multiline
+                        style={{
+                          backgroundColor: colors.surface,
+                          color: colors.text,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: colors.accentBorder,
+                          paddingHorizontal: spacing.md,
+                          paddingVertical: 8,
+                          fontSize: 13,
+                          minHeight: 40,
+                        }}
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {/* Optional note + Confirm button */}
+              <TextInput
+                value={note}
+                onChangeText={setNote}
+                placeholder="Optional note…"
+                placeholderTextColor={colors.textMuted}
+                editable={busyOption === null}
+                style={{
+                  backgroundColor: colors.canvas,
+                  color: colors.text,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 8,
+                  fontSize: 13,
+                  marginTop: 2,
+                }}
+              />
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={
+                  busyOption !== null || decisionLockedByCutDetails || !isValidDecisionSelection
+                }
+                onPress={() => void handleConfirmDecision()}
+                style={({ pressed }) => ({
+                  minHeight: MIN_TOUCH_TARGET,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: spacing.xs,
+                  paddingHorizontal: spacing.lg,
+                  paddingVertical: spacing.sm,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  backgroundColor: colors.accent,
+                  opacity:
+                    busyOption !== null || decisionLockedByCutDetails || !isValidDecisionSelection
+                      ? 0.45
+                      : pressed
+                        ? 0.85
+                        : 1,
+                })}
+              >
+                {busyOption === '__confirm__' ? (
+                  <ActivityIndicator size="small" color={colors.onAccent} />
+                ) : (
+                  <Icon name="check" size={14} color={colors.onAccent} />
+                )}
+                <Text style={[typography.headline, { color: colors.onAccent, fontSize: 14 }]}>
+                  {isMultiSelect
+                    ? totalPickedCount > 0
+                      ? `Confirm (${totalPickedCount} selected)`
+                      : 'Select options to confirm'
+                    : 'Confirm decision'}
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <>
+              <TextInput
+                value={note}
+                onChangeText={setNote}
+                placeholder="Optional note…"
+                placeholderTextColor={colors.textMuted}
+                editable={busyOption === null}
+                style={{
+                  backgroundColor: colors.canvas,
+                  color: colors.text,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 8,
+                  fontSize: 13,
+                }}
+              />
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                {optionSpecs.map((spec) => {
+                  const isBusy = busyOption === spec.label;
+                  const disabled = busyOption !== null || decisionLockedByCutDetails;
+                  const approves = Boolean(spec.approves);
+                  return (
+                    <Pressable
+                      key={spec.label}
+                      accessibilityRole="button"
+                      disabled={disabled}
+                      onPress={() => void handleDecideApproval(spec.label)}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: 8,
+                        borderRadius: radius.sm,
+                        backgroundColor: approves ? colors.accent : colors.dangerSoft,
+                        borderWidth: 1,
+                        borderColor: approves ? colors.accent : colors.dangerBorder,
+                        opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
+                      })}
+                    >
+                      {isBusy ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={approves ? colors.onAccent : colors.danger}
+                        />
+                      ) : null}
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: approves ? colors.onAccent : colors.danger,
+                            fontWeight: '700',
+                          },
+                        ]}
+                      >
+                        {spec.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </>
+          )}
         </View>
       ) : isPending ? (
         <View
@@ -340,6 +767,44 @@ export function ApprovalCard({
             >
               <Text style={[typography.caption, { color: colors.textSecondary }]}>Cancel</Text>
             </Pressable>
+          ) : null}
+        </View>
+      ) : isDecision ? (
+        <View style={{ gap: 6 }}>
+          {decidedSelections.length > 0 ? (
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {decidedSelections.map((choice) => (
+                <Badge key={choice} label={choice} tone="accent" icon="check" />
+              ))}
+            </View>
+          ) : approval.decision ? (
+            <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+              {`Selected: ${approval.decision}`}
+            </Text>
+          ) : null}
+          {approval.decision_text ? (
+            <View
+              style={{
+                backgroundColor: colors.canvas,
+                borderRadius: radius.sm,
+                borderWidth: 1,
+                borderColor: colors.border,
+                paddingHorizontal: spacing.sm,
+                paddingVertical: 6,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                {`Other: ${approval.decision_text}`}
+              </Text>
+            </View>
+          ) : null}
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {`${approval.decided_by ? `Decided by ${approval.decided_by}` : badge.label}${approval.decided_at ? ` · ${formatRelativeTime(approval.decided_at)}` : ''}`}
+          </Text>
+          {approval.decision_note ? (
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {`Note: ${approval.decision_note}`}
+            </Text>
           ) : null}
         </View>
       ) : (

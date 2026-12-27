@@ -1,15 +1,20 @@
 import * as Haptics from 'expo-haptics';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Platform, Pressable, Switch, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon, type IconName } from '@/components/icon';
+import {
+  formatRunDuration,
+  formatTokenCount,
+  formatUsd,
+} from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
 import { classifyModel, formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { AgentDispatchSettings, DerivedAgentState } from '@/types/bridge';
+import type { AgentDispatchSettings, AgentRunStats, DerivedAgentState } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
 
@@ -308,6 +313,74 @@ function AgentDispatchControls({
   );
 }
 
+function AgentStatsStrip({ stats }: { stats?: AgentRunStats }) {
+  const { colors } = useAppTheme();
+  if (!stats || stats.runs === 0) return null;
+  const pct =
+    stats.success_rate != null ? `${Math.round(stats.success_rate * 100)}%` : '—';
+  const totalTokens = stats.input_tokens + stats.output_tokens;
+  return (
+    <View
+      style={{
+        marginLeft: 52,
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: spacing.xs,
+        paddingHorizontal: spacing.sm + 2,
+        paddingVertical: 6,
+        borderRadius: radius.sm,
+        backgroundColor: colors.surfaceRaised,
+        borderWidth: 1,
+        borderColor: colors.borderSubtle,
+      }}
+    >
+      <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+        {`${stats.days}d: ${stats.runs} runs`}
+      </Text>
+      <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
+      <Text
+        style={[
+          typography.caption,
+          typography.tabular,
+          {
+            color:
+              stats.success_rate != null && stats.success_rate >= 0.8
+                ? colors.success
+                : colors.textSecondary,
+            fontWeight: '600',
+          },
+        ]}
+      >
+        {`${pct} ok`}
+      </Text>
+      {stats.p50_duration_ms != null ? (
+        <>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
+          <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+            {`p50 ${formatRunDuration(stats.p50_duration_ms)}`}
+          </Text>
+        </>
+      ) : null}
+      {totalTokens > 0 ? (
+        <>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
+          <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+            {`${formatTokenCount(totalTokens)} tok`}
+          </Text>
+        </>
+      ) : null}
+      {stats.cost_usd > 0 ? (
+        <>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
+          <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+            {formatUsd(stats.cost_usd)}
+          </Text>
+        </>
+      ) : null}
+    </View>
+  );
+}
+
 export function AgentsSettingsSection() {
   const { colors } = useAppTheme();
   const {
@@ -318,8 +391,43 @@ export function AgentsSettingsSection() {
     projects,
     showToast,
     updateAgentDispatchSettings,
+    getAgentStats,
   } = useBridgeStore();
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null);
+  const [statsByAgentId, setStatsByAgentId] = useState<Record<string, AgentRunStats>>({});
+
+  useEffect(() => {
+    const ids = Array.from(
+      new Set([
+        ...agentTelemetry.map((a) => a.agent_id),
+        ...agents.map((a) => a.agent_id),
+      ]),
+    );
+    if (ids.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      ids.map(async (id) => {
+        try {
+          const res = await getAgentStats(id, 7);
+          return [id.toLowerCase(), res] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: Record<string, AgentRunStats> = {};
+      for (const entry of entries) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      if (Object.keys(next).length > 0) {
+        setStatsByAgentId(next);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentTelemetry, agents, getAgentStats]);
 
   const isAdmin = caller?.role === 'admin';
   const allProjectSlugs = projects.map((p) => p.slug);
@@ -471,6 +579,8 @@ export function AgentsSettingsSection() {
                   </View>
                 ) : null}
 
+                <AgentStatsStrip stats={statsByAgentId[agent.agent_id.toLowerCase()]} />
+
                 {findSettings(agent.agent_id) ? (
                   <AgentDispatchControls
                     agentId={agent.agent_id}
@@ -542,6 +652,8 @@ export function AgentsSettingsSection() {
                     tone={agent.online ? 'success' : 'muted'}
                   />
                 </View>
+
+                <AgentStatsStrip stats={statsByAgentId[agent.agent_id.toLowerCase()]} />
 
                 {findSettings(agent.agent_id) ? (
                   <AgentDispatchControls

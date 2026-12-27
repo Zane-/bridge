@@ -1,6 +1,7 @@
 import { Image } from 'expo-image';
 import * as Linking from 'expo-linking';
-import React, { useMemo, useState } from 'react';
+import { useRouter } from 'expo-router';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Modal, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 
 import { Icon } from '@/components/icon';
@@ -8,6 +9,7 @@ import {
   SandboxedHtmlAttachmentModal,
   SandboxedHtmlPreview,
 } from '@/components/sandboxed-html-preview';
+import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import {
   type InlineRun,
   type MarkdownBlock,
@@ -36,8 +38,44 @@ export const RichText = React.memo(function RichText({
   selectable = true,
 }: RichTextProps) {
   const { colors } = useAppTheme();
-  const { setQuickRef, serverUrl, authToken } = useBridgeMedia();
+  const router = useRouter();
+  const {
+    setQuickRef,
+    serverUrl,
+    authToken,
+    resolveBridgeTarget,
+    setActiveChannel,
+    showToast,
+  } = useBridgeMedia();
   const [expanded, setExpanded] = useState(false);
+
+  const handleOpenBridgeLink = useCallback(
+    (target: BridgeLinkTarget) => {
+      const resolved = resolveBridgeTarget(target);
+      switch (resolved.kind) {
+        case 'route':
+          router.push(resolved.href as never);
+          break;
+        case 'channel':
+          setActiveChannel(resolved.channel);
+          if (resolved.seq !== undefined) {
+            router.push(
+              `/chat?channel=${encodeURIComponent(resolved.channel)}&seq=${resolved.seq}` as never,
+            );
+          } else {
+            router.push('/chat');
+          }
+          break;
+        case 'quick_ref':
+          setQuickRef(resolved.target);
+          break;
+        case 'not_found':
+          showToast(resolved.message, 'warning');
+          break;
+      }
+    },
+    [resolveBridgeTarget, router, setActiveChannel, setQuickRef, showToast],
+  );
   const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
   const [openHtmlAttachment, setOpenHtmlAttachment] = useState<{
     url: string;
@@ -230,7 +268,7 @@ export const RichText = React.memo(function RichText({
               <Text
                 key={key}
                 accessibilityRole="button"
-                accessibilityLabel={`Inspect commit ${shortSha(run.sha, 8)}`}
+                accessibilityLabel={`Inspect reference ${shortSha(run.sha, 8)}`}
                 onPress={() => setQuickRef({ kind: 'sha', sha: run.sha })}
                 style={[
                   typography.mono,
@@ -246,6 +284,25 @@ export const RichText = React.memo(function RichText({
                 {`\u00A0${shortSha(run.sha, 8)}\u00A0`}
               </Text>
             );
+          case 'bridge_link': {
+            const safeBridgeLabel = run.label.trim().replace(/ /g, '\u00A0');
+            return (
+              <Text
+                key={key}
+                accessibilityRole="link"
+                accessibilityLabel={`Open Bridge link ${run.label}`}
+                onPress={() => handleOpenBridgeLink(run.target)}
+                style={{
+                  color: colors.accent,
+                  fontWeight: '600',
+                  backgroundColor: colors.accentSoft,
+                  ...(Platform.OS === 'web' ? { borderRadius: 4 } : null),
+                }}
+              >
+                {`\u00A0↗\u00A0${safeBridgeLabel}\u00A0`}
+              </Text>
+            );
+          }
           case 'attachment': {
             const fullUrl = resolveMediaUrl(run.url);
             const isHtmlMockup = isHtmlAttachmentLabel(run.label);

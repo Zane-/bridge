@@ -1,5 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import { useFocusEffect, usePathname, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, usePathname, useRouter } from 'expo-router';
 import React, {
   forwardRef,
   useCallback,
@@ -23,6 +23,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { CreateChannelModal } from '@/components/create-channel-modal';
@@ -50,7 +51,7 @@ import {
   typography,
   useAppTheme,
 } from '@/theme';
-import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
+import type { AgentPresence, ApprovalRequest, ForumThread, Message } from '@/types/bridge';
 
 const DEFAULT_CHANNELS = ['general', 'reviews', 'merges'];
 const WEB_PAGE_SIZE = 35;
@@ -169,6 +170,9 @@ export function ChatScreen() {
   const isNative = Platform.OS !== 'web';
   const router = useRouter();
   const pathname = usePathname();
+  const searchParams = useLocalSearchParams<{ channel?: string; seq?: string }>();
+  const [activeHighlightSeq, setActiveHighlightSeq] = useState<number | null>(null);
+  const handledDeepLinkRef = useRef<string | null>(null);
 
   // On iOS NativeTabs, the floating Liquid Glass tab bar rises ~56pt from the screen bottom.
   // KeyboardSpacer holds this exact resting height when closed and smoothly tracks the
@@ -178,6 +182,7 @@ export function ChatScreen() {
 
   const {
     agents,
+    approvals,
     caller,
     messages,
     threads,
@@ -410,6 +415,44 @@ export function ChatScreen() {
     }
     return undefined;
   }, [activeChannel, activeChannelKey, isNative, listData, mode]);
+
+  // Handle `/chat?channel=<ch>&seq=<n>` deep links: switch to channel, scroll to message, highlight briefly
+  useEffect(() => {
+    const rawChannel = Array.isArray(searchParams.channel)
+      ? searchParams.channel[0]
+      : searchParams.channel;
+    const rawSeq = Array.isArray(searchParams.seq) ? searchParams.seq[0] : searchParams.seq;
+    if (!rawChannel && !rawSeq) return undefined;
+
+    const cleanChannel = rawChannel ? rawChannel.replace(/^#/, '').trim().toLowerCase() : null;
+    if (cleanChannel && cleanChannel !== activeChannel) {
+      setMode('channels');
+      setActiveChannel(cleanChannel);
+      return undefined;
+    }
+
+    const parsedSeq = rawSeq && /^\d{1,9}$/.test(rawSeq) ? Number(rawSeq) : null;
+    if (!parsedSeq) return undefined;
+
+    const key = `${activeChannel}:${parsedSeq}`;
+    if (handledDeepLinkRef.current === key) return undefined;
+    const idx = listData.findIndex((m) => m.seq === parsedSeq);
+    if (idx < 0) return undefined;
+
+    handledDeepLinkRef.current = key;
+    setMode('channels');
+    setActiveHighlightSeq(parsedSeq);
+    const scrollTimer = setTimeout(() => {
+      listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.35 });
+    }, 120);
+    const clearTimer = setTimeout(() => {
+      setActiveHighlightSeq((prev) => (prev === parsedSeq ? null : prev));
+    }, 3800);
+    return () => {
+      clearTimeout(scrollTimer);
+      clearTimeout(clearTimer);
+    };
+  }, [activeChannel, listData, searchParams.channel, searchParams.seq, setActiveChannel]);
 
   const handleLoadOlder = useCallback(() => {
     if (!isNative && channelMessages.length > webVisibleCount) {
@@ -682,29 +725,104 @@ export function ChatScreen() {
 
   const keyExtractor = useCallback((item: Message) => String(item.seq), []);
 
+  const channelApprovalsBySeq = useMemo(() => {
+    const map = new Map<number, ApprovalRequest[]>();
+    for (const apr of approvals) {
+      if (
+        apr.message_seq != null &&
+        apr.channel === activeChannel &&
+        (!activeProjectSlug || apr.project_slug === activeProjectSlug)
+      ) {
+        const list = map.get(apr.message_seq);
+        if (list) list.push(apr);
+        else map.set(apr.message_seq, [apr]);
+      }
+    }
+    return map;
+  }, [activeChannel, activeProjectSlug, approvals]);
+
+  const { desktopThreadApprovalsBySeq, unlinkedDesktopThreadApprovals } = useMemo(() => {
+    const bySeq = new Map<number, ApprovalRequest[]>();
+    const unlinked: ApprovalRequest[] = [];
+    if (!activeDesktopThread) {
+      return { desktopThreadApprovalsBySeq: bySeq, unlinkedDesktopThreadApprovals: unlinked };
+    }
+    const channel = `thread:${activeDesktopThread.id}`;
+    const replySeqs = new Set<number>(
+      messages.filter((m) => m.channel === channel).map((m) => m.seq),
+    );
+    for (const apr of approvals) {
+      if (apr.channel !== channel) continue;
+      if (apr.message_seq != null && replySeqs.has(apr.message_seq)) {
+        const list = bySeq.get(apr.message_seq);
+        if (list) list.push(apr);
+        else bySeq.set(apr.message_seq, [apr]);
+      } else if (apr.state === 'pending') {
+        unlinked.push(apr);
+      }
+    }
+    return { desktopThreadApprovalsBySeq: bySeq, unlinkedDesktopThreadApprovals: unlinked };
+  }, [activeDesktopThread, approvals, messages]);
+
   const renderMessageRow = useCallback(
     ({ item }: { item: Message }) => {
       const agent = findAgent(item.author_id);
       const displayName = item.author_display || agent?.display_name || item.author_id;
+      const linkedApprovals = channelApprovalsBySeq.get(item.seq);
+      const isHighlighted = activeHighlightSeq === item.seq || highlightedSeq === item.seq;
+      if (!linkedApprovals || linkedApprovals.length === 0) {
+        return (
+          <MessageRow
+            item={item}
+            displayName={displayName}
+            avatarUrl={agent?.avatar_url}
+            online={agent?.online}
+            agentsById={agentsById}
+            pinBusy={pinningSeq === item.seq}
+            variant="stream"
+            foldLong
+            highlighted={isHighlighted}
+            onQuote={handleQuoteChannelMessage}
+            onReply={handleReplyChannelMessage}
+            onTogglePin={handleTogglePinMessage}
+          />
+        );
+      }
       return (
-        <MessageRow
-          item={item}
-          displayName={displayName}
-          avatarUrl={agent?.avatar_url}
-          online={agent?.online}
-          agentsById={agentsById}
-          pinBusy={pinningSeq === item.seq}
-          variant="stream"
-          foldLong
-          highlighted={highlightedSeq === item.seq}
-          onQuote={handleQuoteChannelMessage}
-          onReply={handleReplyChannelMessage}
-          onTogglePin={handleTogglePinMessage}
-        />
+        <View>
+          <MessageRow
+            item={item}
+            displayName={displayName}
+            avatarUrl={agent?.avatar_url}
+            online={agent?.online}
+            agentsById={agentsById}
+            pinBusy={pinningSeq === item.seq}
+            variant="stream"
+            foldLong
+            highlighted={isHighlighted}
+            onQuote={handleQuoteChannelMessage}
+            onReply={handleReplyChannelMessage}
+            onTogglePin={handleTogglePinMessage}
+          />
+          <View
+            style={{
+              paddingLeft: spacing.lg + 36 + spacing.md,
+              paddingRight: spacing.lg,
+              paddingBottom: spacing.md,
+              gap: spacing.xs,
+            }}
+          >
+            {linkedApprovals.map((apr) => (
+              <ApprovalCard key={apr.id} approval={apr} compact />
+            ))}
+          </View>
+        </View>
       );
     },
     [
+      activeHighlightSeq,
       agentsById,
+      channelApprovalsBySeq,
       findAgent,
       handleQuoteChannelMessage,
       handleReplyChannelMessage,
@@ -1014,7 +1132,10 @@ export function ChatScreen() {
                 const approxOffset = Math.max(0, info.averageItemLength * info.index);
                 listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
                 setTimeout(() => {
-                  if (pendingChannelScrollIndexRef.current === info.index) {
+                  if (
+                    pendingChannelScrollIndexRef.current === null ||
+                    pendingChannelScrollIndexRef.current === info.index
+                  ) {
                     listRef.current?.scrollToIndex({
                       index: info.index,
                       animated: true,
@@ -1387,6 +1508,14 @@ export function ChatScreen() {
                             />
                           </View>
 
+                          {unlinkedDesktopThreadApprovals.length > 0 ? (
+                            <View style={{ gap: spacing.sm }}>
+                              {unlinkedDesktopThreadApprovals.map((apr) => (
+                                <ApprovalCard key={apr.id} approval={apr} compact />
+                              ))}
+                            </View>
+                          ) : null}
+
                           <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
                             {`Replies (${desktopThreadReplies.length})`}
                           </Text>
@@ -1394,22 +1523,47 @@ export function ChatScreen() {
                       }
                       renderItem={({ item: reply }) => {
                         const author = findAgent(reply.author_id);
+                        const linkedApprovals = desktopThreadApprovalsBySeq.get(reply.seq);
+                        if (!linkedApprovals || linkedApprovals.length === 0) {
+                          return (
+                            <MessageRow
+                              item={reply}
+                              displayName={
+                                reply.author_display || author?.display_name || reply.author_id
+                              }
+                              avatarUrl={author?.avatar_url}
+                              agentsById={agentsById}
+                              pinBusy={pinningSeq === reply.seq}
+                              variant="card"
+                              foldLong={false}
+                              highlighted={highlightedSeq === reply.seq}
+                              onQuote={handleQuoteDesktopReply}
+                              onReply={handleReplyDesktopReply}
+                              onTogglePin={handleTogglePinMessage}
+                            />
+                          );
+                        }
                         return (
-                          <MessageRow
-                            item={reply}
-                            displayName={
-                              reply.author_display || author?.display_name || reply.author_id
-                            }
-                            avatarUrl={author?.avatar_url}
-                            agentsById={agentsById}
-                            pinBusy={pinningSeq === reply.seq}
-                            variant="card"
-                            foldLong={false}
-                            highlighted={highlightedSeq === reply.seq}
-                            onQuote={handleQuoteDesktopReply}
-                            onReply={handleReplyDesktopReply}
-                            onTogglePin={handleTogglePinMessage}
-                          />
+                          <View style={{ gap: spacing.xs }}>
+                            <MessageRow
+                              item={reply}
+                              displayName={
+                                reply.author_display || author?.display_name || reply.author_id
+                              }
+                              avatarUrl={author?.avatar_url}
+                              agentsById={agentsById}
+                              pinBusy={pinningSeq === reply.seq}
+                              variant="card"
+                              foldLong={false}
+                              highlighted={highlightedSeq === reply.seq}
+                              onQuote={handleQuoteDesktopReply}
+                              onReply={handleReplyDesktopReply}
+                              onTogglePin={handleTogglePinMessage}
+                            />
+                            {linkedApprovals.map((apr) => (
+                              <ApprovalCard key={apr.id} approval={apr} compact />
+                            ))}
+                          </View>
                         );
                       }}
                     />

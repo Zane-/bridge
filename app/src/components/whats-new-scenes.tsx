@@ -612,6 +612,390 @@ function MockupsScene({ active }: { active: boolean }) {
   );
 }
 
+function AutonomyScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const top = useStaggerEntrance(active, 50, 8);
+  const loopRow = useStaggerEntrance(active, 140, 10);
+  const mergeRow = useStaggerEntrance(active, 230, 10);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: spacing.sm }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.md,
+            paddingVertical: 7,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+          },
+          top,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Icon name="code-branch" size={14} color={colors.accent} />
+          <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+            Autonomous Mode
+          </Text>
+        </View>
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: radius.full,
+            backgroundColor: colors.successSoft,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          }}
+        >
+          <Text style={[typography.caption, { color: colors.success, fontWeight: '700', fontSize: 10.5 }]}>
+            LEAD TRIAGE · ON
+          </Text>
+        </View>
+      </Animated.View>
+
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.md,
+            paddingVertical: 8,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.border,
+            gap: spacing.xs,
+          },
+          loopRow,
+        ]}
+      >
+        <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+          @neon-mac
+        </Text>
+        <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11 }]}>
+          ⇄ cross-review ⇄
+        </Text>
+        <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+          @opus-mac
+        </Text>
+      </Animated.View>
+
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.md,
+            paddingVertical: 8,
+            borderRadius: radius.md,
+            backgroundColor: colors.successSoft,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          },
+          mergeRow,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Icon name="shield" size={13} color={colors.success} />
+          <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+            Approve → bridge_pr_merge
+          </Text>
+        </View>
+        <Text style={[typography.mono, { color: colors.success, fontSize: 11, fontWeight: '700' }]}>
+          SHA pinned
+        </Text>
+      </Animated.View>
+    </View>
+  );
+}
+
+function RunsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const header = useStaggerEntrance(active, 50, 8);
+  const stepA = useStaggerEntrance(active, 140, 10);
+  const stepB = useStaggerEntrance(active, 220, 10);
+  const footer = useStaggerEntrance(active, 290, 8);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: spacing.xs + 2 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.md,
+            paddingVertical: 6,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          },
+          header,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Icon name="terminal" size={13} color={colors.success} />
+          <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+            Live Run Stream
+          </Text>
+        </View>
+        <Text style={[typography.mono, { color: colors.success, fontSize: 11, fontWeight: '700' }]}>
+          94% ok · $0.04
+        </Text>
+      </Animated.View>
+
+      {[
+        { tool: 'Edit', detail: 'crates/bridge-server/src/routes/runs.rs', style: stepA },
+        { tool: 'Bash', detail: 'cargo test --workspace (0 failed)', style: stepB },
+      ].map((row) => (
+        <Animated.View
+          key={row.tool}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: spacing.md,
+              paddingVertical: 7,
+              borderRadius: radius.sm,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: spacing.xs,
+            },
+            row.style,
+          ]}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+            <Text style={[typography.mono, { color: colors.accent, fontSize: 11, fontWeight: '700' }]}>
+              {row.tool}
+            </Text>
+            <Text numberOfLines={1} style={[typography.mono, { color: colors.textSecondary, fontSize: 11, flex: 1 }]}>
+              {row.detail}
+            </Text>
+          </View>
+          <Icon name="check" size={13} color={colors.success} />
+        </Animated.View>
+      ))}
+
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: spacing.xs,
+            paddingTop: 2,
+          },
+          footer,
+        ]}
+      >
+        {[
+          { label: 'Queue', fg: colors.accent, bg: colors.accentSoft },
+          { label: 'Interrupt', fg: colors.warning, bg: colors.warningSoft },
+          { label: 'Cancel', fg: colors.danger, bg: colors.dangerSoft },
+        ].map((btn) => (
+          <View
+            key={btn.label}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 3,
+              borderRadius: radius.full,
+              backgroundColor: btn.bg,
+            }}
+          >
+            <Text style={[typography.caption, { color: btn.fg, fontWeight: '700', fontSize: 11 }]}>
+              {btn.label}
+            </Text>
+          </View>
+        ))}
+      </Animated.View>
+    </View>
+  );
+}
+
+function ProjectsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const top = useStaggerEntrance(active, 60, 8);
+  const rowA = useStaggerEntrance(active, 150, 10);
+  const rowB = useStaggerEntrance(active, 230, 10);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: spacing.xs + 2 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.md,
+            paddingVertical: 7,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+          },
+          top,
+        ]}
+      >
+        <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+          Settings → Projects
+        </Text>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: radius.full,
+            backgroundColor: colors.accent,
+          }}
+        >
+          <Icon name="plus" size={11} color={colors.onAccent} />
+          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700', fontSize: 10.5 }]}>
+            New Repo
+          </Text>
+        </View>
+      </Animated.View>
+
+      {[
+        { name: 'Bridge', meta: 'Zane-/bridge · Autonomous', badge: 'Active', tone: colors.accent, bg: colors.accentSoft, style: rowA },
+        { name: 'New Repo', meta: 'Private · README · Rust .gitignore', badge: 'gh create', tone: colors.success, bg: colors.successSoft, style: rowB },
+      ].map((row) => (
+        <Animated.View
+          key={row.name}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: spacing.md,
+              paddingVertical: 8,
+              borderRadius: radius.sm,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: spacing.sm,
+            },
+            row.style,
+          ]}
+        >
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              {row.name}
+            </Text>
+            <Text numberOfLines={1} style={[typography.mono, { color: colors.textMuted, fontSize: 10.5 }]}>
+              {row.meta}
+            </Text>
+          </View>
+          <View style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.full, backgroundColor: row.bg }}>
+            <Text style={[typography.caption, { color: row.tone, fontWeight: '700', fontSize: 10.5 }]}>
+              {row.badge}
+            </Text>
+          </View>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function DecisionsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const card = useStaggerEntrance(active, 60, 10);
+  const linkPill = useStaggerEntrance(active, 210, 10);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: spacing.sm }}>
+      <Animated.View
+        style={[
+          {
+            padding: spacing.md,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.warningBorder,
+            gap: 6,
+          },
+          card,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+          <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+            Decision Needed · Multi-select
+          </Text>
+          <Text style={[typography.caption, { color: colors.accent, fontWeight: '700', fontSize: 10.5 }]}>
+            Recommended
+          </Text>
+        </View>
+        {[
+          { label: 'Option A · 4 tabs + Plan switcher', checked: true },
+          { label: 'Other: Custom workspace root', checked: true },
+        ].map((opt) => (
+          <View
+            key={opt.label}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 8,
+              paddingVertical: 5,
+              borderRadius: radius.sm,
+              backgroundColor: colors.accentSoft,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+            }}
+          >
+            <Icon name="check" size={12} color={colors.accent} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '600', flex: 1 }]}>
+              {opt.label}
+            </Text>
+          </View>
+        ))}
+      </Animated.View>
+
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            flexWrap: 'wrap',
+          },
+          linkPill,
+        ]}
+      >
+        {['↗ item:d7d956ab', '↗ #reviews', '↗ msg:504'].map((chip) => (
+          <View
+            key={chip}
+            style={{
+              paddingHorizontal: 9,
+              paddingVertical: 4,
+              borderRadius: radius.full,
+              backgroundColor: colors.accentSoft,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+            }}
+          >
+            <Text style={[typography.mono, { color: colors.accent, fontSize: 11, fontWeight: '700' }]}>
+              {chip}
+            </Text>
+          </View>
+        ))}
+      </Animated.View>
+    </View>
+  );
+}
+
 function GenericScene({
   active,
   accent,
@@ -696,6 +1080,14 @@ export function ReleaseSlideScene({
         <TasksScene active={active} />
       ) : scene === 'mockups' ? (
         <MockupsScene active={active} />
+      ) : scene === 'autonomy' ? (
+        <AutonomyScene active={active} />
+      ) : scene === 'runs' ? (
+        <RunsScene active={active} />
+      ) : scene === 'projects' ? (
+        <ProjectsScene active={active} />
+      ) : scene === 'decisions' ? (
+        <DecisionsScene active={active} />
       ) : (
         <GenericScene active={active} accent={accent} label={eyebrow} />
       )}

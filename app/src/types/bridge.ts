@@ -92,6 +92,55 @@ export interface Project {
   created_at: string;
 }
 
+export interface UpsertProjectInput {
+  slug: string;
+  name: string;
+  repo?: string | null;
+  default_branch?: string;
+  goal?: string;
+  codepaths?: string[];
+  conventions?: string;
+  discord_channel_id?: string | null;
+}
+
+export interface CreateGithubRepoProjectInput {
+  owner: string;
+  name: string;
+  visibility: 'public' | 'private';
+  description?: string;
+  add_readme?: boolean;
+  gitignore?: string;
+  license?: string;
+  clone?: boolean;
+  slug?: string;
+  project_name?: string;
+  goal?: string;
+  default_branch?: string;
+}
+
+export interface CreatedGithubRepoInfo {
+  full_name: string;
+  url: string;
+  visibility: 'public' | 'private';
+}
+
+export interface CreateGithubRepoProjectResponse {
+  project: Project;
+  repo: CreatedGithubRepoInfo;
+  local_path?: string | null;
+  clone_error?: string | null;
+}
+
+export interface GithubLicenseOption {
+  key: string;
+  name: string;
+}
+
+export interface GithubRepoOptionsResponse {
+  gitignore_templates: string[];
+  licenses: GithubLicenseOption[];
+}
+
 export interface ForumThread {
   id: string;
   project_slug: string;
@@ -152,8 +201,33 @@ export interface WorkItem {
   blocked_by?: string[];
   acceptance_criteria?: AcceptanceCriterion[];
   external_readonly?: boolean;
+  milestone_id?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type MilestoneStatus = 'planned' | 'active' | 'completed' | 'archived';
+
+export interface MilestoneCounts {
+  total: number;
+  done: number;
+  in_progress: number;
+  in_review: number;
+  blocked: number;
+}
+
+export interface Milestone {
+  id: string;
+  project_slug: string;
+  title: string;
+  description: string;
+  status: MilestoneStatus;
+  target_date?: string | null;
+  sort_order: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  counts: MilestoneCounts;
 }
 
 export interface ReviewQueueEntry extends WorkItem, ReviewSummary {}
@@ -300,6 +374,37 @@ export interface AgentDispatchSettings {
   updated_by?: string | null;
 }
 
+export interface ProjectDispatchLocalBaseline {
+  enabled: boolean;
+  allow_agent_worktree_edit: boolean;
+  lead_agent?: string | null;
+}
+
+export interface ProjectDispatchSettings {
+  project_slug: string;
+  enabled?: boolean | null;
+  allow_agent_worktree_edit?: boolean | null;
+  max_permission_profile?: PermissionProfile | null;
+  allowed_agents?: string[] | null;
+  lead_agent?: string | null;
+  auto_merge?: boolean | null;
+  local?: ProjectDispatchLocalBaseline | null;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
+export type ProjectDispatchSettingsPatch = Partial<
+  Pick<
+    ProjectDispatchSettings,
+    | 'enabled'
+    | 'allow_agent_worktree_edit'
+    | 'max_permission_profile'
+    | 'allowed_agents'
+    | 'lead_agent'
+    | 'auto_merge'
+  >
+>;
+
 export interface SessionRoute {
   id: string;
   agent_id: string;
@@ -321,6 +426,8 @@ export interface SessionRoute {
   reset_at?: string | null;
 }
 
+export type ApprovalKind = 'approval' | 'decision';
+
 export type ApprovalState =
   | 'pending'
   | 'approved'
@@ -331,7 +438,16 @@ export type ApprovalState =
 
 export interface ApprovalOption {
   label: string;
-  approves: boolean;
+  approves?: boolean;
+  description?: string | null;
+  recommended?: boolean;
+}
+
+export interface DecideApprovalInput {
+  decision?: string;
+  selected_options?: string[];
+  other_text?: string;
+  note?: string;
 }
 
 export interface ApprovalRequest {
@@ -340,15 +456,22 @@ export interface ApprovalRequest {
   channel: string;
   message_seq?: number | null;
   requester_id: string;
+  kind?: ApprovalKind;
   action_kind: string;
   title: string;
   target: string;
   details: string;
   options: string[];
   option_specs?: ApprovalOption[];
+  multi_select?: boolean;
+  allow_other?: boolean;
+  min_selections?: number | null;
+  max_selections?: number | null;
   state: ApprovalState;
   decision?: string | null;
   decision_approved?: boolean | null;
+  selected_options?: string[];
+  decision_text?: string | null;
   decision_note?: string | null;
   decided_by?: string | null;
   decided_at?: string | null;
@@ -366,11 +489,143 @@ export interface ThreadFollow {
   updated_at: string;
 }
 
+export type DispatchRunState =
+  | 'queued'
+  | 'claimed'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'retired';
+
+export type SteerMode = 'queue' | 'interrupt';
+
+export interface DispatchRun {
+  id: string;
+  route_id?: string | null;
+  agent_id: string;
+  project_slug: string;
+  scope_key: string;
+  trigger_seq: number;
+  trigger_author_id: string;
+  state: DispatchRunState;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+  reply_channel: string;
+  permission_profile: PermissionProfile;
+  runtime: string;
+  streams_events: boolean;
+  reply_message_seq?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cost_usd?: number | null;
+  duration_ms?: number | null;
+  event_count: number;
+  cancel_requested_at?: string | null;
+  cancel_requested_by?: string | null;
+}
+
+export interface RunUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cost_usd?: number | null;
+}
+
+export type RunEvent =
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'state';
+      data: { state: DispatchRunState; reason?: string | null };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'text';
+      data: { text: string };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'tool_call';
+      data: {
+        call_id: string;
+        tool: string;
+        summary: string;
+        files: string[];
+      };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'tool_result';
+      data: {
+        call_id: string;
+        ok: boolean;
+        exit_code?: number | null;
+        summary?: string | null;
+      };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'usage';
+      data: RunUsage;
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'steer';
+      data: { author_id: string; text: string; mode: SteerMode };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'error';
+      data: { message: string };
+    };
+
+export interface RunDetailResponse {
+  run: DispatchRun;
+  events: RunEvent[];
+  has_more: boolean;
+  truncated: boolean;
+}
+
+export interface AgentRunStats {
+  agent_id: string;
+  days: number;
+  runs: number;
+  succeeded: number;
+  failed: number;
+  timed_out: number;
+  cancelled: number;
+  active: number;
+  success_rate?: number | null;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  p50_duration_ms?: number | null;
+}
+
 export interface DispatchBootstrapSnapshot {
   control: DispatchControl;
   routes: SessionRoute[];
   waiters: ActiveWaiter[];
   agent_settings?: AgentDispatchSettings[];
+  project_settings?: ProjectDispatchSettings[];
+  active_runs?: DispatchRun[];
 }
 
 export type DerivedAgentState =
@@ -413,6 +668,7 @@ export interface BootstrapResponse {
   active_project?: string | null;
   agents: AgentPresence[];
   items: WorkItem[];
+  milestones?: Milestone[];
   reviews: ReviewRecord[];
   review_summaries?: Record<string, ReviewSummary>;
   locks: ResourceLock[];
@@ -460,6 +716,10 @@ export type ReleaseScene =
   | 'approvals'
   | 'tasks'
   | 'mockups'
+  | 'autonomy'
+  | 'runs'
+  | 'projects'
+  | 'decisions'
   | 'generic';
 
 export interface ReleaseHighlight {
@@ -627,6 +887,24 @@ export type HubEvent =
       };
     }
   | { type: 'session_updated'; data: SessionRoute }
-  | { type: 'approval_updated'; data: ApprovalRequest };
+  | { type: 'approval_updated'; data: ApprovalRequest }
+  | { type: 'run_updated'; data: DispatchRun }
+  | {
+      type: 'run_event';
+      data: {
+        project_slug: string;
+        scope_key: string;
+        agent_id: string;
+        event: RunEvent;
+      };
+    }
+  | { type: 'milestone_updated'; data: Milestone }
+  | {
+      type: 'milestone_deleted';
+      data: {
+        project_slug: string;
+        milestone_id: string;
+      };
+    };
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

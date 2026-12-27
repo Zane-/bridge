@@ -30,6 +30,19 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AttachmentMeta } from '@/types/bridge';
 
+export type ComposerTurnMode = 'auto' | 'discuss' | 'plan' | 'build';
+
+const COMPOSER_TURN_MODES: {
+  key: ComposerTurnMode;
+  label: string;
+  hint: string;
+}[] = [
+  { key: 'auto', label: 'Auto', hint: 'Default routing' },
+  { key: 'discuss', label: 'Discuss', hint: 'Read-only reply' },
+  { key: 'plan', label: 'Plan', hint: 'Plan & Decision card first' },
+  { key: 'build', label: 'Build', hint: 'Edit & verify in worktree' },
+];
+
 export interface ReplyContext {
   seq: number;
   authorId: string;
@@ -219,6 +232,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [showFormatBar, setShowFormatBar] = useState(false);
+    const [turnMode, setTurnMode] = useState<ComposerTurnMode>('auto');
+    const [showModePicker, setShowModePicker] = useState(false);
     const [webScrollY, setWebScrollY] = useState(0);
     const prevValueRef = useRef(value);
 
@@ -679,7 +694,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       if (!canSend) return;
       const parts: string[] = [];
 
-      const textPart = value.trim();
+      const modePrefix = turnMode !== 'auto' ? `[mode: ${turnMode}] ` : '';
+      const textPart = `${modePrefix}${value.trim()}`.trim();
       if (textPart) parts.push(textPart);
 
       for (const att of readyAttachments) {
@@ -698,7 +714,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       clearTypingState(false);
       await onSend(finalBody);
       setAttachments([]);
-    }, [canSend, clearTypingState, onSend, readyAttachments, value]);
+      setTurnMode('auto');
+      setShowModePicker(false);
+    }, [canSend, clearTypingState, onSend, readyAttachments, turnMode, value]);
 
     const handleKeyPress = useCallback(
       (e: { nativeEvent: unknown; preventDefault?: () => void }) => {
@@ -1166,6 +1184,94 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                   </Text>
                 </Pressable>
               ))}
+            </>
+          ) : null}
+
+          {/* Discuss / Plan / Build Turn Mode Toggle */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Select turn mode"
+            onPress={() => setShowModePicker((prev) => !prev)}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: radius.full,
+              backgroundColor:
+                turnMode !== 'auto' || showModePicker || pressed
+                  ? colors.accentSoft
+                  : colors.surfaceMuted,
+              borderWidth: 1,
+              borderColor:
+                turnMode !== 'auto' || showModePicker || pressed
+                  ? colors.accentBorder
+                  : colors.borderSubtle,
+            })}
+          >
+            <Icon
+              name={turnMode === 'build' ? 'terminal' : turnMode === 'plan' ? 'sparkles' : 'message'}
+              size={12}
+              color={turnMode !== 'auto' || showModePicker ? colors.accent : colors.textSecondary}
+            />
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color:
+                    turnMode !== 'auto' || showModePicker ? colors.accent : colors.textSecondary,
+                  fontWeight: '700',
+                },
+              ]}
+            >
+              {turnMode === 'auto'
+                ? 'Mode'
+                : COMPOSER_TURN_MODES.find((m) => m.key === turnMode)?.label ?? 'Mode'}
+            </Text>
+          </Pressable>
+
+          {showModePicker ? (
+            <>
+              {COMPOSER_TURN_MODES.map((m) => {
+                const active = turnMode === m.key;
+                return (
+                  <Pressable
+                    key={m.key}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: active }}
+                    accessibilityLabel={`${m.label} mode: ${m.hint}`}
+                    onPress={() => {
+                      setTurnMode(m.key);
+                      setShowModePicker(false);
+                    }}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: 9,
+                      paddingVertical: 5,
+                      borderRadius: radius.full,
+                      backgroundColor: active
+                        ? colors.accent
+                        : pressed
+                          ? colors.accentSoft
+                          : colors.surfaceRaised,
+                      borderWidth: 1,
+                      borderColor: active ? colors.accent : colors.borderSubtle,
+                    })}
+                  >
+                    <Text
+                      style={[
+                        typography.caption,
+                        {
+                          color: active ? colors.onAccent : colors.textSecondary,
+                          fontWeight: active ? '700' : '600',
+                        },
+                      ]}
+                    >
+                      {m.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </>
           ) : null}
         </ScrollView>

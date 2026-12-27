@@ -8,7 +8,9 @@ import { MessageActions } from '@/components/message-actions';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
+import { formatMessageDeepLink } from '@/lib/bridge-links';
 import { formatSourceLabel } from '@/lib/format';
+import { useBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, Message } from '@/types/bridge';
 
@@ -113,12 +115,16 @@ function MessageRowInner({
   onTogglePin,
 }: MessageRowProps) {
   const { colors } = useAppTheme();
+  const { copyText } = useBridgeMedia();
   const isVerifiedAdmin = item.author_role === 'admin';
   const isVerifiedAgent = item.author_role === 'agent';
 
   const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
   const handleReply = useCallback(() => onReply(item), [onReply, item]);
   const handleTogglePin = useCallback(() => onTogglePin(item), [onTogglePin, item]);
+  const handleCopyLink = useCallback(() => {
+    void copyText(formatMessageDeepLink(item), `Copied link to #${item.seq}`);
+  }, [copyText, item]);
 
   if (variant === 'card') {
     const cardBg = highlighted
@@ -177,6 +183,7 @@ function MessageRowInner({
             pinBusy={pinBusy}
             onQuote={handleQuote}
             onReply={handleReply}
+            onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
           />
         </View>
@@ -249,6 +256,7 @@ function MessageRowInner({
             pinBusy={pinBusy}
             onQuote={handleQuote}
             onReply={handleReply}
+            onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
           />
         </View>

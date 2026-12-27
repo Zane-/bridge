@@ -33,12 +33,30 @@ export interface RichTextProps {
   content: string;
   foldLong?: boolean;
   selectable?: boolean;
+  /** Optional stable key (e.g. `msg:<seq>`) to remember Show-more expansion across list virtualization unmounts. */
+  persistKey?: string;
+}
+
+const MAX_EXPANDED_KEYS = 200;
+const expandedRichTextKeys = new Set<string>();
+
+function rememberExpandedKey(key: string, expanded: boolean): void {
+  if (expanded) {
+    expandedRichTextKeys.add(key);
+    if (expandedRichTextKeys.size > MAX_EXPANDED_KEYS) {
+      const oldest = expandedRichTextKeys.values().next().value;
+      if (oldest !== undefined) expandedRichTextKeys.delete(oldest);
+    }
+  } else {
+    expandedRichTextKeys.delete(key);
+  }
 }
 
 export const RichText = React.memo(function RichText({
   content,
   foldLong = false,
   selectable = true,
+  persistKey,
 }: RichTextProps) {
   const { colors } = useAppTheme();
   const router = useRouter();
@@ -53,7 +71,16 @@ export const RichText = React.memo(function RichText({
     setActiveChannel,
     showToast,
   } = useBridgeMedia();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(() =>
+    Boolean(persistKey && expandedRichTextKeys.has(persistKey)),
+  );
+  const toggleExpanded = useCallback(() => {
+    setExpanded((prev) => {
+      const next = !prev;
+      if (persistKey) rememberExpandedKey(persistKey, next);
+      return next;
+    });
+  }, [persistKey]);
 
   const handleOpenBridgeLink = useCallback(
     (target: BridgeLinkTarget) => {
@@ -662,7 +689,7 @@ export const RichText = React.memo(function RichText({
       {foldable ? (
         <Pressable
           accessibilityRole="button"
-          onPress={() => setExpanded((prev) => !prev)}
+          onPress={toggleExpanded}
           style={({ pressed }) => ({
             alignSelf: 'flex-start',
             paddingVertical: spacing.xs,

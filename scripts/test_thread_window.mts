@@ -11,6 +11,7 @@ import {
   revealReplyIndex,
   shouldFoldRawMarkdown,
   THREAD_LOAD_OLDER_STEP,
+  toListIndex,
   toVisibleReplyIndex,
 } from '../app/src/lib/thread-window.ts';
 import type { AgentPresence } from '../app/src/types/bridge.ts';
@@ -55,6 +56,13 @@ test('expandEarlierWindow and revealReplyIndex cleanly reveal earlier search/jum
 
   // Near-start target clamps cleanly to 0
   assert.equal(revealReplyIndex(start, 1), 0);
+
+  // Inverted list maps newest reply (allIndex=199 in 35-item slice starting at 165) to index 0
+  assert.equal(toListIndex(199, 165, 35, true), 0);
+  assert.equal(toListIndex(165, 165, 35, true), 34);
+  assert.equal(toListIndex(199, 165, 35, false), 34);
+  assert.equal(toListIndex(165, 165, 35, false), 0);
+  assert.equal(toListIndex(100, 165, 35, true), -1);
 });
 
 test('reconcileAgentProfilesMap preserves exact Map reference across presence heartbeats and status churn', () => {

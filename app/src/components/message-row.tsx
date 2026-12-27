@@ -297,7 +297,7 @@ function MessageRowInner({
         }
       />
     ) : (
-      <RichText content={item.body} foldLong={foldLong} />
+      <RichText content={item.body} foldLong={foldLong} persistKey={`msg:${item.seq}`} />
     );
 
   if (variant === 'card') {

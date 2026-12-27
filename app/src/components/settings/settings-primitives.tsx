@@ -103,21 +103,23 @@ export function SettingsGroup({
   footer,
   children,
 }: {
-  title: string;
+  title?: string;
   footer?: string;
   children: React.ReactNode;
 }) {
   const { colors } = useAppTheme();
   return (
     <View style={{ gap: spacing.xs }}>
-      <Text
-        style={[
-          typography.sectionTitle,
-          { color: colors.textMuted, paddingHorizontal: spacing.xs },
-        ]}
-      >
-        {title}
-      </Text>
+      {title ? (
+        <Text
+          style={[
+            typography.sectionTitle,
+            { color: colors.textMuted, paddingHorizontal: spacing.xs },
+          ]}
+        >
+          {title}
+        </Text>
+      ) : null}
       <View
         style={{
           backgroundColor: colors.surface,

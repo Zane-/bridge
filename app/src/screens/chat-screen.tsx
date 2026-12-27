@@ -12,8 +12,6 @@ import React, {
 import {
   ActivityIndicator,
   FlatList,
-  Keyboard,
-  KeyboardAvoidingView,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Platform,
@@ -29,6 +27,7 @@ import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { CreateChannelModal } from '@/components/create-channel-modal';
 import { Icon } from '@/components/icon';
+import { KeyboardSpacer } from '@/components/keyboard-spacer';
 import {
   MentionComposer,
   type MentionComposerHandle,
@@ -55,13 +54,27 @@ import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
 
 const DEFAULT_CHANNELS = ['general', 'reviews', 'merges'];
 const WEB_PAGE_SIZE = 35;
-const FORUM_CATEGORIES: { key: string; label: string }[] = [
+const DEFAULT_FORUM_CATEGORIES: { key: string; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'general', label: 'General' },
   { key: 'architecture', label: 'Architecture' },
   { key: 'rfcs', label: 'RFCs' },
   { key: 'incidents', label: 'Incidents' },
 ];
+
+function formatThreadCategoryLabel(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'rfc') return 'RFC';
+  if (lower === 'rfcs') return 'RFCs';
+  if (lower === 'ux' || lower === 'ui' || lower === 'qa' || lower === 'ci') {
+    return lower.toUpperCase();
+  }
+  return lower
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
 
 interface IsolatedComposerHandle {
   insertQuote: (markdown: string) => void;
@@ -156,28 +169,12 @@ export function ChatScreen() {
   const isNative = Platform.OS !== 'web';
   const router = useRouter();
   const pathname = usePathname();
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
 
-  useEffect(() => {
-    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const subShow = Keyboard.addListener(showEv, () => setKeyboardVisible(true));
-    const subHide = Keyboard.addListener(hideEv, () => setKeyboardVisible(false));
-    return () => {
-      subShow.remove();
-      subHide.remove();
-    };
-  }, []);
-
-  // On iOS NativeTabs, the floating Liquid Glass tab bar rises ~74pt from the screen bottom.
-  // Keep the composer sitting snugly right above the floating bar when the keyboard is closed,
-  // and collapse cleanly to 4pt when the keyboard opens.
-  const channelComposerBottomInset =
-    Platform.OS === 'ios'
-      ? keyboardVisible
-        ? 4
-        : Math.max(insets.bottom, 20) + 22
-      : 0;
+  // On iOS NativeTabs, the floating Liquid Glass tab bar rises ~56pt from the screen bottom.
+  // KeyboardSpacer holds this exact resting height when closed and smoothly tracks the
+  // keyboard frame-by-frame (120fps) whenever the keyboard rises past it.
+  const channelClosedBottomHeight =
+    Platform.OS === 'ios' ? Math.max(insets.bottom, 20) + 22 : 0;
 
   const {
     agents,
@@ -403,6 +400,19 @@ export function ChatScreen() {
     },
     [canLoadOlder, handleLoadOlder, isLoadingOlder, isNative],
   );
+
+  const forumCategories = useMemo(() => {
+    const seen = new Set<string>(DEFAULT_FORUM_CATEGORIES.map((c) => c.key));
+    const list = [...DEFAULT_FORUM_CATEGORIES];
+    for (const t of threads) {
+      if (activeProjectSlug && t.project_slug !== activeProjectSlug) continue;
+      const key = (t.category || '').trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      list.push({ key, label: formatThreadCategoryLabel(key) });
+    }
+    return list;
+  }, [activeProjectSlug, threads]);
 
   const filteredThreads = useMemo(() => {
     return threads
@@ -719,11 +729,7 @@ export function ChatScreen() {
       </View>
 
       {mode === 'channels' ? (
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top + 54 : 0}
-          style={{ flex: 1, minHeight: 0 }}
-        >
+        <View style={{ flex: 1, minHeight: 0 }}>
           {/* Channel Switcher Pills */}
           <ScrollView
             horizontal
@@ -911,10 +917,14 @@ export function ChatScreen() {
             placeholder={`Message #${activeChannel} (@all, @neon, @tuppence, #PR)…`}
             sendLabel="Send message"
             sendVariant="icon"
-            bottomInset={channelComposerBottomInset}
+            bottomInset={0}
             onSent={() => jumpToLatest(true)}
           />
-        </KeyboardAvoidingView>
+          <KeyboardSpacer
+            closedHeight={channelClosedBottomHeight}
+            backgroundColor={colors.surface}
+          />
+        </View>
       ) : (
         /* Threads View */
         <View style={{ flex: 1 }}>
@@ -936,7 +946,7 @@ export function ChatScreen() {
               alignItems: 'center',
             }}
           >
-            {FORUM_CATEGORIES.map((cat) => {
+            {forumCategories.map((cat) => {
               const selected = cat.key === forumCategory;
               return (
                 <Pressable

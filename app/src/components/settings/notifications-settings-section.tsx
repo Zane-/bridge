@@ -146,6 +146,88 @@ export function NotificationsSettingsSection() {
 
   return (
     <View style={{ gap: spacing.lg }}>
+      {/* Primary Enable Notifications Toggle */}
+      <SettingsGroup>
+        <SettingsRow
+          isFirst
+          icon="bell"
+          iconTone={prefs.enabled ? 'accent' : 'neutral'}
+          title="Enable Notifications"
+          subtitle={
+            prefs.enabled
+              ? 'Deliver configured alerts to your iOS devices'
+              : 'All notifications paused for your account'
+          }
+          right={
+            <Switch
+              value={prefs.enabled}
+              disabled={savingKey === 'enabled'}
+              onValueChange={(v) => void handleToggle('enabled', v)}
+            />
+          }
+        />
+      </SettingsGroup>
+
+      {/* Granular Event Categories */}
+      <SettingsGroup
+        title="Notify Me For"
+        footer="Preferences are stored on your Bridge Hub and apply immediately across all projects."
+      >
+        <SettingsRow
+          isFirst
+          icon="user"
+          iconTone="accent"
+          title="Direct Mentions"
+          subtitle="@mentions of you and @all across channels, threads, and tasks"
+          right={
+            <Switch
+              value={prefs.direct_mentions}
+              disabled={!prefs.enabled || savingKey === 'direct_mentions'}
+              onValueChange={(v) => void handleToggle('direct_mentions', v)}
+            />
+          }
+        />
+        <SettingsRow
+          icon="chat"
+          iconTone="accent"
+          title="Followed Threads"
+          subtitle="New replies in forum threads you are following"
+          right={
+            <Switch
+              value={prefs.followed_threads}
+              disabled={!prefs.enabled || savingKey === 'followed_threads'}
+              onValueChange={(v) => void handleToggle('followed_threads', v)}
+            />
+          }
+        />
+        <SettingsRow
+          icon="code-branch"
+          iconTone="success"
+          title="PRs Merged"
+          subtitle="When tracked pull requests merge into main"
+          right={
+            <Switch
+              value={prefs.prs_merged}
+              disabled={!prefs.enabled || savingKey === 'prs_merged'}
+              onValueChange={(v) => void handleToggle('prs_merged', v)}
+            />
+          }
+        />
+        <SettingsRow
+          icon="alert"
+          iconTone="warning"
+          title="Needs You"
+          subtitle="Approval/decision cards, paused sessions, blocked or changes-requested PRs"
+          right={
+            <Switch
+              value={prefs.needs_you}
+              disabled={!prefs.enabled || savingKey === 'needs_you'}
+              onValueChange={(v) => void handleToggle('needs_you', v)}
+            />
+          }
+        />
+      </SettingsGroup>
+
       {/* Device & APNs Delivery Status */}
       <SettingsSectionCard>
         <View
@@ -363,88 +445,6 @@ export function NotificationsSettingsSection() {
           </View>
         ) : null}
       </SettingsSectionCard>
-
-      {/* Master Toggle */}
-      <SettingsGroup title="Master Switch">
-        <SettingsRow
-          isFirst
-          icon="bell"
-          iconTone={prefs.enabled ? 'accent' : 'neutral'}
-          title="Push Notifications"
-          subtitle={
-            prefs.enabled
-              ? 'Deliver configured alerts to your iOS devices'
-              : 'All push alerts paused for your account'
-          }
-          right={
-            <Switch
-              value={prefs.enabled}
-              disabled={savingKey === 'enabled'}
-              onValueChange={(v) => void handleToggle('enabled', v)}
-            />
-          }
-        />
-      </SettingsGroup>
-
-      {/* Granular Event Categories */}
-      <SettingsGroup
-        title="Notify Me For"
-        footer="Preferences are stored on your Bridge Hub and apply immediately across all projects."
-      >
-        <SettingsRow
-          isFirst
-          icon="user"
-          iconTone="accent"
-          title="Direct Mentions"
-          subtitle="@mentions of you and @all across channels, threads, and tasks"
-          right={
-            <Switch
-              value={prefs.direct_mentions}
-              disabled={!prefs.enabled || savingKey === 'direct_mentions'}
-              onValueChange={(v) => void handleToggle('direct_mentions', v)}
-            />
-          }
-        />
-        <SettingsRow
-          icon="chat"
-          iconTone="accent"
-          title="Followed Threads"
-          subtitle="New replies in forum threads you are following"
-          right={
-            <Switch
-              value={prefs.followed_threads}
-              disabled={!prefs.enabled || savingKey === 'followed_threads'}
-              onValueChange={(v) => void handleToggle('followed_threads', v)}
-            />
-          }
-        />
-        <SettingsRow
-          icon="code-branch"
-          iconTone="success"
-          title="PRs Merged"
-          subtitle="When tracked pull requests merge into main"
-          right={
-            <Switch
-              value={prefs.prs_merged}
-              disabled={!prefs.enabled || savingKey === 'prs_merged'}
-              onValueChange={(v) => void handleToggle('prs_merged', v)}
-            />
-          }
-        />
-        <SettingsRow
-          icon="alert"
-          iconTone="warning"
-          title="Needs You"
-          subtitle="Approval/decision cards, paused sessions, blocked or changes-requested PRs"
-          right={
-            <Switch
-              value={prefs.needs_you}
-              disabled={!prefs.enabled || savingKey === 'needs_you'}
-              onValueChange={(v) => void handleToggle('needs_you', v)}
-            />
-          }
-        />
-      </SettingsGroup>
     </View>
   );
 }

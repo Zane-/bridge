@@ -6,6 +6,7 @@ import { StatusBar } from 'expo-status-bar';
 import React, { useEffect } from 'react';
 import { ActivityIndicator, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate } from '@/components/auth-gate';
@@ -154,13 +155,15 @@ function AppNavigator() {
 export default function RootLayout() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <SafeAreaProvider>
-        <AppThemeProvider>
-          <BridgeStoreProvider>
-            <AppNavigator />
-          </BridgeStoreProvider>
-        </AppThemeProvider>
-      </SafeAreaProvider>
+      <KeyboardProvider enabled={Platform.OS !== 'web'}>
+        <SafeAreaProvider>
+          <AppThemeProvider>
+            <BridgeStoreProvider>
+              <AppNavigator />
+            </BridgeStoreProvider>
+          </AppThemeProvider>
+        </SafeAreaProvider>
+      </KeyboardProvider>
     </GestureHandlerRootView>
   );
 }

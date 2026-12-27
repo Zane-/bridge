@@ -19,12 +19,37 @@ import { ModalHeader } from '@/components/modal-header';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
-const CATEGORIES: { id: string; label: string }[] = [
+const DEFAULT_CATEGORIES: { id: string; label: string }[] = [
   { id: 'general', label: 'General' },
   { id: 'architecture', label: 'Architecture' },
   { id: 'rfcs', label: 'RFCs' },
   { id: 'incidents', label: 'Incidents' },
 ];
+
+function formatCategoryLabel(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'rfc') return 'RFC';
+  if (lower === 'rfcs') return 'RFCs';
+  if (lower === 'ux' || lower === 'ui' || lower === 'qa' || lower === 'ci') {
+    return lower.toUpperCase();
+  }
+  return lower
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function normalizeCategoryId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s_-]/g, '')
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+}
 
 /**
  * Tracks mobile browser visualViewport keyboard height so web mobile sheets
@@ -58,10 +83,13 @@ export function NewThreadScreen() {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { createThread, activeProject, agents, caller } = useBridgeStore();
+  const { createThread, activeProject, activeProjectSlug, threads, agents, caller } = useBridgeStore();
 
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState('general');
+  const [customCategories, setCustomCategories] = useState<{ id: string; label: string }[]>([]);
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategoryDraft, setNewCategoryDraft] = useState('');
   const [tagsRaw, setTagsRaw] = useState('');
   const [body, setBody] = useState('');
   const [pinned, setPinned] = useState(false);
@@ -69,6 +97,45 @@ export function NewThreadScreen() {
   const [error, setError] = useState<string | null>(null);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [bodyFocused, setBodyFocused] = useState(false);
+
+  const categoryInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+
+  const availableCategories = useMemo(() => {
+    const seen = new Set<string>(DEFAULT_CATEGORIES.map((c) => c.id));
+    const list = [...DEFAULT_CATEGORIES];
+    for (const t of threads) {
+      if (activeProjectSlug && t.project_slug !== activeProjectSlug) continue;
+      const id = normalizeCategoryId(t.category || '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      list.push({ id, label: formatCategoryLabel(id) });
+    }
+    for (const c of customCategories) {
+      if (!c.id || seen.has(c.id)) continue;
+      seen.add(c.id);
+      list.push(c);
+    }
+    return list;
+  }, [activeProjectSlug, customCategories, threads]);
+
+  const handleCommitNewCategory = useCallback(() => {
+    const id = normalizeCategoryId(newCategoryDraft);
+    if (!id) {
+      setAddingCategory(false);
+      setNewCategoryDraft('');
+      return;
+    }
+    const label = newCategoryDraft.trim().length <= 32 ? newCategoryDraft.trim() : formatCategoryLabel(id);
+    setCustomCategories((prev) =>
+      prev.some((c) => c.id === id) ? prev : [...prev, { id, label: formatCategoryLabel(label) }],
+    );
+    setCategory(id);
+    setNewCategoryDraft('');
+    setAddingCategory(false);
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+  }, [newCategoryDraft]);
 
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const bodyInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
@@ -247,7 +314,7 @@ export function NewThreadScreen() {
             CATEGORY
           </Text>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-            {CATEGORIES.map((cat) => {
+            {availableCategories.map((cat) => {
               const selected = category === cat.id;
               return (
                 <Pressable
@@ -283,7 +350,118 @@ export function NewThreadScreen() {
                 </Pressable>
               );
             })}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Create new category"
+              onPress={() => {
+                if (Platform.OS !== 'web') {
+                  void Haptics.selectionAsync().catch(() => {});
+                }
+                setAddingCategory((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setTimeout(() => categoryInputRef.current?.focus(), 40);
+                  } else {
+                    setNewCategoryDraft('');
+                  }
+                  return next;
+                });
+              }}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                minHeight: 34,
+                paddingHorizontal: spacing.sm + 4,
+                borderRadius: radius.full,
+                backgroundColor: addingCategory ? colors.accentSoft : colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: addingCategory ? colors.accentBorder : colors.border,
+                opacity: pressed ? 0.78 : 1,
+              })}
+            >
+              <Icon name="plus" size={13} color={colors.accent} />
+              <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
+                New
+              </Text>
+            </Pressable>
           </View>
+
+          {addingCategory ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.xs,
+                marginTop: 4,
+              }}
+            >
+              <TextInput
+                ref={categoryInputRef}
+                value={newCategoryDraft}
+                onChangeText={setNewCategoryDraft}
+                placeholder="New category (e.g. design, ops, roadmap)"
+                placeholderTextColor={colors.textMuted}
+                autoCapitalize="words"
+                returnKeyType="done"
+                maxLength={32}
+                onSubmitEditing={handleCommitNewCategory}
+                style={[
+                  typography.subhead,
+                  {
+                    flex: 1,
+                    minHeight: 38,
+                    backgroundColor: colors.surface,
+                    color: colors.text,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                    paddingHorizontal: spacing.md,
+                  },
+                ]}
+              />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Add category"
+                disabled={!normalizeCategoryId(newCategoryDraft)}
+                onPress={handleCommitNewCategory}
+                style={({ pressed }) => ({
+                  minHeight: 38,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.accent,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: !normalizeCategoryId(newCategoryDraft) ? 0.4 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                  Add
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel new category"
+                onPress={() => {
+                  setAddingCategory(false);
+                  setNewCategoryDraft('');
+                }}
+                style={{
+                  width: 34,
+                  height: 38,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="close" size={14} color={colors.textMuted} />
+              </Pressable>
+            </View>
+          ) : null}
         </View>
 
         <View style={{ gap: 6 }}>

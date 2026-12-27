@@ -10,19 +10,23 @@ pub mod hub_client;
 pub mod prompt;
 pub mod router;
 pub mod runner;
+pub mod worktree;
 
 pub use config::{
-    AgentDispatchConfig, ConfigError, DEFAULT_CLAUDE_READ_REVIEW_TOOLS, DEFAULT_DAILY_TURN_CAP,
-    DEFAULT_DISPATCH_HUB_URL, DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES,
-    DEFAULT_MAX_CONCURRENT, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS,
-    DEFAULT_ROTATE_AFTER_TURNS, DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime,
-    PERMITTED_READ_REVIEW_TOOLS, ProjectDispatchConfig, starter_config_toml,
+    AgentDispatchConfig, ConfigError, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+    DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, DEFAULT_DAILY_TURN_CAP, DEFAULT_DISPATCH_HUB_URL,
+    DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES, DEFAULT_MAX_CONCURRENT,
+    DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS, DEFAULT_ROTATE_AFTER_TURNS,
+    DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime, PERMITTED_READ_REVIEW_TOOLS,
+    PERMITTED_WORKTREE_EDIT_TOOLS, ProjectDispatchConfig, starter_config_toml,
 };
 pub use driver::{
     AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
-    ClaudeDriver, CommandSpec, DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver,
-    ParsedCliOutput, build_agy_read_only_settings_json, build_bridge_only_mcp_json,
-    driver_for_agent, execute_command_spec, parse_cli_json_output,
+    CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS, CLAUDE_WORKTREE_EDIT_TOOLS, ClaudeDriver, CommandSpec,
+    DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver, ParsedCliOutput,
+    build_agy_read_only_settings_json, build_agy_worktree_edit_settings_json,
+    build_bridge_only_mcp_json, build_bridge_only_mcp_json_for_profile, driver_for_agent,
+    execute_command_spec, parse_cli_json_output,
 };
 pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
@@ -30,5 +34,10 @@ pub use router::{
     ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown, extract_pr_numbers,
     has_active_waiter, is_trusted_role, is_trusted_source, message_targets_agent, resolve_scope,
+    resolve_turn_permission_profile,
 };
 pub use runner::{DispatchStats, DispatcherRunner, RunOptions};
+pub use worktree::{
+    WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,
+    default_worktree_root, ensure_worktree, existing_worktree, resolve_worktree_location,
+};

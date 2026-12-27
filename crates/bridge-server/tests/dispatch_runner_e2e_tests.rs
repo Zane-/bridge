@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bridge_core::{
-    AgentRole, DispatchRouteFilter, MessageSource, PermissionProfile, PostMessage, SessionState,
-    UpsertProject,
+    AgentRole, CreateThread, DispatchRouteFilter, MessageSource, PermissionProfile, PostMessage,
+    SessionState, UpsertProject,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, DispatchConfig, DispatcherRunner, DriverRuntime, MockDriver,
@@ -536,5 +536,195 @@ async fn coalesced_agent_message_behind_human_preserves_human_priority() -> Resu
         .await?;
     assert_eq!(routes[0].state, SessionState::Idle);
     assert_eq!(routes[0].consecutive_agent_turns, 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn phase2_worktree_edit_human_escalation_and_agent_downgrade_e2e() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("bridge-e2e-wt-{}-{nonce}", std::process::id()));
+    let repo = base.join("repo");
+    let wt_root = base.join("worktrees");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::write(repo.join("README.md"), "# E2E Repo\n")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Bridge E2E"][..],
+        &["config", "user.email", "e2e@example.invalid"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?;
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    server
+        .store
+        .upsert_project(UpsertProject {
+            slug: "penny".to_string(),
+            name: "Penny".to_string(),
+            repo: Some("Zane-/penny".to_string()),
+            default_branch: "main".to_string(),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+
+    let mut cfg = make_test_config(&server.base_url, 4);
+    cfg.projects.get_mut("penny").unwrap().cwd = repo.clone();
+    cfg.agents[0].permission_profile = PermissionProfile::WorktreeEdit;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("opus-mac".to_string(), mock.clone());
+    let mut tokens = BTreeMap::new();
+    tokens.insert("opus-mac".to_string(), opus_tok);
+
+    let runner =
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &tokens, &drivers, false)?
+            .with_worktree_root(wt_root.clone());
+
+    let thread = server
+        .store
+        .create_thread(CreateThread {
+            project_slug: "penny".to_string(),
+            title: "Phase 2 test".to_string(),
+            category: Some("architecture".to_string()),
+            body: "Ship Phase 2".to_string(),
+            author_id: "zane".to_string(),
+            author_model: None,
+            tags: vec![],
+            pinned: false,
+        })
+        .await?;
+    let thread_ch = format!("thread:{}", thread.id);
+    let expected_branch = format!(
+        "bridge/opus-mac/thread-{}",
+        thread
+            .id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    );
+
+    // 1. Verified Admin Web message escalates to WorktreeEdit inside an isolated git worktree.
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: thread_ch.clone(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac implement phase 2".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(0),
+        })
+        .await?;
+
+    let calls_1 = mock.recorded_calls();
+    assert_eq!(calls_1.len(), 1);
+    assert_eq!(
+        calls_1[0].permission_profile,
+        PermissionProfile::WorktreeEdit
+    );
+    assert!(
+        calls_1[0].cwd.starts_with(&wt_root),
+        "expected isolated worktree cwd under {}, got {}",
+        wt_root.display(),
+        calls_1[0].cwd.display()
+    );
+    assert!(
+        calls_1[0]
+            .prompt
+            .contains(&format!("Worktree branch: {expected_branch}"))
+    );
+
+    let routes_1 = server
+        .store
+        .list_session_routes(DispatchRouteFilter::default())
+        .await?;
+    assert_eq!(routes_1.len(), 1);
+    assert_eq!(
+        routes_1[0].permission_profile,
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        routes_1[0].worktree_branch.as_deref(),
+        Some(expected_branch.as_str())
+    );
+    let wt_path = PathBuf::from(&routes_1[0].cwd);
+    assert!(wt_path.join(".git").exists());
+
+    // 2. Peer agent message in the same thread MUST downgrade to ReadReviewReply (no escalation),
+    //    while reusing the existing worktree cwd read-only so CLI resume stays aligned.
+    let after_seq = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: thread_ch,
+            author_id: "neon-mac".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "@opus-mac quick status check?".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Mcp,
+            external_ref: None,
+        })
+        .await?
+        .seq;
+
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(after_seq - 1),
+        })
+        .await?;
+
+    let calls_2 = mock.recorded_calls();
+    assert_eq!(calls_2.len(), 2);
+    assert_eq!(
+        calls_2[1].permission_profile,
+        PermissionProfile::ReadReviewReply,
+        "agent-to-agent turn must NEVER escalate to worktree_edit"
+    );
+    assert_eq!(calls_2[1].cwd, wt_path);
+    assert!(
+        !calls_2[1]
+            .allowed_tools
+            .iter()
+            .any(|t| t == "Edit" || t == "Write"),
+        "downgraded turn must strip write tools: {:?}",
+        calls_2[1].allowed_tools
+    );
+
+    let _ = bridge_dispatch::cleanup_worktree_if_clean(&wt_root, &wt_path);
+    let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }

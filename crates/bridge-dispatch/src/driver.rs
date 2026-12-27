@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bridge_core::{DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile};
+use bridge_core::{
+    DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile,
+};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,8 +19,57 @@ use uuid::Uuid;
 
 use crate::config::AgentDispatchConfig;
 
-/// Explicit minimal built-in tools enabled under `claude --restricted --tools`.
+/// Explicit minimal built-in tools enabled under `claude --restricted --tools` in `ReadReviewReply`.
 pub const CLAUDE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob,Bash";
+
+/// Explicit built-in tools enabled under `claude --restricted --tools` in `WorktreeEdit` (confined to worktree `cwd`).
+pub const CLAUDE_WORKTREE_EDIT_TOOLS: &str =
+    "Read,Grep,Glob,Write,Edit,MultiEdit,NotebookEdit,Bash";
+
+/// Hard-denied secrets, merge, force-push, and live-service commands passed via `--disallowedTools`
+/// in `WorktreeEdit` mode.
+pub const CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS: &[&str] = &[
+    "WebFetch",
+    "Bash(gh pr merge:*)",
+    "Bash(git push * main*)",
+    "Bash(git push * master*)",
+    "Bash(git push --force*)",
+    "Bash(git push -f*)",
+    "Bash(git push --no-verify*)",
+    "Bash(launchctl:*)",
+    "Bash(docker compose * up*)",
+    "Bash(rm -rf /*)",
+    "Read(.env)",
+    "Read(.env.*)",
+    "Read(**/.env)",
+    "Read(**/.env.*)",
+    "Read(*.token)",
+    "Read(**/*.token)",
+    "Read(*.local.toml)",
+    "Read(**/*.local.toml)",
+    "Grep(.env)",
+    "Grep(.env.*)",
+    "Grep(*.token)",
+    "Grep(**/*.token)",
+    "Grep(*.local.toml)",
+    "Grep(**/*.local.toml)",
+    "Edit(.env)",
+    "Edit(.env.*)",
+    "Edit(**/.env)",
+    "Edit(**/.env.*)",
+    "Edit(*.token)",
+    "Edit(**/*.token)",
+    "Edit(*.local.toml)",
+    "Edit(**/*.local.toml)",
+    "Write(.env)",
+    "Write(.env.*)",
+    "Write(**/.env)",
+    "Write(**/.env.*)",
+    "Write(*.token)",
+    "Write(**/*.token)",
+    "Write(*.local.toml)",
+    "Write(**/*.local.toml)",
+];
 
 /// Hard-denied write, code-execution, git `--output`, and secret-read rules passed via
 /// `--disallowedTools` in `ReadReviewReply` mode.
@@ -194,9 +245,14 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Builds the Bridge-only Streamable HTTP MCP JSON payload for `claude --mcp-config`.
+/// Builds the Bridge-only Streamable HTTP MCP JSON payload for `claude --mcp-config` with an
+/// explicit server-enforced [`PermissionProfile`] header.
 #[must_use]
-pub fn build_bridge_only_mcp_json(hub_url: &str, bearer_token: &str) -> String {
+pub fn build_bridge_only_mcp_json_for_profile(
+    hub_url: &str,
+    bearer_token: &str,
+    profile: PermissionProfile,
+) -> String {
     let base = hub_url.trim().trim_end_matches('/');
     let payload = json!({
         "mcpServers": {
@@ -206,11 +262,23 @@ pub fn build_bridge_only_mcp_json(hub_url: &str, bearer_token: &str) -> String {
                 "headers": {
                     "Authorization": format!("Bearer {}", bearer_token.trim()),
                     DISPATCHED_SESSION_HEADER: "1",
+                    DISPATCHED_PROFILE_HEADER: profile.as_str(),
                 }
             }
         }
     });
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Builds the Bridge-only Streamable HTTP MCP JSON payload for `claude --mcp-config` in
+/// `read_review_reply` mode.
+#[must_use]
+pub fn build_bridge_only_mcp_json(hub_url: &str, bearer_token: &str) -> String {
+    build_bridge_only_mcp_json_for_profile(
+        hub_url,
+        bearer_token,
+        PermissionProfile::ReadReviewReply,
+    )
 }
 
 /// Claude Code CLI driver (`claude -p --session-id/--resume --strict-mcp-config`).
@@ -238,12 +306,6 @@ impl ClaudeDriver {
         req: &DriverTurnRequest,
         mcp_config_path: &Path,
     ) -> Result<CommandSpec, DriverError> {
-        if req.permission_profile != PermissionProfile::ReadReviewReply {
-            return Err(DriverError::Precondition(format!(
-                "ClaudeDriver only permits read_review_reply in Phase 1, got {}",
-                req.permission_profile
-            )));
-        }
         let sid = req.session_id.trim();
         if sid.is_empty() {
             return Err(DriverError::Precondition(
@@ -251,13 +313,23 @@ impl ClaudeDriver {
             ));
         }
 
+        let (tools_arg, disallowed_tools) = match req.permission_profile {
+            PermissionProfile::ReadReviewReply => {
+                (CLAUDE_READ_ONLY_TOOLS, CLAUDE_READ_ONLY_DISALLOWED_TOOLS)
+            }
+            PermissionProfile::WorktreeEdit => (
+                CLAUDE_WORKTREE_EDIT_TOOLS,
+                CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS,
+            ),
+        };
+
         let mut args = vec![
             "-p".to_string(),
             "--output-format".to_string(),
             "json".to_string(),
             "--restricted".to_string(),
             "--tools".to_string(),
-            CLAUDE_READ_ONLY_TOOLS.to_string(),
+            tools_arg.to_string(),
             "--permission-mode".to_string(),
             "dontAsk".to_string(),
             "--permission-prompts".to_string(),
@@ -288,7 +360,7 @@ impl ClaudeDriver {
             args.push(allowed);
         }
         args.push("--disallowedTools".to_string());
-        args.push(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.join(","));
+        args.push(disallowed_tools.join(","));
 
         if let Some(model) = req
             .model
@@ -357,6 +429,7 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
             "deny": [
                 "write_file(*)",
                 "mcp(bridge/*)",
+                "mcp(bridge-dispatched-edit/*)",
                 format!("read_file({})", env_path.to_string_lossy()),
                 format!("read_file({})", env_local_path.to_string_lossy()),
                 format!("read_file({})", env_prod_path.to_string_lossy()),
@@ -366,6 +439,98 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
                 "read_file(**/*.local.toml)",
                 "command(git log --output)",
                 "command(git diff --no-index)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)"
+            ]
+        }
+    })
+    .to_string()
+}
+
+/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns.
+/// Confines file reads/writes strictly to the isolated git worktree `cwd`, enables the
+/// `bridge-dispatched-edit` MCP server, allows local build/test/branch-PR commands, and hard-denies
+/// secrets, main-branch pushes, `gh pr merge`, `launchctl`, and web fetches.
+#[must_use]
+pub fn build_agy_worktree_edit_settings_json(cwd: &Path) -> String {
+    let cwd_str = cwd.to_string_lossy();
+    let env_path = cwd.join(".env");
+    let env_local_path = cwd.join(".env.local");
+    let env_prod_path = cwd.join(".env.production");
+    json!({
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "permissions": {
+            "allow": [
+                format!("read_file({cwd_str})"),
+                format!("write_file({cwd_str})"),
+                "mcp(bridge-dispatched-edit/*)",
+                "command(git status)",
+                "command(git show)",
+                "command(git log)",
+                "command(git diff)",
+                "command(git rev-parse)",
+                "command(git merge-base)",
+                "command(git branch)",
+                "command(git grep)",
+                "command(git ls-files)",
+                "command(git describe)",
+                "command(git add)",
+                "command(git commit)",
+                "command(git fetch)",
+                "command(git checkout)",
+                "command(git push -u origin bridge/)",
+                "command(git push origin bridge/)",
+                "command(gh pr view)",
+                "command(gh pr diff)",
+                "command(gh pr checks)",
+                "command(gh pr list)",
+                "command(gh pr create)",
+                "command(gh pr edit)",
+                "command(cargo)",
+                "command(npm)",
+                "command(npx)",
+                "command(python3)",
+                "command(scripts/dev.sh)",
+                "command(scripts/presubmit.py)",
+                "command(scripts/tasks.py)",
+                "command(scripts/cross_review.py)",
+                "command(ls)",
+                "command(rg)",
+                "command(wc)",
+                "command(head)",
+                "command(tail)",
+                "command(stat)",
+                "command(mkdir)"
+            ],
+            "deny": [
+                "mcp(bridge/*)",
+                "mcp(bridge-dispatched/*)",
+                format!("read_file({})", env_path.to_string_lossy()),
+                format!("read_file({})", env_local_path.to_string_lossy()),
+                format!("read_file({})", env_prod_path.to_string_lossy()),
+                format!("write_file({})", env_path.to_string_lossy()),
+                format!("write_file({})", env_local_path.to_string_lossy()),
+                format!("write_file({})", env_prod_path.to_string_lossy()),
+                "read_file(*.token)",
+                "read_file(**/*.token)",
+                "write_file(*.token)",
+                "write_file(**/*.token)",
+                "read_file(*.local.toml)",
+                "read_file(**/*.local.toml)",
+                "write_file(*.local.toml)",
+                "write_file(**/*.local.toml)",
+                "command(gh pr merge)",
+                "command(git push origin main)",
+                "command(git push origin master)",
+                "command(git push --force)",
+                "command(git push -f)",
+                "command(git push --no-verify)",
+                "command(launchctl)",
+                "command(rm -rf)",
                 "read_url(*)",
                 "execute_url(*)",
                 "download_url(*)"
@@ -387,12 +552,16 @@ impl AgentDriver for ClaudeDriver {
             enforces_read_only: true,
             enforces_strict_mcp_isolation: true,
             supports_stdin_prompt: true,
-            max_supported_profile: PermissionProfile::ReadReviewReply,
+            max_supported_profile: PermissionProfile::WorktreeEdit,
         }
     }
 
     async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
-        let mcp_json = build_bridge_only_mcp_json(&req.hub_url, &req.bridge_token);
+        let mcp_json = build_bridge_only_mcp_json_for_profile(
+            &req.hub_url,
+            &req.bridge_token,
+            req.permission_profile,
+        );
         let guard = TempFileGuard::write_restricted("bridge-claude-mcp", &mcp_json)?;
         let spec = self.build_command_spec(&req, guard.path())?;
         let raw = execute_command_spec(&spec, req.timeout_secs).await?;
@@ -432,12 +601,6 @@ impl AgyDriver {
         req: &DriverTurnRequest,
         settings_path: &Path,
     ) -> Result<CommandSpec, DriverError> {
-        if req.permission_profile != PermissionProfile::ReadReviewReply {
-            return Err(DriverError::Precondition(format!(
-                "AgyDriver only permits read_review_reply in Phase 1, got {}",
-                req.permission_profile
-            )));
-        }
         if req.prompt.trim().is_empty() {
             return Err(DriverError::Precondition(
                 "AgyDriver requires a non-empty prompt".to_string(),
@@ -498,12 +661,19 @@ impl AgentDriver for AgyDriver {
             enforces_read_only: true,
             enforces_strict_mcp_isolation: false,
             supports_stdin_prompt: false,
-            max_supported_profile: PermissionProfile::ReadReviewReply,
+            max_supported_profile: PermissionProfile::WorktreeEdit,
         }
     }
 
     async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
-        let settings_json = build_agy_read_only_settings_json(&req.cwd);
+        let settings_json = match req.permission_profile {
+            PermissionProfile::ReadReviewReply => build_agy_read_only_settings_json(&req.cwd),
+            PermissionProfile::WorktreeEdit => build_agy_worktree_edit_settings_json(&req.cwd),
+        };
+        let mcp_server_name = match req.permission_profile {
+            PermissionProfile::ReadReviewReply => "bridge-dispatched",
+            PermissionProfile::WorktreeEdit => "bridge-dispatched-edit",
+        };
         let guard = TempFileGuard::write_restricted("bridge-agy-settings", &settings_json)?;
         let spec = self.build_command_spec(&req, guard.path())?;
         let raw = execute_command_spec(&spec, req.timeout_secs).await?;
@@ -530,11 +700,11 @@ impl AgentDriver for AgyDriver {
                 recovery_req.resume_existing = true;
                 recovery_req.prompt = format!(
                     "[SANDBOX RECOVERY]\n\
-                     Your previous tool call was blocked by the read-only sandbox ({denied_summary}).\n\
-                     Do NOT retry that command or any shell pipeline (`&&`, `|`, `find`, `echo`, etc.).\n\
-                     Using only what you already read plus `read_file` and the `bridge-dispatched` MCP server, \
+                     Your previous tool call was blocked by the {} sandbox ({denied_summary}).\n\
+                     Do NOT retry that blocked command or any disallowed shell chain (`&&`, `|`, etc.).\n\
+                     Using only permitted tools and the `{mcp_server_name}` MCP server, \
                      finish answering the user and call `bridge_post` right now to project='{}', channel='{}'.",
-                    req.project_slug, req.reply_channel
+                    req.permission_profile, req.project_slug, req.reply_channel
                 );
                 let rec_spec = self.build_command_spec(&recovery_req, guard.path())?;
                 let rec_raw = execute_command_spec(&rec_spec, req.timeout_secs).await?;
@@ -628,7 +798,7 @@ impl AgentDriver for MockDriver {
             enforces_read_only: true,
             enforces_strict_mcp_isolation: true,
             supports_stdin_prompt: true,
-            max_supported_profile: PermissionProfile::ReadReviewReply,
+            max_supported_profile: PermissionProfile::WorktreeEdit,
         }
     }
 

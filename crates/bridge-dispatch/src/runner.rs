@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message,
-    Project, SessionRoute, SessionState, now_rfc3339, now_utc,
+    PermissionProfile, Project, SessionRoute, SessionState, now_rfc3339, now_utc,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -22,8 +22,9 @@ use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
 use crate::router::{
     ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown, evaluate_route_policy,
-    evaluate_trigger, evaluate_waiter_standdown,
+    evaluate_trigger, evaluate_waiter_standdown, resolve_turn_permission_profile,
 };
+use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
 
 /// Runtime options controlling [`DispatcherRunner`].
 #[derive(Debug, Clone, Default)]
@@ -54,6 +55,7 @@ struct PendingTrigger {
     message: Message,
     scope: ResolvedScope,
     human_triggered: bool,
+    escalate_worktree: bool,
 }
 
 #[derive(Debug, Default)]
@@ -177,6 +179,7 @@ pub struct DispatcherRunner {
     hub: HubClient,
     agents: Vec<Arc<AgentRuntimeHandle>>,
     scopes: ScopeQueueMap,
+    worktree_root: PathBuf,
     dry_run: bool,
 }
 
@@ -246,8 +249,16 @@ impl DispatcherRunner {
             hub,
             agents,
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            worktree_root: default_worktree_root(),
             dry_run,
         })
+    }
+
+    /// Overrides the managed git worktree root directory (primarily for hermetic tests).
+    #[must_use]
+    pub fn with_worktree_root(mut self, root: PathBuf) -> Self {
+        self.worktree_root = root;
+        self
     }
 
     /// Constructs a [`DispatcherRunner`] directly with in-memory tokens and custom drivers (for tests).
@@ -295,6 +306,7 @@ impl DispatcherRunner {
             hub,
             agents,
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            worktree_root: default_worktree_root(),
             dry_run,
         })
     }
@@ -497,76 +509,112 @@ impl DispatcherRunner {
                     scope,
                     human_triggered,
                 } => {
-                    if self.dry_run {
-                        let caps = agent.driver.capabilities();
-                        info!(
-                            agent = %agent.config.agent_id,
-                            runtime = %caps.runtime,
-                            project = %msg.project_slug,
-                            scope = %scope.scope_key,
-                            reply_channel = %scope.reply_channel,
-                            seq = msg.seq,
-                            human_triggered,
-                            cwd = %cwd.display(),
-                            "[dry-run] would dispatch turn"
-                        );
-                        stats.dispatched += 1;
-                        continue;
-                    }
-
-                    let key = (
-                        agent.config.agent_id.clone(),
-                        msg.project_slug.clone(),
-                        scope.scope_key.clone(),
-                    );
-                    let mut trigger = PendingTrigger {
-                        message: msg.clone(),
+                    self.dispatch_or_coalesce_agent(
+                        agent,
+                        msg,
                         scope,
                         human_triggered,
-                    };
-
-                    let spawn_trigger = {
-                        let mut guard = self.scopes.lock().await;
-                        let entry = guard.entry(key.clone()).or_default();
-                        if entry.running {
-                            // Preserve human priority with OR when coalescing behind an in-flight turn.
-                            let prev_human =
-                                entry.pending.as_ref().is_some_and(|p| p.human_triggered);
-                            trigger.human_triggered |= prev_human;
-                            entry.pending = Some(trigger);
-                            None
-                        } else {
-                            entry.running = true;
-                            Some(trigger)
-                        }
-                    };
-
-                    let Some(first_trigger) = spawn_trigger else {
-                        stats.coalesced += 1;
-                        continue;
-                    };
-
-                    stats.dispatched += 1;
-                    let agent_clone = Arc::clone(agent);
-                    let scopes_clone = Arc::clone(&self.scopes);
-                    let worker_id = self.worker_id.clone();
-                    let cwd_clone = cwd.clone();
-                    tasks.spawn(async move {
-                        run_scope_loop(
-                            agent_clone,
-                            scopes_clone,
-                            key,
-                            first_trigger,
-                            worker_id,
-                            cwd_clone,
-                        )
-                        .await;
-                    });
+                        &cwd,
+                        tasks,
+                        &mut stats,
+                    )
+                    .await;
                 }
             }
         }
 
         stats
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_or_coalesce_agent(
+        &self,
+        agent: &Arc<AgentRuntimeHandle>,
+        msg: &Message,
+        scope: ResolvedScope,
+        human_triggered: bool,
+        cwd: &Path,
+        tasks: &mut JoinSet<()>,
+        stats: &mut DispatchStats,
+    ) {
+        let caps = agent.driver.capabilities();
+        let escalate_worktree = resolve_turn_permission_profile(
+            agent.config.permission_profile,
+            caps.max_supported_profile,
+            human_triggered,
+            msg.source,
+            msg.author_role,
+        ) == PermissionProfile::WorktreeEdit;
+
+        if self.dry_run {
+            info!(
+                agent = %agent.config.agent_id,
+                runtime = %caps.runtime,
+                project = %msg.project_slug,
+                scope = %scope.scope_key,
+                reply_channel = %scope.reply_channel,
+                seq = msg.seq,
+                human_triggered,
+                escalate_worktree,
+                cwd = %cwd.display(),
+                "[dry-run] would dispatch turn"
+            );
+            stats.dispatched += 1;
+            return;
+        }
+
+        let key = (
+            agent.config.agent_id.clone(),
+            msg.project_slug.clone(),
+            scope.scope_key.clone(),
+        );
+        let mut trigger = PendingTrigger {
+            message: msg.clone(),
+            scope,
+            human_triggered,
+            escalate_worktree,
+        };
+
+        let spawn_trigger = {
+            let mut guard = self.scopes.lock().await;
+            let entry = guard.entry(key.clone()).or_default();
+            if entry.running {
+                // Preserve verified human priority & escalation when coalescing behind an in-flight turn.
+                let prev_human = entry.pending.as_ref().is_some_and(|p| p.human_triggered);
+                let prev_escalate = entry.pending.as_ref().is_some_and(|p| p.escalate_worktree);
+                trigger.human_triggered |= prev_human;
+                trigger.escalate_worktree |= prev_escalate;
+                entry.pending = Some(trigger);
+                None
+            } else {
+                entry.running = true;
+                Some(trigger)
+            }
+        };
+
+        let Some(first_trigger) = spawn_trigger else {
+            stats.coalesced += 1;
+            return;
+        };
+
+        stats.dispatched += 1;
+        let agent_clone = Arc::clone(agent);
+        let scopes_clone = Arc::clone(&self.scopes);
+        let worker_id = self.worker_id.clone();
+        let cwd_clone = cwd.to_path_buf();
+        let wt_root = self.worktree_root.clone();
+        tasks.spawn(async move {
+            run_scope_loop(
+                agent_clone,
+                scopes_clone,
+                key,
+                first_trigger,
+                worker_id,
+                cwd_clone,
+                wt_root,
+            )
+            .await;
+        });
     }
 }
 
@@ -637,10 +685,11 @@ async fn run_scope_loop(
     first_trigger: PendingTrigger,
     worker_id: String,
     cwd: PathBuf,
+    worktree_root: PathBuf,
 ) {
     let mut current = Some(first_trigger);
     while let Some(trigger) = current {
-        execute_single_trigger(&agent, &trigger, &worker_id, &cwd).await;
+        execute_single_trigger(&agent, &trigger, &worker_id, &cwd, &worktree_root).await;
 
         let mut guard = scopes.lock().await;
         if let Some(state) = guard.get_mut(&scope_map_key) {
@@ -656,12 +705,104 @@ async fn run_scope_loop(
     }
 }
 
+async fn resolve_turn_workspace(
+    agent: &AgentRuntimeHandle,
+    trigger: &PendingTrigger,
+    base_cwd: &Path,
+    worktree_root: &Path,
+) -> (PermissionProfile, PathBuf, Option<String>) {
+    let caps = agent.driver.capabilities();
+    let requested = if trigger.escalate_worktree
+        && matches!(
+            agent.config.permission_profile,
+            PermissionProfile::WorktreeEdit
+        )
+        && matches!(caps.max_supported_profile, PermissionProfile::WorktreeEdit)
+    {
+        PermissionProfile::WorktreeEdit
+    } else {
+        PermissionProfile::ReadReviewReply
+    };
+
+    let project_slug = trigger.message.project_slug.clone();
+    let agent_id = agent.config.agent_id.clone();
+    let scope_key = trigger.scope.scope_key.clone();
+    let root = worktree_root.to_path_buf();
+    let repo = base_cwd.to_path_buf();
+
+    if requested == PermissionProfile::WorktreeEdit {
+        match tokio::task::spawn_blocking(move || {
+            ensure_worktree(&root, &repo, &project_slug, &agent_id, &scope_key)
+        })
+        .await
+        {
+            Ok(Ok(info)) => {
+                info!(
+                    agent = %agent.config.agent_id,
+                    scope = %trigger.scope.scope_key,
+                    branch = %info.branch,
+                    worktree = %info.path.display(),
+                    created = info.created,
+                    "resolved isolated git worktree for worktree_edit turn"
+                );
+                return (
+                    PermissionProfile::WorktreeEdit,
+                    info.path,
+                    Some(info.branch),
+                );
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    agent = %agent.config.agent_id,
+                    scope = %trigger.scope.scope_key,
+                    error = %err,
+                    "failed to provision isolated git worktree; failing closed to read_review_reply"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    agent = %agent.config.agent_id,
+                    scope = %trigger.scope.scope_key,
+                    error = %err,
+                    "worktree provisioning task panicked; failing closed to read_review_reply"
+                );
+            }
+        }
+        return (
+            PermissionProfile::ReadReviewReply,
+            base_cwd.to_path_buf(),
+            None,
+        );
+    }
+
+    // Read-only turns reuse an existing isolated worktree (if already created for this scope)
+    // in strict read_review_reply mode so replies see the branch state and keep CLI resume cwd stable.
+    if let Ok(Some(loc)) = tokio::task::spawn_blocking(move || {
+        existing_worktree(&root, &project_slug, &agent_id, &scope_key)
+    })
+    .await
+    {
+        return (
+            PermissionProfile::ReadReviewReply,
+            loc.path,
+            Some(loc.branch),
+        );
+    }
+
+    (
+        PermissionProfile::ReadReviewReply,
+        base_cwd.to_path_buf(),
+        None,
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_single_trigger(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
     worker_id: &str,
     cwd: &Path,
+    worktree_root: &Path,
 ) {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
@@ -735,7 +876,14 @@ async fn execute_single_trigger(
             RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
         };
 
-    // 4. Record-first atomic dispatch claim ("record first, act second").
+    // 4. Resolve effective permission profile & isolated git worktree (failing closed if git fails).
+    let (turn_profile, effective_cwd, worktree_branch) =
+        resolve_turn_workspace(agent, trigger, cwd, worktree_root).await;
+    let cwd_changed = existing_route
+        .is_some_and(|r| !r.cwd.trim().is_empty() && Path::new(&r.cwd) != effective_cwd.as_path());
+    let force_rotate = force_rotate || cwd_changed;
+
+    // 5. Record-first atomic dispatch claim ("record first, act second").
     let caps = agent.driver.capabilities();
     let needs_fresh_session =
         force_rotate || existing_route.is_none_or(|r| r.session_id.trim().is_empty());
@@ -751,8 +899,9 @@ async fn execute_single_trigger(
         scope_key: scope.scope_key.clone(),
         reply_channel: scope.reply_channel.clone(),
         runtime: caps.runtime.clone(),
-        cwd: cwd.to_string_lossy().to_string(),
-        permission_profile: agent.config.permission_profile,
+        cwd: effective_cwd.to_string_lossy().to_string(),
+        worktree_branch: worktree_branch.clone(),
+        permission_profile: turn_profile,
         preassigned_session_id,
         trigger_seq: trigger.message.seq,
         trigger_source: trigger.message.source,
@@ -822,7 +971,9 @@ async fn execute_single_trigger(
         project_slug,
         scope_key: &scope.scope_key,
         reply_channel: &scope.reply_channel,
-        permission_profile: agent.config.permission_profile,
+        permission_profile: turn_profile,
+        cwd: Some(effective_cwd.as_path()),
+        worktree_branch: worktree_branch.as_deref(),
         resumed: resume_existing,
         prior_context: &prior_context,
         new_messages: &new_messages,
@@ -854,8 +1005,8 @@ async fn execute_single_trigger(
         project_slug: project_slug.clone(),
         scope_key: scope.scope_key.clone(),
         reply_channel: scope.reply_channel.clone(),
-        cwd: cwd.to_path_buf(),
-        permission_profile: effective.permission_profile,
+        cwd: effective_cwd,
+        permission_profile: turn_profile,
         hub_url: agent.client.base_url().to_string(),
         bridge_token: agent.token.clone(),
         session_id: route.session_id.clone(),
@@ -863,7 +1014,7 @@ async fn execute_single_trigger(
         prompt,
         timeout_secs: effective.turn_timeout_secs,
         model: effective.model.clone(),
-        allowed_tools: effective.effective_allowed_tools(),
+        allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
         extra_args: effective.extra_args.clone(),
     };
     let driver_res = agent.driver.run_turn(turn_req).await;

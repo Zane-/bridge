@@ -471,6 +471,9 @@ pub struct ClaimDispatch {
     pub runtime: String,
     /// Pinned local repository working directory.
     pub cwd: String,
+    /// Active isolated git worktree branch when running in `worktree_edit` mode (if any).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
     /// Enforced permission profile.
     #[serde(default)]
     pub permission_profile: PermissionProfile,

@@ -289,6 +289,7 @@ export interface DispatchControl {
 export interface AgentDispatchSettings {
   agent_id: string;
   enabled?: boolean | null;
+  permission_profile?: PermissionProfile | null;
   max_concurrent?: number | null;
   daily_turn_cap?: number | null;
   turn_timeout_secs?: number | null;
@@ -308,6 +309,7 @@ export interface SessionRoute {
   runtime: string;
   session_id: string;
   cwd: string;
+  worktree_branch?: string | null;
   state: SessionState;
   permission_profile: PermissionProfile;
   turn_count: number;

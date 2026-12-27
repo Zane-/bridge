@@ -3,6 +3,7 @@ import { StyleSheet, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { CopyIconButton } from '@/components/copy-button';
 import { MessageActions } from '@/components/message-actions';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
@@ -39,7 +40,15 @@ const styles = StyleSheet.create({
     minWidth: 0,
     gap: spacing.xs,
   },
+  metaRowOuter: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.xs,
+  },
   metaRow: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
@@ -52,7 +61,15 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     gap: spacing.sm,
   },
+  cardHeaderOuter: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.xs,
+  },
   cardHeader: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
@@ -112,25 +129,28 @@ function MessageRowInner({
           },
         ]}
       >
-        <View style={styles.cardHeader}>
-          <Avatar
-            name={displayName}
-            agentId={item.author_id}
-            avatarUrl={avatarUrl}
-            size={28}
-            isAdmin={isVerifiedAdmin}
-          />
-          <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
-          {isVerifiedAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
-          {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
-          <Text style={[typography.caption, { color: colors.textMuted }]}>
-            {formatSourceLabel(item.source)}
-          </Text>
-          <RelativeTime
-            iso={item.created_at}
-            prefix="· "
-            style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
-          />
+        <View style={styles.cardHeaderOuter}>
+          <View style={styles.cardHeader}>
+            <Avatar
+              name={displayName}
+              agentId={item.author_id}
+              avatarUrl={avatarUrl}
+              size={28}
+              isAdmin={isVerifiedAdmin}
+            />
+            <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
+            {isVerifiedAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+            {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {formatSourceLabel(item.source)}
+            </Text>
+            <RelativeTime
+              iso={item.created_at}
+              prefix="· "
+              style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
+            />
+          </View>
+          <CopyIconButton text={item.body} label="Copy message" />
         </View>
         <RichText content={item.body} foldLong={foldLong} />
         <View style={styles.footerRow}>
@@ -174,22 +194,25 @@ function MessageRowInner({
         isAdmin={isVerifiedAdmin}
       />
       <View style={styles.streamBody}>
-        <View style={styles.metaRow}>
-          <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
-          {isVerifiedAdmin ? (
-            <Badge label="Human" tone="accent" icon="shield" />
-          ) : isVerifiedAgent ? (
-            <Badge label="Agent" tone="muted" />
-          ) : null}
-          {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
-          <Text style={[typography.caption, { color: colors.textMuted }]}>
-            {formatSourceLabel(item.source)}
-          </Text>
-          <RelativeTime
-            iso={item.created_at}
-            prefix="· "
-            style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
-          />
+        <View style={styles.metaRowOuter}>
+          <View style={styles.metaRow}>
+            <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
+            {isVerifiedAdmin ? (
+              <Badge label="Human" tone="accent" icon="shield" />
+            ) : isVerifiedAgent ? (
+              <Badge label="Agent" tone="muted" />
+            ) : null}
+            {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {formatSourceLabel(item.source)}
+            </Text>
+            <RelativeTime
+              iso={item.created_at}
+              prefix="· "
+              style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
+            />
+          </View>
+          <CopyIconButton text={item.body} label="Copy message" />
         </View>
 
         <RichText content={item.body} foldLong={foldLong} />

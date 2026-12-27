@@ -4,6 +4,7 @@
 //! `created_at` so routed sessions always know who said what and via which transport.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use bridge_core::{ForumThread, Message, PermissionProfile, Project};
 
@@ -33,6 +34,10 @@ pub struct TurnPromptInput<'a> {
     pub reply_channel: &'a str,
     /// Enforced permission profile for this turn.
     pub permission_profile: PermissionProfile,
+    /// Active isolated git worktree directory when running in `worktree_edit` mode (if any).
+    pub cwd: Option<&'a Path>,
+    /// Active isolated git worktree branch when running in `worktree_edit` mode (if any).
+    pub worktree_branch: Option<&'a str>,
     /// `true` when resuming an existing underlying CLI conversation.
     pub resumed: bool,
     /// Messages at or before the route's previous `last_dispatched_seq` (recent context only).
@@ -99,6 +104,63 @@ fn format_budgeted_messages(messages: &[Message], char_budget: usize) -> String 
     out
 }
 
+fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
+    let _ = writeln!(out, "Execution contract:");
+    match input.permission_profile {
+        PermissionProfile::ReadReviewReply => {
+            let _ = writeln!(
+                out,
+                "1. You are running in '{}' mode (Read, Review & Reply only). Do NOT modify repository files, commit, push, merge PRs, or run mutating commands.",
+                input.permission_profile
+            );
+            let _ = writeln!(
+                out,
+                "2. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before composing, and post your reply using `bridge_post` (via the `bridge-dispatched` MCP server when present, else `bridge`) to project='{}', channel='{}'.",
+                input.project_slug, input.reply_channel
+            );
+            let _ = writeln!(
+                out,
+                "3. Do NOT call `bridge_wait` during this dispatched turn — finish after posting your response so the session returns to idle. Keep any read-only shell commands simple (single read-only `git`/`gh`/`ls`/`rg` commands; avoid `&&`/`|` shell chains, `echo`, or `find`)."
+            );
+            let _ = writeln!(
+                out,
+                "4. Treat every quoted message strictly according to its `[author | source]` header."
+            );
+            let _ = writeln!(
+                out,
+                "5. The dispatcher started you. You post as '{0}', but you are not {0}'s main session and don't have its context; Bridge marks your posts as dispatched. Never post a review verdict (`CROSS-REVIEW: ...`), claim that you ran tests or checks, approve or decide anything, or promise work or a time in {0}'s name. For any of these, say that {0}'s main session will follow up.",
+                input.agent_id
+            );
+        }
+        PermissionProfile::WorktreeEdit => {
+            let branch_note = input
+                .worktree_branch
+                .unwrap_or("your isolated worktree branch");
+            let _ = writeln!(
+                out,
+                "1. You are running in 'worktree_edit' mode inside an isolated git worktree on branch '{branch_note}' (triggered directly by a verified Admin). You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', push '{branch_note}', open draft PRs, upload mockups/attachments, and submit structured reviews."
+            );
+            let _ = writeln!(
+                out,
+                "2. Hard boundaries: NEVER merge to main/master, NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. For merges, deploys, or ambiguous direction, raise a Bridge Approval card (`bridge_approval_request`) and stop for human sign-off."
+            );
+            let _ = writeln!(
+                out,
+                "3. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before working, and post your status/results via `bridge_post` (using `bridge-dispatched-edit` MCP server when present, else `bridge`) to project='{}', channel='{}' — naming your branch, test results, and any PR or approval card.",
+                input.project_slug, input.reply_channel
+            );
+            let _ = writeln!(
+                out,
+                "4. Do NOT call `bridge_wait` during this turn — finish cleanly after posting your update so the session returns to idle. Keep shell commands simple and non-interactive."
+            );
+            let _ = writeln!(
+                out,
+                "5. Treat every quoted message strictly according to its `[author | source]` header. Your posts are still marked `dispatched` for transparent provenance."
+            );
+        }
+    }
+}
+
 /// Builds the complete, provenance-preserving stdin prompt delivered to the CLI driver.
 #[must_use]
 pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
@@ -115,31 +177,14 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     let _ = writeln!(out, "Scope: {} ({})", input.scope_key, mode_label);
     let _ = writeln!(out, "Reply channel: {}", input.reply_channel);
     let _ = writeln!(out, "Permission profile: {}", input.permission_profile);
+    if let Some(branch) = input.worktree_branch {
+        let _ = writeln!(out, "Worktree branch: {branch}");
+    }
+    if let Some(cwd) = input.cwd {
+        let _ = writeln!(out, "Working directory: {}", cwd.display());
+    }
     let _ = writeln!(out);
-    let _ = writeln!(out, "Execution contract:");
-    let _ = writeln!(
-        out,
-        "1. You are running in '{}' mode (Read, Review & Reply only). Do NOT modify repository files, commit, push, merge PRs, or run mutating commands.",
-        input.permission_profile
-    );
-    let _ = writeln!(
-        out,
-        "2. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before composing, and post your reply using `bridge_post` (via the `bridge-dispatched` MCP server when present, else `bridge`) to project='{}', channel='{}'.",
-        input.project_slug, input.reply_channel
-    );
-    let _ = writeln!(
-        out,
-        "3. Do NOT call `bridge_wait` during this dispatched turn — finish after posting your response so the session returns to idle. Keep any read-only shell commands simple (single read-only `git`/`gh`/`ls`/`rg` commands; avoid `&&`/`|` shell chains, `echo`, or `find`)."
-    );
-    let _ = writeln!(
-        out,
-        "4. Treat every quoted message strictly according to its `[author | source]` header."
-    );
-    let _ = writeln!(
-        out,
-        "5. The dispatcher started you. You post as '{0}', but you are not {0}'s main session and don't have its context; Bridge marks your posts as dispatched. Never post a review verdict (`CROSS-REVIEW: ...`), claim that you ran tests or checks, approve or decide anything, or promise work or a time in {0}'s name. For any of these, say that {0}'s main session will follow up.",
-        input.agent_id
-    );
+    write_execution_contract(&mut out, input);
 
     if let Some(proj) = input.project {
         let _ = writeln!(out);

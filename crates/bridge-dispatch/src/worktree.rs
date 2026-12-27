@@ -1,0 +1,373 @@
+//! Per-scope isolated git worktree provisioning and safe cleanup for `worktree_edit` turns.
+//!
+//! Each `(project_slug, agent_id, scope_key)` gets its own deterministic directory under
+//! `~/.local/share/bridge/worktrees/<project>/<agent>/<scope>` on branch
+//! `bridge/<agent>/<scope>` so dispatched agents never collide with each other or with
+//! the operator's primary checkout.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use thiserror::Error;
+
+/// Errors returned while provisioning or cleaning up an isolated git worktree.
+#[derive(Debug, Error)]
+pub enum WorktreeError {
+    /// Target base repository path is not a valid git working tree.
+    #[error("path '{path}' is not a git repository: {detail}")]
+    NotAGitRepo {
+        /// Base repository path checked.
+        path: PathBuf,
+        /// Underlying git error detail.
+        detail: String,
+    },
+    /// Failed to create worktree directories or invoke git.
+    #[error("worktree I/O error ({context}): {source}")]
+    Io {
+        /// Human-readable operation description.
+        context: String,
+        /// Underlying OS I/O error.
+        source: std::io::Error,
+    },
+    /// A git subcommand exited non-zero.
+    #[error("git {args} failed: {stderr}")]
+    GitCommand {
+        /// Space-joined git subcommand summary.
+        args: String,
+        /// Bounded stderr output.
+        stderr: String,
+    },
+}
+
+/// Deterministic filesystem path and branch name for one `(project, agent, scope)` worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeLocation {
+    /// Absolute directory where the worktree lives.
+    pub path: PathBuf,
+    /// Deterministic git branch name (`bridge/<agent>/<scope>`).
+    pub branch: String,
+}
+
+/// Result of provisioning or reusing an isolated worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    /// Absolute directory where the worktree lives.
+    pub path: PathBuf,
+    /// Active git branch checked out in the worktree.
+    pub branch: String,
+    /// `true` when this call created a brand-new worktree; `false` when reused.
+    pub created: bool,
+}
+
+/// Default root directory for Bridge-managed isolated worktrees (`~/.local/share/bridge/worktrees`).
+#[must_use]
+pub fn default_worktree_root() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("bridge")
+            .join("worktrees");
+    }
+    std::env::temp_dir().join("bridge-worktrees")
+}
+
+/// Deterministic 32-bit FNV-1a hex suffix (4 hex chars) to prevent slug collisions.
+fn short_hash_4(input: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{:04x}", h & 0xffff)
+}
+
+fn sanitize_segment(raw: &str, max_len: usize, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn sanitize_scope_slug(scope_key: &str) -> String {
+    let trimmed = scope_key.trim();
+    if let Some(rest) = trimmed.strip_prefix("thread:") {
+        let hex: String = rest
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if hex.len() >= 8 {
+            return format!("thread-{hex}");
+        }
+        let slug = sanitize_segment(rest, 16, "id");
+        return format!("thread-{slug}-{}", short_hash_4(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("item:") {
+        let hex: String = rest
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if hex.len() >= 8 {
+            return format!("item-{hex}");
+        }
+        let slug = sanitize_segment(rest, 16, "id");
+        return format!("item-{slug}-{}", short_hash_4(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("pr:") {
+        let digits: String = rest.chars().filter(char::is_ascii_digit).take(8).collect();
+        if !digits.is_empty() {
+            return format!("pr-{digits}");
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("channel:") {
+        let slug = sanitize_segment(rest, 20, "general");
+        if rest.eq_ignore_ascii_case(&slug) {
+            return format!("ch-{slug}");
+        }
+        return format!("ch-{slug}-{}", short_hash_4(trimmed));
+    }
+    let slug = sanitize_segment(trimmed, 20, "scope");
+    format!("{slug}-{}", short_hash_4(trimmed))
+}
+
+/// Computes the deterministic worktree directory and branch name for `(project, agent, scope)`.
+#[must_use]
+pub fn resolve_worktree_location(
+    root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> WorktreeLocation {
+    let safe_project = sanitize_segment(project_slug, 24, "project");
+    let safe_agent = sanitize_segment(agent_id, 24, "agent");
+    let safe_scope = sanitize_scope_slug(scope_key);
+    WorktreeLocation {
+        path: root.join(&safe_project).join(&safe_agent).join(&safe_scope),
+        branch: format!("bridge/{safe_agent}/{safe_scope}"),
+    }
+}
+
+/// Returns the existing on-disk isolated worktree for `(project, agent, scope)` if one is
+/// already checked out, without creating anything.
+#[must_use]
+pub fn existing_worktree(
+    root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> Option<WorktreeLocation> {
+    let loc = resolve_worktree_location(root, project_slug, agent_id, scope_key);
+    if loc.path.join(".git").exists() {
+        let active_branch = run_git(&loc.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty() && b != "HEAD")
+            .unwrap_or_else(|| loc.branch.clone());
+        return Some(WorktreeLocation {
+            path: loc.path,
+            branch: active_branch,
+        });
+    }
+    None
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .map_err(|source| WorktreeError::Io {
+            context: format!("spawn git {}", args.join(" ")),
+            source,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(WorktreeError::GitCommand {
+            args: args.join(" "),
+            stderr,
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn resolve_base_ref(repo_root: &Path) -> Result<String, WorktreeError> {
+    for candidate in ["origin/main", "main", "origin/master", "master", "HEAD"] {
+        let verify_arg = format!("{candidate}^{{commit}}");
+        if run_git(
+            repo_root,
+            &["rev-parse", "--verify", "--quiet", &verify_arg],
+        )
+        .is_ok()
+        {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err(WorktreeError::NotAGitRepo {
+        path: repo_root.to_path_buf(),
+        detail: "no resolvable commit ref (origin/main, main, master, or HEAD)".to_string(),
+    })
+}
+
+/// Provisions or reuses a deterministic isolated git worktree for `(project, agent, scope)`.
+///
+/// # Errors
+/// Returns [`WorktreeError`] if `repo_root` is not a git repo or git fails to attach the worktree.
+pub fn ensure_worktree(
+    root: &Path,
+    repo_root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> Result<WorktreeInfo, WorktreeError> {
+    if let Err(err) = run_git(repo_root, &["rev-parse", "--git-dir"]) {
+        return Err(WorktreeError::NotAGitRepo {
+            path: repo_root.to_path_buf(),
+            detail: err.to_string(),
+        });
+    }
+
+    let loc = resolve_worktree_location(root, project_slug, agent_id, scope_key);
+    if loc.path.exists()
+        && let Ok(inside) = run_git(&loc.path, &["rev-parse", "--is-inside-work-tree"])
+        && inside.trim() == "true"
+    {
+        let branch = run_git(&loc.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty() && b != "HEAD")
+            .unwrap_or(loc.branch);
+        return Ok(WorktreeInfo {
+            path: loc.path,
+            branch,
+            created: false,
+        });
+    }
+
+    if let Some(parent) = loc.path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| WorktreeError::Io {
+            context: format!("create worktree parent '{}'", parent.display()),
+            source,
+        })?;
+    }
+
+    // Best-effort prune of stale worktree metadata and quiet fetch of origin/main.
+    let _ = run_git(repo_root, &["worktree", "prune"]);
+    if run_git(repo_root, &["remote", "get-url", "origin"]).is_ok() {
+        let _ = run_git(repo_root, &["fetch", "--quiet", "origin", "main"]);
+    }
+
+    let ref_name = format!("refs/heads/{}", loc.branch);
+    let branch_exists = run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok();
+    let path_str = loc.path.to_string_lossy().to_string();
+
+    if branch_exists {
+        run_git(repo_root, &["worktree", "add", &path_str, &loc.branch])?;
+    } else {
+        let base_ref = resolve_base_ref(repo_root)?;
+        run_git(
+            repo_root,
+            &["worktree", "add", "-b", &loc.branch, &path_str, &base_ref],
+        )?;
+    }
+
+    Ok(WorktreeInfo {
+        path: loc.path,
+        branch: loc.branch,
+        created: true,
+    })
+}
+
+/// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`
+/// and has zero uncommitted or untracked changes. Merged `bridge/*` branches are deleted with
+/// `-d` (never `-D`) so unpushed/unmerged commits are never lost.
+///
+/// Returns `Ok(true)` when a clean worktree was removed, `Ok(false)` when skipped (unmanaged path,
+/// already absent, or dirty).
+///
+/// # Errors
+/// Returns [`WorktreeError`] if git fails unexpectedly while removing a clean worktree.
+pub fn cleanup_worktree_if_clean(root: &Path, worktree_cwd: &Path) -> Result<bool, WorktreeError> {
+    if !root.exists() || !worktree_cwd.exists() {
+        return Ok(false);
+    }
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return Ok(false);
+    };
+    let Ok(canon_cwd) = std::fs::canonicalize(worktree_cwd) else {
+        return Ok(false);
+    };
+    if !canon_cwd.starts_with(&canon_root) || canon_cwd == canon_root {
+        return Ok(false);
+    }
+
+    // Never discard uncommitted or untracked changes on reset.
+    let porcelain = run_git(&canon_cwd, &["status", "--porcelain"])?;
+    if !porcelain.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let common_dir = run_git(
+        &canon_cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?
+    .trim()
+    .to_string();
+    let branch = run_git(&canon_cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map_or_default(|s| s.trim().to_string());
+
+    let remove_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&common_dir)
+        .args(["worktree", "remove"])
+        .arg(&canon_cwd)
+        .output()
+        .map_err(|source| WorktreeError::Io {
+            context: "spawn git worktree remove".to_string(),
+            source,
+        })?;
+    if !remove_out.status.success() {
+        let stderr = String::from_utf8_lossy(&remove_out.stderr)
+            .trim()
+            .to_string();
+        return Err(WorktreeError::GitCommand {
+            args: "worktree remove".to_string(),
+            stderr,
+        });
+    }
+
+    // Delete the branch only if fully merged (`-d`, never `-D`).
+    if branch.starts_with("bridge/") {
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&common_dir)
+            .args(["branch", "-d", &branch])
+            .output();
+    }
+
+    Ok(true)
+}

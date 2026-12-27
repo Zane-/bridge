@@ -22,6 +22,7 @@ fn sample_claim(
         reply_channel: "thread:abc".to_string(),
         runtime: "claude".to_string(),
         cwd: "/Users/zane/Projects/bridge".to_string(),
+        worktree_branch: None,
         permission_profile: PermissionProfile::ReadReviewReply,
         preassigned_session_id: Some("sess-initial-1".to_string()),
         trigger_seq,

@@ -22,6 +22,9 @@ pub struct AgentDispatchSettings {
     /// Optional override for per-agent auto-routing enable/disable.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Read-only display of the agent's local `dispatch.toml` permission profile (never HTTP-mutable).
+    #[serde(default)]
+    pub permission_profile: Option<PermissionProfile>,
     /// Optional override for max concurrent turns (`1..=16`).
     #[serde(default)]
     pub max_concurrent: Option<usize>,
@@ -627,6 +630,9 @@ pub struct SessionRoute {
     pub session_id: String,
     /// Pinned local working directory for this session.
     pub cwd: String,
+    /// Active isolated git worktree branch when running in `worktree_edit` mode (if any).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
     /// Server-owned execution state.
     pub state: SessionState,
     /// Enforced permission profile for this route.

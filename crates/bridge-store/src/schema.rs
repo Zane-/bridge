@@ -214,6 +214,7 @@ CREATE TABLE IF NOT EXISTS session_routes (
     runtime TEXT NOT NULL,
     session_id TEXT NOT NULL DEFAULT '',
     cwd TEXT NOT NULL DEFAULT '',
+    worktree_branch TEXT,
     state TEXT NOT NULL DEFAULT 'idle',
     permission_profile TEXT NOT NULL DEFAULT 'read_review_reply',
     turn_count INTEGER NOT NULL DEFAULT 0,
@@ -263,6 +264,7 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_runs_agent_started
 CREATE TABLE IF NOT EXISTS dispatch_agent_settings (
     agent_id TEXT PRIMARY KEY NOT NULL,
     enabled INTEGER,
+    permission_profile TEXT,
     max_concurrent INTEGER,
     daily_turn_cap INTEGER,
     turn_timeout_secs INTEGER,
@@ -334,6 +336,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_message_role_columns(conn)?;
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
+    ensure_session_route_columns(conn)?;
     Ok(())
 }
 
@@ -481,6 +484,29 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         [],
     )
     .map_err(|err| map_sqlite_err("create idx_work_items_parent", &err))?;
+    Ok(())
+}
+
+/// Ensures legacy `session_routes` tables gain Phase 2 worktree metadata columns idempotently.
+fn ensure_session_route_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "session_routes")?;
+    if !columns.contains("worktree_branch") {
+        conn.execute(
+            "ALTER TABLE session_routes ADD COLUMN worktree_branch TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate session_routes.worktree_branch", &err))?;
+    }
+    let settings_cols = table_columns(conn, "dispatch_agent_settings")?;
+    if !settings_cols.contains("permission_profile") {
+        conn.execute(
+            "ALTER TABLE dispatch_agent_settings ADD COLUMN permission_profile TEXT",
+            [],
+        )
+        .map_err(|err| {
+            map_sqlite_err("migrate dispatch_agent_settings.permission_profile", &err)
+        })?;
+    }
     Ok(())
 }
 

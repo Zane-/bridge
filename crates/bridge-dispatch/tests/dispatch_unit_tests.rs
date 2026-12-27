@@ -6,15 +6,17 @@
 use std::path::{Path, PathBuf};
 
 use bridge_core::{
-    ActiveWaiter, AgentRole, DISPATCHED_SESSION_HEADER, Message, MessageSource, PermissionProfile,
-    Project, SessionRoute, SessionState,
+    ActiveWaiter, AgentRole, DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, Message,
+    MessageSource, PermissionProfile, Project, SessionRoute, SessionState,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
     DriverTurnRequest, RoutePolicyDecision, SkipReason, TriggerDecision, TurnPromptInput,
-    build_bridge_only_mcp_json, build_turn_prompt, evaluate_route_policy, evaluate_trigger,
+    build_agy_worktree_edit_settings_json, build_bridge_only_mcp_json,
+    build_bridge_only_mcp_json_for_profile, build_turn_prompt, cleanup_worktree_if_clean,
+    ensure_worktree, evaluate_route_policy, evaluate_trigger, existing_worktree,
     extract_pr_numbers, has_active_waiter, parse_cli_json_output, resolve_scope,
-    starter_config_toml,
+    resolve_turn_permission_profile, resolve_worktree_location, starter_config_toml,
 };
 use jiff::Timestamp;
 
@@ -125,14 +127,37 @@ allowed_tools = ["Read", "Grep", "mcp__bridge__bridge_read", "mcp__bridge__bridg
 "#;
     assert!(DispatchConfig::from_toml_str(ok_extra).is_ok());
 
-    let bad_profile = r#"
+    let wt_profile = r#"
 enabled = true
 [[agents]]
 agent_id = "opus-mac"
 runtime = "claude"
 permission_profile = "worktree_edit"
+allowed_tools = ["Read", "Edit", "Write", "mcp__bridge__bridge_claim", "Bash(cargo:*)"]
 "#;
-    assert!(DispatchConfig::from_toml_str(bad_profile).is_err());
+    let parsed_wt = DispatchConfig::from_toml_str(wt_profile).expect("worktree_edit config valid");
+    assert_eq!(
+        parsed_wt.agents[0].permission_profile,
+        PermissionProfile::WorktreeEdit
+    );
+    // Downgrading a worktree_edit-configured agent to read_review_reply strips write tools!
+    let downgraded =
+        parsed_wt.agents[0].effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply);
+    assert!(downgraded.contains(&"Read".to_string()));
+    assert!(!downgraded.contains(&"Edit".to_string()));
+    assert!(!downgraded.contains(&"Write".to_string()));
+    assert!(!downgraded.contains(&"Bash(cargo:*)".to_string()));
+
+    // Disallowed write tool inside worktree_edit (e.g. gh pr merge) is still rejected!
+    let bad_wt_tool = r#"
+enabled = true
+[[agents]]
+agent_id = "opus-mac"
+runtime = "claude"
+permission_profile = "worktree_edit"
+allowed_tools = ["Bash(gh pr merge:*)"]
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_wt_tool).is_err());
 }
 
 #[test]
@@ -331,6 +356,7 @@ fn waiter_standdown_and_bounce_rotation_policies() {
         runtime: "claude".to_string(),
         session_id: "sid-1".to_string(),
         cwd: "/repo".to_string(),
+        worktree_branch: None,
         state: SessionState::Idle,
         permission_profile: PermissionProfile::ReadReviewReply,
         turn_count: 10,
@@ -801,6 +827,8 @@ fn json_output_parser_and_prompt_provenance_headers() {
         scope_key: "thread:t1",
         reply_channel: "thread:t1",
         permission_profile: PermissionProfile::ReadReviewReply,
+        cwd: None,
+        worktree_branch: None,
         resumed: true,
         prior_context: &prior,
         new_messages: &new_msgs,
@@ -814,4 +842,249 @@ fn json_output_parser_and_prompt_provenance_headers() {
     assert!(prompt.contains("[seq=#11 | author=neon-mac (agent) | source=mcp"));
     assert!(prompt.contains("you are not opus-mac's main session"));
     assert!(prompt.contains("Never post a review verdict"));
+}
+
+#[test]
+fn worktree_edit_prompt_includes_branch_and_boundaries() {
+    let wt_prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "neon-mac",
+        project: None,
+        thread: None,
+        project_slug: "bridge",
+        scope_key: "thread:t1",
+        reply_channel: "thread:t1",
+        permission_profile: PermissionProfile::WorktreeEdit,
+        cwd: Some(Path::new("/tmp/wt/bridge/neon-mac/thread-t1")),
+        worktree_branch: Some("bridge/neon-mac/thread-t1"),
+        resumed: false,
+        prior_context: &[],
+        new_messages: &[],
+    });
+    assert!(wt_prompt.contains("Worktree branch: bridge/neon-mac/thread-t1"));
+    assert!(wt_prompt.contains("Working directory: /tmp/wt/bridge/neon-mac/thread-t1"));
+    assert!(wt_prompt.contains("worktree_edit"));
+    assert!(wt_prompt.contains("bridge-dispatched-edit"));
+    assert!(wt_prompt.contains("NEVER merge to main/master"));
+}
+
+#[test]
+fn human_triggered_escalation_blocks_agents_and_untrusted_sources() {
+    // Only direct Admin Web/MCP on a WorktreeEdit-configured agent escalates.
+    assert_eq!(
+        resolve_turn_permission_profile(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            MessageSource::Web,
+            Some(AgentRole::Admin),
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        resolve_turn_permission_profile(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            MessageSource::Mcp,
+            Some(AgentRole::Admin),
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    // Agent-to-agent, Dispatched, Discord, non-admin, or ReadReviewReply config stay read-only.
+    for (cfg, drv, human, src, role) in [
+        (
+            PermissionProfile::ReadReviewReply,
+            PermissionProfile::WorktreeEdit,
+            true,
+            MessageSource::Web,
+            Some(AgentRole::Admin),
+        ),
+        (
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::ReadReviewReply,
+            true,
+            MessageSource::Web,
+            Some(AgentRole::Admin),
+        ),
+        (
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            MessageSource::Mcp,
+            Some(AgentRole::Agent),
+        ),
+        (
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            MessageSource::Dispatched,
+            Some(AgentRole::Admin),
+        ),
+        (
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            MessageSource::Discord,
+            Some(AgentRole::Admin),
+        ),
+        (
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            MessageSource::Web,
+            Some(AgentRole::Agent),
+        ),
+    ] {
+        assert_eq!(
+            resolve_turn_permission_profile(cfg, drv, human, src, role),
+            PermissionProfile::ReadReviewReply
+        );
+    }
+}
+
+#[test]
+fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
+    let claude = ClaudeDriver::new(None);
+    assert_eq!(
+        claude.capabilities().max_supported_profile,
+        PermissionProfile::WorktreeEdit
+    );
+    let wt_req = DriverTurnRequest {
+        agent_id: "opus-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "thread:1448cc98-b3f9-41df-b51b-7934a4bfaa80".to_string(),
+        reply_channel: "thread:1448cc98-b3f9-41df-b51b-7934a4bfaa80".to_string(),
+        cwd: PathBuf::from("/tmp/wt/bridge/opus-mac/thread-1448cc98"),
+        permission_profile: PermissionProfile::WorktreeEdit,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "tok".to_string(),
+        session_id: "sid-wt-1".to_string(),
+        resume_existing: false,
+        prompt: "Build feature".to_string(),
+        timeout_secs: 600,
+        model: None,
+        allowed_tools: bridge_dispatch::DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        extra_args: vec![],
+    };
+    let cspec = claude
+        .build_command_spec(&wt_req, Path::new("/tmp/mcp.json"))
+        .expect("build claude worktree_edit spec");
+    assert!(cspec.args.contains(&"--restricted".to_string()));
+    let tools_pos = cspec.args.iter().position(|a| a == "--tools").unwrap();
+    assert!(cspec.args[tools_pos + 1].contains("Edit"));
+    assert!(cspec.args[tools_pos + 1].contains("Write"));
+    let dis_pos = cspec
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .unwrap();
+    assert!(cspec.args[dis_pos + 1].contains("Bash(gh pr merge:*)"));
+    assert!(cspec.args[dis_pos + 1].contains("Read(.env)"));
+    assert!(cspec.args[dis_pos + 1].contains("Write(.env)"));
+
+    let mcp_wt: serde_json::Value = serde_json::from_str(&build_bridge_only_mcp_json_for_profile(
+        "http://127.0.0.1:7777",
+        "tok",
+        PermissionProfile::WorktreeEdit,
+    ))
+    .unwrap();
+    assert_eq!(
+        mcp_wt["mcpServers"]["bridge"]["headers"][DISPATCHED_SESSION_HEADER],
+        "1"
+    );
+    assert_eq!(
+        mcp_wt["mcpServers"]["bridge"]["headers"][DISPATCHED_PROFILE_HEADER],
+        "worktree_edit"
+    );
+
+    let agy = AgyDriver::new(None);
+    assert_eq!(
+        agy.capabilities().max_supported_profile,
+        PermissionProfile::WorktreeEdit
+    );
+    let agy_wt: serde_json::Value =
+        serde_json::from_str(&build_agy_worktree_edit_settings_json(&wt_req.cwd)).unwrap();
+    let allow = agy_wt["permissions"]["allow"].as_array().unwrap();
+    let deny = agy_wt["permissions"]["deny"].as_array().unwrap();
+    assert!(allow.iter().any(|v| v == "mcp(bridge-dispatched-edit/*)"));
+    assert!(
+        allow
+            .iter()
+            .any(|v| v == "write_file(/tmp/wt/bridge/opus-mac/thread-1448cc98)")
+    );
+    assert!(deny.iter().any(|v| v == "mcp(bridge/*)"));
+    assert!(deny.iter().any(|v| v == "mcp(bridge-dispatched/*)"));
+    assert!(deny.iter().any(|v| v == "command(gh pr merge)"));
+    assert!(deny.iter().any(|v| v == "command(git push origin main)"));
+    assert!(deny.iter().any(|v| v == "command(launchctl)"));
+}
+
+#[test]
+fn git_worktree_lifecycle_isolates_agents_and_preserves_dirty_work() {
+    let base = std::env::temp_dir().join(format!("bridge-wt-test-{}", uuid::Uuid::new_v4()));
+    let repo = base.join("repo");
+    let wt_root = base.join("worktrees");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "# Test Repo\n").unwrap();
+
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Bridge Test"][..],
+        &["config", "user.email", "test@example.invalid"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let scope = "thread:1448cc98-b3f9-41df-b51b-7934a4bfaa80";
+    let neon_loc = resolve_worktree_location(&wt_root, "bridge", "neon-mac", scope);
+    let opus_loc = resolve_worktree_location(&wt_root, "bridge", "opus-mac", scope);
+    assert_eq!(neon_loc.branch, "bridge/neon-mac/thread-1448cc98");
+    assert_eq!(opus_loc.branch, "bridge/opus-mac/thread-1448cc98");
+    assert_ne!(neon_loc.path, opus_loc.path);
+
+    let wt1 = ensure_worktree(&wt_root, &repo, "bridge", "neon-mac", scope).expect("create wt1");
+    assert!(wt1.created);
+    assert_eq!(wt1.branch, "bridge/neon-mac/thread-1448cc98");
+    assert!(wt1.path.join("README.md").exists());
+
+    // Second call reuses existing worktree cleanly.
+    let wt1_again =
+        ensure_worktree(&wt_root, &repo, "bridge", "neon-mac", scope).expect("reuse wt1");
+    assert!(!wt1_again.created);
+    assert_eq!(wt1_again.path, wt1.path);
+    assert_eq!(
+        existing_worktree(&wt_root, "bridge", "neon-mac", scope)
+            .expect("existing wt")
+            .branch,
+        wt1.branch
+    );
+
+    // Second agent in same thread gets a completely isolated worktree.
+    let wt2 = ensure_worktree(&wt_root, &repo, "bridge", "opus-mac", scope).expect("create wt2");
+    assert!(wt2.created);
+    assert_ne!(wt2.path, wt1.path);
+
+    // Dirty worktree MUST NOT be removed on reset cleanup.
+    std::fs::write(wt1.path.join("dirty.txt"), "uncommitted\n").unwrap();
+    assert!(!cleanup_worktree_if_clean(&wt_root, &wt1.path).expect("skip dirty"));
+    assert!(wt1.path.exists());
+
+    // Removing the untracked file allows clean removal; unmanaged repo path is always ignored.
+    std::fs::remove_file(wt1.path.join("dirty.txt")).unwrap();
+    assert!(!cleanup_worktree_if_clean(&wt_root, &repo).expect("ignore unmanaged"));
+    assert!(cleanup_worktree_if_clean(&wt_root, &wt1.path).expect("remove clean wt1"));
+    assert!(!wt1.path.exists());
+    assert!(cleanup_worktree_if_clean(&wt_root, &wt2.path).expect("remove clean wt2"));
+
+    let _ = std::fs::remove_dir_all(&base);
 }

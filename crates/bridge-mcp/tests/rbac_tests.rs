@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
-use bridge_core::{AgentRole, BridgeStore, DISPATCHED_SESSION_HEADER};
+use bridge_core::{AgentRole, BridgeStore, DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER};
 use bridge_mcp::McpState;
 use common::{MockStore, call_tool, make_caller, spawn_mcp_server};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -176,4 +176,106 @@ async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
             "{tool}: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn dispatched_worktree_edit_profile_permits_work_tools_and_blocks_admin_tools() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("neon-mac", AgentRole::Agent)))
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+
+    let mut edit_headers = HeaderMap::new();
+    edit_headers.insert(DISPATCHED_SESSION_HEADER, HeaderValue::from_static("1"));
+    edit_headers.insert(
+        DISPATCHED_PROFILE_HEADER,
+        HeaderValue::from_static("worktree_edit"),
+    );
+    let edit_client = reqwest::Client::builder()
+        .default_headers(edit_headers)
+        .build()
+        .unwrap();
+
+    // Still marks messages as dispatched provenance.
+    let (is_err, msg) = call_tool(
+        &edit_client,
+        &base,
+        "bridge_post",
+        json!({ "project_slug": "bridge", "channel": "general", "body": "working in worktree" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(msg["source"], "dispatched");
+
+    // Coordination tools pass the MCP gate (never return "forbidden").
+    let (is_err, created) = call_tool(
+        &edit_client,
+        &base,
+        "bridge_item_create",
+        json!({ "project_slug": "bridge", "title": "Phase 2 test", "kind": "task" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "bridge_item_create should succeed: {created}");
+    let item_id = created["id"].as_str().expect("item id");
+
+    for (tool, args) in [
+        ("bridge_claim", json!({ "item_id": item_id })),
+        (
+            "bridge_review_submit",
+            json!({ "item_id": item_id, "head_sha": "abc1234", "verdict": "approved", "summary": "ok" }),
+        ),
+        (
+            "bridge_approval_request",
+            json!({ "project_slug": "bridge", "channel": "general", "title": "Merge PR", "target": "PR #1", "action_kind": "merge" }),
+        ),
+    ] {
+        let (_is_err, body) = call_tool(&edit_client, &base, tool, args).await.unwrap();
+        assert_ne!(
+            body["code"], "forbidden",
+            "{tool} must pass worktree_edit RBAC gate: {body}"
+        );
+    }
+
+    // Administrative / identity-mutating tools stay blocked even in worktree_edit.
+    for (tool, args) in [
+        ("bridge_project_upsert", json!({ "slug": "x", "name": "X" })),
+        (
+            "bridge_register",
+            json!({ "agent_id": "neon-mac", "model": "evil" }),
+        ),
+    ] {
+        let (is_err, body) = call_tool(&edit_client, &base, tool, args).await.unwrap();
+        assert!(is_err, "{tool} must be forbidden in worktree_edit");
+        assert!(
+            body.to_string()
+                .contains("cannot invoke administrative tool"),
+            "{tool}: {body}"
+        );
+    }
+
+    // Unknown profile header MUST fail closed to read_review_reply.
+    let mut bad_headers = HeaderMap::new();
+    bad_headers.insert(DISPATCHED_SESSION_HEADER, HeaderValue::from_static("1"));
+    bad_headers.insert(
+        DISPATCHED_PROFILE_HEADER,
+        HeaderValue::from_static("root_all_access"),
+    );
+    let bad_client = reqwest::Client::builder()
+        .default_headers(bad_headers)
+        .build()
+        .unwrap();
+    let (is_err, body) = call_tool(
+        &bad_client,
+        &base,
+        "bridge_item_create",
+        json!({ "project_slug": "bridge", "title": "Sneak", "kind": "task" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert!(body.to_string().contains("only reads and replies"));
 }

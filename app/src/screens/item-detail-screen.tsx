@@ -15,6 +15,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { CopyIconButton } from '@/components/copy-button';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
@@ -1299,14 +1300,24 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                         gap: spacing.xs,
                       }}
                     >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                        <Text style={[typography.headline, { color: colors.text }]}>
-                          {m.author_display || agent?.display_name || m.author_id}
-                        </Text>
-                        {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
-                        <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                          {formatRelativeTime(m.created_at)}
-                        </Text>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'flex-start',
+                          justifyContent: 'space-between',
+                          gap: spacing.xs,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, flex: 1, minWidth: 0 }}>
+                          <Text style={[typography.headline, { color: colors.text }]}>
+                            {m.author_display || agent?.display_name || m.author_id}
+                          </Text>
+                          {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+                          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                            {formatRelativeTime(m.created_at)}
+                          </Text>
+                        </View>
+                        <CopyIconButton text={m.body} label="Copy task note" />
                       </View>
                       <RichText content={m.body} />
                     </View>

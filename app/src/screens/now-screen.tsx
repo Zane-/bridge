@@ -828,6 +828,7 @@ export function NowScreen() {
                     caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
                 const navigable =
                   route.scope_key.startsWith('thread:') || route.scope_key.startsWith('item:');
+                const isWorktreeEdit = route.permission_profile === 'worktree_edit';
                 return (
                   <View
                     key={route.id}
@@ -912,8 +913,49 @@ export function NowScreen() {
                       </View>
                     </View>
 
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: spacing.xs,
+                        paddingLeft: 32,
+                      }}
+                    >
+                      <Badge
+                        label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
+                        tone={isWorktreeEdit ? 'accent' : 'muted'}
+                        icon={isWorktreeEdit ? 'code-branch' : undefined}
+                      />
+                      {route.worktree_branch ? (
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.codeBg,
+                            borderWidth: 1,
+                            borderColor: colors.borderSubtle,
+                            maxWidth: '100%',
+                          }}
+                        >
+                          <Icon name="code-branch" size={11} color={colors.accent} />
+                          <Text
+                            numberOfLines={1}
+                            selectable
+                            style={[typography.mono, { fontSize: 11, color: colors.textSecondary, flexShrink: 1 }]}
+                          >
+                            {route.worktree_branch}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+
                     {route.last_error ? (
-                      <Text numberOfLines={2} style={[typography.caption, { color: colors.warning }]}>
+                      <Text numberOfLines={2} style={[typography.caption, { color: colors.warning, paddingLeft: 32 }]}>
                         {route.last_error}
                       </Text>
                     ) : null}

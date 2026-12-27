@@ -677,6 +677,7 @@ mod tests {
             runtime: "agy".to_string(),
             session_id: "s1".to_string(),
             cwd: "/tmp".to_string(),
+            worktree_branch: None,
             state: SessionState::Working,
             permission_profile: PermissionProfile::ReadReviewReply,
             turn_count: 1,

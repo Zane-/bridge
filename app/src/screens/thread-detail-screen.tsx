@@ -22,6 +22,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
 import {
   MentionComposer,
@@ -407,7 +408,12 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             gap: spacing.sm,
           }}
         >
-          <RichText content={thread.body || 'No description provided.'} />
+          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm }}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <RichText content={thread.body || 'No description provided.'} />
+            </View>
+            <CopyIconButton text={thread.body || thread.title} label="Copy opening post" />
+          </View>
           <View
             style={{
               flexDirection: 'row',
@@ -468,53 +474,75 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
                 caller?.role === 'admin' ||
                 (caller?.agent_id &&
                   caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+              const isWorktreeEdit = route.permission_profile === 'worktree_edit';
               return (
                 <View
                   key={route.id}
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: spacing.sm,
-                  }}
+                  style={{ gap: 4, paddingTop: 2 }}
                 >
-                  <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
-                    {`${agent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
-                  </Text>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                    <Badge
-                      label={route.state.replace('_', ' ')}
-                      tone={
-                        route.state === 'working'
-                          ? 'accent'
-                          : route.state === 'failed'
-                            ? 'danger'
-                            : route.state === 'needs_input'
-                              ? 'warning'
-                              : 'neutral'
-                      }
-                    />
-                    {canReset ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={resettingRouteId === route.id}
-                        onPress={() => void handleResetThreadRoute(route.id)}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: spacing.sm,
-                          paddingVertical: 3,
-                          borderRadius: radius.sm,
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
-                          opacity: resettingRouteId === route.id ? 0.5 : 1,
-                        })}
-                      >
-                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                          Reset
-                        </Text>
-                      </Pressable>
-                    ) : null}
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                      {`${agent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
+                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                      <Badge
+                        label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
+                        tone={isWorktreeEdit ? 'accent' : 'muted'}
+                        icon={isWorktreeEdit ? 'code-branch' : undefined}
+                      />
+                      <Badge
+                        label={route.state.replace('_', ' ')}
+                        tone={
+                          route.state === 'working'
+                            ? 'accent'
+                            : route.state === 'failed'
+                              ? 'danger'
+                              : route.state === 'needs_input'
+                                ? 'warning'
+                                : 'neutral'
+                        }
+                      />
+                      {canReset ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={resettingRouteId === route.id}
+                          onPress={() => void handleResetThreadRoute(route.id)}
+                          style={({ pressed }) => ({
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 3,
+                            borderRadius: radius.sm,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                            opacity: resettingRouteId === route.id ? 0.5 : 1,
+                          })}
+                        >
+                          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                            Reset
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
                   </View>
+                  {route.worktree_branch ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      <Icon name="code-branch" size={11} color={colors.accent} />
+                      <Text
+                        numberOfLines={1}
+                        selectable
+                        style={[typography.mono, { fontSize: 11, color: colors.textMuted, flex: 1 }]}
+                      >
+                        {route.worktree_branch}
+                      </Text>
+                    </View>
+                  ) : null}
                 </View>
               );
             })}

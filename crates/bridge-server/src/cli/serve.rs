@@ -440,15 +440,16 @@ async fn seed_dispatch_agent_settings(
         return;
     };
     for agent in seed_agents {
-        let already = existing
+        let existing_row = existing
             .iter()
-            .any(|s| s.agent_id.eq_ignore_ascii_case(&agent.agent_id));
-        if !already {
+            .find(|s| s.agent_id.eq_ignore_ascii_case(&agent.agent_id));
+        if existing_row.is_none() {
             let _ = store
                 .upsert_agent_dispatch_settings(
                     AgentDispatchSettings {
                         agent_id: agent.agent_id.clone(),
                         enabled: Some(agent.enabled),
+                        permission_profile: Some(agent.permission_profile),
                         max_concurrent: Some(agent.max_concurrent),
                         daily_turn_cap: Some(agent.daily_turn_cap),
                         turn_timeout_secs: Some(agent.turn_timeout_secs),
@@ -457,6 +458,19 @@ async fn seed_dispatch_agent_settings(
                         allowed_projects: Some(agent.allowed_projects.clone()),
                         updated_at: None,
                         updated_by: None,
+                    },
+                    "dispatch.toml",
+                )
+                .await;
+        } else if existing_row.and_then(|r| r.permission_profile) != Some(agent.permission_profile)
+        {
+            // Keep read-only local `permission_profile` display synchronized with `dispatch.toml`.
+            let _ = store
+                .upsert_agent_dispatch_settings(
+                    AgentDispatchSettings {
+                        agent_id: agent.agent_id.clone(),
+                        permission_profile: Some(agent.permission_profile),
+                        ..Default::default()
                     },
                     "dispatch.toml",
                 )

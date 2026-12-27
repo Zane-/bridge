@@ -75,6 +75,74 @@ pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = &[
     "Bash(gh pr checks:*)",
 ];
 
+/// Default tool allow-list for `ClaudeDriver` in `worktree_edit` mode (isolated git worktree).
+pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "mcp__bridge__bridge_read",
+    "mcp__bridge__bridge_post",
+    "mcp__bridge__bridge_ack",
+    "mcp__bridge__bridge_typing",
+    "mcp__bridge__bridge_who",
+    "mcp__bridge__bridge_project_get",
+    "mcp__bridge__bridge_thread_get",
+    "mcp__bridge__bridge_thread_list",
+    "mcp__bridge__bridge_thread_create",
+    "mcp__bridge__bridge_thread_update",
+    "mcp__bridge__bridge_item_get",
+    "mcp__bridge__bridge_item_list",
+    "mcp__bridge__bridge_item_create",
+    "mcp__bridge__bridge_item_update",
+    "mcp__bridge__bridge_claim",
+    "mcp__bridge__bridge_release",
+    "mcp__bridge__bridge_review_queue",
+    "mcp__bridge__bridge_review_submit",
+    "mcp__bridge__bridge_lock_acquire",
+    "mcp__bridge__bridge_lock_release",
+    "mcp__bridge__bridge_attachment_upload",
+    "mcp__bridge__bridge_approval_request",
+    "mcp__bridge__bridge_approval_get",
+    "mcp__bridge__bridge_approval_list",
+    "mcp__bridge__bridge_approval_consume",
+    "mcp__bridge__bridge_approval_cancel",
+    "mcp__bridge__bridge_github_sync",
+    "Bash(git status:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(git diff:*)",
+    "Bash(git add:*)",
+    "Bash(git commit:*)",
+    "Bash(git push -u origin bridge/:*)",
+    "Bash(git push origin bridge/:*)",
+    "Bash(git branch:*)",
+    "Bash(git checkout:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(git merge-base:*)",
+    "Bash(git fetch:*)",
+    "Bash(gh pr view:*)",
+    "Bash(gh pr diff:*)",
+    "Bash(gh pr checks:*)",
+    "Bash(gh pr list:*)",
+    "Bash(gh pr create:*)",
+    "Bash(gh pr edit:*)",
+    "Bash(cargo:*)",
+    "Bash(npm:*)",
+    "Bash(npx:*)",
+    "Bash(python3:*)",
+    "Bash(scripts/dev.sh:*)",
+    "Bash(scripts/presubmit.py:*)",
+    "Bash(scripts/tasks.py:*)",
+    "Bash(scripts/cross_review.py:*)",
+];
+
+/// Strict allow-list of tool entries permitted in `allowed_tools` during `worktree_edit`.
+pub const PERMITTED_WORKTREE_EDIT_TOOLS: &[&str] = DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS;
+
 const PERMITTED_EFFORT_VALUES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Supported underlying CLI runtimes for routed turns.
@@ -158,7 +226,7 @@ pub struct AgentDispatchConfig {
     /// Explicit allow-list of project slugs this agent may be dispatched for.
     #[serde(default)]
     pub allowed_projects: Vec<String>,
-    /// Enforced permission profile (Phase 1 supports `read_review_reply`).
+    /// Enforced permission profile (`read_review_reply` or `worktree_edit`).
     #[serde(default)]
     pub permission_profile: PermissionProfile,
     /// Optional model override forwarded to the underlying CLI.
@@ -191,17 +259,53 @@ pub struct AgentDispatchConfig {
 }
 
 impl AgentDispatchConfig {
-    /// Effective tool allow-list for `ClaudeDriver`.
+    /// Effective tool allow-list for `ClaudeDriver` under a specific runtime [`PermissionProfile`].
+    ///
+    /// Guarantees that a downgraded `ReadReviewReply` turn on a `WorktreeEdit`-configured agent
+    /// never receives write/edit/push tools.
+    #[must_use]
+    pub fn effective_allowed_tools_for_profile(&self, profile: PermissionProfile) -> Vec<String> {
+        match profile {
+            PermissionProfile::ReadReviewReply => {
+                if self.allowed_tools.is_empty() {
+                    DEFAULT_CLAUDE_READ_REVIEW_TOOLS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                } else {
+                    let filtered: Vec<String> = self
+                        .allowed_tools
+                        .iter()
+                        .filter(|t| PERMITTED_READ_REVIEW_TOOLS.contains(&t.trim()))
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        DEFAULT_CLAUDE_READ_REVIEW_TOOLS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    } else {
+                        filtered
+                    }
+                }
+            }
+            PermissionProfile::WorktreeEdit => {
+                if self.allowed_tools.is_empty() {
+                    DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                } else {
+                    self.allowed_tools.clone()
+                }
+            }
+        }
+    }
+
+    /// Effective tool allow-list for `ClaudeDriver` under the agent's configured profile.
     #[must_use]
     pub fn effective_allowed_tools(&self) -> Vec<String> {
-        if self.allowed_tools.is_empty() {
-            DEFAULT_CLAUDE_READ_REVIEW_TOOLS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect()
-        } else {
-            self.allowed_tools.clone()
-        }
+        self.effective_allowed_tools_for_profile(self.permission_profile)
     }
 
     /// Returns `true` when `project_slug` is explicitly allow-listed for this agent.
@@ -302,12 +406,6 @@ impl DispatchConfig {
                     "duplicate agent_id '{trimmed}' in dispatch config"
                 )));
             }
-            if agent.permission_profile != PermissionProfile::ReadReviewReply {
-                return Err(ConfigError::Validation(format!(
-                    "agent '{trimmed}' requests unsupported permission_profile '{}'; Phase 1 only permits 'read_review_reply'",
-                    agent.permission_profile
-                )));
-            }
             if agent.max_concurrent == 0 || agent.max_concurrent > 8 {
                 return Err(ConfigError::Validation(format!(
                     "agent '{trimmed}' max_concurrent must be between 1 and 8"
@@ -318,9 +416,9 @@ impl DispatchConfig {
                     "agent '{trimmed}' turn_timeout_secs must be between 10 and 3600"
                 )));
             }
-            if agent.daily_turn_cap == 0 || agent.daily_turn_cap > 1_000 {
+            if agent.daily_turn_cap > 10_000 {
                 return Err(ConfigError::Validation(format!(
-                    "agent '{trimmed}' daily_turn_cap must be between 1 and 1000"
+                    "agent '{trimmed}' daily_turn_cap must be 0 (unlimited) or at most 10000"
                 )));
             }
             if agent.rotate_after_turns <= 0 {
@@ -328,12 +426,12 @@ impl DispatchConfig {
                     "agent '{trimmed}' rotate_after_turns must be > 0"
                 )));
             }
-            if agent.max_agent_bounces <= 0 {
+            if agent.max_agent_bounces < 0 {
                 return Err(ConfigError::Validation(format!(
-                    "agent '{trimmed}' max_agent_bounces must be > 0"
+                    "agent '{trimmed}' max_agent_bounces must be >= 0"
                 )));
             }
-            validate_allowed_tools(trimmed, &agent.allowed_tools)?;
+            validate_allowed_tools(trimmed, agent.permission_profile, &agent.allowed_tools)?;
             validate_extra_args(trimmed, &agent.extra_args)?;
         }
         Ok(())
@@ -463,7 +561,15 @@ const fn default_max_agent_bounces() -> i64 {
     DEFAULT_MAX_AGENT_BOUNCES
 }
 
-fn validate_allowed_tools(agent_id: &str, tools: &[String]) -> Result<(), ConfigError> {
+fn validate_allowed_tools(
+    agent_id: &str,
+    profile: PermissionProfile,
+    tools: &[String],
+) -> Result<(), ConfigError> {
+    let permitted = match profile {
+        PermissionProfile::ReadReviewReply => PERMITTED_READ_REVIEW_TOOLS,
+        PermissionProfile::WorktreeEdit => PERMITTED_WORKTREE_EDIT_TOOLS,
+    };
     for raw in tools {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -471,9 +577,9 @@ fn validate_allowed_tools(agent_id: &str, tools: &[String]) -> Result<(), Config
                 "agent '{agent_id}' allowed_tools contains an empty entry"
             )));
         }
-        if !PERMITTED_READ_REVIEW_TOOLS.contains(&trimmed) {
+        if !permitted.contains(&trimmed) {
             return Err(ConfigError::Validation(format!(
-                "agent '{agent_id}' allowed_tools entry '{trimmed}' is not in the read_review_reply allow-list"
+                "agent '{agent_id}' allowed_tools entry '{trimmed}' is not in the {profile} allow-list"
             )));
         }
     }

@@ -399,6 +399,11 @@ impl FromStr for MessageSource {
 /// inside the session can't set or drop it.
 pub const DISPATCHED_SESSION_HEADER: &str = "x-bridge-dispatched";
 
+/// HTTP header (lowercase) declaring the [`PermissionProfile`] enforced for a dispatched MCP
+/// session (`"read_review_reply"` or `"worktree_edit"`). Missing or unrecognized values fail
+/// closed to [`PermissionProfile::ReadReviewReply`].
+pub const DISPATCHED_PROFILE_HEADER: &str = "x-bridge-dispatched-profile";
+
 /// Server-owned execution state of a routed agent session.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,

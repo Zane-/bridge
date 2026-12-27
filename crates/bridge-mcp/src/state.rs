@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use bridge_core::{AgentRole, BridgeStore};
+use bridge_core::{AgentRole, BridgeStore, PermissionProfile};
 use uuid::Uuid;
 
 use crate::hooks::{BridgeHooks, NoopBridgeHooks};
@@ -22,6 +22,9 @@ pub struct McpCaller {
     pub role: AgentRole,
     /// `true` when the request comes from a session that the dispatcher started.
     pub dispatched: bool,
+    /// Server-side permission profile enforced when `dispatched == true`.
+    /// Missing or unrecognized headers fail closed to [`PermissionProfile::ReadReviewReply`].
+    pub dispatched_profile: Option<PermissionProfile>,
 }
 
 impl McpCaller {
@@ -32,6 +35,7 @@ impl McpCaller {
             agent_id: agent_id.into(),
             role,
             dispatched: false,
+            dispatched_profile: None,
         }
     }
 }
@@ -42,6 +46,7 @@ impl Default for McpCaller {
             agent_id: "anonymous".to_string(),
             role: AgentRole::Agent,
             dispatched: false,
+            dispatched_profile: None,
         }
     }
 }

@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use bridge_core::{ActiveWaiter, AgentRole, Message, MessageSource, SessionRoute, is_expired};
+use bridge_core::{
+    ActiveWaiter, AgentRole, Message, MessageSource, PermissionProfile, SessionRoute, is_expired,
+};
 use jiff::Timestamp;
 
 use crate::config::AgentDispatchConfig;
@@ -74,6 +76,37 @@ pub const fn is_trusted_source(source: MessageSource) -> bool {
 #[must_use]
 pub const fn is_trusted_role(role: Option<AgentRole>) -> bool {
     matches!(role, Some(AgentRole::Admin | AgentRole::Agent))
+}
+
+/// Resolves the effective [`PermissionProfile`] for a single dispatched turn.
+///
+/// Escalation to [`PermissionProfile::WorktreeEdit`] requires ALL of:
+/// 1. Explicit opt-in in local `dispatch.toml` (`configured == WorktreeEdit`)
+/// 2. Runtime driver support (`driver_max == WorktreeEdit`)
+/// 3. Verified human `Admin` trigger (`human_triggered && trigger_author_role == Some(Admin)`)
+/// 4. Direct authenticated human transport (`MessageSource::Web | MessageSource::Mcp` — NEVER
+///    `Dispatched`, `Discord`, `Github`, or `System`)
+///
+/// Agent-to-agent and non-admin turns automatically stay in `ReadReviewReply`.
+#[must_use]
+pub const fn resolve_turn_permission_profile(
+    configured: PermissionProfile,
+    driver_max: PermissionProfile,
+    human_triggered: bool,
+    trigger_source: MessageSource,
+    trigger_author_role: Option<AgentRole>,
+) -> PermissionProfile {
+    let direct_admin_trigger = human_triggered
+        && matches!(trigger_author_role, Some(AgentRole::Admin))
+        && matches!(trigger_source, MessageSource::Web | MessageSource::Mcp);
+    if matches!(configured, PermissionProfile::WorktreeEdit)
+        && matches!(driver_max, PermissionProfile::WorktreeEdit)
+        && direct_admin_trigger
+    {
+        PermissionProfile::WorktreeEdit
+    } else {
+        PermissionProfile::ReadReviewReply
+    }
 }
 
 /// Evaluates whether `msg` explicitly addresses `agent` via `@agent_id`, `@display_name`, or `@all`.

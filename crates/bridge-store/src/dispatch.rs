@@ -16,8 +16,8 @@ use crate::helpers::{
 
 const ROUTE_COLUMNS: &str = "
     id, agent_id, project_slug, scope_key, reply_channel, runtime, session_id, cwd,
-    state, permission_profile, turn_count, consecutive_agent_turns, last_dispatched_seq,
-    last_error, created_at, updated_at, reset_at
+    worktree_branch, state, permission_profile, turn_count, consecutive_agent_turns,
+    last_dispatched_seq, last_error, created_at, updated_at, reset_at
 ";
 
 const RUN_COLUMNS: &str = "
@@ -28,10 +28,10 @@ const RUN_COLUMNS: &str = "
 
 fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
     let state_raw: String = row
-        .get(8)
+        .get(9)
         .map_err(|err| map_sqlite_err("read session_routes.state", &err))?;
     let profile_raw: String = row
-        .get(9)
+        .get(10)
         .map_err(|err| map_sqlite_err("read session_routes.permission_profile", &err))?;
     Ok(SessionRoute {
         id: row
@@ -58,31 +58,34 @@ fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
         cwd: row
             .get(7)
             .map_err(|err| map_sqlite_err("read session_routes.cwd", &err))?,
+        worktree_branch: row
+            .get(8)
+            .map_err(|err| map_sqlite_err("read session_routes.worktree_branch", &err))?,
         state: parse_stored_enum::<SessionState>("session_routes.state", &state_raw)?,
         permission_profile: parse_stored_enum::<PermissionProfile>(
             "session_routes.permission_profile",
             &profile_raw,
         )?,
         turn_count: row
-            .get(10)
+            .get(11)
             .map_err(|err| map_sqlite_err("read session_routes.turn_count", &err))?,
         consecutive_agent_turns: row
-            .get(11)
+            .get(12)
             .map_err(|err| map_sqlite_err("read session_routes.consecutive_agent_turns", &err))?,
         last_dispatched_seq: row
-            .get(12)
+            .get(13)
             .map_err(|err| map_sqlite_err("read session_routes.last_dispatched_seq", &err))?,
         last_error: row
-            .get(13)
+            .get(14)
             .map_err(|err| map_sqlite_err("read session_routes.last_error", &err))?,
         created_at: row
-            .get(14)
+            .get(15)
             .map_err(|err| map_sqlite_err("read session_routes.created_at", &err))?,
         updated_at: row
-            .get(15)
+            .get(16)
             .map_err(|err| map_sqlite_err("read session_routes.updated_at", &err))?,
         reset_at: row
-            .get(16)
+            .get(17)
             .map_err(|err| map_sqlite_err("read session_routes.reset_at", &err))?,
     })
 }
@@ -222,22 +225,34 @@ fn row_to_agent_settings(row: &Row<'_>) -> BridgeResult<AgentDispatchSettings> {
     let enabled_raw: Option<i64> = row
         .get(1)
         .map_err(|err| map_sqlite_err("read dispatch_agent_settings.enabled", &err))?;
-    let max_conc_raw: Option<i64> = row
+    let profile_raw: Option<String> = row
         .get(2)
+        .map_err(|err| map_sqlite_err("read dispatch_agent_settings.permission_profile", &err))?;
+    let permission_profile = profile_raw
+        .as_deref()
+        .map(|raw| {
+            parse_stored_enum::<PermissionProfile>(
+                "dispatch_agent_settings.permission_profile",
+                raw,
+            )
+        })
+        .transpose()?;
+    let max_conc_raw: Option<i64> = row
+        .get(3)
         .map_err(|err| map_sqlite_err("read dispatch_agent_settings.max_concurrent", &err))?;
     let daily_raw: Option<i64> = row
-        .get(3)
+        .get(4)
         .map_err(|err| map_sqlite_err("read dispatch_agent_settings.daily_turn_cap", &err))?;
     let timeout_raw: Option<i64> = row
-        .get(4)
+        .get(5)
         .map_err(|err| map_sqlite_err("read dispatch_agent_settings.turn_timeout_secs", &err))?;
     let bounces_raw: Option<i64> = row
-        .get(5)
+        .get(6)
         .map_err(|err| map_sqlite_err("read dispatch_agent_settings.max_agent_bounces", &err))?;
     let rotate_raw: Option<i64> = row
-        .get(6)
+        .get(7)
         .map_err(|err| map_sqlite_err("read dispatch_agent_settings.rotate_after_turns", &err))?;
-    let projects_raw: Option<String> = row.get(7).map_err(|err| {
+    let projects_raw: Option<String> = row.get(8).map_err(|err| {
         map_sqlite_err("read dispatch_agent_settings.allowed_projects_json", &err)
     })?;
 
@@ -251,6 +266,7 @@ fn row_to_agent_settings(row: &Row<'_>) -> BridgeResult<AgentDispatchSettings> {
             .get(0)
             .map_err(|err| map_sqlite_err("read dispatch_agent_settings.agent_id", &err))?,
         enabled: enabled_raw.map(|v| v != 0),
+        permission_profile,
         max_concurrent: max_conc_raw.and_then(|v| usize::try_from(v).ok()),
         daily_turn_cap: daily_raw.and_then(|v| u64::try_from(v).ok()),
         turn_timeout_secs: timeout_raw.and_then(|v| u64::try_from(v).ok()),
@@ -258,10 +274,10 @@ fn row_to_agent_settings(row: &Row<'_>) -> BridgeResult<AgentDispatchSettings> {
         rotate_after_turns: rotate_raw,
         allowed_projects,
         updated_at: row
-            .get(8)
+            .get(9)
             .map_err(|err| map_sqlite_err("read dispatch_agent_settings.updated_at", &err))?,
         updated_by: row
-            .get(9)
+            .get(10)
             .map_err(|err| map_sqlite_err("read dispatch_agent_settings.updated_by", &err))?,
     })
 }
@@ -271,9 +287,9 @@ pub(crate) fn list_agent_dispatch_settings(
 ) -> BridgeResult<Vec<AgentDispatchSettings>> {
     let mut stmt = conn
         .prepare(
-            "SELECT agent_id, enabled, max_concurrent, daily_turn_cap, turn_timeout_secs,
-                    max_agent_bounces, rotate_after_turns, allowed_projects_json,
-                    updated_at, updated_by
+            "SELECT agent_id, enabled, permission_profile, max_concurrent, daily_turn_cap,
+                    turn_timeout_secs, max_agent_bounces, rotate_after_turns,
+                    allowed_projects_json, updated_at, updated_by
              FROM dispatch_agent_settings
              ORDER BY agent_id ASC",
         )
@@ -348,6 +364,9 @@ fn merge_agent_dispatch_settings(
     AgentDispatchSettings {
         agent_id: existing.as_ref().map_or(agent_id, |e| e.agent_id.clone()),
         enabled: patch.enabled.or(existing.as_ref().and_then(|e| e.enabled)),
+        permission_profile: patch
+            .permission_profile
+            .or(existing.as_ref().and_then(|e| e.permission_profile)),
         max_concurrent: patch
             .max_concurrent
             .or(existing.as_ref().and_then(|e| e.max_concurrent)),
@@ -380,9 +399,9 @@ pub(crate) fn upsert_agent_dispatch_settings(
 
     let existing = conn
         .query_row(
-            "SELECT agent_id, enabled, max_concurrent, daily_turn_cap, turn_timeout_secs,
-                    max_agent_bounces, rotate_after_turns, allowed_projects_json,
-                    updated_at, updated_by
+            "SELECT agent_id, enabled, permission_profile, max_concurrent, daily_turn_cap,
+                    turn_timeout_secs, max_agent_bounces, rotate_after_turns,
+                    allowed_projects_json, updated_at, updated_by
              FROM dispatch_agent_settings
              WHERE LOWER(agent_id) = LOWER(?1)",
             params![&agent_id],
@@ -420,12 +439,13 @@ pub(crate) fn upsert_agent_dispatch_settings(
 
     conn.execute(
         "INSERT INTO dispatch_agent_settings (
-            agent_id, enabled, max_concurrent, daily_turn_cap, turn_timeout_secs,
-            max_agent_bounces, rotate_after_turns, allowed_projects_json,
-            updated_at, updated_by
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            agent_id, enabled, permission_profile, max_concurrent, daily_turn_cap,
+            turn_timeout_secs, max_agent_bounces, rotate_after_turns,
+            allowed_projects_json, updated_at, updated_by
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(agent_id) DO UPDATE SET
             enabled = excluded.enabled,
+            permission_profile = excluded.permission_profile,
             max_concurrent = excluded.max_concurrent,
             daily_turn_cap = excluded.daily_turn_cap,
             turn_timeout_secs = excluded.turn_timeout_secs,
@@ -437,6 +457,7 @@ pub(crate) fn upsert_agent_dispatch_settings(
         params![
             merged.agent_id,
             merged.enabled.map(i64::from),
+            merged.permission_profile.map(PermissionProfile::as_str),
             max_conc_i64,
             daily_i64,
             timeout_i64,
@@ -526,7 +547,7 @@ pub(crate) fn reset_session_route(
     let updated = tx
         .execute(
             "UPDATE session_routes
-             SET session_id = '', state = 'idle', turn_count = 0,
+             SET session_id = '', worktree_branch = NULL, state = 'idle', turn_count = 0,
                  consecutive_agent_turns = 0, last_error = NULL,
                  updated_at = ?1, reset_at = ?1
              WHERE id = ?2",
@@ -590,6 +611,7 @@ struct NormalizedClaim {
     trigger_source: MessageSource,
     permission_profile: PermissionProfile,
     cwd: String,
+    worktree_branch: Option<String>,
     preassigned: Option<String>,
     force_rotate: bool,
 }
@@ -609,6 +631,12 @@ fn normalize_claim(input: &ClaimDispatch) -> BridgeResult<NormalizedClaim> {
         trigger_source: input.trigger_source,
         permission_profile: input.permission_profile,
         cwd: input.cwd.trim().to_string(),
+        worktree_branch: input
+            .worktree_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
         preassigned: input
             .preassigned_session_id
             .as_deref()
@@ -658,17 +686,19 @@ fn acquire_route_slot(
             } else {
                 claim.cwd.clone()
             };
+            let next_branch = claim.worktree_branch.clone().or(route.worktree_branch);
             tx.execute(
                 "UPDATE session_routes
                  SET reply_channel = ?1, runtime = ?2, session_id = ?3, cwd = ?4,
-                     state = 'working', permission_profile = ?5, turn_count = ?6,
-                     last_error = NULL, updated_at = ?7, reset_at = ?8
-                 WHERE id = ?9",
+                     worktree_branch = ?5, state = 'working', permission_profile = ?6,
+                     turn_count = ?7, last_error = NULL, updated_at = ?8, reset_at = ?9
+                 WHERE id = ?10",
                 params![
                     claim.reply_channel,
                     claim.runtime,
                     next_session_id,
                     next_cwd,
+                    next_branch,
                     claim.permission_profile.as_str(),
                     next_turns,
                     now,
@@ -685,10 +715,10 @@ fn acquire_route_slot(
             tx.execute(
                 "INSERT INTO session_routes (
                     id, agent_id, project_slug, scope_key, reply_channel, runtime,
-                    session_id, cwd, state, permission_profile, turn_count,
+                    session_id, cwd, worktree_branch, state, permission_profile, turn_count,
                     consecutive_agent_turns, last_dispatched_seq, last_error,
                     created_at, updated_at, reset_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'working', ?9, 0, 0, 0, NULL, ?10, ?10, NULL)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'working', ?10, 0, 0, 0, NULL, ?11, ?11, NULL)",
                 params![
                     new_id,
                     claim.agent_id,
@@ -698,6 +728,7 @@ fn acquire_route_slot(
                     claim.runtime,
                     initial_session_id,
                     claim.cwd,
+                    claim.worktree_branch,
                     claim.permission_profile.as_str(),
                     now,
                 ],

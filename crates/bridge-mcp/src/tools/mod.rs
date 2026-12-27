@@ -8,7 +8,7 @@ mod review_lock;
 mod schemas;
 mod work;
 
-use bridge_core::BridgeError;
+use bridge_core::{BridgeError, PermissionProfile};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::debug;
@@ -81,14 +81,46 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
     )
 }
 
-/// Returns `true` if a session that the dispatcher started may call `tool_name`.
+/// Returns `true` if a dispatched session running under `profile` may call `tool_name`.
 ///
-/// Such a session reads and replies. Anything that would act or decide in the agent's name
-/// (verdicts, claims, locks, approvals, edits) is left to the agent's main session.
+/// - [`PermissionProfile::ReadReviewReply`]: reads and replies only (`bridge_post`, `bridge_ack`,
+///   `bridge_typing`, plus all read-only tools).
+/// - [`PermissionProfile::WorktreeEdit`]: adds coordination, work item, review, lock, attachment,
+///   and approval-request tools while keeping project admin (`bridge_project_upsert`) and identity
+///   mutation (`bridge_register`) restricted to interactive sessions.
+#[must_use]
+pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: PermissionProfile) -> bool {
+    if !is_mutating_tool(tool_name)
+        || matches!(tool_name, "bridge_post" | "bridge_ack" | "bridge_typing")
+    {
+        return true;
+    }
+    match profile {
+        PermissionProfile::ReadReviewReply => false,
+        PermissionProfile::WorktreeEdit => matches!(
+            tool_name,
+            "bridge_item_create"
+                | "bridge_item_update"
+                | "bridge_claim"
+                | "bridge_release"
+                | "bridge_review_submit"
+                | "bridge_lock_acquire"
+                | "bridge_lock_release"
+                | "bridge_attachment_upload"
+                | "bridge_github_sync"
+                | "bridge_thread_create"
+                | "bridge_thread_update"
+                | "bridge_approval_request"
+                | "bridge_approval_consume"
+                | "bridge_approval_cancel"
+        ),
+    }
+}
+
+/// Returns `true` if a `read_review_reply` dispatched session may call `tool_name`.
 #[must_use]
 pub fn is_dispatched_session_tool(tool_name: &str) -> bool {
-    !is_mutating_tool(tool_name)
-        || matches!(tool_name, "bridge_post" | "bridge_ack" | "bridge_typing")
+    is_dispatched_session_tool_for_profile(tool_name, PermissionProfile::ReadReviewReply)
 }
 
 /// Returns `true` if `tool_name` is a registered Bridge MCP tool.
@@ -123,15 +155,23 @@ pub(crate) async fn dispatch_tool(
         ));
     }
 
-    if caller.dispatched && !is_dispatched_session_tool(name) {
-        return Ok(ToolCallResult::error_json(
-            "forbidden",
-            format!(
-                "a dispatched session of '{}' only reads and replies; '{name}' is left to its main session",
-                caller.agent_id
-            ),
-            None,
-        ));
+    if caller.dispatched {
+        let profile = caller
+            .dispatched_profile
+            .unwrap_or(PermissionProfile::ReadReviewReply);
+        if !is_dispatched_session_tool_for_profile(name, profile) {
+            let reason = match profile {
+                PermissionProfile::ReadReviewReply => format!(
+                    "a dispatched session of '{}' only reads and replies; '{name}' is left to its main session",
+                    caller.agent_id
+                ),
+                PermissionProfile::WorktreeEdit => format!(
+                    "a worktree_edit dispatched session of '{}' cannot invoke administrative tool '{name}'",
+                    caller.agent_id
+                ),
+            };
+            return Ok(ToolCallResult::error_json("forbidden", reason, None));
+        }
     }
 
     if name != "bridge_register"

@@ -110,6 +110,7 @@ pub async fn update_agent_settings(
             AgentDispatchSettings {
                 agent_id: agent_id.trim().to_string(),
                 enabled: body.enabled,
+                permission_profile: None,
                 max_concurrent: body.max_concurrent,
                 daily_turn_cap: body.daily_turn_cap,
                 turn_timeout_secs: body.turn_timeout_secs,
@@ -189,13 +190,27 @@ pub async fn reset_route(
 ) -> ApiResult<Json<SessionRoute>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    let existing = state.store.get_session_route(id.trim()).await?;
     if caller.role != AgentRole::Admin
-        && let Some(route) = state.store.get_session_route(id.trim()).await?
+        && let Some(ref route) = existing
         && !route.agent_id.eq_ignore_ascii_case(&caller.agent_id)
     {
         return Err(ApiError(BridgeError::Forbidden));
     }
     let updated = state.store.reset_session_route(id.trim()).await?;
+
+    // Best-effort cleanup of any clean Bridge-managed isolated worktree for this route.
+    if let Some(prev) = existing
+        && !prev.cwd.trim().is_empty()
+    {
+        let prev_cwd = std::path::PathBuf::from(prev.cwd);
+        let root = bridge_dispatch::default_worktree_root();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = bridge_dispatch::cleanup_worktree_if_clean(&root, &prev_cwd);
+        })
+        .await;
+    }
+
     Ok(Json(updated))
 }
 
@@ -239,6 +254,8 @@ pub struct ClaimDispatchRequest {
     #[serde(default)]
     pub cwd: String,
     #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
     pub permission_profile: PermissionProfile,
     #[serde(default)]
     pub preassigned_session_id: Option<String>,
@@ -272,6 +289,7 @@ pub async fn claim_dispatch(
             reply_channel: body.reply_channel,
             runtime: body.runtime,
             cwd: body.cwd,
+            worktree_branch: body.worktree_branch,
             permission_profile: body.permission_profile,
             preassigned_session_id: body.preassigned_session_id,
             trigger_seq: body.trigger_seq,

@@ -213,7 +213,9 @@ function AgentDispatchControls({
                 Auto-routing enabled
               </Text>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Mode: Read &amp; Reply (sandboxed)
+                {settings?.permission_profile === 'worktree_edit'
+                  ? 'Mode: Worktree Edit (human-triggered · isolated branch)'
+                  : 'Mode: Read & Reply (sandboxed)'}
               </Text>
             </View>
             <Switch

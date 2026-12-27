@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
-  RefreshControl,
-  ScrollView,
   Switch,
   Text,
   View,
@@ -11,6 +9,7 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
+import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -1237,15 +1236,10 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
   }
 
   return (
-    <ScrollView
+    <BridgeRefreshScrollView
       contentInsetAdjustmentBehavior="automatic"
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={() => void handleRefresh()}
-          tintColor={colors.accent}
-        />
-      }
+      refreshing={refreshing}
+      onRefresh={() => handleRefresh()}
       style={{ flex: 1, backgroundColor: colors.canvas }}
       contentContainerStyle={{
         padding: spacing.lg,
@@ -1257,6 +1251,6 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       }}
     >
       {body}
-    </ScrollView>
+    </BridgeRefreshScrollView>
   );
 }

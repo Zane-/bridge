@@ -47,10 +47,16 @@ export interface BridgeLoaderProps {
   /** Optional monospace subcaption shown beneath `label`. */
   sublabel?: string;
   accessibilityLabel?: string;
+  /** Optional 0..1 UI-thread pull progress used by pull-to-refresh before release. */
+  pullProgress?: SharedValue<number>;
+  /** Whether the continuous Matrix Wave animation loop is running (default: true). */
+  animating?: boolean;
 }
 
 const MeshCell = React.memo(function MeshCell({
   phase,
+  pullProgress,
+  animating,
   diagNorm,
   cellSize,
   cellRadius,
@@ -58,6 +64,8 @@ const MeshCell = React.memo(function MeshCell({
   reducedMotion,
 }: {
   phase: SharedValue<number>;
+  pullProgress?: SharedValue<number>;
+  animating: boolean;
   diagNorm: number;
   cellSize: number;
   cellRadius: number;
@@ -65,6 +73,22 @@ const MeshCell = React.memo(function MeshCell({
   reducedMotion: boolean;
 }) {
   const animatedStyle = useAnimatedStyle(() => {
+    if (!animating && pullProgress) {
+      const prog = Math.max(0, Math.min(1, pullProgress.get()));
+      if (reducedMotion) {
+        return {
+          opacity: 0.24 + 0.68 * prog,
+          transform: [{ scale: 0.92 }],
+        };
+      }
+      const sweep = Math.max(0, Math.min(1, (prog * 1.45 - diagNorm * 0.55) / 0.45));
+      const energy = sweep * sweep * (3 - 2 * sweep);
+      return {
+        opacity: 0.17 + energy * 0.83,
+        transform: [{ scale: 0.68 + energy * 0.36 }],
+      };
+    }
+
     const p = phase.get();
     if (reducedMotion) {
       return {
@@ -89,7 +113,7 @@ const MeshCell = React.memo(function MeshCell({
       opacity: 0.17 + energy * 0.83,
       transform: [{ scale: 0.68 + energy * 0.36 }],
     };
-  }, [diagNorm, reducedMotion]);
+  }, [animating, diagNorm, pullProgress, reducedMotion]);
 
   return (
     <Animated.View
@@ -115,6 +139,8 @@ export function BridgeLoader({
   label,
   sublabel,
   accessibilityLabel,
+  pullProgress,
+  animating = true,
 }: BridgeLoaderProps) {
   const { colors } = useAppTheme();
   const reducedMotion = Boolean(useReducedMotion());
@@ -156,6 +182,11 @@ export function BridgeLoader({
   // Single Reanimated UI-thread clock shared by all cells in this loader instance.
   const phase = useSharedValue(0);
   useEffect(() => {
+    if (!animating) {
+      cancelAnimation(phase);
+      phase.set(0);
+      return;
+    }
     phase.set(0);
     if (reducedMotion) {
       phase.set(
@@ -183,7 +214,7 @@ export function BridgeLoader({
     return () => {
       cancelAnimation(phase);
     };
-  }, [phase, reducedMotion]);
+  }, [animating, phase, reducedMotion]);
 
   const meshNode = (
     <View
@@ -203,6 +234,8 @@ export function BridgeLoader({
             <MeshCell
               key={cell.key}
               phase={phase}
+              pullProgress={pullProgress}
+              animating={animating}
               diagNorm={cell.diagNorm}
               cellSize={cellSize}
               cellRadius={cellRadius}

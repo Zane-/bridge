@@ -72,9 +72,9 @@ pub use skill::{
     select_skills_for_mode, validate_skill_spec,
 };
 pub use store::{
-    AcquireLock, ApprovalFilter, BridgeStore, ChatSearchQuery, ClaimDispatch, ClaimItem,
-    CompleteDispatchRun, CreateApproval, CreateAttachment, CreateItem, CreateMilestone,
-    CreateThread, CreateToken, CreatedToken, DEFAULT_AGENT_ONLINE_TTL_SECS,
+    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcquireLock, ApprovalFilter, BridgeStore, ChatSearchQuery,
+    ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateItem,
+    CreateMilestone, CreateThread, CreateToken, CreatedToken, DEFAULT_AGENT_ONLINE_TTL_SECS,
     DEFAULT_APPROVAL_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
     DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT, DEFAULT_SEARCH_LIMIT,
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchRouteFilter,

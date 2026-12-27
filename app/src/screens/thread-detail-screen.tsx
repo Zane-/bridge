@@ -18,7 +18,6 @@ import {
   type NativeSyntheticEvent,
   Platform,
   Pressable,
-  RefreshControl,
   Text,
   View,
 } from 'react-native';
@@ -375,7 +374,6 @@ export function ThreadDetailScreen({
   const [fetchedReplies, setFetchedReplies] = useState<Message[]>([]);
   const [visibleStart, setVisibleStart] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
@@ -491,16 +489,6 @@ export function ThreadDetailScreen({
       void loadDetail({ silent: true });
     }
   }, [connectionState, loadDetail]);
-
-  const handlePullRefresh = useCallback(async () => {
-    if (refreshing) return;
-    setRefreshing(true);
-    try {
-      await Promise.all([loadDetail({ silent: true }), refreshAll().catch(() => {})]);
-    } finally {
-      setRefreshing(false);
-    }
-  }, [loadDetail, refreshAll, refreshing]);
 
   const thread = useMemo(
     () => threads.find((t) => t.id === threadId) ?? fetchedThread,
@@ -1506,15 +1494,6 @@ export function ThreadDetailScreen({
                   }
                 }, 80);
               }}
-              refreshControl={
-                isNative ? undefined : (
-                  <RefreshControl
-                    refreshing={refreshing}
-                    onRefresh={() => void handlePullRefresh()}
-                    tintColor={colors.accent}
-                  />
-                )
-              }
               ListEmptyComponent={
                 <View style={{ paddingVertical: spacing.md }}>
                   <Text style={[typography.subhead, { color: colors.textMuted }]}>

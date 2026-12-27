@@ -85,9 +85,36 @@ export function RunInspectorModal() {
   const [steering, setSteering] = useState(false);
   const [awaitingFollowUp, setAwaitingFollowUp] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
   const prevConnRef = useRef(connectionState);
   const timelineScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const showJumpBottomRef = useRef(false);
+  const timelineMetricsRef = useRef({ y: 0, contentHeight: 0, layoutHeight: 0 });
   const followUpTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  const updateJumpVisibility = useCallback(() => {
+    const { y, contentHeight, layoutHeight } = timelineMetricsRef.current;
+    const distanceFromBottom = contentHeight - (y + layoutHeight);
+    const away = contentHeight > layoutHeight + 60 && distanceFromBottom > 100;
+    if (away !== showJumpBottomRef.current) {
+      showJumpBottomRef.current = away;
+      setShowJumpBottom(away);
+    }
+  }, []);
+
+  const handleJumpToBottom = useCallback(() => {
+    timelineScrollRef.current?.scrollToEnd({ animated: true });
+    if (showJumpBottomRef.current) {
+      showJumpBottomRef.current = false;
+      setShowJumpBottom(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    timelineMetricsRef.current = { y: 0, contentHeight: 0, layoutHeight: 0 };
+    showJumpBottomRef.current = false;
+    setShowJumpBottom(false);
+  }, [inspectedRunId]);
 
   const clearFollowUpTimers = useCallback(() => {
     for (const t of followUpTimersRef.current) clearTimeout(t);
@@ -979,13 +1006,29 @@ export function RunInspectorModal() {
             </View>
 
             {/* Chronological Event Timeline */}
+            <View style={{ flex: 1, position: 'relative' }}>
             <ScrollView
               ref={timelineScrollRef}
               style={{ flex: 1 }}
+              scrollEventThrottle={64}
+              onScroll={(e) => {
+                timelineMetricsRef.current.y = e.nativeEvent.contentOffset.y;
+                timelineMetricsRef.current.contentHeight = e.nativeEvent.contentSize.height;
+                timelineMetricsRef.current.layoutHeight = e.nativeEvent.layoutMeasurement.height;
+                updateJumpVisibility();
+              }}
+              onContentSizeChange={(_w, h) => {
+                timelineMetricsRef.current.contentHeight = h;
+                updateJumpVisibility();
+              }}
+              onLayout={(e) => {
+                timelineMetricsRef.current.layoutHeight = e.nativeEvent.layout.height;
+                updateJumpVisibility();
+              }}
               contentContainerStyle={{
                 padding: spacing.lg,
                 gap: spacing.sm,
-                paddingBottom: spacing.xl,
+                paddingBottom: spacing.xl + 36,
                 maxWidth: 860,
                 width: '100%',
                 alignSelf: 'center',
@@ -1371,6 +1414,33 @@ export function RunInspectorModal() {
                 </Pressable>
               ) : null}
             </ScrollView>
+
+            {showJumpBottom ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Jump to bottom"
+                onPress={handleJumpToBottom}
+                style={({ pressed }) => ({
+                  position: 'absolute',
+                  right: spacing.md,
+                  bottom: spacing.md,
+                  width: 40,
+                  height: 40,
+                  borderRadius: 20,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  boxShadow: colors.shadowCard,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: pressed ? 0.78 : 0.96,
+                  zIndex: 20,
+                })}
+              >
+                <Icon name="chevron-down" size={20} color={colors.accent} />
+              </Pressable>
+            ) : null}
+            </View>
 
             {/* Live Steer / Queue Control Bar (admin or run triggerer only) */}
             {canControlRun ? (

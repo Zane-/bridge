@@ -187,7 +187,7 @@ impl SqliteStore {
 
     /// Re-broadcasts the rollups of the given milestones (deduplicated, missing ids skipped) so
     /// Roadmap progress bars stay live when scheduled items change.
-    async fn emit_milestone_rollups(&self, ids: [Option<String>; 2]) {
+    async fn emit_milestone_rollups(&self, ids: impl IntoIterator<Item = Option<String>>) {
         let mut seen: Vec<String> = Vec::new();
         for id in ids.into_iter().flatten() {
             if seen.contains(&id) {
@@ -272,18 +272,22 @@ impl BridgeStore for SqliteStore {
 
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem> {
         let item_id = item_id.to_string();
-        let (item, previous_milestone, wakeups) = self
+        let (outcome, previous_milestone) = self
             .with_conn(move |conn| {
                 let previous = items::get_item(conn, &item_id)?.and_then(|i| i.milestone_id);
-                let (item, wakeups) = items::update_item(conn, &item_id, patch)?;
-                Ok((item, previous, wakeups))
+                let outcome = items::update_item(conn, &item_id, patch)?;
+                Ok((outcome, previous))
             })
             .await?;
-        self.emit(HubEvent::ItemUpdated(item.clone()));
-        self.emit_wakeups(wakeups);
-        self.emit_milestone_rollups([item.milestone_id.clone(), previous_milestone])
-            .await;
-        Ok(item)
+        let mut milestones_to_emit = vec![outcome.item.milestone_id.clone(), previous_milestone];
+        self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        for parent in outcome.auto_completed {
+            milestones_to_emit.push(parent.milestone_id.clone());
+            self.emit(HubEvent::ItemUpdated(parent));
+        }
+        self.emit_wakeups(outcome.wakeups);
+        self.emit_milestone_rollups(milestones_to_emit).await;
+        Ok(outcome.item)
     }
 
     async fn list_milestones(&self, project_slug: &str) -> BridgeResult<Vec<Milestone>> {
@@ -528,14 +532,18 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn release_item(&self, input: ReleaseItem) -> BridgeResult<WorkItem> {
-        let (item, wakeups) = self
+        let outcome = self
             .with_conn(move |conn| items::release_item(conn, &input))
             .await?;
-        self.emit(HubEvent::ItemUpdated(item.clone()));
-        self.emit_wakeups(wakeups);
-        self.emit_milestone_rollups([item.milestone_id.clone(), None])
-            .await;
-        Ok(item)
+        let mut milestones_to_emit = vec![outcome.item.milestone_id.clone()];
+        self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        for parent in outcome.auto_completed {
+            milestones_to_emit.push(parent.milestone_id.clone());
+            self.emit(HubEvent::ItemUpdated(parent));
+        }
+        self.emit_wakeups(outcome.wakeups);
+        self.emit_milestone_rollups(milestones_to_emit).await;
+        Ok(outcome.item)
     }
 
     async fn submit_review(&self, input: SubmitReview) -> BridgeResult<ReviewRecord> {

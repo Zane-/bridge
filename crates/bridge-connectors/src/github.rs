@@ -214,6 +214,9 @@ pub struct SyncReport {
     /// Existing open PR items transitioned to `Closed` without merge.
     #[serde(default)]
     pub closed: usize,
+    /// Parent/referenced non-PR work items automatically closed after their PRs merged.
+    #[serde(default)]
+    pub auto_completed_tasks: usize,
     /// Bridge work item IDs created, updated, or transitioned during this sync pass.
     pub item_ids: Vec<String>,
 }
@@ -289,6 +292,8 @@ impl GitHubBridge {
 
         if pr_numbers.is_none() {
             self.reconcile_closed_prs(project_slug, repo, &open_pr_numbers, &mut report)
+                .await?;
+            self.reconcile_parent_completions(project_slug, &mut report)
                 .await?;
         }
 
@@ -996,6 +1001,153 @@ impl GitHubBridge {
         })
     }
 
+    async fn resolve_unique_parent_id(
+        &self,
+        project_slug: &str,
+        branch: &str,
+        body: &str,
+        self_id: Option<&str>,
+    ) -> BridgeResult<Option<String>> {
+        let Some(candidate) = parse::extract_linked_item_ref(branch, body) else {
+            return Ok(None);
+        };
+        let project_items = self
+            .store
+            .list_items(ItemFilter {
+                project_slug: Some(project_slug.to_string()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(
+            match_unique_task_target(&project_items, &candidate, self_id, true)
+                .map(|item| item.id.clone()),
+        )
+    }
+
+    /// Closes any open non-PR tasks explicitly referenced by `Closes`/`Fixes`/`Resolves` in a
+    /// merged PR body (e.g. stacked PRs shipping several tasks), provided those tasks do not have
+    /// open child subtasks or an unrelated unmerged PR.
+    async fn close_referenced_tasks_on_merge(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        pr_body: &str,
+        report: &mut SyncReport,
+    ) -> BridgeResult<()> {
+        let refs = parse::extract_closing_item_refs(pr_body);
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let project_items = self
+            .store
+            .list_items(ItemFilter {
+                project_slug: Some(project_slug.to_string()),
+                ..Default::default()
+            })
+            .await?;
+
+        let mut closed_ids = BTreeSet::new();
+        for ref_token in refs {
+            let Some(target) = match_unique_task_target(&project_items, &ref_token, None, false)
+            else {
+                continue;
+            };
+            if !closed_ids.insert(target.id.clone()) {
+                continue;
+            }
+            if matches!(target.status, ItemStatus::Merged | ItemStatus::Closed)
+                || target.external_readonly
+            {
+                continue;
+            }
+            if let Some(other_pr) = target.pr_number
+                && other_pr != pr_number
+            {
+                continue;
+            }
+            let has_open_children = project_items.iter().any(|child| {
+                child.parent_id.as_deref() == Some(target.id.as_str())
+                    && !matches!(child.status, ItemStatus::Merged | ItemStatus::Closed)
+            });
+            if has_open_children {
+                continue;
+            }
+            let updated = self
+                .store
+                .update_item(
+                    &target.id,
+                    UpdateItem {
+                        status: Some(ItemStatus::Merged),
+                        from_github_sync: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            report.auto_completed_tasks += 1;
+            report.item_ids.push(updated.id);
+        }
+        Ok(())
+    }
+
+    /// Idempotent safety sweep: closes any open top-level non-PR task whose children are all
+    /// resolved (`Merged`/`Closed`) with at least one `Merged` child.
+    async fn reconcile_parent_completions(
+        &self,
+        project_slug: &str,
+        report: &mut SyncReport,
+    ) -> BridgeResult<()> {
+        let items = self
+            .store
+            .list_items(ItemFilter {
+                project_slug: Some(project_slug.to_string()),
+                ..Default::default()
+            })
+            .await?;
+
+        let mut children_by_parent: BTreeMap<&str, Vec<&WorkItem>> = BTreeMap::new();
+        for item in &items {
+            if let Some(pid) = item.parent_id.as_deref() {
+                children_by_parent.entry(pid).or_default().push(item);
+            }
+        }
+
+        for parent in &items {
+            if parent.external_readonly
+                || parent.pr_number.is_some()
+                || matches!(parent.status, ItemStatus::Merged | ItemStatus::Closed)
+            {
+                continue;
+            }
+            let Some(children) = children_by_parent.get(parent.id.as_str()) else {
+                continue;
+            };
+            if children.is_empty() {
+                continue;
+            }
+            let all_resolved = children
+                .iter()
+                .all(|c| matches!(c.status, ItemStatus::Merged | ItemStatus::Closed));
+            let any_merged = children.iter().any(|c| c.status == ItemStatus::Merged);
+            if !all_resolved || !any_merged {
+                continue;
+            }
+            let updated = self
+                .store
+                .update_item(
+                    &parent.id,
+                    UpdateItem {
+                        status: Some(ItemStatus::Merged),
+                        from_github_sync: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            report.auto_completed_tasks += 1;
+            report.item_ids.push(updated.id);
+        }
+        Ok(())
+    }
+
     async fn upsert_pr(
         &self,
         project_slug: &str,
@@ -1006,12 +1158,22 @@ impl GitHubBridge {
         let author_model = detect_author_model(&pr.body, &pr.head_ref_name);
 
         if let Some(existing) = self.store.find_item_by_pr(project_slug, pr.number).await? {
-            let (patch, reopened) = build_pr_update_patch(&existing, pr, checks_status);
+            let (mut patch, reopened) = build_pr_update_patch(&existing, pr, checks_status);
+            if existing.kind == ItemKind::Pr && existing.parent_id.is_none() {
+                patch.parent_id = self
+                    .resolve_unique_parent_id(
+                        project_slug,
+                        &pr.head_ref_name,
+                        &pr.body,
+                        Some(&existing.id),
+                    )
+                    .await?;
+            }
             if reopened {
                 report.reopened_for_review += 1;
             }
             let status_transition = patch.status;
-            if has_update(&patch) {
+            let result = if has_update(&patch) {
                 let updated = self.store.update_item(&existing.id, patch).await?;
                 match status_transition {
                     Some(ItemStatus::Merged) => report.merged += 1,
@@ -1019,23 +1181,28 @@ impl GitHubBridge {
                     _ => report.updated += 1,
                 }
                 report.item_ids.push(updated.id.clone());
-                Ok(updated)
+                updated
             } else {
                 report.unchanged += 1;
-                Ok(existing)
+                existing
+            };
+            if pr.is_merged() {
+                self.close_referenced_tasks_on_merge(project_slug, pr.number, &pr.body, report)
+                    .await?;
             }
+            Ok(result)
         } else {
-            let created = self
-                .store
-                .create_item(build_pr_create_input(
-                    project_slug,
-                    pr,
-                    author_model,
-                    checks_status,
-                ))
+            let mut input = build_pr_create_input(project_slug, pr, author_model, checks_status);
+            input.parent_id = self
+                .resolve_unique_parent_id(project_slug, &pr.head_ref_name, &pr.body, None)
                 .await?;
+            let created = self.store.create_item(input).await?;
             report.created += 1;
             report.item_ids.push(created.id.clone());
+            if pr.is_merged() {
+                self.close_referenced_tasks_on_merge(project_slug, pr.number, &pr.body, report)
+                    .await?;
+            }
             Ok(created)
         }
     }
@@ -1047,11 +1214,12 @@ impl GitHubBridge {
         open_pr_numbers: &BTreeSet<u64>,
         report: &mut SyncReport,
     ) -> BridgeResult<()> {
+        // Scan ALL work items (not just `ItemKind::Pr`) so Tasks/Bugs/Designs with `pr_number`
+        // attached via `bridge_pr_create(item_id=...)` also transition cleanly when merged/closed.
         let existing_items = self
             .store
             .list_items(ItemFilter {
                 project_slug: Some(project_slug.to_string()),
-                kind: Some(ItemKind::Pr),
                 ..Default::default()
             })
             .await?;
@@ -1059,9 +1227,7 @@ impl GitHubBridge {
         let mut missing_open: Vec<(u64, WorkItem)> = existing_items
             .into_iter()
             .filter_map(|item| {
-                if item.kind != ItemKind::Pr
-                    || matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
-                {
+                if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
                     return None;
                 }
                 let pr_num = item.pr_number?;
@@ -1125,7 +1291,16 @@ impl GitHubBridge {
 
             let updated = self.store.update_item(&item.id, patch).await?;
             match status {
-                ItemStatus::Merged => report.merged += 1,
+                ItemStatus::Merged => {
+                    report.merged += 1;
+                    self.close_referenced_tasks_on_merge(
+                        project_slug,
+                        pr_num,
+                        &updated.description,
+                        report,
+                    )
+                    .await?;
+                }
                 ItemStatus::Closed => report.closed += 1,
                 _ => {}
             }
@@ -1604,6 +1779,45 @@ fn non_empty(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+fn match_unique_task_target<'a>(
+    project_items: &'a [WorkItem],
+    token: &str,
+    self_id: Option<&str>,
+    require_top_level: bool,
+) -> Option<&'a WorkItem> {
+    let needle = token.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut matched: Option<&'a WorkItem> = None;
+    for item in project_items {
+        if item.kind == ItemKind::Pr || item.external_readonly {
+            continue;
+        }
+        if self_id == Some(item.id.as_str()) {
+            continue;
+        }
+        if require_top_level && item.parent_id.is_some() {
+            continue;
+        }
+        let id_lower = item.id.to_ascii_lowercase();
+        let is_match = if needle.len() == 36 {
+            id_lower == needle
+        } else {
+            id_lower.starts_with(&needle)
+        };
+        if !is_match {
+            continue;
+        }
+        if matched.is_some() {
+            // Ambiguous prefix: refuse to guess.
+            return None;
+        }
+        matched = Some(item);
+    }
+    matched
+}
+
 fn has_update(patch: &UpdateItem) -> bool {
     patch.title.is_some()
         || patch.kind.is_some()
@@ -1617,6 +1831,8 @@ fn has_update(patch: &UpdateItem) -> bool {
         || patch.head_sha.is_some()
         || patch.checks_status.is_some()
         || patch.is_draft.is_some()
+        || patch.parent_id.is_some()
+        || patch.clear_parent
 }
 
 fn validate_repo_and_pr(repo: &str, pr_number: u64) -> BridgeResult<&str> {

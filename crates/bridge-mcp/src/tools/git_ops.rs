@@ -52,6 +52,8 @@ struct PrCreateArgs {
     draft: bool,
     #[serde(default)]
     item_id: Option<String>,
+    #[serde(default)]
+    parent_id: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -204,6 +206,29 @@ pub(crate) async fn handle_git_branch(
     }))
 }
 
+async fn lookup_project_item(
+    state: &McpState,
+    project_slug: &str,
+    raw_id: Option<&str>,
+    label: &str,
+) -> BridgeResult<Option<WorkItem>> {
+    let Some(trimmed) = raw_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let item = state
+        .store
+        .get_item(trimmed)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("{label} '{trimmed}'")))?;
+    if item.project_slug != project_slug {
+        return Err(BridgeError::InvalidInput(format!(
+            "{label} '{}' belongs to project '{}', not '{project_slug}'",
+            item.id, item.project_slug
+        )));
+    }
+    Ok(Some(item))
+}
+
 pub(crate) async fn handle_pr_create(
     state: &McpState,
     caller: &McpCaller,
@@ -237,27 +262,16 @@ pub(crate) async fn handle_pr_create(
             ToString::to_string,
         );
 
-    let item_to_link = if let Some(ref raw_item_id) = args.item_id {
-        let trimmed = raw_item_id.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            let item = state
-                .store
-                .get_item(trimmed)
-                .await?
-                .ok_or_else(|| BridgeError::NotFound(format!("work item '{trimmed}'")))?;
-            if item.project_slug != project.slug {
-                return Err(BridgeError::InvalidInput(format!(
-                    "work item '{}' belongs to project '{}', not '{}'",
-                    item.id, item.project_slug, project.slug
-                )));
-            }
-            Some(item)
-        }
-    } else {
-        None
-    };
+    let item_to_link =
+        lookup_project_item(state, &project.slug, args.item_id.as_deref(), "work item").await?;
+    let parent_to_link = lookup_project_item(
+        state,
+        &project.slug,
+        args.parent_id.as_deref(),
+        "parent work item",
+    )
+    .await?
+    .map(|item| item.id);
 
     let pr = state
         .hooks
@@ -278,6 +292,7 @@ pub(crate) async fn handle_pr_create(
         caller,
         &project.slug,
         item_to_link,
+        parent_to_link,
         &pr,
         title,
         args.body,
@@ -302,36 +317,49 @@ pub(crate) async fn handle_pr_create(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn link_or_seed_pr_item(
     state: &McpState,
     caller: &McpCaller,
     project_slug: &str,
     item_to_link: Option<WorkItem>,
+    explicit_parent_id: Option<String>,
     pr: &CreatedPullRequest,
     title: String,
     body: String,
 ) -> BridgeResult<bool> {
+    let mut seed_parent_id = explicit_parent_id;
+
     if let Some(item) = item_to_link {
-        let next_status = if !pr.is_draft
-            && matches!(
-                item.status,
-                ItemStatus::Backlog | ItemStatus::Ready | ItemStatus::InProgress
-            ) {
-            Some(ItemStatus::InReview)
+        // If this task already tracks a DIFFERENT PR (multi-PR task), keep the original link
+        // intact and create a child `ItemKind::Pr` linked under this parent instead of overwriting.
+        let tracks_other_pr = item
+            .pr_number
+            .is_some_and(|existing_pr| existing_pr != pr.pr_number);
+        if tracks_other_pr {
+            seed_parent_id = item.parent_id.or(Some(item.id));
         } else {
-            None
-        };
-        let patch = UpdateItem {
-            status: next_status,
-            pr_number: Some(pr.pr_number),
-            pr_url: Some(pr.url.clone()),
-            branch: Some(pr.head.clone()),
-            head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
-            is_draft: Some(pr.is_draft),
-            ..Default::default()
-        };
-        let _ = state.store.update_item(&item.id, patch).await?;
-        return Ok(true);
+            let next_status = if !pr.is_draft
+                && matches!(
+                    item.status,
+                    ItemStatus::Backlog | ItemStatus::Ready | ItemStatus::InProgress
+                ) {
+                Some(ItemStatus::InReview)
+            } else {
+                None
+            };
+            let patch = UpdateItem {
+                status: next_status,
+                pr_number: Some(pr.pr_number),
+                pr_url: Some(pr.url.clone()),
+                branch: Some(pr.head.clone()),
+                head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
+                is_draft: Some(pr.is_draft),
+                ..Default::default()
+            };
+            let _ = state.store.update_item(&item.id, patch).await?;
+            return Ok(true);
+        }
     }
 
     if state
@@ -370,7 +398,7 @@ async fn link_or_seed_pr_item(
             head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
             checks_status: None,
             is_draft: pr.is_draft,
-            parent_id: None,
+            parent_id: seed_parent_id,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,

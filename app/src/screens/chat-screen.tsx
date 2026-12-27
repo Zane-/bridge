@@ -716,6 +716,7 @@ export function ChatScreen() {
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
+              style={{ flexGrow: 0, flexShrink: 0 }}
               contentContainerStyle={{
                 paddingHorizontal: spacing.lg,
                 paddingRight: 20,
@@ -908,6 +909,7 @@ export function ChatScreen() {
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
+              style={{ flexGrow: 0, flexShrink: 0 }}
               contentContainerStyle={{
                 paddingHorizontal: spacing.lg,
                 paddingRight: 20,

@@ -751,6 +751,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     return (
       <View
         style={{
+          flexGrow: 0,
+          flexShrink: 0,
           backgroundColor: colors.surface,
           borderTopWidth: 1,
           borderTopColor: colors.border,
@@ -944,6 +946,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             horizontal
             showsHorizontalScrollIndicator={false}
             keyboardShouldPersistTaps="always"
+            style={{ flexGrow: 0, flexShrink: 0 }}
             contentContainerStyle={{
               paddingHorizontal: spacing.md,
               paddingTop: spacing.sm,
@@ -1038,6 +1041,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           horizontal
           showsHorizontalScrollIndicator={false}
           keyboardShouldPersistTaps="always"
+          style={{ flexGrow: 0, flexShrink: 0 }}
           contentContainerStyle={{
             paddingHorizontal: spacing.md,
             paddingTop: spacing.xs + 2,
@@ -1311,6 +1315,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               style={[
                 typography.body,
                 {
+                  ...(value.length === 0 ? { height: 32 } : null),
                   minHeight: 32,
                   maxHeight: 120,
                   color: colors.text,

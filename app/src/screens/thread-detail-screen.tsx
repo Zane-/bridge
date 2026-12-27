@@ -861,6 +861,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             onUnpin={(msg) => void handleTogglePinReply(msg)}
           />
           <FlatList
+            style={{ flex: 1, minHeight: 0 }}
             data={replies}
             keyExtractor={keyExtractor}
             renderItem={renderReply}

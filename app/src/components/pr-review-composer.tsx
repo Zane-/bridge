@@ -27,6 +27,15 @@ export interface DraftFindingItem {
   severity: FindingSeverity;
   summary: string;
   fix?: string;
+  /** Optional in-session diff row anchor (`hunkIdx:lineIdx`) scoped to `anchorFilePath`. */
+  anchorFilePath?: string;
+  anchorLineKey?: string;
+}
+
+export interface DiffStaleInfo {
+  stale: boolean;
+  diffHeadSha: string;
+  remoteHeadSha?: string | null;
 }
 
 const SEVERITIES: { value: FindingSeverity; label: string; tone: BadgeTone }[] = [
@@ -60,7 +69,9 @@ export interface PrReviewComposerProps {
   onUpdateDraftFinding: (id: string, patch: Omit<DraftFindingItem, 'id'>) => void;
   onRemoveDraftFinding: (id: string) => void;
   onClearDrafts: () => void;
-  onReviewSubmitted: (review: ReviewRecord) => void;
+  onReviewSubmitted: (review?: ReviewRecord) => void;
+  diffStaleInfo?: DiffStaleInfo | null;
+  onRefreshDiff?: () => void;
 }
 
 export function PrReviewComposer({
@@ -71,6 +82,8 @@ export function PrReviewComposer({
   onRemoveDraftFinding,
   onClearDrafts,
   onReviewSubmitted,
+  diffStaleInfo,
+  onRefreshDiff,
 }: PrReviewComposerProps) {
   const { colors } = useAppTheme();
   const { api, showToast } = useBridgeStore();
@@ -81,6 +94,7 @@ export function PrReviewComposer({
   const [postToGithub, setPostToGithub] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmStaleApprove, setConfirmStaleApprove] = useState(false);
 
   // Add/edit finding inline form
   const [addingManual, setAddingManual] = useState(false);
@@ -110,11 +124,22 @@ export function PrReviewComposer({
     setErrorMsg(null);
     setAddingManual(false);
     setEditingId(null);
+    setConfirmStaleApprove(false);
   }, [item.id, item.head_sha]);
+
+  // Reset stale-approval confirmation whenever verdict or stale diff state changes
+  useEffect(() => {
+    setConfirmStaleApprove(false);
+  }, [verdict, diffStaleInfo?.stale, diffStaleInfo?.remoteHeadSha]);
 
   if (!item.head_sha) return null;
 
   const headSha = item.head_sha;
+  const isDiffStale = Boolean(diffStaleInfo?.stale);
+  const staleOldSha = shortSha(diffStaleInfo?.diffHeadSha || headSha, 8);
+  const staleRemoteSha = diffStaleInfo?.remoteHeadSha
+    ? shortSha(diffStaleInfo.remoteHeadSha, 8)
+    : null;
 
   const startManualAdd = () => {
     setEditingId(null);
@@ -138,11 +163,19 @@ export function PrReviewComposer({
     const cleanFileLine = draftFileLine.trim() || 'general';
     const cleanSummary = draftSummary.trim();
     if (!cleanSummary) return;
+    const existing = editingId ? draftFindings.find((d) => d.id === editingId) : undefined;
+    const keepAnchor = Boolean(existing && existing.file_line === cleanFileLine);
     const payload: Omit<DraftFindingItem, 'id'> = {
       file_line: cleanFileLine,
       severity: draftSeverity,
       summary: cleanSummary,
       fix: draftFix.trim() || undefined,
+      ...(keepAnchor && existing
+        ? {
+            anchorFilePath: existing.anchorFilePath,
+            anchorLineKey: existing.anchorLineKey,
+          }
+        : {}),
     };
     if (editingId) {
       onUpdateDraftFinding(editingId, payload);
@@ -157,9 +190,15 @@ export function PrReviewComposer({
   };
 
   const handleSubmitReview = async () => {
+    if (submitting) return;
     const trimmedSummary = summary.trim();
     if (!trimmedSummary && draftFindings.length === 0) {
       setErrorMsg('Enter a review summary or add at least one finding before submitting.');
+      return;
+    }
+    if (isDiffStale && verdict === 'approved' && !confirmStaleApprove) {
+      setErrorMsg(null);
+      setConfirmStaleApprove(true);
       return;
     }
     const finalSummary =
@@ -189,6 +228,7 @@ export function PrReviewComposer({
       });
       onClearDrafts();
       setSummary('');
+      setConfirmStaleApprove(false);
       setExpanded(false);
       onReviewSubmitted(res.review);
       showToast(
@@ -200,7 +240,20 @@ export function PrReviewComposer({
         'success',
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to submit review');
+      const msg = err instanceof Error ? err.message : 'Failed to submit review';
+      if (msg.toLowerCase().includes('recorded in bridge')) {
+        onClearDrafts();
+        setSummary('');
+        setErrorMsg(null);
+        setAddingManual(false);
+        setEditingId(null);
+        setConfirmStaleApprove(false);
+        setExpanded(false);
+        onReviewSubmitted();
+        showToast('Review saved in Bridge; GitHub mirror failed', 'warning');
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -240,6 +293,7 @@ export function PrReviewComposer({
             Review Composer
           </Text>
           <Badge label={shortSha(headSha, 7)} tone="muted" mono />
+          {isDiffStale ? <Badge label="Stale head" tone="warning" icon="alert" /> : null}
           {draftFindings.length > 0 ? (
             <Badge
               label={`${draftFindings.length} draft ${draftFindings.length === 1 ? 'finding' : 'findings'}`}
@@ -662,6 +716,57 @@ export function PrReviewComposer({
             </View>
           ) : null}
 
+          {isDiffStale ? (
+            <View
+              style={{
+                backgroundColor: colors.warningSoft,
+                borderRadius: radius.sm,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: spacing.xs + 2,
+                gap: 6,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
+                <Icon name="alert" size={14} color={colors.warning} />
+                <View style={{ flex: 1, gap: 3 }}>
+                  <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                    {verdict === 'approved'
+                      ? `Warning: Approving stale head ${staleOldSha}${staleRemoteSha ? ` (remote head is ${staleRemoteSha})` : ''}`
+                      : `Stale diff: viewing ${staleOldSha}${staleRemoteSha ? ` while remote head is ${staleRemoteSha}` : ''}`}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
+                    {verdict === 'approved'
+                      ? confirmStaleApprove
+                        ? `Tap "Confirm Approve" below to approve older head ${staleOldSha} anyway, or reload the latest head first.`
+                        : `This approval targets older commit ${staleOldSha} and will not satisfy merge gates for ${staleRemoteSha ?? 'the latest head'}.`
+                      : 'The remote PR head has moved since this diff loaded. Reload latest to review the newest commit.'}
+                  </Text>
+                </View>
+              </View>
+              {onRefreshDiff ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onRefreshDiff}
+                  style={{
+                    alignSelf: 'flex-start',
+                    paddingHorizontal: spacing.sm,
+                    paddingVertical: 4,
+                    borderRadius: radius.xs,
+                    backgroundColor: colors.surface,
+                    borderWidth: 1,
+                    borderColor: colors.warningBorder,
+                  }}
+                >
+                  <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                    Reload latest diff
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
           {errorMsg ? (
             <Text style={[typography.caption, { color: colors.danger }]}>{errorMsg}</Text>
           ) : null}
@@ -680,7 +785,9 @@ export function PrReviewComposer({
               borderRadius: radius.sm,
               backgroundColor:
                 verdict === 'approved'
-                  ? colors.success
+                  ? isDiffStale
+                    ? colors.warning
+                    : colors.success
                   : verdict === 'changes_requested'
                     ? colors.danger
                     : colors.accent,
@@ -696,7 +803,11 @@ export function PrReviewComposer({
               {submitting
                 ? 'Submitting…'
                 : verdict === 'approved'
-                  ? 'Submit Approval'
+                  ? isDiffStale
+                    ? confirmStaleApprove
+                      ? `Confirm Approve (${shortSha(headSha, 7)})`
+                      : `Approve Stale Head (${shortSha(headSha, 7)})`
+                    : 'Submit Approval'
                   : verdict === 'changes_requested'
                     ? 'Submit Changes Requested'
                     : 'Submit Review Comment'}

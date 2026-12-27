@@ -11,14 +11,15 @@ import {
 
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
-import type { DraftFindingItem } from '@/components/pr-review-composer';
+import type { DiffStaleInfo, DraftFindingItem } from '@/components/pr-review-composer';
 import { ApiError } from '@/lib/api';
 import {
   type AnchoredFinding,
   type FileAnchors,
+  formatDraftSummaryWithRemovedLine,
+  indexDraftFindingsForFile,
   indexReviewFindingsOnDiff,
-  normalizeDiffPath,
-  parseFileLineReferences,
+  resolveDiffLineDraftTarget,
 } from '@/lib/diff-anchors';
 import { formatVerdictLabel, sanitizeHttpUrl, shortSha } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -42,6 +43,8 @@ export interface PrDiffViewerProps {
   draftFindings?: DraftFindingItem[];
   onAddDraftFinding?: (finding: Omit<DraftFindingItem, 'id'>) => void;
   onRemoveDraftFinding?: (id: string) => void;
+  onDiffStateChange?: (info: DiffStaleInfo | null) => void;
+  refreshNonce?: number;
 }
 
 function severityTone(sev: FindingSeverity): BadgeTone {
@@ -89,7 +92,9 @@ const SHOW_MORE_LINE_STEP = 200;
 interface ActiveInlineDraft {
   filePath: string;
   lineKey: string;
+  fileLine: string;
   lineNumber: number | null;
+  removedOldLine: number | null;
 }
 
 const DRAFT_SEVERITIES: { value: FindingSeverity; label: string; tone: BadgeTone }[] = [
@@ -104,40 +109,6 @@ interface HunkSegment {
   trailingFindings: AnchoredFinding[];
   trailingDrafts: DraftFindingItem[];
   trailingComposerKey: string | null;
-}
-
-function indexDraftFindingsForFile(
-  file: DiffFile,
-  draftFindings: ReadonlyArray<DraftFindingItem>,
-): Record<string, DraftFindingItem[]> {
-  const byKey: Record<string, DraftFindingItem[]> = {};
-  if (draftFindings.length === 0) return byKey;
-  const normFile = normalizeDiffPath(file.path);
-
-  for (const draft of draftFindings) {
-    const refs = parseFileLineReferences(draft.file_line);
-    for (const ref of refs) {
-      if (ref.startLine === null) continue;
-      if (ref.path !== normFile && !normFile.endsWith(`/${ref.path}`)) continue;
-      let matchedKey: string | null = null;
-      for (let hIdx = 0; hIdx < file.hunks.length && !matchedKey; hIdx += 1) {
-        const hunk = file.hunks[hIdx];
-        for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
-          const ln = hunk.lines[lIdx];
-          if (ln.new_line === ref.startLine || (file.status === 'deleted' && ln.old_line === ref.startLine)) {
-            matchedKey = `${hIdx}:${lIdx}`;
-            break;
-          }
-        }
-      }
-      if (matchedKey) {
-        if (!byKey[matchedKey]) byKey[matchedKey] = [];
-        byKey[matchedKey].push(draft);
-        break;
-      }
-    }
-  }
-  return byKey;
 }
 
 interface VisibleFileSlice {
@@ -342,6 +313,8 @@ export function PrDiffViewer({
   draftFindings = [],
   onAddDraftFinding,
   onRemoveDraftFinding,
+  onDiffStateChange,
+  refreshNonce = 0,
 }: PrDiffViewerProps) {
   const { colors } = useAppTheme();
   const { api, agents, copyText } = useBridgeStore();
@@ -367,37 +340,43 @@ export function PrDiffViewer({
   const canInteractWithLine = Boolean(canDraftInline || onCommentOnLine);
 
   const handleLineNumberPress = (
-    filePath: string,
-    lineKey: string,
-    lineNumber: number | null,
+    file: DiffFile,
+    hunkIdx: number,
+    lineIdx: number,
   ) => {
+    const lineKey = `${hunkIdx}:${lineIdx}`;
+    const target = resolveDiffLineDraftTarget(file, hunkIdx, lineIdx);
     if (canDraftInline) {
-      if (inlineDraft?.filePath === filePath && inlineDraft.lineKey === lineKey) {
+      if (inlineDraft?.filePath === file.path && inlineDraft.lineKey === lineKey) {
         setInlineDraft(null);
       } else {
-        setInlineDraft({ filePath, lineKey, lineNumber });
+        setInlineDraft({
+          filePath: file.path,
+          lineKey,
+          fileLine: target.fileLine,
+          lineNumber: target.lineNumber,
+          removedOldLine: target.removedOldLine,
+        });
         setInlineSeverity('medium');
         setInlineSummary('');
         setInlineFix('');
       }
       return;
     }
-    onCommentOnLine?.(filePath, lineNumber);
+    onCommentOnLine?.(file.path, target.lineNumber);
   };
 
   const handleSaveInlineDraft = () => {
     if (!inlineDraft || !onAddDraftFinding) return;
     const trimmed = inlineSummary.trim();
     if (!trimmed) return;
-    const fileLine =
-      inlineDraft.lineNumber !== null
-        ? `${inlineDraft.filePath}:${inlineDraft.lineNumber}`
-        : inlineDraft.filePath;
     onAddDraftFinding({
-      file_line: fileLine,
+      file_line: inlineDraft.fileLine,
       severity: inlineSeverity,
-      summary: trimmed,
+      summary: formatDraftSummaryWithRemovedLine(trimmed, inlineDraft.removedOldLine),
       fix: inlineFix.trim() || undefined,
+      anchorFilePath: inlineDraft.filePath,
+      anchorLineKey: inlineDraft.lineKey,
     });
     setInlineDraft(null);
     setInlineSummary('');
@@ -445,7 +424,20 @@ export function PrDiffViewer({
 
   useEffect(() => {
     void loadDiff();
-  }, [loadDiff, item.head_sha]);
+  }, [loadDiff, item.head_sha, refreshNonce]);
+
+  useEffect(() => {
+    if (!onDiffStateChange) return;
+    if (!diff || diff.item_id !== item.id) {
+      onDiffStateChange(null);
+      return;
+    }
+    onDiffStateChange({
+      stale: Boolean(diff.stale),
+      diffHeadSha: diff.head_sha,
+      remoteHeadSha: diff.current_head_sha ?? null,
+    });
+  }, [diff, item.id, onDiffStateChange]);
 
   const anchorIndex = useMemo(() => {
     if (!diff) {
@@ -1255,7 +1247,11 @@ export function PrDiffViewer({
                                               : isDel
                                                 ? colors.danger
                                                 : colors.textMuted;
-                                            const commentLineNum =
+                                            const isDeletedInModifiedFile =
+                                              file.status !== 'deleted' &&
+                                              line.new_line == null &&
+                                              line.old_line != null;
+                                            const labelLineNum =
                                               line.new_line ?? line.old_line ?? null;
 
                                             return (
@@ -1273,17 +1269,13 @@ export function PrDiffViewer({
                                                     canInteractWithLine ? 'button' : 'none'
                                                   }
                                                   accessibilityLabel={
-                                                    commentLineNum !== null
-                                                      ? `${canDraftInline ? 'Add finding on' : 'Comment on'} ${file.path}:${commentLineNum}`
+                                                    labelLineNum !== null
+                                                      ? `${canDraftInline ? 'Add finding on' : 'Comment on'} ${file.path}:${labelLineNum}${isDeletedInModifiedFile ? ' (removed line)' : ''}`
                                                       : undefined
                                                   }
                                                   disabled={!canInteractWithLine}
                                                   onPress={() =>
-                                                    handleLineNumberPress(
-                                                      file.path,
-                                                      `${hIdx}:${lineIdx}`,
-                                                      commentLineNum,
-                                                    )
+                                                    handleLineNumberPress(file, hIdx, lineIdx)
                                                   }
                                                   style={({ pressed }) => ({
                                                     flexDirection: 'row',
@@ -1456,7 +1448,9 @@ export function PrDiffViewer({
                                             }}
                                           >
                                             <Text style={[typography.mono, { color: colors.accent, fontSize: 11.5, fontWeight: '700' }]}>
-                                              {`+ Finding on ${inlineDraft.filePath}${inlineDraft.lineNumber !== null ? `:${inlineDraft.lineNumber}` : ''}`}
+                                              {inlineDraft.removedOldLine !== null
+                                                ? `+ Finding on ${inlineDraft.fileLine} (removed old L${inlineDraft.removedOldLine})`
+                                                : `+ Finding on ${inlineDraft.fileLine}`}
                                             </Text>
                                             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
                                               {onCommentOnLine ? (
@@ -1482,6 +1476,12 @@ export function PrDiffViewer({
                                               </Pressable>
                                             </View>
                                           </View>
+
+                                          {inlineDraft.removedOldLine !== null ? (
+                                            <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                                              {`Removed old L${inlineDraft.removedOldLine} — anchors to ${inlineDraft.fileLine} and notes (removed old L${inlineDraft.removedOldLine}) in the summary.`}
+                                            </Text>
+                                          ) : null}
 
                                           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                                             {DRAFT_SEVERITIES.map((sev) => {

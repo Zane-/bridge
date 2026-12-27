@@ -1,11 +1,172 @@
 import type {
   DiffFile,
+  DiffHunk,
   DiffLine,
   FindingSeverity,
   ReviewFinding,
   ReviewRecord,
   ReviewVerdict,
 } from '@/types/bridge';
+
+export interface DiffLineDraftTarget {
+  /** Serialized `path:new_line` (or `path:old_line` for fully deleted files, or `path` if no line exists). */
+  fileLine: string;
+  /** Resolved line number encoded in `fileLine`, or `null` when file-level only. */
+  lineNumber: number | null;
+  /** For `-` lines in non-deleted files, the removed `old_line` to note in the draft summary. */
+  removedOldLine: number | null;
+}
+
+export interface DraftAnchorableItem {
+  file_line: string;
+  anchorFilePath?: string;
+  anchorLineKey?: string;
+}
+
+/**
+ * Finds the nearest line in `hunk` that has a valid `new_line`, preferring the nearest
+ * following line (e.g. the replacement `+` or trailing context line) and falling back to
+ * the nearest preceding line in the same hunk.
+ */
+export function findNearestNewLineInHunk(hunk: DiffHunk, lineIdx: number): number | null {
+  for (let i = lineIdx + 1; i < hunk.lines.length; i += 1) {
+    const nl = hunk.lines[i]?.new_line;
+    if (typeof nl === 'number' && Number.isFinite(nl)) return nl;
+  }
+  for (let i = lineIdx - 1; i >= 0; i -= 1) {
+    const nl = hunk.lines[i]?.new_line;
+    if (typeof nl === 'number' && Number.isFinite(nl)) return nl;
+  }
+  return null;
+}
+
+/**
+ * Resolves the serialized `file_line` target for a tapped diff row.
+ * - Normal `+` / context lines serialize to `path:<new_line>`.
+ * - Fully deleted files (`status === 'deleted'`) serialize to `path:<old_line>`.
+ * - Deleted (`-`) lines inside non-deleted files serialize to the nearest `new_line` in
+ *   the hunk (never the raw `old_line`, which would mis-anchor as a new line) and return
+ *   `removedOldLine` so the caller can note it in the finding summary.
+ */
+export function resolveDiffLineDraftTarget(
+  file: DiffFile,
+  hunkIdx: number,
+  lineIdx: number,
+): DiffLineDraftTarget {
+  const hunk = file.hunks[hunkIdx];
+  const line = hunk?.lines[lineIdx];
+  if (!hunk || !line) {
+    return { fileLine: file.path, lineNumber: null, removedOldLine: null };
+  }
+
+  if (typeof line.new_line === 'number' && Number.isFinite(line.new_line)) {
+    return {
+      fileLine: `${file.path}:${line.new_line}`,
+      lineNumber: line.new_line,
+      removedOldLine: null,
+    };
+  }
+
+  if (file.status === 'deleted') {
+    const oldLine =
+      typeof line.old_line === 'number' && Number.isFinite(line.old_line) ? line.old_line : null;
+    return {
+      fileLine: oldLine !== null ? `${file.path}:${oldLine}` : file.path,
+      lineNumber: oldLine,
+      removedOldLine: null,
+    };
+  }
+
+  const nearestNew = findNearestNewLineInHunk(hunk, lineIdx);
+  const removedOldLine =
+    typeof line.old_line === 'number' && Number.isFinite(line.old_line) ? line.old_line : null;
+
+  return {
+    fileLine: nearestNew !== null ? `${file.path}:${nearestNew}` : file.path,
+    lineNumber: nearestNew,
+    removedOldLine,
+  };
+}
+
+/**
+ * Appends `(removed old L<n>)` to a draft finding summary when anchoring a `-` line in a
+ * non-deleted file, avoiding duplicate annotations if already present.
+ */
+export function formatDraftSummaryWithRemovedLine(
+  summary: string,
+  removedOldLine: number | null,
+): string {
+  const trimmed = summary.trim();
+  if (!trimmed || removedOldLine === null) return trimmed;
+  const notePattern = new RegExp(`removed\\s+old\\s+L${removedOldLine}\\b`, 'i');
+  if (notePattern.test(trimmed)) return trimmed;
+  return `${trimmed} (removed old L${removedOldLine})`;
+}
+
+function isValidLineKeyForFile(file: DiffFile, lineKey: string): boolean {
+  const parts = lineKey.split(':');
+  if (parts.length !== 2) return false;
+  const hIdx = Number(parts[0]);
+  const lIdx = Number(parts[1]);
+  if (!Number.isInteger(hIdx) || !Number.isInteger(lIdx)) return false;
+  if (hIdx < 0 || hIdx >= file.hunks.length) return false;
+  const hunk = file.hunks[hIdx];
+  return lIdx >= 0 && lIdx < hunk.lines.length;
+}
+
+/**
+ * Indexes in-session draft findings onto a diff file's `hunkIdx:lineIdx` keys.
+ * Prefers the exact tapped `anchorLineKey` (when scoped to this file and in bounds) so
+ * drafts on `-` lines stay pinned beneath the tapped row, and falls back to parsing
+ * `file_line` for manually added or edited drafts.
+ */
+export function indexDraftFindingsForFile<T extends DraftAnchorableItem>(
+  file: DiffFile,
+  draftFindings: ReadonlyArray<T>,
+): Record<string, T[]> {
+  const byKey: Record<string, T[]> = {};
+  if (draftFindings.length === 0) return byKey;
+  const normFile = normalizeDiffPath(file.path);
+
+  for (const draft of draftFindings) {
+    if (
+      draft.anchorLineKey &&
+      draft.anchorFilePath &&
+      normalizeDiffPath(draft.anchorFilePath) === normFile &&
+      isValidLineKeyForFile(file, draft.anchorLineKey)
+    ) {
+      if (!byKey[draft.anchorLineKey]) byKey[draft.anchorLineKey] = [];
+      byKey[draft.anchorLineKey].push(draft);
+      continue;
+    }
+
+    const refs = parseFileLineReferences(draft.file_line);
+    for (const ref of refs) {
+      if (ref.startLine === null) continue;
+      if (ref.path !== normFile && !normFile.endsWith(`/${ref.path}`)) continue;
+      let matchedKey: string | null = null;
+      for (let hIdx = 0; hIdx < file.hunks.length && !matchedKey; hIdx += 1) {
+        const hunk = file.hunks[hIdx];
+        for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+          const ln = hunk.lines[lIdx];
+          if (
+            ln.new_line === ref.startLine ||
+            (file.status === 'deleted' && ln.old_line === ref.startLine)
+          ) {
+            matchedKey = `${hIdx}:${lIdx}`;
+            break;
+          }
+        }
+      }
+      if (matchedKey) {
+        if (!byKey[matchedKey]) byKey[matchedKey] = [];
+        byKey[matchedKey].push(draft);
+        break;
+      }
+    }
+  }
+  return byKey;
+}
 
 export interface ParsedFileLineRef {
   path: string;

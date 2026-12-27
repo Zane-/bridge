@@ -2,7 +2,8 @@
 //!
 //! The diff is computed read-only in the project's local checkout:
 //! 1. make sure the exact head commit exists (`git fetch origin <sha>` if missing);
-//! 2. resolve the base as `merge-base(origin/<default_branch>, head)` so the diff matches the
+//! 2. best-effort refresh `origin/<default_branch>` (throttled to once a minute per repo);
+//!    then resolve the base as `merge-base(origin/<default_branch>, head)` so the diff matches the
 //!    PR view on GitHub (falls back to the local `<default_branch>`);
 //! 3. run `git diff` with external diff drivers and textconv disabled, explicit `a/`/`b/`
 //!    prefixes and rename detection, reading at most [`MAX_RAW_DIFF_BYTES`] of output;
@@ -11,9 +12,11 @@
 //! Every SHA is validated as 40 hex characters and the branch name is validated before
 //! reaching git, so no request value can become a git option.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use bridge_core::{DiffLimits, ParsedDiff, is_full_commit_sha, parse_unified_diff};
 use tokio::io::AsyncReadExt;
@@ -107,6 +110,48 @@ async fn ensure_commit(repo: &Path, sha: &str) -> Result<(), DiffError> {
         Err(DiffError::Unavailable(format!(
             "commit {sha} not found after fetch"
         )))
+    }
+}
+
+/// Minimum interval between best-effort refreshes of `origin/<base>` per repo + branch.
+const BASE_REFRESH_TTL: Duration = Duration::from_secs(60);
+const BASE_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn base_refresh_due(repo: &Path, base_ref: &str) -> bool {
+    static LAST: OnceLock<Mutex<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let key = (repo.to_path_buf(), base_ref.to_string());
+    if last
+        .get(&key)
+        .is_some_and(|at| now.duration_since(*at) < BASE_REFRESH_TTL)
+    {
+        return false;
+    }
+    last.insert(key, now);
+    true
+}
+
+/// Best-effort, throttled `git fetch` of `origin/<base_ref>` so the merge-base doesn't lag
+/// behind PRs merged through the GitHub API. Failures keep the existing local ref.
+async fn refresh_base_ref(repo: &Path, base_ref: &str) {
+    if !base_refresh_due(repo, base_ref) {
+        return;
+    }
+    // `base_ref` already passed `is_safe_branch_name`, so the refspec can't become an option.
+    let refspec = format!("+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}");
+    let mut cmd = git_cmd(repo);
+    cmd.args(["fetch", "--no-tags", "--quiet", "origin", &refspec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(Err(err)) | Err(err) = tokio::time::timeout(BASE_REFRESH_TIMEOUT, cmd.status())
+        .await
+        .map_err(std::io::Error::other)
+    {
+        tracing::debug!(repo = %repo.display(), base_ref, "base ref refresh skipped: {err}");
     }
 }
 
@@ -223,6 +268,7 @@ pub async fn compute_local_diff(
     }
     let head = head.to_ascii_lowercase();
     ensure_commit(repo, &head).await?;
+    refresh_base_ref(repo, base_ref).await;
     let base_sha = merge_base(repo, base_ref, &head).await?;
     let (text, clipped) = read_diff(repo, &base_sha, &head, MAX_RAW_DIFF_BYTES).await?;
     let mut parsed = parse_unified_diff(&text, limits);
@@ -238,6 +284,18 @@ pub async fn compute_local_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_refresh_is_throttled_per_repo_and_branch() {
+        let repo = Path::new("/tmp/bridge-item-diff-throttle-test");
+        assert!(base_refresh_due(repo, "main"));
+        assert!(!base_refresh_due(repo, "main"));
+        assert!(base_refresh_due(repo, "release/v1"));
+        assert!(base_refresh_due(
+            Path::new("/tmp/other-repo-throttle"),
+            "main"
+        ));
+    }
 
     #[test]
     fn branch_names_are_validated() {

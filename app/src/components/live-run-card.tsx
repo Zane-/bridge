@@ -6,6 +6,7 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
+import { resolveRunContext, summarizeRunTimeline } from '@/lib/run-summary';
 import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { DispatchRun, DispatchRunState, RunEvent } from '@/types/bridge';
@@ -123,6 +124,7 @@ export function LiveRunCard({
     caller,
     threads,
     items,
+    sessionRoutes,
     openRunInspector,
     cancelRun,
     showToast,
@@ -138,6 +140,11 @@ export function LiveRunCard({
   const active = isRunActive(run.state);
   const badge = runStateBadge(run);
   const latestPreview = useMemo(() => summarizeLatestEvent(events), [events]);
+  const runSummary = useMemo(() => summarizeRunTimeline(events, active), [active, events]);
+  const runContext = useMemo(
+    () => resolveRunContext(run, sessionRoutes, items),
+    [items, run, sessionRoutes],
+  );
   const liveElapsedMs = useLiveElapsedMs(run.started_at, active);
   const displayedDurationMs = active ? liveElapsedMs : run.duration_ms;
   const scopeLabel = useMemo(
@@ -250,6 +257,19 @@ export function LiveRunCard({
               ) : (
                 <Badge label={run.runtime || 'summary'} tone="muted" />
               )}
+              {runContext.branch ? (
+                <Badge
+                  label={runContext.branch.replace(/^bridge\//, '')}
+                  tone="muted"
+                  icon="code-branch"
+                  mono
+                  style={{ maxWidth: 210, flexShrink: 1 }}
+                />
+              ) : null}
+              {runContext.linkedItem?.pr_number != null &&
+              !run.scope_key.startsWith('pr:') ? (
+                <Badge label={`PR #${runContext.linkedItem.pr_number}`} tone="accent" />
+              ) : null}
             </View>
           </View>
         </View>
@@ -341,6 +361,25 @@ export function LiveRunCard({
           {totalTokens != null ? (
             <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
               {`· ${formatTokenCount(totalTokens)} tok`}
+            </Text>
+          ) : null}
+          {runSummary.filesTouched.length > 0 ? (
+            <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+              {`· ${runSummary.filesTouched.length} ${runSummary.filesTouched.length === 1 ? 'file' : 'files'}`}
+            </Text>
+          ) : null}
+          {runSummary.commands.length > 0 ? (
+            <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+              {`· ${runSummary.commands.length} ${runSummary.commands.length === 1 ? 'cmd' : 'cmds'}`}
+            </Text>
+          ) : null}
+          {runSummary.testFailed > 0 ? (
+            <Text style={[typography.caption, typography.tabular, { color: colors.danger, fontWeight: '700' }]}>
+              {`· ${runSummary.testFailed} failed`}
+            </Text>
+          ) : runSummary.testPassed > 0 ? (
+            <Text style={[typography.caption, typography.tabular, { color: colors.success, fontWeight: '700' }]}>
+              {`· ${runSummary.testPassed} passed`}
             </Text>
           ) : null}
         </View>

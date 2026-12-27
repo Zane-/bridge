@@ -20,6 +20,7 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
+import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { InlineApprovalAuditChip } from '@/components/message-row';
 import { PrDiffViewer } from '@/components/pr-diff-viewer';
@@ -41,6 +42,7 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
+import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -87,6 +89,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     reviewSummaries,
     messages,
     sessionRoutes,
+    activeRuns,
+    listRuns,
     resetSessionRoute,
     loadChannelApprovals,
     loadApprovalById,
@@ -161,6 +165,24 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     if (!itemId) return;
     void loadChannelApprovals(`item:${itemId}`, item?.project_slug);
   }, [item?.project_slug, itemId, loadChannelApprovals]);
+
+  // Hydrate runs specifically scoped to this item (and its PR, if any) so historical runs
+  // stay visible even after newer runs occur elsewhere in the project.
+  useEffect(() => {
+    if (!item?.project_slug) return;
+    void listRuns({
+      project: item.project_slug,
+      scope_key: `item:${item.id}`,
+      limit: 15,
+    }).catch(() => {});
+    if (item.pr_number != null) {
+      void listRuns({
+        project: item.project_slug,
+        scope_key: `pr:${item.pr_number}`,
+        limit: 15,
+      }).catch(() => {});
+    }
+  }, [item?.id, item?.pr_number, item?.project_slug, listRuns]);
 
   const parentItem = useMemo(
     () => (item?.parent_id ? items.find((i) => i.id === item.parent_id) ?? null : null),
@@ -367,6 +389,11 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
       (r) => r.scope_key === itemScope || (prScope !== null && r.scope_key === prScope),
     );
   }, [item, sessionRoutes]);
+
+  const itemRuns = useMemo(
+    () => (item ? matchRunsForItem(item, activeRuns).slice(0, 6) : []),
+    [activeRuns, item],
+  );
 
   const handleResetItemRoute = async (routeId: string) => {
     if (resettingRouteId) return;
@@ -866,8 +893,9 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
               </View>
             </View>
 
-            {/* Scoped Agent Runs & 1-Tap Assign & Run */}
-            {itemRoutes.length > 0 ||
+            {/* Live & Scoped Agent Sessions + 1-Tap Assign & Run */}
+            {itemRuns.length > 0 ||
+            itemRoutes.length > 0 ||
             (caller?.role !== 'read_only' &&
               item.status !== 'merged' &&
               item.status !== 'closed') ? (
@@ -893,9 +921,11 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
                     <Icon name="terminal" size={14} color={colors.accent} />
                     <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                      {itemRoutes.length > 0
-                        ? `Scoped Agent Runs (${itemRoutes.length})`
-                        : 'Agent Dispatch'}
+                      {itemRuns.length > 0
+                        ? `Live & Recent Sessions (${itemRuns.length})`
+                        : itemRoutes.length > 0
+                          ? `Scoped Agent Sessions (${itemRoutes.length})`
+                          : 'Agent Dispatch'}
                     </Text>
                   </View>
                   {caller?.role !== 'read_only' &&
@@ -925,7 +955,15 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   ) : null}
                 </View>
 
-                {itemRoutes.length === 0 ? (
+                {itemRuns.length > 0 ? (
+                  <View style={{ gap: spacing.xs }}>
+                    {itemRuns.map((run) => (
+                      <LiveRunCard key={run.id} run={run} compact />
+                    ))}
+                  </View>
+                ) : null}
+
+                {itemRoutes.length === 0 && itemRuns.length === 0 ? (
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
                     Assign an agent to spin up an isolated worktree session directly on this item.
                   </Text>

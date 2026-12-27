@@ -185,17 +185,9 @@ export function NowScreen() {
       .filter((item) => {
         if (item.status === 'merged' || item.status === 'closed') return false;
         const summary = reviewSummaries[item.id];
-        return (
-          item.status === 'blocked' ||
-          item.status === 'changes_requested' ||
-          summary?.review_bucket === 'needs_zane' ||
-          summary?.review_status === 'Changes requested'
-        );
+        return item.status === 'blocked' || summary?.review_bucket === 'needs_zane';
       })
       .sort((a, b) => {
-        const aBlocked = a.status === 'blocked' ? 0 : 1;
-        const bBlocked = b.status === 'blocked' ? 0 : 1;
-        if (aBlocked !== bBlocked) return aBlocked - bBlocked;
         const pa = PRIORITY_ORDER[a.priority] ?? 9;
         const pb = PRIORITY_ORDER[b.priority] ?? 9;
         if (pa !== pb) return pa - pb;
@@ -299,12 +291,14 @@ export function NowScreen() {
     totalNeedsYou === 0
       ? `${activeAgentCount} active${staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · ${runningItems.length} in flight${activeProject ? ` in ${activeProject.name}` : ''}`
       : totalPendingApprovals > 0 && needsYouItems.length > 0
-        ? `${totalPendingApprovals} pending ${totalPendingApprovals === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} review/blocker ${needsYouItems.length === 1 ? 'item' : 'items'}.`
+        ? `${totalPendingApprovals} pending ${totalPendingApprovals === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} blocked ${needsYouItems.length === 1 ? 'item' : 'items'}.`
         : totalPendingApprovals > 0
           ? otherProjectPendingApprovals.length > 0 && pendingApprovals.length === 0
             ? 'Pending approval cards awaiting your decision in another project.'
             : 'Pending approval cards awaiting your decision.'
-          : 'Blocked items or changes requested need attention.';
+          : needsYouItems.length > 0
+            ? 'Blocked items need your attention.'
+            : 'An agent session needs your input.';
 
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;

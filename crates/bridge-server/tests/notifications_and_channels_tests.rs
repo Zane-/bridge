@@ -176,6 +176,22 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
             .expect("pr merged push");
     assert_eq!(merged_push.category, PushCategory::PrMerged);
 
+    // Reviewer requesting changes is handled by the PR author and must NOT wake the human.
+    let mut changes_req_item = item.clone();
+    changes_req_item.status = ItemStatus::ChangesRequested;
+    assert!(
+        classify_item_transition_push(&changes_req_item, Some(ItemStatus::InReview), &prefs, None)
+            .is_none()
+    );
+
+    // Explicitly blocked items still fire a NeedsYou push.
+    let mut blocked_item = item.clone();
+    blocked_item.status = ItemStatus::Blocked;
+    let blocked_push =
+        classify_item_transition_push(&blocked_item, Some(ItemStatus::InReview), &prefs, Some(1))
+            .expect("blocked push");
+    assert_eq!(blocked_push.category, PushCategory::NeedsYou);
+
     // Session route transitioning into NeedsInput fires NeedsYou once.
     let route = SessionRoute {
         id: "rt-1".to_string(),

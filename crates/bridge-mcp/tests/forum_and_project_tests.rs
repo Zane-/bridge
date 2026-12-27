@@ -20,7 +20,7 @@ async fn project_context_upsert_get_and_github_sync() {
         store,
         Arc::clone(&hooks) as Arc<dyn BridgeHooks>,
     ));
-    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("neon", AgentRole::Agent)))
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("neon", AgentRole::Admin)))
         .await
         .unwrap();
     let client = reqwest::Client::new();
@@ -358,6 +358,52 @@ async fn project_webhook_url_enforces_admin_rbac_strict_host_and_redaction() {
         ok_edit["discord_webhook_url"],
         "https://discord.com/api/webhooks/12345/[REDACTED]"
     );
+}
+
+#[tokio::test]
+async fn project_repo_can_only_be_set_changed_or_cleared_by_admins() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (agent_addr, _h1) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("neon-mac", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let (admin_addr, _h2) =
+        spawn_mcp_server(state, Some(make_caller("zane-admin", AgentRole::Admin)))
+            .await
+            .unwrap();
+    let client = reqwest::Client::new();
+    let agent = format!("http://{agent_addr}");
+    let admin = format!("http://{admin_addr}");
+    let no_repo = json!({ "slug": "penny", "name": "Penny" });
+    let with_repo = |repo: &str| json!({ "slug": "penny", "name": "Penny", "repo": repo });
+
+    // (base URL, arguments, expected repo; None when the call must be forbidden)
+    let steps = [
+        (&agent, with_repo("acme/penny"), None),
+        (&agent, no_repo.clone(), Some(json!(null))),
+        (&agent, with_repo("acme/penny"), None),
+        (&admin, with_repo("acme/penny"), Some(json!("acme/penny"))),
+        (&agent, with_repo("acme/private"), None),
+        (&agent, with_repo(""), None),
+        (&agent, with_repo("acme/penny"), Some(json!("acme/penny"))),
+        (&agent, no_repo, Some(json!("acme/penny"))),
+        (&admin, with_repo("acme/other"), Some(json!("acme/other"))),
+    ];
+    for (idx, (base, args, expected)) in steps.into_iter().enumerate() {
+        let (is_err, body) = call_tool(&client, base, "bridge_project_upsert", args)
+            .await
+            .unwrap();
+        if let Some(repo) = expected {
+            assert!(!is_err, "step {idx}: {body}");
+            assert_eq!(body["repo"], repo, "step {idx}");
+        } else {
+            assert!(is_err, "step {idx}: {body}");
+            assert_eq!(body["code"], "forbidden", "step {idx}");
+        }
+    }
 }
 
 #[tokio::test]

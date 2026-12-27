@@ -11,7 +11,7 @@ use bridge_core::{
     ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
     validate_http_url,
 };
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, authorize_project_repo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -339,6 +339,14 @@ pub async fn upsert_project(
             )?);
         }
     }
+
+    input.repo = authorize_project_repo(
+        state.store.as_ref(),
+        &caller,
+        &input.slug,
+        input.repo.take(),
+    )
+    .await?;
 
     let project = redact_project(state.store.upsert_project(input).await?);
     Ok(Json(project))

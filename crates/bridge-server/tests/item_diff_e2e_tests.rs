@@ -237,7 +237,7 @@ async fn item_diff_falls_back_to_github_pinned_redacted_and_cached() -> Result<(
     assert_eq!(calls[0], ["api", "repos/acme/penny/pulls/7"]);
     assert_eq!(
         calls[1][1],
-        format!("repos/acme/penny/compare/main...{head}")
+        format!("repos/acme/penny/compare/main...{head}?per_page=1")
     );
     assert_eq!(
         calls[2].last().map(String::as_str),
@@ -258,7 +258,7 @@ async fn github_diff_of_a_moved_merged_pr_is_stale_and_uses_the_recorded_base() 
     let srv = TestServer::spawn(
         AuthConfig::fail_closed(),
         vec![
-            gh_pull("closed", &newer, &base_sha),
+            gh_pull("closed", &newer, &base_sha.to_ascii_uppercase()),
             gh_ok("d".repeat(40)),
             gh_ok(GH_DIFF),
         ],
@@ -276,7 +276,7 @@ async fn github_diff_of_a_moved_merged_pr_is_stale_and_uses_the_recorded_base() 
     assert_eq!(diff["current_head_sha"], newer.as_str());
     assert_eq!(
         srv.gh_runner.calls()[1].args[1],
-        format!("repos/acme/penny/compare/{base_sha}...{head}")
+        format!("repos/acme/penny/compare/{base_sha}...{head}?per_page=1")
     );
     Ok(())
 }

@@ -32,6 +32,8 @@ const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraf
 const PR_CREATE_LOOKUP_JSON_FIELDS: &str = "number,url,isDraft,headRefOid,baseRefName,headRefName";
 const MAX_PR_TITLE_CHARS: usize = 256;
 const MAX_PR_BODY_BYTES: usize = 64 * 1024;
+/// Upper bound on a JSON response read by [`GitHubBridge::pr_diff`].
+const MAX_API_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// Result returned by [`GitHubBridge::push_branch`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +448,9 @@ impl GitHubBridge {
     /// is compared with its base branch; a merged or closed one with the base commit GitHub
     /// recorded, because the branch may already contain the head.
     ///
+    /// At most `max_diff_bytes` of the diff are read. Pass one byte more than you can use, so a
+    /// longer result means it was cut off.
+    ///
     /// # Errors
     /// Returns [`BridgeError::InvalidInput`] for malformed inputs and
     /// [`BridgeError::Connector`] when `gh api` fails (including diffs GitHub refuses as too
@@ -455,6 +460,7 @@ impl GitHubBridge {
         repo: &str,
         pr_number: u64,
         head_sha: &str,
+        max_diff_bytes: usize,
     ) -> BridgeResult<PrDiff> {
         let repo = validate_repo_and_pr(repo, pr_number)?;
         if !is_api_repo_path(repo) {
@@ -470,29 +476,39 @@ impl GitHubBridge {
         }
 
         let raw = self
-            .gh_api(vec![format!("repos/{repo}/pulls/{pr_number}")])
+            .gh_api(
+                vec![format!("repos/{repo}/pulls/{pr_number}")],
+                MAX_API_JSON_BYTES,
+            )
             .await?;
         let pull: GhRestPull = serde_json::from_str(&raw).map_err(|err| {
             BridgeError::Connector(format!(
                 "failed to parse GitHub PR JSON for {repo}#{pr_number}: {err}"
             ))
         })?;
-        let base = if pull.state == "open" && validate_safe_branch_name(&pull.base.name).is_ok() {
-            pull.base.name.clone()
-        } else if is_full_sha(&pull.base.sha) {
-            pull.base.sha.clone()
+        let recorded_base = pull.base.sha.trim().to_ascii_lowercase();
+        let base = if pull.state == "open"
+            && let Ok(branch) = validate_safe_branch_name(&pull.base.name)
+        {
+            branch
+        } else if is_full_sha(&recorded_base) {
+            recorded_base
         } else {
             return Err(BridgeError::Connector(format!(
                 "GitHub returned no usable base for {repo}#{pr_number}"
             )));
         };
 
+        // Only the merge-base is needed, so ask for as few commits as possible.
         let merge_base = self
-            .gh_api(vec![
-                format!("repos/{repo}/compare/{base}...{head}"),
-                "--jq".to_string(),
-                ".merge_base_commit.sha".to_string(),
-            ])
+            .gh_api(
+                vec![
+                    format!("repos/{repo}/compare/{base}...{head}?per_page=1"),
+                    "--jq".to_string(),
+                    ".merge_base_commit.sha".to_string(),
+                ],
+                MAX_API_JSON_BYTES,
+            )
             .await?
             .trim()
             .to_ascii_lowercase();
@@ -503,11 +519,14 @@ impl GitHubBridge {
         }
 
         let diff = self
-            .gh_api(vec![
-                "-H".to_string(),
-                "Accept: application/vnd.github.diff".to_string(),
-                format!("repos/{repo}/compare/{merge_base}...{head}"),
-            ])
+            .gh_api(
+                vec![
+                    "-H".to_string(),
+                    "Accept: application/vnd.github.diff".to_string(),
+                    format!("repos/{repo}/compare/{merge_base}...{head}"),
+                ],
+                max_diff_bytes,
+            )
             .await?;
 
         Ok(PrDiff {
@@ -518,11 +537,11 @@ impl GitHubBridge {
         })
     }
 
-    /// Runs a read-only `gh api` request and returns its stdout.
-    async fn gh_api(&self, request: Vec<String>) -> BridgeResult<String> {
+    /// Runs a read-only `gh api` request and returns at most `max_bytes` of its stdout.
+    async fn gh_api(&self, request: Vec<String>, max_bytes: usize) -> BridgeResult<String> {
         let mut args = vec!["api".to_string()];
         args.extend(request);
-        let output = self.runner.run("gh", &args, None).await?;
+        let output = self.runner.run_read("gh", &args, max_bytes).await?;
         if !output.is_success() {
             return Err(BridgeError::Connector(format!(
                 "gh api failed (exit {}): {}",

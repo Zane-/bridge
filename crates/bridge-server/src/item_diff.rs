@@ -382,6 +382,97 @@ mod tests {
         ));
     }
 
+    const FILE_HEADER: &str =
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1000000 @@\n";
+
+    /// Limits that keep every line, so only the raw byte cap can cut anything.
+    fn no_limits() -> DiffLimits {
+        DiffLimits {
+            max_files: usize::MAX,
+            max_total_bytes: usize::MAX,
+            max_lines_per_file: usize::MAX,
+            max_line_chars: usize::MAX,
+        }
+    }
+
+    #[test]
+    fn raw_diff_at_the_cap_is_kept_whole() {
+        let mut text = FILE_HEADER.to_string();
+        text.push('+');
+        text.push_str(&"x".repeat(MAX_RAW_DIFF_BYTES - text.len()));
+        assert_eq!(text.len(), MAX_RAW_DIFF_BYTES);
+        let parsed = parse_raw_diff(&text, no_limits());
+        assert!(!parsed.truncated);
+        assert!(!parsed.files[0].truncated);
+        assert_eq!(parsed.total_additions, 1);
+    }
+
+    #[test]
+    fn raw_diff_over_the_cap_is_cut_after_the_last_whole_line() {
+        let line = format!("+{}\n", "x".repeat(1022));
+        let mut text = FILE_HEADER.to_string();
+        while text.len() <= MAX_RAW_DIFF_BYTES {
+            text.push_str(&line);
+        }
+        let whole = (MAX_RAW_DIFF_BYTES - FILE_HEADER.len()) / line.len();
+        // The hub reads one byte past the cap, which leaves a partial last line.
+        for input in [&text[..], &text[..=MAX_RAW_DIFF_BYTES]] {
+            let parsed = parse_raw_diff(input, no_limits());
+            assert!(parsed.truncated);
+            assert!(parsed.files[0].truncated);
+            assert_eq!(parsed.total_additions, u32::try_from(whole).unwrap());
+            let lines = &parsed.files[0].hunks[0].lines;
+            assert_eq!(lines.len(), whole);
+            assert!(lines.iter().all(|l| l.text.len() == 1022));
+        }
+    }
+
+    #[test]
+    fn raw_diff_over_the_cap_without_a_newline_is_empty_and_truncated() {
+        // In `shifted` a multi-byte character straddles the cap, so slicing there would panic.
+        let text = "é".repeat(MAX_RAW_DIFF_BYTES / 2 + 1);
+        let shifted = format!("x{text}");
+        for input in [text, shifted] {
+            let parsed = parse_raw_diff(&input, DiffLimits::default());
+            assert!(parsed.truncated);
+            assert_eq!(parsed.files.len(), 0);
+        }
+    }
+
+    fn cache_key(pr: u64) -> GithubDiffKey {
+        ("penny".into(), "acme/penny".into(), pr, "c".repeat(40))
+    }
+
+    fn cached_diff() -> Arc<GithubDiff> {
+        Arc::new(GithubDiff {
+            base_ref: "main".into(),
+            base_sha: "d".repeat(40),
+            github_head_sha: "c".repeat(40),
+            parsed: ParsedDiff::default(),
+        })
+    }
+
+    #[test]
+    fn github_diff_cache_evicts_only_the_oldest_entry_when_full() {
+        let cache = GithubDiffCache::default();
+        let max = u64::try_from(GITHUB_DIFF_CACHE_ENTRIES).unwrap();
+        for pr in 0..max {
+            cache.insert(cache_key(pr), cached_diff());
+            // Keeps insertion times distinct on coarse clocks.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!((0..max).all(|pr| cache.get(&cache_key(pr)).is_some()));
+
+        // Replacing an entry in a full cache evicts nothing, and makes it the newest.
+        cache.insert(cache_key(0), cached_diff());
+        assert!((0..max).all(|pr| cache.get(&cache_key(pr)).is_some()));
+
+        cache.insert(cache_key(max), cached_diff());
+        assert_eq!(cache.entries().len(), GITHUB_DIFF_CACHE_ENTRIES);
+        assert!(cache.get(&cache_key(1)).is_none());
+        assert!((0..=max).all(|pr| pr == 1 || cache.get(&cache_key(pr)).is_some()));
+    }
+
     #[test]
     fn branch_names_are_validated() {
         for ok in ["main", "release/v1.2", "feature_x-1"] {

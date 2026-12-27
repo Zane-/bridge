@@ -42,6 +42,10 @@ function buildProjectSubtitle(
     parts.push('Autonomous');
   }
 
+  if (settings?.auto_merge === true) {
+    parts.push('Auto-merge');
+  }
+
   if (settings?.max_permission_profile === 'read_review_reply') {
     parts.push('Read-only cap');
   }

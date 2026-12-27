@@ -362,6 +362,7 @@ export interface ProjectDispatchSettings {
   max_permission_profile?: PermissionProfile | null;
   allowed_agents?: string[] | null;
   lead_agent?: string | null;
+  auto_merge?: boolean | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
@@ -375,6 +376,7 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'max_permission_profile'
     | 'allowed_agents'
     | 'lead_agent'
+    | 'auto_merge'
   >
 >;
 

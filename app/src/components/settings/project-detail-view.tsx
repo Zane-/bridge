@@ -107,6 +107,7 @@ export function ProjectDetailView({
 
   const [savingMeta, setSavingMeta] = useState(false);
   const [savingPerms, setSavingPerms] = useState(false);
+  const [confirmAutoMergeOpen, setConfirmAutoMergeOpen] = useState(false);
 
   // Sync form state whenever switching between projects or receiving fresh server updates
   useEffect(() => {
@@ -117,6 +118,7 @@ export function ProjectDetailView({
     setConventions(project.conventions ?? '');
     setCodepathsText((project.codepaths ?? []).join('\n'));
     setDiscordChannelId(project.discord_channel_id ?? '');
+    setConfirmAutoMergeOpen(false);
   }, [
     project.slug,
     project.name,
@@ -246,13 +248,15 @@ export function ProjectDetailView({
   const canToggleEnabled = isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localEnabled);
   const canToggleAutonomous =
     isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localAutonomous);
+  const effectiveAutoMerge = settings?.auto_merge === true;
 
   const hasAnyOverride =
     settings?.enabled != null ||
     settings?.allow_agent_worktree_edit != null ||
     settings?.max_permission_profile != null ||
     settings?.allowed_agents != null ||
-    Boolean(settings?.lead_agent);
+    Boolean(settings?.lead_agent) ||
+    settings?.auto_merge != null;
 
   return (
     <View style={{ gap: spacing.md }}>
@@ -373,6 +377,9 @@ export function ProjectDetailView({
             />
           ) : null}
           <Badge label={`Branch · ${project.default_branch || 'main'}`} tone="neutral" />
+          {effectiveAutoMerge ? (
+            <Badge label="Auto-Merge ON" tone="warning" icon="shield" />
+          ) : null}
         </View>
       </SettingsSectionCard>
 
@@ -485,7 +492,7 @@ export function ProjectDetailView({
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               {hasLocalBlock && !localAutonomous
                 ? 'Disabled in dispatch.toml — set allow_agent_worktree_edit = true locally first'
-                : 'Let peer agent @mentions and wakeups edit isolated worktrees (PR merges still require human approval)'}
+                : 'Let peer agent @mentions and wakeups edit isolated worktrees (PR merges require human approval unless Auto-Merge is enabled below)'}
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
@@ -506,6 +513,120 @@ export function ProjectDetailView({
               trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
+        </View>
+
+        {/* Auto-Merge Reviewed PRs (admin opt-in, confirm-gated) */}
+        <View
+          style={{
+            gap: spacing.sm,
+            paddingTop: spacing.sm,
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.md,
+            }}
+          >
+            <View style={{ flex: 1, gap: 2 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                  Auto-merge reviewed PRs
+                </Text>
+                <Badge
+                  label={effectiveAutoMerge ? 'Enabled' : 'Off · card required'}
+                  tone={effectiveAutoMerge ? 'warning' : 'muted'}
+                />
+              </View>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Let agents merge via hub-enforced cross-model review without waiting on a human approval card. Requires exact-head cross-model approval, green checks, and no open change requests; audits every merge to #merges.
+              </Text>
+            </View>
+            <Switch
+              value={effectiveAutoMerge || confirmAutoMergeOpen}
+              disabled={!isAdmin || savingPerms}
+              onValueChange={(next) => {
+                if (next) {
+                  setConfirmAutoMergeOpen(true);
+                } else {
+                  setConfirmAutoMergeOpen(false);
+                  if (effectiveAutoMerge) {
+                    void patchPerms({ auto_merge: null });
+                  }
+                }
+              }}
+              trackColor={{ false: colors.border, true: colors.warning }}
+            />
+          </View>
+
+          {confirmAutoMergeOpen && !effectiveAutoMerge && isAdmin ? (
+            <View
+              style={{
+                padding: spacing.md,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.warningSoft,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+                gap: spacing.sm,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Icon name="alert" size={15} color={colors.warning} />
+                <Text style={[typography.subhead, { color: colors.warning, fontWeight: '700' }]}>
+                  {`Enable autonomous merges for ${project.name}?`}
+                </Text>
+              </View>
+              <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
+                Agents will be able to merge PRs pinned to the exact reviewed head SHA without a human approval card once an opposite-model reviewer approves and checks pass. Branch protection still applies and you can turn this off anytime.
+              </Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingPerms}
+                  onPress={() => setConfirmAutoMergeOpen(false)}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    justifyContent: 'center',
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingPerms}
+                  onPress={() => {
+                    setConfirmAutoMergeOpen(false);
+                    void patchPerms({ auto_merge: true });
+                  }}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    justifyContent: 'center',
+                    backgroundColor: colors.warning,
+                    opacity: savingPerms ? 0.5 : pressed ? 0.82 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                    Enable Auto-Merge
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
         </View>
 
         {/* Permission Profile Cap */}

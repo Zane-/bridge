@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
+import { RichText } from '@/components/rich-text';
 import { formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -69,6 +70,7 @@ export function ApprovalCard({
   const [note, setNote] = useState('');
   const [busyOption, setBusyOption] = useState<string | null>(null);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const submittingRef = useRef(false);
 
   const requester = agents.find(
     (a) => a.agent_id.toLowerCase() === approval.requester_id.toLowerCase(),
@@ -92,7 +94,8 @@ export function ApprovalCard({
   const decisionLockedByCutDetails = isPending && detailsCurrentlyCut;
 
   const handleDecide = async (option: string) => {
-    if (busyOption || decisionLockedByCutDetails) return;
+    if (submittingRef.current || busyOption || decisionLockedByCutDetails) return;
+    submittingRef.current = true;
     setBusyOption(option);
     try {
       await decideApproval(approval.id, option, note.trim() || undefined);
@@ -100,18 +103,21 @@ export function ApprovalCard({
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
     } finally {
+      submittingRef.current = false;
       setBusyOption(null);
     }
   };
 
   const handleCancel = async () => {
-    if (busyOption) return;
+    if (submittingRef.current || busyOption) return;
+    submittingRef.current = true;
     setBusyOption('__cancel__');
     try {
       await cancelApproval(approval.id);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to cancel request', 'danger');
     } finally {
+      submittingRef.current = false;
       setBusyOption(null);
     }
   };
@@ -157,12 +163,16 @@ export function ApprovalCard({
       {/* Details — expandable whenever long; deciding is gated until full details are expanded */}
       {detailsTrimmed ? (
         <View style={{ gap: 6 }}>
-          <Text
-            numberOfLines={detailsCurrentlyCut ? 4 : undefined}
-            style={[typography.subhead, { color: colors.textSecondary }]}
-          >
-            {detailsTrimmed}
-          </Text>
+          {detailsCurrentlyCut ? (
+            <Text
+              numberOfLines={4}
+              style={[typography.subhead, { color: colors.textSecondary }]}
+            >
+              {detailsTrimmed}
+            </Text>
+          ) : (
+            <RichText content={detailsTrimmed} foldLong={false} />
+          )}
           {detailsNeedExpansion ? (
             <Pressable
               accessibilityRole="button"

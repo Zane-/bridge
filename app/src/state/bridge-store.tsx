@@ -1563,22 +1563,45 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const decideApprovalAction = useCallback(
     async (id: string, decision: string, note?: string) => {
-      const res = await api.decideApproval(id, decision, note);
-      setApprovals((prev) => upsertByKey(prev, res.approval, (x) => x.id));
-      showToast(`Decision recorded: ${res.approval.decision ?? res.approval.state}`, 'success');
-      return res.approval;
+      try {
+        const res = await api.decideApproval(id, decision, note);
+        applyHubEvent({ type: 'approval_updated', data: res.approval });
+        if (Platform.OS === 'ios') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        }
+        showToast(`Decision recorded: ${res.approval.decision ?? res.approval.state}`, 'success');
+        return res.approval;
+      } catch (err) {
+        // Reconcile immediately if the card was already decided/expired elsewhere.
+        void api
+          .getBootstrap(activeProjectRef.current || undefined)
+          .then((boot) => applyBootstrap(boot, { preserveOlder: true }))
+          .catch(() => {});
+        throw err;
+      }
     },
-    [api, showToast],
+    [api, applyBootstrap, applyHubEvent, showToast],
   );
 
   const cancelApprovalAction = useCallback(
     async (id: string) => {
-      const updated = await api.cancelApproval(id);
-      setApprovals((prev) => upsertByKey(prev, updated, (x) => x.id));
-      showToast('Approval request cancelled', 'info');
-      return updated;
+      try {
+        const updated = await api.cancelApproval(id);
+        applyHubEvent({ type: 'approval_updated', data: updated });
+        if (Platform.OS === 'ios') {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        }
+        showToast('Approval request cancelled', 'info');
+        return updated;
+      } catch (err) {
+        void api
+          .getBootstrap(activeProjectRef.current || undefined)
+          .then((boot) => applyBootstrap(boot, { preserveOlder: true }))
+          .catch(() => {});
+        throw err;
+      }
     },
-    [api, showToast],
+    [api, applyBootstrap, applyHubEvent, showToast],
   );
 
   const setDispatchPausedAction = useCallback(

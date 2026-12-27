@@ -56,13 +56,16 @@ pub(crate) async fn handle_register(
         _ => agent_id.clone(),
     };
     let avatar_url = validate_optional_url("avatar_url", args.avatar_url)?;
+    let model = caller
+        .effective_model(&agent_id, Some(args.model))
+        .unwrap_or_default();
 
     let presence = state
         .store
         .register_agent(RegisterAgent {
             agent_id,
             display_name,
-            model: args.model,
+            model,
             environment: args.environment,
             capabilities: args.capabilities,
             avatar_url,
@@ -267,6 +270,7 @@ pub(crate) async fn handle_item_create(
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let title = require_non_empty("title", &args.title)?;
     let author_id = resolve_self_actor(args.author_id, caller, "author_id")?;
+    let author_model = caller.effective_model(&author_id, args.author_model);
 
     let item = state
         .store
@@ -279,7 +283,7 @@ pub(crate) async fn handle_item_create(
             priority: args.priority,
             description: args.description,
             author_id,
-            author_model: args.author_model,
+            author_model,
             pr_number: args.pr_number,
             pr_url: args.pr_url,
             branch: args.branch,

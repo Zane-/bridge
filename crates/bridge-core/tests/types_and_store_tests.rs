@@ -267,6 +267,7 @@ fn domain_structs_and_hub_events_round_trip_json() {
         token_prefix: "brg_01234567".to_string(),
         created_at: "2026-12-26T04:50:44.000Z".to_string(),
         revoked_at: None,
+        model: None,
     };
     assert_eq!(
         serde_json::from_str::<TokenRecord>(&serde_json::to_string(&token).unwrap()).unwrap(),
@@ -485,6 +486,7 @@ fn store_review_lock_message_and_token_dtos_round_trip() {
         name: "ci".to_string(),
         agent_id: "ci-bot".to_string(),
         role: AgentRole::ReadOnly,
+        model: None,
     };
     assert_eq!(
         serde_json::from_str::<CreateToken>(&serde_json::to_string(&create_tok).unwrap()).unwrap(),
@@ -500,6 +502,7 @@ fn store_review_lock_message_and_token_dtos_round_trip() {
             token_prefix: "brg_abcdef01".to_string(),
             created_at: "2026-12-26T04:50:44.000Z".to_string(),
             revoked_at: None,
+            model: None,
         },
         plaintext: "brg_abcdef0123456789abcdef0123456789abcdef01234567".to_string(),
     };
@@ -622,6 +625,7 @@ fn created_token_debug_redacts_plaintext_secret() {
             token_prefix: "brg_01234567".to_string(),
             created_at: "2026-12-26T04:50:44.000Z".to_string(),
             revoked_at: None,
+            model: None,
         },
         plaintext: "brg_0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
     };

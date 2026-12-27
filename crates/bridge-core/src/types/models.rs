@@ -746,6 +746,9 @@ pub struct TokenRecord {
     /// RFC 3339 UTC revocation timestamp, if revoked.
     #[serde(default)]
     pub revoked_at: Option<String>,
+    /// Admin-bound model identifier, if any (used for cross-model review checks).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Public metadata for an uploaded file or image attachment.

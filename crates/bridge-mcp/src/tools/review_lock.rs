@@ -40,6 +40,7 @@ pub(crate) async fn handle_review_submit(
     let head_sha = require_non_empty("head_sha", &args.head_sha)?;
     let summary = require_non_empty("summary", &args.summary)?;
     let reviewer_id = resolve_self_actor(args.reviewer_id, caller, "reviewer_id")?;
+    let reviewer_model = caller.effective_model(&reviewer_id, args.reviewer_model);
 
     let item = state
         .store
@@ -52,7 +53,7 @@ pub(crate) async fn handle_review_submit(
         .submit_review(SubmitReview {
             item_id,
             reviewer_id,
-            reviewer_model: args.reviewer_model,
+            reviewer_model,
             head_sha,
             verdict: args.verdict,
             summary,

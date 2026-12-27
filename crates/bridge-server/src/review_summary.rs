@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use bridge_core::{ItemStatus, ReviewRecord, ReviewVerdict, WorkItem};
+use bridge_core::{
+    ItemStatus, ModelFamily, ReviewRecord, ReviewVerdict, WorkItem, known_model_family,
+};
 use serde::{Deserialize, Serialize};
 
 /// Blocking-priority sort bucket for the Reviews queue.
@@ -126,20 +128,23 @@ enum ReviewerSlot {
     Other,
 }
 
+/// Display slot for the review summary marks. The recorded model decides when it maps to a
+/// known vendor (shared [`known_model_family`] rules, so this never disagrees with the auto-merge
+/// gate); otherwise the handle is used as a display-only hint (`neon`, `tuppence`, ...).
 fn classify_slot(model: Option<&str>, id: &str) -> ReviewerSlot {
-    let probe = format!("{} {}", model.unwrap_or_default(), id).to_ascii_lowercase();
-    if probe.contains("neon") || probe.contains("gemini") || probe.contains("antigravity") {
-        ReviewerSlot::Neon
-    } else if probe.contains("tuppence")
-        || probe.contains("opus")
-        || probe.contains("claude")
-        || probe.contains("sonnet")
-        || probe.contains("haiku")
-    {
-        ReviewerSlot::Tuppence
-    } else {
-        ReviewerSlot::Other
+    let slot_for = |family: ModelFamily| match family {
+        ModelFamily::Google => ReviewerSlot::Neon,
+        ModelFamily::Anthropic => ReviewerSlot::Tuppence,
+        ModelFamily::OpenAi => ReviewerSlot::Other,
+    };
+    if let Some(family) = model.and_then(known_model_family) {
+        return slot_for(family);
     }
+    let handle = id.trim().to_ascii_lowercase();
+    if handle.contains("neon") {
+        return ReviewerSlot::Neon;
+    }
+    known_model_family(&handle).map_or(ReviewerSlot::Other, slot_for)
 }
 
 fn is_cross_model_eligible(

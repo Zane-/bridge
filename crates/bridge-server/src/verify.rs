@@ -318,7 +318,8 @@ pub(crate) struct LiveLog<'a> {
 
 impl LiveLog<'_> {
     /// Publishes the current output tail while the run stays `running` (emits
-    /// `verification_updated`, so the app and `bridge_wait` listeners see progress live).
+    /// `verification_updated`, so the app's log drawer updates live; `bridge_wait` still wakes
+    /// only once the run reaches a terminal state).
     async fn publish(&self, buf: &Mutex<LogBuf>) {
         let Some(snapshot) = buf
             .lock()

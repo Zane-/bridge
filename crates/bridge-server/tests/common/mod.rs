@@ -140,6 +140,7 @@ impl TestServer {
                 name: format!("{agent_id}-{role}"),
                 agent_id: agent_id.to_string(),
                 role,
+                model: None,
             })
             .await?;
         Ok((created.record.id, created.plaintext))

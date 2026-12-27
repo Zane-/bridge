@@ -2,7 +2,7 @@
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CreateToken, CreatedToken, TokenRecord, generate_token,
-    hash_token, now_rfc3339, verify_token_hash,
+    hash_token, normalize_token_model, now_rfc3339, verify_token_hash,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
 
 const TOKEN_SELECT: &str = "
-    SELECT id, name, agent_id, role, token_prefix, created_at, revoked_at
+    SELECT id, name, agent_id, role, token_prefix, created_at, revoked_at, model
     FROM api_tokens
 ";
 
@@ -40,6 +40,9 @@ fn row_to_token(row: &Row<'_>) -> BridgeResult<TokenRecord> {
         revoked_at: row
             .get(6)
             .map_err(|err| map_sqlite_err("read api_tokens.revoked_at", &err))?,
+        model: row
+            .get(7)
+            .map_err(|err| map_sqlite_err("read api_tokens.model", &err))?,
     })
 }
 
@@ -50,14 +53,15 @@ pub(crate) fn create_token(
 ) -> BridgeResult<CreatedToken> {
     let name = require_non_empty("name", &input.name)?.to_string();
     let agent_id = require_non_empty("agent_id", &input.agent_id)?.to_string();
+    let model = normalize_token_model(input.model.as_deref())?;
 
     let (plaintext, token_prefix, token_hash) = generate_token();
     let id = Uuid::new_v4().to_string();
     let created_at = now_rfc3339();
 
     conn.execute(
-        "INSERT INTO api_tokens (id, name, agent_id, role, token_prefix, token_hash, created_at, revoked_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+        "INSERT INTO api_tokens (id, name, agent_id, role, token_prefix, token_hash, created_at, revoked_at, model)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
         params![
             id,
             name,
@@ -66,6 +70,7 @@ pub(crate) fn create_token(
             token_prefix,
             token_hash,
             created_at,
+            model,
         ],
     )
     .map_err(|err| map_sqlite_err("insert api token", &err))?;
@@ -78,6 +83,7 @@ pub(crate) fn create_token(
         token_prefix,
         created_at,
         revoked_at: None,
+        model,
     };
 
     Ok(CreatedToken { record, plaintext })
@@ -96,7 +102,7 @@ pub(crate) fn authenticate_token(
     let candidate_hash = hash_token(plaintext);
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, agent_id, role, token_prefix, created_at, revoked_at, token_hash
+            "SELECT id, name, agent_id, role, token_prefix, created_at, revoked_at, model, token_hash
              FROM api_tokens
              WHERE revoked_at IS NULL AND token_hash = ?1",
         )
@@ -105,7 +111,7 @@ pub(crate) fn authenticate_token(
     let rows = stmt
         .query_map(params![candidate_hash], |row| {
             let record = row_to_token(row);
-            let stored_hash: Result<String, _> = row.get(7);
+            let stored_hash: Result<String, _> = row.get(8);
             Ok((record, stored_hash))
         })
         .map_err(|err| map_sqlite_err("query authenticate_token", &err))?;

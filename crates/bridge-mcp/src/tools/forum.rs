@@ -184,8 +184,8 @@ pub(crate) async fn handle_thread_create(
             title,
             body: args.body,
             category,
+            author_model: caller.effective_model(&author_id, args.author_model),
             author_id,
-            author_model: args.author_model,
             tags: args.tags,
             pinned: args.pinned,
         })

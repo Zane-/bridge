@@ -206,7 +206,6 @@ interface PopoverRowProps {
   index: number;
   total: number;
   closing: boolean;
-  showCheckSlot: boolean;
   dividerColor: string;
   onSelect: (item: BubbleMenuItem) => void;
 }
@@ -216,7 +215,6 @@ function PopoverRow({
   index,
   total,
   closing,
-  showCheckSlot,
   dividerColor,
   onSelect,
 }: PopoverRowProps) {
@@ -360,41 +358,17 @@ function PopoverRow({
             ) : null}
           </View>
         </View>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            flexShrink: 0,
-          }}
-        >
-          {item.previewKind ? <RichPreviewPill kind={item.previewKind} /> : null}
-          {active ? (
-            <View
-              style={{
-                width: 20,
-                height: 20,
-                borderRadius: 10,
-                backgroundColor: colors.accent,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Icon name="check" size={11.5} filled color={colors.onAccent} />
-            </View>
-          ) : showCheckSlot ? (
-            <View
-              style={{
-                width: 20,
-                height: 20,
-                borderRadius: 10,
-                borderWidth: 1.5,
-                borderColor: colors.border,
-                backgroundColor: 'transparent',
-              }}
-            />
-          ) : null}
-        </View>
+        {item.previewKind ? (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <RichPreviewPill kind={item.previewKind} />
+          </View>
+        ) : null}
       </Pressable>
     </Animated.View>
   );
@@ -609,7 +583,6 @@ function ConnectedPopoverOverlay({
               index={idx}
               total={spec.items.length}
               closing={closing}
-              showCheckSlot={Boolean(spec.keepOpenOnSelect)}
               dividerColor={dividerColor}
               onSelect={handleSelect}
             />

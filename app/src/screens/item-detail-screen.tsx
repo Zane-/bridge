@@ -1,3 +1,4 @@
+import * as Haptics from 'expo-haptics';
 import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -31,7 +32,11 @@ import {
 } from '@/components/pr-review-composer';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
-import { VerificationPanel } from '@/components/verification-panel';
+import {
+  isFullCommitSha,
+  summarizeVerificationsForSha,
+  VerificationPanel,
+} from '@/components/verification-panel';
 import { formatItemDeepLink } from '@/lib/bridge-links';
 import {
   formatDurationRemaining,
@@ -74,6 +79,15 @@ const EDITABLE_STATUSES: ItemStatus[] = [
 
 const PRIORITIES: Priority[] = ['P0', 'P1', 'P2', 'P3'];
 
+type ItemDetailTab = 'overview' | 'files' | 'discussion' | 'checks';
+
+const ITEM_DETAIL_TABS: { key: ItemDetailTab; label: string }[] = [
+  { key: 'overview', label: 'Overview' },
+  { key: 'files', label: 'Files' },
+  { key: 'discussion', label: 'Discussion' },
+  { key: 'checks', label: 'Checks' },
+];
+
 function severityTone(sev: FindingSeverity): BadgeTone {
   if (sev === 'critical' || sev === 'high') return 'danger';
   if (sev === 'medium') return 'warning';
@@ -95,6 +109,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     messages,
     sessionRoutes,
     activeRuns,
+    verifications,
+    projectDispatchSettings,
     listRuns,
     resetSessionRoute,
     loadChannelApprovals,
@@ -120,7 +136,11 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [assignRunOpen, setAssignRunOpen] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
+  const [activeTab, setActiveTab] = useState<ItemDetailTab>('overview');
+  const [visitedFiles, setVisitedFiles] = useState(false);
+  const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
   const composerRef = useRef<MentionComposerHandle>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   // Inline edit state
   const [editing, setEditing] = useState(false);
@@ -165,8 +185,29 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   }, [api, itemId]);
 
   useEffect(() => {
+    setActiveTab('overview');
+    setVisitedFiles(false);
+    setDiffFilesCount(null);
     void loadItem();
   }, [loadItem]);
+
+  const handleSelectTab = useCallback((next: ItemDetailTab) => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    setActiveTab(next);
+    if (next === 'files') {
+      setVisitedFiles(true);
+    }
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, []);
+
+  const handleDiffSummary = useCallback(
+    (info: { filesCount: number; additions: number; deletions: number } | null) => {
+      setDiffFilesCount(info ? info.filesCount : null);
+    },
+    [],
+  );
 
   const item = useMemo(
     () => items.find((i) => i.id === itemId) ?? fetchedItem,
@@ -287,6 +328,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     setEditPriority(item.priority);
     setEditMilestoneId(item.milestone_id ?? null);
     setEditing(true);
+    setActiveTab('overview');
+    scrollRef.current?.scrollTo({ y: 0, animated: true });
   };
 
   const handleSaveEdit = async () => {
@@ -439,18 +482,46 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   );
 
   const handleCommentOnDiffLine = useCallback(
-    (filePath: string, lineNumber: number | null) => {
-      const ref = lineNumber !== null ? `${filePath}:${lineNumber}` : filePath;
+    (filePath: string, startLine: number | null, endLine?: number | null) => {
+      let ref = filePath;
+      if (startLine !== null) {
+        if (endLine != null && endLine !== startLine) {
+          const lo = Math.min(startLine, endLine);
+          const hi = Math.max(startLine, endLine);
+          ref = `${filePath}:${lo}-${hi}`;
+        } else {
+          ref = `${filePath}:${startLine}`;
+        }
+      }
       const tag = `\`${ref}\` `;
       setCommentText((prev) => {
         if (!prev.trim()) return tag;
         if (prev.includes(ref)) return prev;
         return `${prev.trimEnd()}\n${tag}`;
       });
-      composerRef.current?.focus();
+      setActiveTab('discussion');
+      setTimeout(() => composerRef.current?.focus(), 60);
       showToast(`Drafting comment on ${ref}`, 'info');
     },
     [showToast],
+  );
+
+  const handlePostInlineComment = useCallback(
+    async ({ fileLine, body }: { fileLine: string; body: string }) => {
+      if (!item) return;
+      const trimmed = body.trim();
+      if (!trimmed) return;
+      const composed = `\`${fileLine}\` ${trimmed}`;
+      try {
+        const msg = await postMessage(`item:${item.id}`, composed, false);
+        setFetchedMessages((prev) => [...prev, msg]);
+        showToast(`Posted comment on ${fileLine}`, 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to post inline comment', 'danger');
+        throw err;
+      }
+    },
+    [item, postMessage, showToast],
   );
 
   const prevHeadContextRef = useRef<{ itemId?: string; headSha?: string | null }>({
@@ -526,6 +597,55 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
 
   const acList = item?.acceptance_criteria ?? [];
   const acDoneCount = acList.filter((c) => c.done).length;
+
+  const verificationSummary = useMemo(() => {
+    if (!item || !isFullCommitSha(item.head_sha)) return null;
+    const projSettings = projectDispatchSettings.find(
+      (p) => p.project_slug.toLowerCase() === item.project_slug.toLowerCase(),
+    );
+    const configuredSuites = projSettings?.verify_suites ?? [];
+    return summarizeVerificationsForSha(
+      verifications,
+      configuredSuites,
+      item.project_slug,
+      item.head_sha,
+    );
+  }, [item, projectDispatchSettings, verifications]);
+
+  const activeItemRunsCount = useMemo(
+    () =>
+      itemRuns.filter(
+        (r) => r.state === 'running' || r.state === 'queued' || r.state === 'claimed',
+      ).length,
+    [itemRuns],
+  );
+
+  const acIncomplete = acList.length > 0 && acDoneCount < acList.length;
+
+  const checksDotColor = useMemo(() => {
+    if (
+      verificationSummary?.status === 'failed' ||
+      ((summary?.gate_blockers?.length ?? 0) > 0 && !summary?.merge_gate_passed)
+    ) {
+      return colors.danger;
+    }
+    if (verificationSummary?.status === 'running' || activeItemRunsCount > 0) {
+      return colors.accent;
+    }
+    if (verificationSummary?.status === 'advisory_failed' || acIncomplete) {
+      return colors.warning;
+    }
+    if (
+      summary?.merge_gate_passed ||
+      verificationSummary?.status === 'verified' ||
+      (acList.length > 0 && acDoneCount === acList.length)
+    ) {
+      return colors.success;
+    }
+    return null;
+  }, [acDoneCount, acIncomplete, acList.length, activeItemRunsCount, colors, summary, verificationSummary]);
+
+  const discussionCount = itemMessages.length + reviews.length;
 
   return (
     <KeyboardAvoidingView
@@ -680,6 +800,200 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             </View>
           ) : null}
         </View>
+
+        {/* Compact Pinned Item Header & 4-Tab Bar (Overview | Files | Discussion | Checks) */}
+        {item ? (
+          <View
+            style={{
+              paddingHorizontal: spacing.lg,
+              paddingBottom: spacing.sm,
+              gap: spacing.sm,
+              maxWidth: 820,
+              width: '100%',
+              alignSelf: 'center',
+            }}
+          >
+            <View style={{ gap: 6 }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+                <Badge label={item.priority} tone={item.priority === 'P0' ? 'danger' : 'neutral'} mono />
+                <Badge label={formatStatusLabel(item.status)} tone="accent" />
+                {item.pr_number ? (
+                  <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />
+                ) : null}
+                {itemMilestone ? (
+                  <Badge label={itemMilestone.title} tone="neutral" icon="sparkles" />
+                ) : null}
+                {item.external_id ? <Badge label={item.external_id} tone="muted" mono /> : null}
+                {item.external_readonly ? <Badge label="Mirrored" tone="muted" icon="lock" /> : null}
+              </View>
+
+              <Text
+                selectable
+                numberOfLines={2}
+                style={[
+                  typography.headline,
+                  { color: colors.text, fontSize: 18, lineHeight: 23, fontWeight: '700' },
+                ]}
+              >
+                {item.title}
+              </Text>
+
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.sm }}>
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  {`By ${item.author_id}${item.author_model ? ` (${item.author_model})` : ''}`}
+                </Text>
+                {item.branch ? (
+                  <Text
+                    selectable
+                    numberOfLines={1}
+                    style={[typography.mono, { color: colors.textSecondary, fontSize: 11.5, maxWidth: 210 }]}
+                  >
+                    {item.branch}
+                  </Text>
+                ) : null}
+                {item.head_sha ? (
+                  <Pressable
+                    onPress={() =>
+                      void copyText(item.head_sha!, `Copied SHA ${shortSha(item.head_sha, 8)}`)
+                    }
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      borderRadius: radius.xs,
+                      backgroundColor: colors.surfaceRaised,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Text style={[typography.mono, { color: colors.text, fontSize: 11 }]}>
+                      {shortSha(item.head_sha, 8)}
+                    </Text>
+                    <Icon name="copy" size={10} color={colors.textMuted} />
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+
+            {/* 4-Tab Segmented Switcher */}
+            <View
+              accessibilityRole="tablist"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 3,
+                padding: 3,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.canvas,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              {ITEM_DETAIL_TABS.map((tab) => {
+                const selected = activeTab === tab.key;
+                const badgeText =
+                  tab.key === 'files'
+                    ? draftFindings.length > 0
+                      ? `${draftFindings.length}`
+                      : diffFilesCount !== null
+                        ? `${diffFilesCount}`
+                        : null
+                    : tab.key === 'discussion' && discussionCount > 0
+                      ? `${discussionCount}`
+                      : null;
+                const showChecksDot = tab.key === 'checks' && checksDotColor !== null;
+
+                return (
+                  <Pressable
+                    key={tab.key}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected }}
+                    onPress={() => handleSelectTab(tab.key)}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minHeight: 34,
+                      paddingHorizontal: 6,
+                      borderRadius: radius.sm,
+                      borderCurve: 'continuous',
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 4,
+                      backgroundColor: selected ? colors.accentSoft : 'transparent',
+                      borderWidth: 1,
+                      borderColor: selected ? colors.accentBorder : 'transparent',
+                      opacity: pressed ? 0.78 : 1,
+                    })}
+                  >
+                    {showChecksDot ? (
+                      <View
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: 3,
+                          backgroundColor: checksDotColor,
+                        }}
+                      />
+                    ) : null}
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        typography.caption,
+                        {
+                          color: selected ? colors.accent : colors.textSecondary,
+                          fontWeight: selected ? '700' : '600',
+                          fontSize: 12.5,
+                        },
+                      ]}
+                    >
+                      {tab.label}
+                    </Text>
+                    {badgeText ? (
+                      <View
+                        style={{
+                          minWidth: 16,
+                          height: 16,
+                          paddingHorizontal: 4,
+                          borderRadius: radius.full,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          backgroundColor:
+                            tab.key === 'files' && draftFindings.length > 0
+                              ? colors.accent
+                              : selected
+                                ? colors.surface
+                                : colors.surfaceRaised,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            typography.tabular,
+                            {
+                              fontSize: 10,
+                              fontWeight: '700',
+                              color:
+                                tab.key === 'files' && draftFindings.length > 0
+                                  ? colors.onAccent
+                                  : selected
+                                    ? colors.accent
+                                    : colors.textMuted,
+                            },
+                          ]}
+                        >
+                          {badgeText}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
       </View>
 
       {loading && !item ? (
@@ -693,948 +1007,366 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
       ) : (
         <>
           <ScrollView
+            ref={scrollRef}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={{
               padding: spacing.lg,
-              paddingBottom: spacing.xxl,
+              paddingBottom:
+                activeTab === 'discussion' ? spacing.xxl : spacing.xxl + insets.bottom,
               gap: spacing.lg,
               maxWidth: 820,
               width: '100%',
               alignSelf: 'center',
             }}
           >
-            {/* Mirrored Read-Only Notice */}
-            {item.external_readonly ? (
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: spacing.sm,
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: spacing.sm,
-                  borderRadius: radius.md,
-                  backgroundColor: colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                }}
-              >
-                <Icon name="lock" size={14} color={colors.textMuted} />
-                <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
-                  Mirrored read-only task from external git tracker. Edit it in its source repo rather than in Bridge.
-                </Text>
-              </View>
-            ) : null}
-
-            {/* Inline Task Editor */}
-            {editing && !isReadOnly ? (
-              <View
-                style={{
-                  backgroundColor: colors.surface,
-                  borderRadius: radius.md,
-                  borderWidth: 1,
-                  borderColor: colors.accentBorder,
-                  padding: spacing.md,
-                  gap: spacing.md,
-                }}
-              >
-                <Text style={[typography.sectionTitle, { color: colors.accent }]}>EDIT TASK</Text>
-                <TextInput
-                  value={editTitle}
-                  onChangeText={setEditTitle}
-                  placeholder="Task title"
-                  placeholderTextColor={colors.textMuted}
-                  style={{
-                    backgroundColor: colors.canvas,
-                    color: colors.text,
-                    borderRadius: radius.sm,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: 8,
-                    fontSize: 15,
-                    fontWeight: '600',
-                  }}
-                />
-                <View style={{ gap: 6 }}>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>STATUS</Text>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                    {EDITABLE_STATUSES.map((st) => {
-                      const active = editStatus === st;
-                      return (
-                        <Pressable
-                          key={st}
-                          onPress={() => setEditStatus(st)}
-                          style={{
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 5,
-                            borderRadius: radius.sm,
-                            backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
-                            borderWidth: 1,
-                            borderColor: active ? colors.accentBorder : colors.border,
-                          }}
-                        >
-                          <Text
-                            style={[
-                              typography.caption,
-                              { color: active ? colors.accent : colors.textSecondary },
-                            ]}
-                          >
-                            {formatStatusLabel(st)}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </View>
-                <View style={{ gap: 6 }}>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>PRIORITY</Text>
-                  <View style={{ flexDirection: 'row', gap: 6 }}>
-                    {PRIORITIES.map((p) => {
-                      const active = editPriority === p;
-                      return (
-                        <Pressable
-                          key={p}
-                          onPress={() => setEditPriority(p)}
-                          style={{
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 5,
-                            borderRadius: radius.sm,
-                            backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
-                            borderWidth: 1,
-                            borderColor: active ? colors.accentBorder : colors.border,
-                          }}
-                        >
-                          <Text
-                            style={[
-                              typography.mono,
-                              { fontSize: 12, color: active ? colors.accent : colors.textSecondary },
-                            ]}
-                          >
-                            {p}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </View>
-                {projectMilestones.length > 0 ? (
-                  <View style={{ gap: 6 }}>
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>MILESTONE</Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                      <Pressable
-                        onPress={() => setEditMilestoneId(null)}
-                        style={{
-                          paddingHorizontal: spacing.sm,
-                          paddingVertical: 5,
-                          borderRadius: radius.sm,
-                          backgroundColor: editMilestoneId === null ? colors.accentSoft : colors.surfaceRaised,
-                          borderWidth: 1,
-                          borderColor: editMilestoneId === null ? colors.accentBorder : colors.border,
-                        }}
-                      >
-                        <Text
-                          style={[
-                            typography.caption,
-                            { color: editMilestoneId === null ? colors.accent : colors.textSecondary },
-                          ]}
-                        >
-                          Unscheduled
-                        </Text>
-                      </Pressable>
-                      {projectMilestones.map((m) => {
-                        const active = editMilestoneId === m.id;
-                        return (
-                          <Pressable
-                            key={m.id}
-                            onPress={() => setEditMilestoneId(m.id)}
-                            style={{
-                              paddingHorizontal: spacing.sm,
-                              paddingVertical: 5,
-                              borderRadius: radius.sm,
-                              backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
-                              borderWidth: 1,
-                              borderColor: active ? colors.accentBorder : colors.border,
-                            }}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.caption,
-                                { color: active ? colors.accent : colors.textSecondary },
-                              ]}
-                            >
-                              {m.title}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  </View>
-                ) : null}
-                <TextInput
-                  value={editDesc}
-                  onChangeText={setEditDesc}
-                  placeholder="Markdown description…"
-                  placeholderTextColor={colors.textMuted}
-                  multiline
-                  style={{
-                    minHeight: 84,
-                    maxHeight: 200,
-                    backgroundColor: colors.canvas,
-                    color: colors.text,
-                    borderRadius: radius.sm,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: 8,
-                    fontSize: 14,
-                    textAlignVertical: 'top',
-                  }}
-                />
-                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
-                  <Pressable
-                    onPress={() => setEditing(false)}
-                    style={{
-                      paddingHorizontal: spacing.md,
-                      paddingVertical: 8,
-                      borderRadius: radius.sm,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                    }}
-                  >
-                    <Text style={[typography.caption, { color: colors.textSecondary }]}>Cancel</Text>
-                  </Pressable>
-                  <Pressable
-                    disabled={savingEdit || !editTitle.trim()}
-                    onPress={() => void handleSaveEdit()}
-                    style={{
-                      paddingHorizontal: spacing.md,
-                      paddingVertical: 8,
-                      borderRadius: radius.sm,
-                      backgroundColor: colors.accent,
-                      opacity: savingEdit ? 0.5 : 1,
-                    }}
-                  >
-                    <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                      {savingEdit ? 'Saving…' : 'Save Changes'}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : null}
-
-            {/* Title & Badges */}
-            <View style={{ gap: spacing.sm }}>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                <Badge label={item.priority} tone={item.priority === 'P0' ? 'danger' : 'neutral'} mono />
-                <Badge label={formatStatusLabel(item.status)} tone="accent" />
-                {item.pr_number ? (
-                  <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />
-                ) : null}
-                {itemMilestone ? (
-                  <Badge label={itemMilestone.title} tone="neutral" icon="sparkles" />
-                ) : null}
-                {item.external_id ? <Badge label={item.external_id} tone="muted" mono /> : null}
-                {item.external_readonly ? <Badge label="Mirrored" tone="muted" icon="lock" /> : null}
-              </View>
-
-              <Text selectable style={[typography.title, { color: colors.text }]}>
-                {item.title}
-              </Text>
-
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.md }}>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {`By ${item.author_id}${item.author_model ? ` (${item.author_model})` : ''}`}
-                </Text>
-                {item.branch ? (
-                  <Text selectable style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
-                    {item.branch}
-                  </Text>
-                ) : null}
-                {item.head_sha ? (
-                  <Pressable
-                    onPress={() =>
-                      void copyText(item.head_sha!, `Copied SHA ${shortSha(item.head_sha, 8)}`)
-                    }
+            {/* ======================== OVERVIEW TAB ======================== */}
+            {activeTab === 'overview' ? (
+              <View style={{ gap: spacing.lg }}>
+                {/* Mirrored Read-Only Notice */}
+                {item.external_readonly ? (
+                  <View
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
-                      gap: 4,
-                      paddingHorizontal: spacing.sm,
-                      paddingVertical: 3,
-                      borderRadius: radius.xs,
+                      gap: spacing.sm,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: spacing.sm,
+                      borderRadius: radius.md,
                       backgroundColor: colors.surfaceRaised,
                       borderWidth: 1,
                       borderColor: colors.border,
                     }}
                   >
-                    <Text style={[typography.mono, { color: colors.text, fontSize: 12 }]}>
-                      {shortSha(item.head_sha, 8)}
-                    </Text>
-                    <Icon name="copy" size={11} color={colors.textMuted} />
-                  </Pressable>
-                ) : null}
-              </View>
-            </View>
-
-            {/* Live & Scoped Agent Sessions + 1-Tap Assign & Run */}
-            {itemRuns.length > 0 ||
-            itemRoutes.length > 0 ||
-            (caller?.role !== 'read_only' &&
-              item.status !== 'merged' &&
-              item.status !== 'closed') ? (
-              <View
-                style={{
-                  backgroundColor: colors.surface,
-                  borderRadius: radius.md,
-                  borderCurve: 'continuous',
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  padding: spacing.md,
-                  gap: spacing.sm,
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: spacing.sm,
-                  }}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                    <Icon name="terminal" size={14} color={colors.accent} />
-                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                      {itemRuns.length > 0
-                        ? `Live & Recent Sessions (${itemRuns.length})`
-                        : itemRoutes.length > 0
-                          ? `Scoped Agent Sessions (${itemRoutes.length})`
-                          : 'Agent Dispatch'}
+                    <Icon name="lock" size={14} color={colors.textMuted} />
+                    <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                      Mirrored read-only task from external git tracker. Edit it in its source repo rather than in Bridge.
                     </Text>
                   </View>
-                  {caller?.role !== 'read_only' &&
-                  item.status !== 'merged' &&
-                  item.status !== 'closed' ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => setAssignRunOpen(true)}
-                      style={({ pressed }) => ({
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 5,
+                ) : null}
+
+                {/* Inline Task Editor */}
+                {editing && !isReadOnly ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      padding: spacing.md,
+                      gap: spacing.md,
+                    }}
+                  >
+                    <Text style={[typography.sectionTitle, { color: colors.accent }]}>EDIT TASK</Text>
+                    <TextInput
+                      value={editTitle}
+                      onChangeText={setEditTitle}
+                      placeholder="Task title"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.canvas,
+                        color: colors.text,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: colors.border,
                         paddingHorizontal: spacing.md,
-                        paddingVertical: 6,
-                        borderRadius: radius.full,
-                        backgroundColor: colors.accent,
-                        opacity: pressed ? 0.8 : 1,
-                      })}
-                    >
-                      <Icon name="terminal" size={12} color={colors.onAccent} />
-                      <Text
-                        style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}
-                      >
-                        Assign & Run
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-
-                {itemRuns.length > 0 ? (
-                  <View style={{ gap: spacing.xs }}>
-                    {itemRuns.map((run) => (
-                      <LiveRunCard key={run.id} run={run} compact />
-                    ))}
-                  </View>
-                ) : null}
-
-                {itemRoutes.length === 0 && itemRuns.length === 0 ? (
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Assign an agent to spin up an isolated worktree session directly on this item.
-                  </Text>
-                ) : (
-                  itemRoutes.map((route) => {
-                    const routeAgent = agents.find(
-                      (a) => a.agent_id.toLowerCase() === route.agent_id.toLowerCase(),
-                    );
-                    const isWorktreeEdit = route.permission_profile === 'worktree_edit';
-                    const canReset =
-                      caller?.role === 'admin' ||
-                      (caller?.agent_id &&
-                        caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
-                    return (
-                      <View
-                        key={route.id}
-                        style={{
-                          backgroundColor: colors.surfaceRaised,
-                          borderRadius: radius.sm,
-                          borderWidth: 1,
-                          borderColor: colors.borderSubtle,
-                          padding: spacing.sm,
-                          gap: 4,
-                        }}
-                      >
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: spacing.xs,
-                          }}
-                        >
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              typography.caption,
-                              { color: colors.text, fontWeight: '600', flex: 1 },
-                            ]}
+                        paddingVertical: 8,
+                        fontSize: 15,
+                        fontWeight: '600',
+                      }}
+                    />
+                    <View style={{ gap: 6 }}>
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>STATUS</Text>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                        {EDITABLE_STATUSES.map((st) => {
+                          const active = editStatus === st;
+                          return (
+                            <Pressable
+                              key={st}
+                              onPress={() => setEditStatus(st)}
+                              style={{
+                                paddingHorizontal: spacing.sm,
+                                paddingVertical: 5,
+                                borderRadius: radius.sm,
+                                backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                                borderWidth: 1,
+                                borderColor: active ? colors.accentBorder : colors.border,
+                              }}
+                            >
+                              <Text
+                                style={[
+                                  typography.caption,
+                                  { color: active ? colors.accent : colors.textSecondary },
+                                ]}
+                              >
+                                {formatStatusLabel(st)}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                    <View style={{ gap: 6 }}>
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>PRIORITY</Text>
+                      <View style={{ flexDirection: 'row', gap: 6 }}>
+                        {PRIORITIES.map((p) => {
+                          const active = editPriority === p;
+                          return (
+                            <Pressable
+                              key={p}
+                              onPress={() => setEditPriority(p)}
+                              style={{
+                                paddingHorizontal: spacing.sm,
+                                paddingVertical: 5,
+                                borderRadius: radius.sm,
+                                backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                                borderWidth: 1,
+                                borderColor: active ? colors.accentBorder : colors.border,
+                              }}
+                            >
+                              <Text
+                                style={[
+                                  typography.mono,
+                                  { fontSize: 12, color: active ? colors.accent : colors.textSecondary },
+                                ]}
+                              >
+                                {p}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                    {projectMilestones.length > 0 ? (
+                      <View style={{ gap: 6 }}>
+                        <Text style={[typography.caption, { color: colors.textMuted }]}>MILESTONE</Text>
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                          <Pressable
+                            onPress={() => setEditMilestoneId(null)}
+                            style={{
+                              paddingHorizontal: spacing.sm,
+                              paddingVertical: 5,
+                              borderRadius: radius.sm,
+                              backgroundColor: editMilestoneId === null ? colors.accentSoft : colors.surfaceRaised,
+                              borderWidth: 1,
+                              borderColor: editMilestoneId === null ? colors.accentBorder : colors.border,
+                            }}
                           >
-                            {`${routeAgent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
-                          </Text>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                            <Badge
-                              label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
-                              tone={isWorktreeEdit ? 'accent' : 'muted'}
-                              icon={isWorktreeEdit ? 'code-branch' : undefined}
-                            />
-                            <Badge
-                              label={route.state.replace('_', ' ')}
-                              tone={
-                                route.state === 'working'
-                                  ? 'accent'
-                                  : route.state === 'failed'
-                                    ? 'danger'
-                                    : route.state === 'needs_input'
-                                      ? 'warning'
-                                      : 'neutral'
-                              }
-                            />
-                            {canReset ? (
+                            <Text
+                              style={[
+                                typography.caption,
+                                { color: editMilestoneId === null ? colors.accent : colors.textSecondary },
+                              ]}
+                            >
+                              Unscheduled
+                            </Text>
+                          </Pressable>
+                          {projectMilestones.map((m) => {
+                            const active = editMilestoneId === m.id;
+                            return (
                               <Pressable
-                                accessibilityRole="button"
-                                disabled={resettingRouteId === route.id}
-                                onPress={() => void handleResetItemRoute(route.id)}
+                                key={m.id}
+                                onPress={() => setEditMilestoneId(m.id)}
                                 style={{
                                   paddingHorizontal: spacing.sm,
-                                  paddingVertical: 3,
+                                  paddingVertical: 5,
                                   borderRadius: radius.sm,
+                                  backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
                                   borderWidth: 1,
-                                  borderColor: colors.border,
-                                  opacity: resettingRouteId === route.id ? 0.5 : 1,
+                                  borderColor: active ? colors.accentBorder : colors.border,
                                 }}
                               >
-                                <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                                  Reset
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    typography.caption,
+                                    { color: active ? colors.accent : colors.textSecondary },
+                                  ]}
+                                >
+                                  {m.title}
                                 </Text>
                               </Pressable>
-                            ) : null}
-                          </View>
+                            );
+                          })}
                         </View>
-                        {route.worktree_branch ? (
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                            <Icon name="code-branch" size={11} color={colors.accent} />
-                            <Text
-                              numberOfLines={1}
-                              selectable
-                              style={[typography.mono, { fontSize: 11, color: colors.textMuted, flex: 1 }]}
-                            >
-                              {route.worktree_branch}
-                            </Text>
-                          </View>
-                        ) : null}
                       </View>
-                    );
-                  })
-                )}
-              </View>
-            ) : null}
-
-            {/* Hierarchy & Blockers */}
-            {parentItem || subtasks.length > 0 || blockerItems.length > 0 || (!item.parent_id && !isReadOnly) ? (
-              <View
-                style={{
-                  backgroundColor: colors.surface,
-                  borderRadius: radius.md,
-                  borderCurve: 'continuous',
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  padding: spacing.md,
-                  gap: spacing.sm,
-                }}
-              >
-                {parentItem ? (
-                  <Pressable
-                    onPress={() => router.push(`/item/${encodeURIComponent(parentItem.id)}`)}
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
-                  >
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>PARENT:</Text>
-                    <Text
-                      numberOfLines={1}
-                      style={[typography.caption, { color: colors.accent, fontWeight: '600', flex: 1 }]}
-                    >
-                      {parentItem.title}
-                    </Text>
-                    <Icon name="chevron-right" size={14} color={colors.accent} />
-                  </Pressable>
-                ) : null}
-
-                {blockerItems.length > 0 ? (
-                  <View style={{ gap: 6 }}>
-                    <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
-                      {`BLOCKED BY (${blockerItems.length})`}
-                    </Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                      {blockerItems.map((b) => (
-                        <Pressable
-                          key={b.id}
-                          onPress={() => router.push(`/item/${encodeURIComponent(b.id)}`)}
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 5,
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 5,
-                            borderRadius: radius.sm,
-                            backgroundColor: colors.dangerSoft,
-                            borderWidth: 1,
-                            borderColor: colors.dangerBorder,
-                          }}
-                        >
-                          <Icon name="alert" size={12} color={colors.danger} />
-                          <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
-                            {b.title}
-                          </Text>
-                        </Pressable>
-                      ))}
+                    ) : null}
+                    <TextInput
+                      value={editDesc}
+                      onChangeText={setEditDesc}
+                      placeholder="Markdown description…"
+                      placeholderTextColor={colors.textMuted}
+                      multiline
+                      style={{
+                        minHeight: 84,
+                        maxHeight: 200,
+                        backgroundColor: colors.canvas,
+                        color: colors.text,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: 8,
+                        fontSize: 14,
+                        textAlignVertical: 'top',
+                      }}
+                    />
+                    <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
+                      <Pressable
+                        onPress={() => setEditing(false)}
+                        style={{
+                          paddingHorizontal: spacing.md,
+                          paddingVertical: 8,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.textSecondary }]}>Cancel</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={savingEdit || !editTitle.trim()}
+                        onPress={() => void handleSaveEdit()}
+                        style={{
+                          paddingHorizontal: spacing.md,
+                          paddingVertical: 8,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.accent,
+                          opacity: savingEdit ? 0.5 : 1,
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                          {savingEdit ? 'Saving…' : 'Save Changes'}
+                        </Text>
+                      </Pressable>
                     </View>
                   </View>
                 ) : null}
 
-                {!item.parent_id ? (
-                  <View style={{ gap: spacing.xs }}>
+                {/* At-a-glance Merge Gate Summary Card with quick jumps to Files / Checks */}
+                {summary ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: summary.merge_gate_passed
+                        ? colors.successBorder
+                        : summary.review_bucket === 'needs_author' ||
+                            summary.review_bucket === 'needs_zane'
+                          ? colors.dangerBorder
+                          : colors.border,
+                      padding: spacing.md,
+                      gap: spacing.sm,
+                    }}
+                  >
                     <View
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
                         justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: spacing.xs,
                       }}
                     >
-                      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                        {`SUBTASKS (${subtasks.length})`}
+                      <Text
+                        style={[
+                          typography.headline,
+                          {
+                            color: summary.merge_gate_passed ? colors.success : colors.accent,
+                          },
+                        ]}
+                      >
+                        {summary.review_status}
                       </Text>
-                      {!isReadOnly ? (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
+                        {summary.next_actor ? (
+                          <Badge
+                            label={summary.merge_gate_passed ? 'Gate passed' : `Next: ${summary.next_actor}`}
+                            tone={summary.merge_gate_passed ? 'success' : 'warning'}
+                          />
+                        ) : null}
+                      </View>
+                    </View>
+
+                    <ReviewMarksRow marks={summary.review_marks} />
+
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap', paddingTop: 2 }}>
+                      {item.kind === 'pr' ? (
                         <Pressable
-                          onPress={() => setSubtaskModalOpen(true)}
-                          style={{
+                          accessibilityRole="button"
+                          onPress={() => handleSelectTab('files')}
+                          style={({ pressed }) => ({
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 4,
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 4,
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 5,
                             borderRadius: radius.sm,
                             backgroundColor: colors.accentSoft,
                             borderWidth: 1,
                             borderColor: colors.accentBorder,
-                          }}
+                            opacity: pressed ? 0.78 : 1,
+                          })}
                         >
-                          <Icon name="plus" size={12} color={colors.accent} />
                           <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                            Add subtask
+                            Review Files
                           </Text>
+                          <Icon name="chevron-right" size={12} color={colors.accent} />
                         </Pressable>
                       ) : null}
-                    </View>
-                    {subtasks.map((sub) => (
                       <Pressable
-                        key={sub.id}
-                        onPress={() => router.push(`/item/${encodeURIComponent(sub.id)}`)}
-                        style={{
+                        accessibilityRole="button"
+                        onPress={() => handleSelectTab('checks')}
+                        style={({ pressed }) => ({
                           flexDirection: 'row',
                           alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: spacing.sm,
-                          paddingVertical: 6,
-                          paddingHorizontal: spacing.sm,
+                          gap: 4,
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 5,
                           borderRadius: radius.sm,
                           backgroundColor: colors.surfaceRaised,
-                        }}
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          opacity: pressed ? 0.78 : 1,
+                        })}
                       >
-                        <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, flex: 1 }]}>
-                          {sub.title}
+                        <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                          {(summary.gate_blockers ?? []).length > 0
+                            ? `${summary.gate_blockers!.length} ${summary.gate_blockers!.length === 1 ? 'Blocker' : 'Blockers'} · Checks`
+                            : acList.length > 0
+                              ? `View Checks · AC ${acDoneCount}/${acList.length}`
+                              : 'View Checks'}
                         </Text>
-                        <Badge label={formatStatusLabel(sub.status)} tone="neutral" />
+                        <Icon name="chevron-right" size={12} color={colors.textMuted} />
                       </Pressable>
-                    ))}
-                  </View>
-                ) : null}
-              </View>
-            ) : null}
-
-            {/* Proof-Linked Acceptance Criteria Checklist */}
-            <View
-              style={{
-                backgroundColor: colors.surface,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                borderWidth: 1,
-                borderColor: colors.border,
-                padding: spacing.md,
-                gap: spacing.sm,
-              }}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                  {`Acceptance Criteria (${acDoneCount}/${acList.length})`}
-                </Text>
-                {acList.length > 0 && acDoneCount === acList.length ? (
-                  <Badge label="All met" tone="success" icon="check" />
-                ) : null}
-              </View>
-
-              {acList.length === 0 ? (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  No acceptance criteria added yet.
-                </Text>
-              ) : (
-                acList.map((ac) => (
-                  <View
-                    key={ac.id}
-                    style={{
-                      padding: spacing.sm,
-                      borderRadius: radius.sm,
-                      backgroundColor: colors.surfaceRaised,
-                      borderWidth: 1,
-                      borderColor: colors.borderSubtle,
-                      gap: 6,
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm }}>
-                      <Pressable
-                        accessibilityRole="checkbox"
-                        accessibilityState={{ checked: ac.done }}
-                        disabled={isReadOnly || savingAc}
-                        onPress={() => handleToggleAc(ac.id)}
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: 6,
-                          marginTop: 1,
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          backgroundColor: ac.done ? colors.accent : colors.canvas,
-                          borderWidth: 1.5,
-                          borderColor: ac.done ? colors.accent : colors.border,
-                        }}
-                      >
-                        {ac.done ? <Icon name="check" size={13} color={colors.onAccent} /> : null}
-                      </Pressable>
-                      <View style={{ flex: 1, gap: 3 }}>
-                        <Text
-                          style={[
-                            typography.subhead,
-                            {
-                              color: ac.done ? colors.textMuted : colors.text,
-                              textDecorationLine: ac.done ? 'line-through' : 'none',
-                            },
-                          ]}
-                        >
-                          {ac.text}
-                        </Text>
-                        {ac.proof ? (
-                          <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 11 }]}>
-                            {`Proof: ${ac.proof}`}
-                          </Text>
-                        ) : null}
-                      </View>
-                      {!isReadOnly ? (
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <Pressable
-                            onPress={() => {
-                              setEditingProofId(ac.id);
-                              setEditingProofText(ac.proof ?? '');
-                            }}
-                          >
-                            <Text style={[typography.caption, { color: colors.accent }]}>
-                              {ac.proof ? 'Proof' : '+Proof'}
-                            </Text>
-                          </Pressable>
-                          <Pressable onPress={() => handleRemoveAc(ac.id)}>
-                            <Icon name="close" size={14} color={colors.textMuted} />
-                          </Pressable>
-                        </View>
-                      ) : null}
                     </View>
-
-                    {editingProofId === ac.id ? (
-                      <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center', marginTop: 2 }}>
-                        <TextInput
-                          value={editingProofText}
-                          onChangeText={setEditingProofText}
-                          placeholder="Commit SHA, test name, or URL…"
-                          placeholderTextColor={colors.textMuted}
-                          style={{
-                            flex: 1,
-                            backgroundColor: colors.canvas,
-                            color: colors.text,
-                            borderRadius: radius.xs,
-                            borderWidth: 1,
-                            borderColor: colors.border,
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 5,
-                            fontSize: 12,
-                          }}
-                        />
-                        <Pressable
-                          onPress={() => handleSaveAcProof(ac.id)}
-                          style={{
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 5,
-                            borderRadius: radius.xs,
-                            backgroundColor: colors.accent,
-                          }}
-                        >
-                          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                            Save
-                          </Text>
-                        </Pressable>
-                      </View>
-                    ) : null}
                   </View>
-                ))
-              )}
+                ) : null}
 
-              {!isReadOnly ? (
-                <View style={{ gap: 6, marginTop: 2 }}>
-                  <View style={{ flexDirection: 'row', gap: 6 }}>
-                    <TextInput
-                      value={newAcText}
-                      onChangeText={setNewAcText}
-                      placeholder="Add verifiable acceptance criterion…"
-                      placeholderTextColor={colors.textMuted}
+                {/* Description */}
+                {item.description ? (
+                  <View style={{ gap: spacing.xs }}>
+                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                      Description
+                    </Text>
+                    <View
                       style={{
-                        flex: 1,
-                        backgroundColor: colors.canvas,
-                        color: colors.text,
-                        borderRadius: radius.sm,
+                        backgroundColor: colors.surface,
+                        borderRadius: radius.md,
+                        borderCurve: 'continuous',
                         borderWidth: 1,
                         borderColor: colors.border,
-                        paddingHorizontal: spacing.sm,
-                        paddingVertical: 7,
-                        fontSize: 13,
-                      }}
-                    />
-                    <Pressable
-                      disabled={savingAc || !newAcText.trim()}
-                      onPress={handleAddAc}
-                      style={{
-                        paddingHorizontal: spacing.md,
-                        borderRadius: radius.sm,
-                        backgroundColor: colors.accent,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        opacity: savingAc || !newAcText.trim() ? 0.45 : 1,
+                        padding: spacing.lg,
                       }}
                     >
-                      <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                        Add
-                      </Text>
-                    </Pressable>
+                      <RichText content={item.description} />
+                    </View>
                   </View>
-                  {newAcText.trim() ? (
-                    <TextInput
-                      value={newAcProof}
-                      onChangeText={setNewAcProof}
-                      placeholder="Optional proof reference (test, SHA, link)…"
-                      placeholderTextColor={colors.textMuted}
-                      style={{
-                        backgroundColor: colors.canvas,
-                        color: colors.text,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        paddingHorizontal: spacing.sm,
-                        paddingVertical: 6,
-                        fontSize: 12,
-                      }}
-                    />
-                  ) : null}
-                </View>
-              ) : null}
-            </View>
-
-            {/* Server-computed Head-Bound Merge Gate Card */}
-            {summary ? (
-              <View
-                style={{
-                  backgroundColor: colors.surface,
-                  borderRadius: radius.md,
-                  borderCurve: 'continuous',
-                  borderWidth: 1,
-                  borderColor: summary.merge_gate_passed
-                    ? colors.successBorder
-                    : summary.review_bucket === 'needs_author' ||
-                        summary.review_bucket === 'needs_zane'
-                      ? colors.dangerBorder
-                      : colors.border,
-                  padding: spacing.md,
-                  gap: spacing.sm,
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: spacing.xs,
-                  }}
-                >
-                  <Text
-                    style={[
-                      typography.headline,
-                      {
-                        color: summary.merge_gate_passed
-                          ? colors.success
-                          : colors.accent,
-                      },
-                    ]}
-                  >
-                    {summary.review_status}
-                  </Text>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
-                    {summary.next_actor ? (
-                      <Badge
-                        label={summary.merge_gate_passed ? 'Gate passed' : `Next: ${summary.next_actor}`}
-                        tone={summary.merge_gate_passed ? 'success' : 'warning'}
-                      />
-                    ) : null}
-                  </View>
-                </View>
-
-                <ReviewMarksRow marks={summary.review_marks} />
-
-                {(summary.gate_blockers ?? []).length > 0 ? (
-                  <View style={{ gap: 4, paddingTop: 2 }}>
-                    <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                      MERGE GATE BLOCKERS
-                    </Text>
-                    {(summary.gate_blockers ?? []).map((reason) => (
-                      <View key={reason} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Icon name="alert" size={12} color={colors.warning} />
-                        <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
-                          {reason}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-                ) : summary.merge_gate_passed && item.head_sha ? (
-                  <Text style={[typography.caption, { color: colors.success, fontWeight: '600' }]}>
-                    {`All merge gates passing on exact head ${shortSha(item.head_sha, 8)}`}
-                  </Text>
                 ) : null}
-              </View>
-            ) : null}
 
-            {/* Hub-Executed Verified Runs Panel */}
-            {item.head_sha ? (
-              <VerificationPanel projectSlug={item.project_slug} sha={item.head_sha} />
-            ) : null}
-
-            {/* In-App PR Diff & Anchored Review Findings Viewer */}
-            {item.kind === 'pr' ? (
-              <PrDiffViewer
-                item={item}
-                reviews={reviews}
-                onCommentOnLine={handleCommentOnDiffLine}
-                canReview={Boolean(item.head_sha && caller?.role !== 'read_only')}
-                draftFindings={draftFindings}
-                onAddDraftFinding={handleAddDraftFinding}
-                onRemoveDraftFinding={handleRemoveDraftFinding}
-                onDiffStateChange={setDiffStaleInfo}
-                refreshNonce={diffRefreshNonce}
-              />
-            ) : null}
-
-            {/* In-App PR Review Composer (batch findings + Approve / Request Changes / Comment) */}
-            {item.kind === 'pr' && item.head_sha && caller?.role !== 'read_only' ? (
-              <PrReviewComposer
-                item={item}
-                draftFindings={draftFindings}
-                onAddDraftFinding={handleAddDraftFinding}
-                onUpdateDraftFinding={handleUpdateDraftFinding}
-                onRemoveDraftFinding={handleRemoveDraftFinding}
-                onClearDrafts={handleClearDrafts}
-                onReviewSubmitted={handleReviewSubmitted}
-                diffStaleInfo={diffStaleInfo}
-                onRefreshDiff={handleRefreshDiff}
-              />
-            ) : null}
-
-            {/* Lease / Ownership Bar */}
-            <View
-              style={{
-                backgroundColor: colors.surface,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                borderWidth: 1,
-                borderColor: colors.border,
-                padding: spacing.md,
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: spacing.md,
-              }}
-            >
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>ASSIGNMENT</Text>
-                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                  {item.assignee_id
-                    ? `${findAgent(item.assignee_id)?.display_name || item.assignee_id}${
-                        item.lease_expires_at
-                          ? ` · lease ${formatDurationRemaining(item.lease_expires_at)}`
-                          : ''
-                      }`
-                    : 'Unclaimed'}
-                </Text>
-              </View>
-              {!item.assignee_id || isClaimedByMe || caller?.role === 'admin' ? (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busyAction}
-                  onPress={() => void handleClaimOrRelease()}
-                  style={({ pressed }) => ({
-                    minHeight: 38,
-                    paddingHorizontal: spacing.md,
-                    borderRadius: radius.md,
-                    backgroundColor: item.assignee_id ? colors.surfaceRaised : colors.accent,
-                    borderWidth: item.assignee_id ? 1 : 0,
-                    borderColor: colors.border,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    opacity: busyAction ? 0.5 : pressed ? 0.78 : 1,
-                  })}
-                >
-                  <Text
-                    style={[
-                      typography.subhead,
-                      {
-                        color: item.assignee_id ? colors.text : colors.onAccent,
-                        fontWeight: '600',
-                      },
-                    ]}
-                  >
-                    {item.assignee_id ? 'Release' : 'Claim'}
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-
-            {/* Description */}
-            {item.description ? (
-              <View style={{ gap: spacing.xs }}>
-                <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                  Description
-                </Text>
+                {/* Lease / Ownership Bar */}
                 <View
                   style={{
                     backgroundColor: colors.surface,
@@ -1642,222 +1374,986 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                     borderCurve: 'continuous',
                     borderWidth: 1,
                     borderColor: colors.border,
-                    padding: spacing.lg,
+                    padding: spacing.md,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: spacing.md,
                   }}
                 >
-                  <RichText content={item.description} />
-                </View>
-              </View>
-            ) : null}
-
-            {/* Reviews & Findings */}
-            {reviews.length > 0 || item.kind === 'pr' ? (
-              <View style={{ gap: spacing.sm }}>
-                <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                  {`Reviews (${reviews.length})`}
-                </Text>
-                {reviews.length === 0 ? (
-                  <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                    No reviews recorded yet for this item.
-                  </Text>
-                ) : (
-                  reviews.map((rev) => {
-                    const isStale = Boolean(
-                      item.head_sha &&
-                        rev.head_sha &&
-                        rev.head_sha.toLowerCase() !== item.head_sha.toLowerCase(),
-                    );
-                    const revTone: BadgeTone = isStale
-                      ? 'muted'
-                      : rev.verdict === 'approved'
-                        ? 'success'
-                        : rev.verdict === 'changes_requested'
-                          ? 'danger'
-                          : 'neutral';
-                    const commentUrl = sanitizeHttpUrl(rev.github_comment_url);
-
-                    return (
-                      <View
-                        key={rev.id}
-                        style={{
-                          backgroundColor: colors.surface,
-                          borderRadius: radius.md,
-                          borderCurve: 'continuous',
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          padding: spacing.md,
-                          gap: spacing.sm,
-                          opacity: isStale ? 0.72 : 1,
-                        }}
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>ASSIGNMENT</Text>
+                    <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                      {item.assignee_id
+                        ? `${findAgent(item.assignee_id)?.display_name || item.assignee_id}${
+                            item.lease_expires_at
+                              ? ` · lease ${formatDurationRemaining(item.lease_expires_at)}`
+                              : ''
+                          }`
+                        : 'Unclaimed'}
+                    </Text>
+                  </View>
+                  {!item.assignee_id || isClaimedByMe || caller?.role === 'admin' ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busyAction}
+                      onPress={() => void handleClaimOrRelease()}
+                      style={({ pressed }) => ({
+                        minHeight: 38,
+                        paddingHorizontal: spacing.md,
+                        borderRadius: radius.md,
+                        backgroundColor: item.assignee_id ? colors.surfaceRaised : colors.accent,
+                        borderWidth: item.assignee_id ? 1 : 0,
+                        borderColor: colors.border,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        opacity: busyAction ? 0.5 : pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text
+                        style={[
+                          typography.subhead,
+                          {
+                            color: item.assignee_id ? colors.text : colors.onAccent,
+                            fontWeight: '600',
+                          },
+                        ]}
                       >
+                        {item.assignee_id ? 'Release' : 'Claim'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {/* Agent Dispatch Quick Action Card */}
+                {caller?.role !== 'read_only' &&
+                item.status !== 'merged' &&
+                item.status !== 'closed' ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      padding: spacing.md,
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: spacing.sm,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1 }}>
+                        <Icon name="terminal" size={14} color={colors.accent} />
+                        <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                          Agent Dispatch
+                        </Text>
+                      </View>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setAssignRunOpen(true)}
+                        style={({ pressed }) => ({
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 5,
+                          paddingHorizontal: spacing.md,
+                          paddingVertical: 6,
+                          borderRadius: radius.full,
+                          backgroundColor: colors.accent,
+                          opacity: pressed ? 0.8 : 1,
+                        })}
+                      >
+                        <Icon name="terminal" size={12} color={colors.onAccent} />
+                        <Text
+                          style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}
+                        >
+                          Assign & Run
+                        </Text>
+                      </Pressable>
+                    </View>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      {itemRuns.length > 0
+                        ? `${itemRuns.length} ${itemRuns.length === 1 ? 'session' : 'sessions'} recorded (${activeItemRunsCount} active) — inspect live telemetry in Checks.`
+                        : 'Assign an agent to spin up an isolated worktree session directly on this item.'}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {/* Hierarchy & Blockers */}
+                {parentItem || subtasks.length > 0 || blockerItems.length > 0 || (!item.parent_id && !isReadOnly) ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      padding: spacing.md,
+                      gap: spacing.sm,
+                    }}
+                  >
+                    {parentItem ? (
+                      <Pressable
+                        onPress={() => router.push(`/item/${encodeURIComponent(parentItem.id)}`)}
+                        style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
+                      >
+                        <Text style={[typography.caption, { color: colors.textMuted }]}>PARENT:</Text>
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.accent, fontWeight: '600', flex: 1 }]}
+                        >
+                          {parentItem.title}
+                        </Text>
+                        <Icon name="chevron-right" size={14} color={colors.accent} />
+                      </Pressable>
+                    ) : null}
+
+                    {blockerItems.length > 0 ? (
+                      <View style={{ gap: 6 }}>
+                        <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                          {`BLOCKED BY (${blockerItems.length})`}
+                        </Text>
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                          {blockerItems.map((b) => (
+                            <Pressable
+                              key={b.id}
+                              onPress={() => router.push(`/item/${encodeURIComponent(b.id)}`)}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 5,
+                                paddingHorizontal: spacing.sm,
+                                paddingVertical: 5,
+                                borderRadius: radius.sm,
+                                backgroundColor: colors.dangerSoft,
+                                borderWidth: 1,
+                                borderColor: colors.dangerBorder,
+                              }}
+                            >
+                              <Icon name="alert" size={12} color={colors.danger} />
+                              <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                                {b.title}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      </View>
+                    ) : null}
+
+                    {!item.parent_id ? (
+                      <View style={{ gap: spacing.xs }}>
                         <View
                           style={{
                             flexDirection: 'row',
                             alignItems: 'center',
                             justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: spacing.xs,
                           }}
                         >
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                            <Avatar
-                              name={findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
-                              agentId={rev.reviewer_id}
-                              avatarUrl={findAgent(rev.reviewer_id)?.avatar_url}
-                              size={26}
-                            />
-                            <View>
-                              <Text style={[typography.headline, { color: colors.text }]}>
-                                {findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
+                          <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                            {`SUBTASKS (${subtasks.length})`}
+                          </Text>
+                          {!isReadOnly ? (
+                            <Pressable
+                              onPress={() => setSubtaskModalOpen(true)}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                paddingHorizontal: spacing.sm,
+                                paddingVertical: 4,
+                                borderRadius: radius.sm,
+                                backgroundColor: colors.accentSoft,
+                                borderWidth: 1,
+                                borderColor: colors.accentBorder,
+                              }}
+                            >
+                              <Icon name="plus" size={12} color={colors.accent} />
+                              <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                                Add subtask
                               </Text>
-                              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                                {`${shortSha(rev.head_sha, 8)} · ${formatRelativeTime(rev.created_at)}`}
-                              </Text>
-                            </View>
-                          </View>
-
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                            {isStale ? <Badge label="Old head" tone="muted" icon="alert" /> : null}
-                            <Badge label={formatVerdictLabel(rev.verdict)} tone={revTone} />
-                          </View>
+                            </Pressable>
+                          ) : null}
                         </View>
-
-                        <RichText content={rev.summary} />
-
-                        {rev.findings.length > 0 ? (
-                          <View style={{ gap: spacing.xs, marginTop: spacing.xs }}>
-                            {rev.findings.map((f, idx) => (
-                              <View
-                                key={`${rev.id}-f-${idx}`}
-                                style={{
-                                  backgroundColor: colors.codeBg,
-                                  borderRadius: radius.sm,
-                                  borderWidth: 1,
-                                  borderColor: colors.borderSubtle,
-                                  padding: spacing.sm,
-                                  gap: 4,
-                                }}
-                              >
-                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-                                  <Badge label={f.severity} tone={severityTone(f.severity)} />
-                                  <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
-                                    {f.file_line}
-                                  </Text>
-                                </View>
-                                <Text selectable style={[typography.subhead, { color: colors.text }]}>
-                                  {f.summary}
-                                </Text>
-                                {f.fix ? (
-                                  <Text selectable style={[typography.caption, { color: colors.textSecondary }]}>
-                                    {`Fix: ${f.fix}`}
-                                  </Text>
-                                ) : null}
-                              </View>
-                            ))}
-                          </View>
-                        ) : null}
-
-                        {commentUrl ? (
+                        {subtasks.map((sub) => (
                           <Pressable
-                            onPress={() => void Linking.openURL(commentUrl)}
-                            style={{ flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start' }}
+                            key={sub.id}
+                            onPress={() => router.push(`/item/${encodeURIComponent(sub.id)}`)}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: spacing.sm,
+                              paddingVertical: 6,
+                              paddingHorizontal: spacing.sm,
+                              borderRadius: radius.sm,
+                              backgroundColor: colors.surfaceRaised,
+                            }}
                           >
-                            <Icon name="external-link" size={13} color={colors.accent} />
-                            <Text style={[typography.caption, { color: colors.accent }]}>
-                              View GitHub comment
+                            <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, flex: 1 }]}>
+                              {sub.title}
                             </Text>
+                            <Badge label={formatStatusLabel(sub.status)} tone="neutral" />
                           </Pressable>
-                        ) : null}
+                        ))}
                       </View>
-                    );
-                  })
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {/* ======================== FILES TAB (preserved once visited) ======================== */}
+            {visitedFiles || activeTab === 'files' ? (
+              <View
+                style={{
+                  display: activeTab === 'files' ? 'flex' : 'none',
+                  gap: spacing.lg,
+                }}
+              >
+                {item.kind === 'pr' ? (
+                  <>
+                    <PrDiffViewer
+                      item={item}
+                      reviews={reviews}
+                      messages={itemMessages}
+                      onCommentOnLine={handleCommentOnDiffLine}
+                      onPostInlineComment={
+                        caller?.role !== 'read_only' ? handlePostInlineComment : undefined
+                      }
+                      canReview={Boolean(item.head_sha && caller?.role !== 'read_only')}
+                      draftFindings={draftFindings}
+                      onAddDraftFinding={handleAddDraftFinding}
+                      onRemoveDraftFinding={handleRemoveDraftFinding}
+                      onDiffStateChange={setDiffStaleInfo}
+                      refreshNonce={diffRefreshNonce}
+                      onDiffSummary={handleDiffSummary}
+                    />
+
+                    {item.head_sha && caller?.role !== 'read_only' ? (
+                      <PrReviewComposer
+                        item={item}
+                        draftFindings={draftFindings}
+                        onAddDraftFinding={handleAddDraftFinding}
+                        onUpdateDraftFinding={handleUpdateDraftFinding}
+                        onRemoveDraftFinding={handleRemoveDraftFinding}
+                        onClearDrafts={handleClearDrafts}
+                        onReviewSubmitted={handleReviewSubmitted}
+                        diffStaleInfo={diffStaleInfo}
+                        onRefreshDiff={handleRefreshDiff}
+                      />
+                    ) : null}
+                  </>
+                ) : (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      padding: spacing.lg,
+                      alignItems: 'center',
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <Icon name="code-branch" size={22} color={colors.textMuted} />
+                    <Text style={[typography.headline, { color: colors.text }]}>
+                      No pull request diff yet
+                    </Text>
+                    <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
+                      {item.branch
+                        ? `Branch ${item.branch} has not been linked to a pull request yet.`
+                        : 'Changed files and inline review comments appear here once a PR is linked to this item.'}
+                    </Text>
+                  </View>
                 )}
               </View>
             ) : null}
 
-            {/* Task-Scoped Discussion Messages */}
-            <View style={{ gap: spacing.sm }}>
-              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                {`Task Thread (${itemMessages.length})`}
-              </Text>
-              {unlinkedItemApprovals.length > 0 ? (
+            {/* ======================== DISCUSSION TAB ======================== */}
+            {activeTab === 'discussion' ? (
+              <View style={{ gap: spacing.lg }}>
+                {/* Reviews & Findings */}
+                {reviews.length > 0 || item.kind === 'pr' ? (
+                  <View style={{ gap: spacing.sm }}>
+                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                      {`Reviews (${reviews.length})`}
+                    </Text>
+                    {reviews.length === 0 ? (
+                      <Text style={[typography.subhead, { color: colors.textMuted }]}>
+                        No reviews recorded yet for this item.
+                      </Text>
+                    ) : (
+                      reviews.map((rev) => {
+                        const isStale = Boolean(
+                          item.head_sha &&
+                            rev.head_sha &&
+                            rev.head_sha.toLowerCase() !== item.head_sha.toLowerCase(),
+                        );
+                        const revTone: BadgeTone = isStale
+                          ? 'muted'
+                          : rev.verdict === 'approved'
+                            ? 'success'
+                            : rev.verdict === 'changes_requested'
+                              ? 'danger'
+                              : 'neutral';
+                        const commentUrl = sanitizeHttpUrl(rev.github_comment_url);
+
+                        return (
+                          <View
+                            key={rev.id}
+                            style={{
+                              backgroundColor: colors.surface,
+                              borderRadius: radius.md,
+                              borderCurve: 'continuous',
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                              padding: spacing.md,
+                              gap: spacing.sm,
+                              opacity: isStale ? 0.72 : 1,
+                            }}
+                          >
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: spacing.xs,
+                              }}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                                <Avatar
+                                  name={findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
+                                  agentId={rev.reviewer_id}
+                                  avatarUrl={findAgent(rev.reviewer_id)?.avatar_url}
+                                  size={26}
+                                />
+                                <View>
+                                  <Text style={[typography.headline, { color: colors.text }]}>
+                                    {findAgent(rev.reviewer_id)?.display_name || rev.reviewer_id}
+                                  </Text>
+                                  <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                                    {`${shortSha(rev.head_sha, 8)} · ${formatRelativeTime(rev.created_at)}`}
+                                  </Text>
+                                </View>
+                              </View>
+
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                                {isStale ? <Badge label="Old head" tone="muted" icon="alert" /> : null}
+                                <Badge label={formatVerdictLabel(rev.verdict)} tone={revTone} />
+                              </View>
+                            </View>
+
+                            <RichText content={rev.summary} />
+
+                            {rev.findings.length > 0 ? (
+                              <View style={{ gap: spacing.xs, marginTop: spacing.xs }}>
+                                {rev.findings.map((f, idx) => (
+                                  <View
+                                    key={`${rev.id}-f-${idx}`}
+                                    style={{
+                                      backgroundColor: colors.codeBg,
+                                      borderRadius: radius.sm,
+                                      borderWidth: 1,
+                                      borderColor: colors.borderSubtle,
+                                      padding: spacing.sm,
+                                      gap: 4,
+                                    }}
+                                  >
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+                                      <Badge label={f.severity} tone={severityTone(f.severity)} />
+                                      <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
+                                        {f.file_line}
+                                      </Text>
+                                    </View>
+                                    <Text selectable style={[typography.subhead, { color: colors.text }]}>
+                                      {f.summary}
+                                    </Text>
+                                    {f.fix ? (
+                                      <Text selectable style={[typography.caption, { color: colors.textSecondary }]}>
+                                        {`Fix: ${f.fix}`}
+                                      </Text>
+                                    ) : null}
+                                  </View>
+                                ))}
+                              </View>
+                            ) : null}
+
+                            {commentUrl ? (
+                              <Pressable
+                                onPress={() => void Linking.openURL(commentUrl)}
+                                style={{ flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start' }}
+                              >
+                                <Icon name="external-link" size={13} color={colors.accent} />
+                                <Text style={[typography.caption, { color: colors.accent }]}>
+                                  View GitHub comment
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        );
+                      })
+                    )}
+                  </View>
+                ) : null}
+
+                {/* Task-Scoped Discussion Messages */}
                 <View style={{ gap: spacing.sm }}>
-                  {unlinkedItemApprovals.map((apr) => (
-                    <ApprovalCard key={apr.id} approval={apr} compact />
-                  ))}
+                  <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                    {`Task Thread (${itemMessages.length})`}
+                  </Text>
+                  {unlinkedItemApprovals.length > 0 ? (
+                    <View style={{ gap: spacing.sm }}>
+                      {unlinkedItemApprovals.map((apr) => (
+                        <ApprovalCard key={apr.id} approval={apr} compact />
+                      ))}
+                    </View>
+                  ) : null}
+                  {itemMessages.length === 0 ? (
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      Mention an agent below to discuss or work on this task collaboratively.
+                    </Text>
+                  ) : (
+                    itemMessages.map((m) => {
+                      const agent = findAgent(m.author_id);
+                      const isAdmin = m.author_role === 'admin';
+                      const resolved = resolveInlineApproval(m, itemApprovalIndex);
+                      return (
+                        <View
+                          key={m.seq}
+                          style={{
+                            backgroundColor: isAdmin ? colors.humanSoft : colors.surface,
+                            borderRadius: radius.md,
+                            borderWidth: 1,
+                            borderColor: isAdmin ? colors.humanBorder : colors.border,
+                            padding: spacing.md,
+                            gap: spacing.xs,
+                          }}
+                        >
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'flex-start',
+                              justifyContent: 'space-between',
+                              gap: spacing.xs,
+                            }}
+                          >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, flex: 1, minWidth: 0 }}>
+                              <Text style={[typography.headline, { color: colors.text }]}>
+                                {m.author_display || agent?.display_name || m.author_id}
+                              </Text>
+                              {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+                              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                                {formatRelativeTime(m.created_at)}
+                              </Text>
+                            </View>
+                            <CopyIconButton text={m.body} label="Copy task note" />
+                          </View>
+                          {resolved?.mode === 'card' ? (
+                            <ApprovalCard approval={resolved.approval} compact />
+                          ) : resolved?.mode === 'audit_chip' ? (
+                            <InlineApprovalAuditChip
+                              approval={resolved.approval}
+                              rawBody={m.body}
+                              foldLong={false}
+                            />
+                          ) : (
+                            <RichText content={m.body} />
+                          )}
+                        </View>
+                      );
+                    })
+                  )}
                 </View>
-              ) : null}
-              {itemMessages.length === 0 ? (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Mention an agent below to discuss or work on this task collaboratively.
-                </Text>
-              ) : (
-                itemMessages.map((m) => {
-                  const agent = findAgent(m.author_id);
-                  const isAdmin = m.author_role === 'admin';
-                  const resolved = resolveInlineApproval(m, itemApprovalIndex);
-                  return (
+              </View>
+            ) : null}
+
+            {/* ======================== CHECKS TAB ======================== */}
+            {activeTab === 'checks' ? (
+              <View style={{ gap: spacing.lg }}>
+                {/* Server-computed Head-Bound Merge Gate Card */}
+                {summary ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: summary.merge_gate_passed
+                        ? colors.successBorder
+                        : summary.review_bucket === 'needs_author' ||
+                            summary.review_bucket === 'needs_zane'
+                          ? colors.dangerBorder
+                          : colors.border,
+                      padding: spacing.md,
+                      gap: spacing.sm,
+                    }}
+                  >
                     <View
-                      key={m.seq}
                       style={{
-                        backgroundColor: isAdmin ? colors.humanSoft : colors.surface,
-                        borderRadius: radius.md,
-                        borderWidth: 1,
-                        borderColor: isAdmin ? colors.humanBorder : colors.border,
-                        padding: spacing.md,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
                         gap: spacing.xs,
                       }}
                     >
+                      <Text
+                        style={[
+                          typography.headline,
+                          {
+                            color: summary.merge_gate_passed ? colors.success : colors.accent,
+                          },
+                        ]}
+                      >
+                        {summary.review_status}
+                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
+                        {summary.next_actor ? (
+                          <Badge
+                            label={summary.merge_gate_passed ? 'Gate passed' : `Next: ${summary.next_actor}`}
+                            tone={summary.merge_gate_passed ? 'success' : 'warning'}
+                          />
+                        ) : null}
+                      </View>
+                    </View>
+
+                    <ReviewMarksRow marks={summary.review_marks} />
+
+                    {(summary.gate_blockers ?? []).length > 0 ? (
+                      <View style={{ gap: 4, paddingTop: 2 }}>
+                        <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                          MERGE GATE BLOCKERS
+                        </Text>
+                        {(summary.gate_blockers ?? []).map((reason) => (
+                          <View key={reason} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Icon name="alert" size={12} color={colors.warning} />
+                            <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                              {reason}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    ) : summary.merge_gate_passed && item.head_sha ? (
+                      <Text style={[typography.caption, { color: colors.success, fontWeight: '600' }]}>
+                        {`All merge gates passing on exact head ${shortSha(item.head_sha, 8)}`}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {/* Proof-Linked Acceptance Criteria Checklist */}
+                <View
+                  style={{
+                    backgroundColor: colors.surface,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    padding: spacing.md,
+                    gap: spacing.sm,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                      {`Acceptance Criteria (${acDoneCount}/${acList.length})`}
+                    </Text>
+                    {acList.length > 0 && acDoneCount === acList.length ? (
+                      <Badge label="All met" tone="success" icon="check" />
+                    ) : null}
+                  </View>
+
+                  {acList.length === 0 ? (
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      No acceptance criteria added yet.
+                    </Text>
+                  ) : (
+                    acList.map((ac) => (
                       <View
+                        key={ac.id}
                         style={{
-                          flexDirection: 'row',
-                          alignItems: 'flex-start',
-                          justifyContent: 'space-between',
-                          gap: spacing.xs,
+                          padding: spacing.sm,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor: colors.borderSubtle,
+                          gap: 6,
                         }}
                       >
-                        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, flex: 1, minWidth: 0 }}>
-                          <Text style={[typography.headline, { color: colors.text }]}>
-                            {m.author_display || agent?.display_name || m.author_id}
-                          </Text>
-                          {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
-                          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                            {formatRelativeTime(m.created_at)}
-                          </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm }}>
+                          <Pressable
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: ac.done }}
+                            disabled={isReadOnly || savingAc}
+                            onPress={() => handleToggleAc(ac.id)}
+                            style={{
+                              width: 22,
+                              height: 22,
+                              borderRadius: 6,
+                              marginTop: 1,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              backgroundColor: ac.done ? colors.accent : colors.canvas,
+                              borderWidth: 1.5,
+                              borderColor: ac.done ? colors.accent : colors.border,
+                            }}
+                          >
+                            {ac.done ? <Icon name="check" size={13} color={colors.onAccent} /> : null}
+                          </Pressable>
+                          <View style={{ flex: 1, gap: 3 }}>
+                            <Text
+                              style={[
+                                typography.subhead,
+                                {
+                                  color: ac.done ? colors.textMuted : colors.text,
+                                  textDecorationLine: ac.done ? 'line-through' : 'none',
+                                },
+                              ]}
+                            >
+                              {ac.text}
+                            </Text>
+                            {ac.proof ? (
+                              <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 11 }]}>
+                                {`Proof: ${ac.proof}`}
+                              </Text>
+                            ) : null}
+                          </View>
+                          {!isReadOnly ? (
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <Pressable
+                                onPress={() => {
+                                  setEditingProofId(ac.id);
+                                  setEditingProofText(ac.proof ?? '');
+                                }}
+                              >
+                                <Text style={[typography.caption, { color: colors.accent }]}>
+                                  {ac.proof ? 'Proof' : '+Proof'}
+                                </Text>
+                              </Pressable>
+                              <Pressable onPress={() => handleRemoveAc(ac.id)}>
+                                <Icon name="close" size={14} color={colors.textMuted} />
+                              </Pressable>
+                            </View>
+                          ) : null}
                         </View>
-                        <CopyIconButton text={m.body} label="Copy task note" />
+
+                        {editingProofId === ac.id ? (
+                          <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center', marginTop: 2 }}>
+                            <TextInput
+                              value={editingProofText}
+                              onChangeText={setEditingProofText}
+                              placeholder="Commit SHA, test name, or URL…"
+                              placeholderTextColor={colors.textMuted}
+                              style={{
+                                flex: 1,
+                                backgroundColor: colors.canvas,
+                                color: colors.text,
+                                borderRadius: radius.xs,
+                                borderWidth: 1,
+                                borderColor: colors.border,
+                                paddingHorizontal: spacing.sm,
+                                paddingVertical: 5,
+                                fontSize: 12,
+                              }}
+                            />
+                            <Pressable
+                              onPress={() => handleSaveAcProof(ac.id)}
+                              style={{
+                                paddingHorizontal: spacing.sm,
+                                paddingVertical: 5,
+                                borderRadius: radius.xs,
+                                backgroundColor: colors.accent,
+                              }}
+                            >
+                              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                                Save
+                              </Text>
+                            </Pressable>
+                          </View>
+                        ) : null}
                       </View>
-                      {resolved?.mode === 'card' ? (
-                        <ApprovalCard approval={resolved.approval} compact />
-                      ) : resolved?.mode === 'audit_chip' ? (
-                        <InlineApprovalAuditChip
-                          approval={resolved.approval}
-                          rawBody={m.body}
-                          foldLong={false}
+                    ))
+                  )}
+
+                  {!isReadOnly ? (
+                    <View style={{ gap: 6, marginTop: 2 }}>
+                      <View style={{ flexDirection: 'row', gap: 6 }}>
+                        <TextInput
+                          value={newAcText}
+                          onChangeText={setNewAcText}
+                          placeholder="Add verifiable acceptance criterion…"
+                          placeholderTextColor={colors.textMuted}
+                          style={{
+                            flex: 1,
+                            backgroundColor: colors.canvas,
+                            color: colors.text,
+                            borderRadius: radius.sm,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 7,
+                            fontSize: 13,
+                          }}
                         />
-                      ) : (
-                        <RichText content={m.body} />
-                      )}
+                        <Pressable
+                          disabled={savingAc || !newAcText.trim()}
+                          onPress={handleAddAc}
+                          style={{
+                            paddingHorizontal: spacing.md,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.accent,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            opacity: savingAc || !newAcText.trim() ? 0.45 : 1,
+                          }}
+                        >
+                          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                            Add
+                          </Text>
+                        </Pressable>
+                      </View>
+                      {newAcText.trim() ? (
+                        <TextInput
+                          value={newAcProof}
+                          onChangeText={setNewAcProof}
+                          placeholder="Optional proof reference (test, SHA, link)…"
+                          placeholderTextColor={colors.textMuted}
+                          style={{
+                            backgroundColor: colors.canvas,
+                            color: colors.text,
+                            borderRadius: radius.sm,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 6,
+                            fontSize: 12,
+                          }}
+                        />
+                      ) : null}
                     </View>
-                  );
-                })
-              )}
-            </View>
+                  ) : null}
+                </View>
+
+                {/* Hub-Executed Verified Runs Panel */}
+                {item.head_sha ? (
+                  <VerificationPanel projectSlug={item.project_slug} sha={item.head_sha} />
+                ) : (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      padding: spacing.md,
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                      Hub Verification Suites
+                    </Text>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      No commit SHA linked yet — verification suites attach to the PR&apos;s exact head commit.
+                    </Text>
+                  </View>
+                )}
+
+                {/* Live & Scoped Agent Sessions + 1-Tap Assign & Run */}
+                {itemRuns.length > 0 ||
+                itemRoutes.length > 0 ||
+                (caller?.role !== 'read_only' &&
+                  item.status !== 'merged' &&
+                  item.status !== 'closed') ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      padding: spacing.md,
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: spacing.sm,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                        <Icon name="terminal" size={14} color={colors.accent} />
+                        <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                          {itemRuns.length > 0
+                            ? `Live & Recent Sessions (${itemRuns.length})`
+                            : itemRoutes.length > 0
+                              ? `Scoped Agent Sessions (${itemRoutes.length})`
+                              : 'Agent Sessions'}
+                        </Text>
+                      </View>
+                      {caller?.role !== 'read_only' &&
+                      item.status !== 'merged' &&
+                      item.status !== 'closed' ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => setAssignRunOpen(true)}
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
+                            paddingHorizontal: spacing.md,
+                            paddingVertical: 6,
+                            borderRadius: radius.full,
+                            backgroundColor: colors.accent,
+                            opacity: pressed ? 0.8 : 1,
+                          })}
+                        >
+                          <Icon name="terminal" size={12} color={colors.onAccent} />
+                          <Text
+                            style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}
+                          >
+                            Assign & Run
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+
+                    {itemRuns.length > 0 ? (
+                      <View style={{ gap: spacing.xs }}>
+                        {itemRuns.map((run) => (
+                          <LiveRunCard key={run.id} run={run} compact />
+                        ))}
+                      </View>
+                    ) : null}
+
+                    {itemRoutes.length === 0 && itemRuns.length === 0 ? (
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>
+                        No agent runs have executed on this item yet.
+                      </Text>
+                    ) : (
+                      itemRoutes.map((route) => {
+                        const routeAgent = agents.find(
+                          (a) => a.agent_id.toLowerCase() === route.agent_id.toLowerCase(),
+                        );
+                        const isWorktreeEdit = route.permission_profile === 'worktree_edit';
+                        const canReset =
+                          caller?.role === 'admin' ||
+                          (caller?.agent_id &&
+                            caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+                        return (
+                          <View
+                            key={route.id}
+                            style={{
+                              backgroundColor: colors.surfaceRaised,
+                              borderRadius: radius.sm,
+                              borderWidth: 1,
+                              borderColor: colors.borderSubtle,
+                              padding: spacing.sm,
+                              gap: 4,
+                            }}
+                          >
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: spacing.xs,
+                              }}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  typography.caption,
+                                  { color: colors.text, fontWeight: '600', flex: 1 },
+                                ]}
+                              >
+                                {`${routeAgent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
+                              </Text>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                                <Badge
+                                  label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
+                                  tone={isWorktreeEdit ? 'accent' : 'muted'}
+                                  icon={isWorktreeEdit ? 'code-branch' : undefined}
+                                />
+                                <Badge
+                                  label={route.state.replace('_', ' ')}
+                                  tone={
+                                    route.state === 'working'
+                                      ? 'accent'
+                                      : route.state === 'failed'
+                                        ? 'danger'
+                                        : route.state === 'needs_input'
+                                          ? 'warning'
+                                          : 'neutral'
+                                  }
+                                />
+                                {canReset ? (
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    disabled={resettingRouteId === route.id}
+                                    onPress={() => void handleResetItemRoute(route.id)}
+                                    style={{
+                                      paddingHorizontal: spacing.sm,
+                                      paddingVertical: 3,
+                                      borderRadius: radius.sm,
+                                      borderWidth: 1,
+                                      borderColor: colors.border,
+                                      opacity: resettingRouteId === route.id ? 0.5 : 1,
+                                    }}
+                                  >
+                                    <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                                      Reset
+                                    </Text>
+                                  </Pressable>
+                                ) : null}
+                              </View>
+                            </View>
+                            {route.worktree_branch ? (
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                                <Icon name="code-branch" size={11} color={colors.accent} />
+                                <Text
+                                  numberOfLines={1}
+                                  selectable
+                                  style={[typography.mono, { fontSize: 11, color: colors.textMuted, flex: 1 }]}
+                                >
+                                  {route.worktree_branch}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                        );
+                      })
+                    )}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
           </ScrollView>
 
-          {/* Task-Scoped Mention Composer */}
-          <MentionComposer
-            ref={composerRef}
-            channel={`item:${item.id}`}
-            value={commentText}
-            onChangeText={setCommentText}
-            onSend={handleSendComment}
-            sending={sendingComment}
-            placeholder={`Message this task… (${formatMentionHint(agents, { includeAll: false })})`}
-            sendLabel="Post task note"
-            sendVariant="icon"
-            bottomInset={insets.bottom}
-          />
+          {/* Task-Scoped Mention Composer (shown cleanly on the Discussion tab) */}
+          {activeTab === 'discussion' ? (
+            <MentionComposer
+              ref={composerRef}
+              channel={`item:${item.id}`}
+              value={commentText}
+              onChangeText={setCommentText}
+              onSend={handleSendComment}
+              sending={sendingComment}
+              placeholder={`Message this task… (${formatMentionHint(agents, { includeAll: false })})`}
+              sendLabel="Post task note"
+              sendVariant="icon"
+              bottomInset={insets.bottom}
+            />
+          ) : null}
 
           <CreateTaskModal
             visible={subtaskModalOpen}

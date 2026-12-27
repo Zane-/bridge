@@ -1054,7 +1054,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         openMenu({
           id: formatMenuId,
           anchor,
-          preferredWidth: 236,
+          preferredWidth: 204,
           keepOpenOnSelect: true,
           items: formatMenuItems,
         });

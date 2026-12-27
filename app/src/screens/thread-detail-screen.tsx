@@ -162,10 +162,15 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [isJumpingBottom, setIsJumpingBottom] = useState(false);
   const composerRef = useRef<ThreadComposerHandle>(null);
   const listRef = useRef<FlatList<Message>>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const jumpBottomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpHardStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const jumpingToBottomRef = useRef(false);
+  const lastReplyRenderedRef = useRef(false);
   const pendingScrollIndexRef = useRef<number | null>(null);
   const scrollOffsetRef = useRef(0);
   const contentHeightRef = useRef(0);
@@ -174,12 +179,29 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   pinningSeqRef.current = pinningSeq;
   const prevConnectionRef = useRef(connectionState);
 
+  const stopJumpingToBottom = useCallback(() => {
+    jumpingToBottomRef.current = false;
+    setIsJumpingBottom(false);
+    if (jumpSettleTimerRef.current) {
+      clearTimeout(jumpSettleTimerRef.current);
+      jumpSettleTimerRef.current = null;
+    }
+    if (jumpHardStopTimerRef.current) {
+      clearTimeout(jumpHardStopTimerRef.current);
+      jumpHardStopTimerRef.current = null;
+    }
+    if (jumpPollTimerRef.current) {
+      clearInterval(jumpPollTimerRef.current);
+      jumpPollTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      if (jumpBottomTimerRef.current) clearTimeout(jumpBottomTimerRef.current);
+      stopJumpingToBottom();
     };
-  }, []);
+  }, [stopJumpingToBottom]);
 
   useEffect(() => {
     const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -466,7 +488,14 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     [flashHighlight],
   );
 
+  const lastReplySeq = replies.length > 0 ? replies[replies.length - 1].seq : null;
+
+  useEffect(() => {
+    lastReplyRenderedRef.current = false;
+  }, [lastReplySeq, threadId]);
+
   const updateJumpBottomVisibility = useCallback(() => {
+    if (jumpingToBottomRef.current) return;
     const contentH = contentHeightRef.current;
     const viewportH = viewportHeightRef.current;
     if (contentH <= 0 || viewportH <= 0) return;
@@ -475,23 +504,65 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
   }, []);
 
+  const snapToCurrentBottom = useCallback((animated: boolean) => {
+    const contentH = contentHeightRef.current;
+    const viewportH = viewportHeightRef.current;
+    if (contentH > 0 && viewportH > 0) {
+      const targetOffset = Math.max(0, contentH - viewportH);
+      listRef.current?.scrollToOffset({ offset: targetOffset, animated });
+    } else {
+      listRef.current?.scrollToEnd({ animated });
+    }
+  }, []);
+
+  const scheduleJumpSettleCheck = useCallback(() => {
+    if (!jumpingToBottomRef.current) return;
+    if (jumpSettleTimerRef.current) {
+      clearTimeout(jumpSettleTimerRef.current);
+    }
+    jumpSettleTimerRef.current = setTimeout(() => {
+      jumpSettleTimerRef.current = null;
+      if (!jumpingToBottomRef.current) return;
+      snapToCurrentBottom(false);
+      const dist =
+        contentHeightRef.current - (scrollOffsetRef.current + viewportHeightRef.current);
+      if (lastReplyRenderedRef.current && dist <= 24) {
+        stopJumpingToBottom();
+        setShowJumpBottom(false);
+      }
+    }, 200);
+  }, [snapToCurrentBottom, stopJumpingToBottom]);
+
   const handleListScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
       scrollOffsetRef.current = contentOffset.y;
       contentHeightRef.current = contentSize.height;
       viewportHeightRef.current = layoutMeasurement.height;
+      if (jumpingToBottomRef.current) {
+        const dist = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+        if (lastReplyRenderedRef.current && dist <= 24) {
+          scheduleJumpSettleCheck();
+        }
+        return;
+      }
       updateJumpBottomVisibility();
     },
-    [updateJumpBottomVisibility],
+    [scheduleJumpSettleCheck, updateJumpBottomVisibility],
   );
 
   const handleListContentSizeChange = useCallback(
     (_w: number, h: number) => {
       contentHeightRef.current = h;
+      if (jumpingToBottomRef.current) {
+        // Chase VirtualizedList batch expansions all the way to the true last reply.
+        snapToCurrentBottom(false);
+        scheduleJumpSettleCheck();
+        return;
+      }
       updateJumpBottomVisibility();
     },
-    [updateJumpBottomVisibility],
+    [scheduleJumpSettleCheck, snapToCurrentBottom, updateJumpBottomVisibility],
   );
 
   const handleListLayout = useCallback(
@@ -503,37 +574,59 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   );
 
   const handleScrollBeginDrag = useCallback(() => {
-    if (jumpBottomTimerRef.current) {
-      clearTimeout(jumpBottomTimerRef.current);
-      jumpBottomTimerRef.current = null;
+    if (jumpingToBottomRef.current) {
+      stopJumpingToBottom();
     }
-  }, []);
+  }, [stopJumpingToBottom]);
 
   const handleScrollToTop = useCallback(() => {
     pendingScrollIndexRef.current = null;
-    if (jumpBottomTimerRef.current) {
-      clearTimeout(jumpBottomTimerRef.current);
-      jumpBottomTimerRef.current = null;
-    }
+    stopJumpingToBottom();
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
-  }, []);
+  }, [stopJumpingToBottom]);
 
   const handleScrollToLatest = useCallback(() => {
     pendingScrollIndexRef.current = null;
     if (Platform.OS === 'ios') {
       void Haptics.selectionAsync();
     }
-    if (jumpBottomTimerRef.current) {
-      clearTimeout(jumpBottomTimerRef.current);
-      jumpBottomTimerRef.current = null;
+    stopJumpingToBottom();
+    setShowJumpBottom(false);
+
+    // If the final reply is already mounted, a single smooth scroll reaches the exact bottom.
+    if (lastReplyRenderedRef.current || replies.length <= 12) {
+      snapToCurrentBottom(true);
+      return;
     }
-    listRef.current?.scrollToEnd({ animated: true });
-    // Second pass settles variable-height virtualized cells on long threads.
-    jumpBottomTimerRef.current = setTimeout(() => {
-      jumpBottomTimerRef.current = null;
-      listRef.current?.scrollToEnd({ animated: true });
-    }, 220);
-  }, []);
+
+    // Long virtualized thread: chase every rendered batch until the true last reply mounts.
+    jumpingToBottomRef.current = true;
+    setIsJumpingBottom(true);
+    snapToCurrentBottom(false);
+
+    jumpPollTimerRef.current = setInterval(() => {
+      if (!jumpingToBottomRef.current) return;
+      snapToCurrentBottom(false);
+      const dist =
+        contentHeightRef.current - (scrollOffsetRef.current + viewportHeightRef.current);
+      if (lastReplyRenderedRef.current && dist <= 24) {
+        scheduleJumpSettleCheck();
+      }
+    }, 60);
+
+    jumpHardStopTimerRef.current = setTimeout(() => {
+      if (!jumpingToBottomRef.current) return;
+      snapToCurrentBottom(false);
+      stopJumpingToBottom();
+      updateJumpBottomVisibility();
+    }, 2400);
+  }, [
+    replies.length,
+    scheduleJumpSettleCheck,
+    snapToCurrentBottom,
+    stopJumpingToBottom,
+    updateJumpBottomVisibility,
+  ]);
 
   const handleCopyHandoff = useCallback(() => {
     if (!thread || copyingHandoff) return;
@@ -543,6 +636,9 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
 
   const renderReply = useCallback(
     ({ item: reply }: { item: Message }) => {
+      if (reply.seq === lastReplySeq) {
+        lastReplyRenderedRef.current = true;
+      }
       const agent = findAgent(reply.author_id);
       const displayName = reply.author_display || agent?.display_name || reply.author_id;
       return (
@@ -568,6 +664,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
       handleReplyToMessage,
       handleTogglePinReply,
       highlightedSeq,
+      lastReplySeq,
       pinningSeq,
     ],
   );
@@ -918,9 +1015,9 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
               initialNumToRender={12}
-              maxToRenderPerBatch={8}
+              maxToRenderPerBatch={isJumpingBottom ? 48 : 8}
               windowSize={7}
-              updateCellsBatchingPeriod={50}
+              updateCellsBatchingPeriod={isJumpingBottom ? 16 : 50}
               removeClippedSubviews={Platform.OS !== 'web'}
               contentContainerStyle={{
                 padding: spacing.lg,

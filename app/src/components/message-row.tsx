@@ -1,18 +1,21 @@
-import React, { useCallback } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
-import { Badge } from '@/components/badge';
+import { Badge, type BadgeTone } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
+import { Icon } from '@/components/icon';
 import { MessageActions } from '@/components/message-actions';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
 import { formatMessageDeepLink } from '@/lib/bridge-links';
 import { formatSourceLabel } from '@/lib/format';
+import type { InlineApprovalMode } from '@/lib/inline-approvals';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { AgentPresence, Message } from '@/types/bridge';
+import type { AgentPresence, ApprovalRequest, Message } from '@/types/bridge';
 
 export interface MessageRowProps {
   item: Message;
@@ -24,6 +27,9 @@ export interface MessageRowProps {
   variant?: 'stream' | 'card';
   foldLong?: boolean;
   highlighted?: boolean;
+  inlineApproval?: ApprovalRequest | null;
+  inlineApprovalMode?: InlineApprovalMode | null;
+  onJumpToApprovalSeq?: (seq: number) => void;
   onQuote: (msg: Message) => void;
   onReply: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
@@ -100,6 +106,154 @@ function sameReads(a?: Message['reads'], b?: Message['reads']): boolean {
   return true;
 }
 
+function resolveAuditBadge(approval: ApprovalRequest): {
+  label: string;
+  tone: BadgeTone;
+  icon?: 'check' | 'alert';
+} {
+  switch (approval.state) {
+    case 'approved':
+      return { label: approval.decision || 'Approved', tone: 'success', icon: 'check' };
+    case 'rejected':
+      return { label: approval.decision || 'Rejected', tone: 'danger', icon: 'alert' };
+    case 'decided':
+      return {
+        label: approval.kind === 'decision' ? 'Decision Made' : approval.decision || 'Decided',
+        tone: 'accent',
+        icon: 'check',
+      };
+    case 'cancelled':
+      return { label: 'Cancelled', tone: 'muted' };
+    case 'expired':
+      return { label: 'Expired', tone: 'muted' };
+    case 'pending':
+    default:
+      return { label: 'Pending', tone: 'warning', icon: 'alert' };
+  }
+}
+
+export function InlineApprovalAuditChip({
+  approval,
+  rawBody,
+  foldLong,
+  onJumpToApprovalSeq,
+}: {
+  approval: ApprovalRequest;
+  rawBody: string;
+  foldLong: boolean;
+  onJumpToApprovalSeq?: (seq: number) => void;
+}) {
+  const { colors } = useAppTheme();
+  const [showRaw, setShowRaw] = useState(false);
+  const badge = resolveAuditBadge(approval);
+  const picks =
+    approval.selected_options && approval.selected_options.length > 0
+      ? approval.selected_options.join(', ')
+      : approval.decision || approval.state;
+  const canJump = approval.message_seq != null && Boolean(onJumpToApprovalSeq);
+
+  return (
+    <View style={{ gap: spacing.xs }}>
+      <View
+        style={{
+          backgroundColor: colors.surfaceRaised,
+          borderRadius: radius.md,
+          borderCurve: 'continuous',
+          borderWidth: 1,
+          borderColor: colors.border,
+          paddingHorizontal: spacing.md,
+          paddingVertical: spacing.sm,
+          gap: 6,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: spacing.xs,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: spacing.xs,
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
+            <Text
+              numberOfLines={2}
+              style={[typography.subhead, { color: colors.text, fontWeight: '600', flexShrink: 1 }]}
+            >
+              {approval.title}
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            {canJump ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Jump to decision card"
+                onPress={() => onJumpToApprovalSeq?.(approval.message_seq!)}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 3,
+                  paddingHorizontal: spacing.sm,
+                  paddingVertical: 4,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.accentSoft,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                  View card
+                </Text>
+                <Icon name="chevron-right" size={12} color={colors.accent} />
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setShowRaw((prev) => !prev)}
+              style={({ pressed }) => ({
+                paddingHorizontal: 6,
+                paddingVertical: 4,
+                opacity: pressed ? 0.7 : 1,
+              })}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                {showRaw ? 'Hide' : 'Log'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+          {`${approval.kind === 'decision' ? 'Picks' : 'Outcome'}: ${picks}${approval.decided_by ? ` · by ${approval.decided_by}` : ''}`}
+        </Text>
+        {approval.decision_text ? (
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {`Other: ${approval.decision_text}`}
+          </Text>
+        ) : null}
+        {approval.decision_note ? (
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {`Note: ${approval.decision_note}`}
+          </Text>
+        ) : null}
+      </View>
+
+      {showRaw ? <RichText content={rawBody} foldLong={foldLong} /> : null}
+    </View>
+  );
+}
+
 function MessageRowInner({
   item,
   displayName,
@@ -110,6 +264,9 @@ function MessageRowInner({
   variant = 'stream',
   foldLong = true,
   highlighted = false,
+  inlineApproval,
+  inlineApprovalMode,
+  onJumpToApprovalSeq,
   onQuote,
   onReply,
   onTogglePin,
@@ -125,6 +282,20 @@ function MessageRowInner({
   const handleCopyLink = useCallback(() => {
     void copyText(formatMessageDeepLink(item), `Copied link to #${item.seq}`);
   }, [copyText, item]);
+
+  const bodyContent =
+    inlineApproval && inlineApprovalMode === 'card' ? (
+      <ApprovalCard approval={inlineApproval} compact />
+    ) : inlineApproval && inlineApprovalMode === 'audit_chip' ? (
+      <InlineApprovalAuditChip
+        approval={inlineApproval}
+        rawBody={item.body}
+        foldLong={foldLong}
+        onJumpToApprovalSeq={onJumpToApprovalSeq}
+      />
+    ) : (
+      <RichText content={item.body} foldLong={foldLong} />
+    );
 
   if (variant === 'card') {
     const cardBg = highlighted
@@ -170,7 +341,7 @@ function MessageRowInner({
           </View>
           <CopyIconButton text={item.body} label="Copy message" />
         </View>
-        <RichText content={item.body} foldLong={foldLong} />
+        {bodyContent}
         <View style={styles.footerRow}>
           <ReadReceiptsStack
             reads={item.reads}
@@ -242,7 +413,7 @@ function MessageRowInner({
           <CopyIconButton text={item.body} label="Copy message" />
         </View>
 
-        <RichText content={item.body} foldLong={foldLong} />
+        {bodyContent}
 
         <View style={styles.footerRow}>
           <ReadReceiptsStack
@@ -283,6 +454,9 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
     prev.variant === next.variant &&
     prev.foldLong === next.foldLong &&
     Boolean(prev.highlighted) === Boolean(next.highlighted) &&
+    prev.inlineApproval === next.inlineApproval &&
+    prev.inlineApprovalMode === next.inlineApprovalMode &&
+    prev.onJumpToApprovalSeq === next.onJumpToApprovalSeq &&
     prev.onQuote === next.onQuote &&
     prev.onReply === next.onReply &&
     prev.onTogglePin === next.onTogglePin

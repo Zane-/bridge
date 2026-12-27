@@ -51,6 +51,11 @@ import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
 import type { ThreadSearchCandidate, ThreadSearchMatch } from '@/lib/fuzzy-search';
+import {
+  buildChannelApprovalIndex,
+  collectMissingApprovalIds,
+  resolveInlineApproval,
+} from '@/lib/inline-approvals';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, ApprovalRequest, ForumThread, Message } from '@/types/bridge';
@@ -149,6 +154,8 @@ export function ThreadDetailScreen({
     threads,
     followedThreadIds,
     setThreadFollow,
+    loadChannelApprovals,
+    loadApprovalById,
     messages,
     sessionRoutes,
     activeRuns,
@@ -669,23 +676,50 @@ export function ThreadDetailScreen({
     void copyHandoff({ thread_id: thread.id }).finally(() => setCopyingHandoff(false));
   }, [copyHandoff, copyingHandoff, thread]);
 
-  const { approvalsBySeq, unlinkedThreadApprovals } = useMemo(() => {
+  // Hydrate all approval & decision cards (including decided/expired) for this thread in one call.
+  useEffect(() => {
+    if (!threadId) return;
+    void loadChannelApprovals(`thread:${threadId}`, thread?.project_slug);
+  }, [loadChannelApprovals, thread?.project_slug, threadId]);
+
+  const { threadApprovalIndex, unlinkedThreadApprovals } = useMemo(() => {
     const channel = `thread:${threadId}`;
-    const bySeq = new Map<number, ApprovalRequest[]>();
+    const index = buildChannelApprovalIndex(approvals, channel, thread?.project_slug);
     const replySeqs = new Set<number>(replies.map((r) => r.seq));
     const unlinked: ApprovalRequest[] = [];
     for (const apr of approvals) {
       if (apr.channel !== channel) continue;
-      if (apr.message_seq != null && replySeqs.has(apr.message_seq)) {
-        const list = bySeq.get(apr.message_seq);
-        if (list) list.push(apr);
-        else bySeq.set(apr.message_seq, [apr]);
-      } else if (apr.state === 'pending') {
+      if (apr.message_seq != null && replySeqs.has(apr.message_seq)) continue;
+      if (apr.state === 'pending') {
         unlinked.push(apr);
       }
     }
-    return { approvalsBySeq: bySeq, unlinkedThreadApprovals: unlinked };
-  }, [approvals, replies, threadId]);
+    return { threadApprovalIndex: index, unlinkedThreadApprovals: unlinked };
+  }, [approvals, replies, thread?.project_slug, threadId]);
+
+  useEffect(() => {
+    const missingIds = collectMissingApprovalIds(replies, threadApprovalIndex);
+    for (const id of missingIds) {
+      void loadApprovalById(id);
+    }
+  }, [loadApprovalById, replies, threadApprovalIndex]);
+
+  const handleJumpToApprovalSeq = useCallback(
+    (targetSeq: number) => {
+      if (opMessage && opMessage.seq === targetSeq) {
+        flashHighlight(targetSeq);
+        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        return;
+      }
+      const idx = replies.findIndex((r) => r.seq === targetSeq);
+      if (idx >= 0) {
+        flashHighlight(targetSeq);
+        pendingScrollIndexRef.current = idx;
+        listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.25 });
+      }
+    },
+    [flashHighlight, opMessage, replies],
+  );
 
   const renderReply = useCallback(
     ({ item: reply }: { item: Message }) => {
@@ -694,55 +728,41 @@ export function ThreadDetailScreen({
       }
       const agent = findAgent(reply.author_id);
       const displayName = reply.author_display || agent?.display_name || reply.author_id;
-      const linkedApprovals = approvalsBySeq.get(reply.seq);
-      if (!linkedApprovals || linkedApprovals.length === 0) {
-        return (
-          <MessageRow
-            item={reply}
-            displayName={displayName}
-            avatarUrl={agent?.avatar_url}
-            agentsById={agentsById}
-            pinBusy={pinningSeq === reply.seq}
-            variant="card"
-            foldLong
-            highlighted={highlightedSeq === reply.seq}
-            onQuote={handleQuoteReply}
-            onReply={handleReplyToMessage}
-            onTogglePin={handleTogglePinReply}
-          />
-        );
-      }
+      const resolved = resolveInlineApproval(reply, threadApprovalIndex);
+      const inlineApproval =
+        resolved && resolved.mode !== 'missing' ? resolved.approval : null;
+      const inlineApprovalMode =
+        resolved && resolved.mode !== 'missing' ? resolved.mode : null;
       return (
-        <View style={{ gap: spacing.xs }}>
-          <MessageRow
-            item={reply}
-            displayName={displayName}
-            avatarUrl={agent?.avatar_url}
-            agentsById={agentsById}
-            pinBusy={pinningSeq === reply.seq}
-            variant="card"
-            foldLong
-            highlighted={highlightedSeq === reply.seq}
-            onQuote={handleQuoteReply}
-            onReply={handleReplyToMessage}
-            onTogglePin={handleTogglePinReply}
-          />
-          {linkedApprovals.map((apr) => (
-            <ApprovalCard key={apr.id} approval={apr} compact />
-          ))}
-        </View>
+        <MessageRow
+          item={reply}
+          displayName={displayName}
+          avatarUrl={agent?.avatar_url}
+          agentsById={agentsById}
+          pinBusy={pinningSeq === reply.seq}
+          variant="card"
+          foldLong
+          highlighted={highlightedSeq === reply.seq}
+          inlineApproval={inlineApproval}
+          inlineApprovalMode={inlineApprovalMode}
+          onJumpToApprovalSeq={handleJumpToApprovalSeq}
+          onQuote={handleQuoteReply}
+          onReply={handleReplyToMessage}
+          onTogglePin={handleTogglePinReply}
+        />
       );
     },
     [
       agentsById,
-      approvalsBySeq,
       findAgent,
+      handleJumpToApprovalSeq,
       handleQuoteReply,
       handleReplyToMessage,
       handleTogglePinReply,
       highlightedSeq,
       lastReplySeq,
       pinningSeq,
+      threadApprovalIndex,
     ],
   );
 

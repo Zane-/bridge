@@ -43,6 +43,11 @@ import { MessageRow } from '@/components/message-row';
 import { RichText } from '@/components/rich-text';
 import { ChannelTypingDot, TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatRelativeTime } from '@/lib/format';
+import {
+  buildChannelApprovalIndex,
+  collectMissingApprovalIds,
+  resolveInlineApproval,
+} from '@/lib/inline-approvals';
 import { useBridgeStore } from '@/state/bridge-store';
 import {
   DESKTOP_BREAKPOINT,
@@ -195,6 +200,8 @@ export function ChatScreen() {
     hasMoreMessages,
     loadOlderMessages,
     loadMessagesAroundSeq,
+    loadChannelApprovals,
+    loadApprovalById,
     pendingChatJump,
     setPendingChatJump,
     setActiveChannel,
@@ -725,105 +732,138 @@ export function ChatScreen() {
 
   const keyExtractor = useCallback((item: Message) => String(item.seq), []);
 
-  const channelApprovalsBySeq = useMemo(() => {
-    const map = new Map<number, ApprovalRequest[]>();
-    for (const apr of approvals) {
-      if (
-        apr.message_seq != null &&
-        apr.channel === activeChannel &&
-        (!activeProjectSlug || apr.project_slug === activeProjectSlug)
-      ) {
-        const list = map.get(apr.message_seq);
-        if (list) list.push(apr);
-        else map.set(apr.message_seq, [apr]);
-      }
+  // Hydrate all approval & decision cards (including decided/expired) for active channel/thread.
+  useEffect(() => {
+    if (mode === 'channels' && activeChannel) {
+      void loadChannelApprovals(activeChannel, activeProjectSlug);
     }
-    return map;
-  }, [activeChannel, activeProjectSlug, approvals]);
+  }, [activeChannel, activeProjectSlug, loadChannelApprovals, mode]);
 
-  const { desktopThreadApprovalsBySeq, unlinkedDesktopThreadApprovals } = useMemo(() => {
-    const bySeq = new Map<number, ApprovalRequest[]>();
-    const unlinked: ApprovalRequest[] = [];
+  useEffect(() => {
+    if (mode === 'forum' && isDesktop && activeDesktopThread) {
+      void loadChannelApprovals(
+        `thread:${activeDesktopThread.id}`,
+        activeDesktopThread.project_slug,
+      );
+    }
+  }, [activeDesktopThread, isDesktop, loadChannelApprovals, mode]);
+
+  const channelApprovalIndex = useMemo(
+    () => buildChannelApprovalIndex(approvals, activeChannel, activeProjectSlug),
+    [activeChannel, activeProjectSlug, approvals],
+  );
+
+  useEffect(() => {
+    if (mode !== 'channels') return;
+    const missingIds = collectMissingApprovalIds(listData, channelApprovalIndex);
+    for (const id of missingIds) {
+      void loadApprovalById(id);
+    }
+  }, [channelApprovalIndex, listData, loadApprovalById, mode]);
+
+  const { desktopThreadApprovalIndex, unlinkedDesktopThreadApprovals } = useMemo(() => {
     if (!activeDesktopThread) {
-      return { desktopThreadApprovalsBySeq: bySeq, unlinkedDesktopThreadApprovals: unlinked };
+      return {
+        desktopThreadApprovalIndex: buildChannelApprovalIndex([], '', null),
+        unlinkedDesktopThreadApprovals: [] as ApprovalRequest[],
+      };
     }
     const channel = `thread:${activeDesktopThread.id}`;
-    const replySeqs = new Set<number>(
-      messages.filter((m) => m.channel === channel).map((m) => m.seq),
+    const index = buildChannelApprovalIndex(
+      approvals,
+      channel,
+      activeDesktopThread.project_slug,
     );
+    const replySeqs = new Set<number>(desktopThreadReplies.map((m) => m.seq));
+    const unlinked: ApprovalRequest[] = [];
     for (const apr of approvals) {
       if (apr.channel !== channel) continue;
-      if (apr.message_seq != null && replySeqs.has(apr.message_seq)) {
-        const list = bySeq.get(apr.message_seq);
-        if (list) list.push(apr);
-        else bySeq.set(apr.message_seq, [apr]);
-      } else if (apr.state === 'pending') {
+      if (apr.message_seq != null && replySeqs.has(apr.message_seq)) continue;
+      if (apr.state === 'pending') {
         unlinked.push(apr);
       }
     }
-    return { desktopThreadApprovalsBySeq: bySeq, unlinkedDesktopThreadApprovals: unlinked };
-  }, [activeDesktopThread, approvals, messages]);
+    return {
+      desktopThreadApprovalIndex: index,
+      unlinkedDesktopThreadApprovals: unlinked,
+    };
+  }, [activeDesktopThread, approvals, desktopThreadReplies]);
+
+  useEffect(() => {
+    if (mode !== 'forum' || !isDesktop || !activeDesktopThread) return;
+    const missingIds = collectMissingApprovalIds(desktopThreadReplies, desktopThreadApprovalIndex);
+    for (const id of missingIds) {
+      void loadApprovalById(id);
+    }
+  }, [
+    activeDesktopThread,
+    desktopThreadApprovalIndex,
+    desktopThreadReplies,
+    isDesktop,
+    loadApprovalById,
+    mode,
+  ]);
+
+  const handleJumpToChannelApprovalSeq = useCallback(
+    (targetSeq: number) => {
+      const target = { channel: activeChannel, seq: targetSeq, nonce: Date.now() };
+      pendingChannelScrollRef.current = target;
+      setPendingChannelScroll(target);
+      webShouldPinRef.current = false;
+      void loadMessagesAroundSeq(activeChannel, targetSeq);
+    },
+    [activeChannel, loadMessagesAroundSeq],
+  );
+
+  const handleJumpToDesktopThreadSeq = useCallback(
+    (targetSeq: number) => {
+      if (!activeDesktopThread) return;
+      setPendingDesktopReplyScroll({
+        threadId: activeDesktopThread.id,
+        seq: targetSeq,
+        nonce: Date.now(),
+      });
+      void loadMessagesAroundSeq(`thread:${activeDesktopThread.id}`, targetSeq);
+    },
+    [activeDesktopThread, loadMessagesAroundSeq],
+  );
 
   const renderMessageRow = useCallback(
     ({ item }: { item: Message }) => {
       const agent = findAgent(item.author_id);
       const displayName = item.author_display || agent?.display_name || item.author_id;
-      const linkedApprovals = channelApprovalsBySeq.get(item.seq);
       const isHighlighted = activeHighlightSeq === item.seq || highlightedSeq === item.seq;
-      if (!linkedApprovals || linkedApprovals.length === 0) {
-        return (
-          <MessageRow
-            item={item}
-            displayName={displayName}
-            avatarUrl={agent?.avatar_url}
-            online={agent?.online}
-            agentsById={agentsById}
-            pinBusy={pinningSeq === item.seq}
-            variant="stream"
-            foldLong
-            highlighted={isHighlighted}
-            onQuote={handleQuoteChannelMessage}
-            onReply={handleReplyChannelMessage}
-            onTogglePin={handleTogglePinMessage}
-          />
-        );
-      }
+      const resolved = resolveInlineApproval(item, channelApprovalIndex);
+      const inlineApproval =
+        resolved && resolved.mode !== 'missing' ? resolved.approval : null;
+      const inlineApprovalMode =
+        resolved && resolved.mode !== 'missing' ? resolved.mode : null;
       return (
-        <View>
-          <MessageRow
-            item={item}
-            displayName={displayName}
-            avatarUrl={agent?.avatar_url}
-            online={agent?.online}
-            agentsById={agentsById}
-            pinBusy={pinningSeq === item.seq}
-            variant="stream"
-            foldLong
-            highlighted={isHighlighted}
-            onQuote={handleQuoteChannelMessage}
-            onReply={handleReplyChannelMessage}
-            onTogglePin={handleTogglePinMessage}
-          />
-          <View
-            style={{
-              paddingLeft: spacing.lg + 36 + spacing.md,
-              paddingRight: spacing.lg,
-              paddingBottom: spacing.md,
-              gap: spacing.xs,
-            }}
-          >
-            {linkedApprovals.map((apr) => (
-              <ApprovalCard key={apr.id} approval={apr} compact />
-            ))}
-          </View>
-        </View>
+        <MessageRow
+          item={item}
+          displayName={displayName}
+          avatarUrl={agent?.avatar_url}
+          online={agent?.online}
+          agentsById={agentsById}
+          pinBusy={pinningSeq === item.seq}
+          variant="stream"
+          foldLong
+          highlighted={isHighlighted}
+          inlineApproval={inlineApproval}
+          inlineApprovalMode={inlineApprovalMode}
+          onJumpToApprovalSeq={handleJumpToChannelApprovalSeq}
+          onQuote={handleQuoteChannelMessage}
+          onReply={handleReplyChannelMessage}
+          onTogglePin={handleTogglePinMessage}
+        />
       );
     },
     [
       activeHighlightSeq,
       agentsById,
-      channelApprovalsBySeq,
+      channelApprovalIndex,
       findAgent,
+      handleJumpToChannelApprovalSeq,
       handleQuoteChannelMessage,
       handleReplyChannelMessage,
       handleTogglePinMessage,
@@ -1523,47 +1563,30 @@ export function ChatScreen() {
                       }
                       renderItem={({ item: reply }) => {
                         const author = findAgent(reply.author_id);
-                        const linkedApprovals = desktopThreadApprovalsBySeq.get(reply.seq);
-                        if (!linkedApprovals || linkedApprovals.length === 0) {
-                          return (
-                            <MessageRow
-                              item={reply}
-                              displayName={
-                                reply.author_display || author?.display_name || reply.author_id
-                              }
-                              avatarUrl={author?.avatar_url}
-                              agentsById={agentsById}
-                              pinBusy={pinningSeq === reply.seq}
-                              variant="card"
-                              foldLong={false}
-                              highlighted={highlightedSeq === reply.seq}
-                              onQuote={handleQuoteDesktopReply}
-                              onReply={handleReplyDesktopReply}
-                              onTogglePin={handleTogglePinMessage}
-                            />
-                          );
-                        }
+                        const resolved = resolveInlineApproval(reply, desktopThreadApprovalIndex);
+                        const inlineApproval =
+                          resolved && resolved.mode !== 'missing' ? resolved.approval : null;
+                        const inlineApprovalMode =
+                          resolved && resolved.mode !== 'missing' ? resolved.mode : null;
                         return (
-                          <View style={{ gap: spacing.xs }}>
-                            <MessageRow
-                              item={reply}
-                              displayName={
-                                reply.author_display || author?.display_name || reply.author_id
-                              }
-                              avatarUrl={author?.avatar_url}
-                              agentsById={agentsById}
-                              pinBusy={pinningSeq === reply.seq}
-                              variant="card"
-                              foldLong={false}
-                              highlighted={highlightedSeq === reply.seq}
-                              onQuote={handleQuoteDesktopReply}
-                              onReply={handleReplyDesktopReply}
-                              onTogglePin={handleTogglePinMessage}
-                            />
-                            {linkedApprovals.map((apr) => (
-                              <ApprovalCard key={apr.id} approval={apr} compact />
-                            ))}
-                          </View>
+                          <MessageRow
+                            item={reply}
+                            displayName={
+                              reply.author_display || author?.display_name || reply.author_id
+                            }
+                            avatarUrl={author?.avatar_url}
+                            agentsById={agentsById}
+                            pinBusy={pinningSeq === reply.seq}
+                            variant="card"
+                            foldLong={false}
+                            highlighted={highlightedSeq === reply.seq}
+                            inlineApproval={inlineApproval}
+                            inlineApprovalMode={inlineApprovalMode}
+                            onJumpToApprovalSeq={handleJumpToDesktopThreadSeq}
+                            onQuote={handleQuoteDesktopReply}
+                            onReply={handleReplyDesktopReply}
+                            onTogglePin={handleTogglePinMessage}
+                          />
                         );
                       }}
                     />

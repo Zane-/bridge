@@ -7,6 +7,7 @@
 //! commits on any PR or feature branch — even if currently checked out as `HEAD` — are NEVER
 //! read as skills.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -18,9 +19,12 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tracing::debug;
 
-use crate::item_diff::{is_safe_branch_name, refresh_base_ref};
+use crate::item_diff::{is_safe_branch_name, refresh_base_ref_with_timeout};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Keep origin fetch on `GET /api/projects/{slug}/skills` well below the dispatcher's 15s HTTP
+/// timeout so a stalled remote never drops admin skills or stalls turn startup.
+const SKILLS_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
 /// Maximum raw bytes read from a single `SKILL.md` blob.
 const MAX_SKILL_FILE_BYTES: usize = 32 * 1024;
 /// Maximum raw bytes read from `git ls-tree` output under `.bridge/skills`.
@@ -37,6 +41,8 @@ pub struct RepoSkillsOutcome {
     pub skills: Vec<ProjectSkill>,
     /// Non-fatal diagnostic when the default branch could not be inspected.
     pub error: Option<String>,
+    /// Per-file non-fatal warnings for skipped, malformed, or duplicate repo skills.
+    pub warnings: Vec<String>,
 }
 
 fn git_cmd(repo: &Path) -> Command {
@@ -225,7 +231,7 @@ pub async fn load_trusted_repo_skills(
     }
 
     if refresh_origin {
-        refresh_base_ref(repo, clean_branch).await;
+        refresh_base_ref_with_timeout(repo, clean_branch, SKILLS_REFRESH_TIMEOUT).await;
     }
 
     let (repo_ref, commit_sha) = match resolve_trusted_default_commit(repo, clean_branch).await {
@@ -267,9 +273,24 @@ pub async fn load_trusted_repo_skills(
 
     let entries = parse_ls_tree_entries(&tree_bytes);
     let mut skills = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen_names: BTreeMap<String, String> = BTreeMap::new();
     for entry in entries {
-        if let Some(skill) = load_single_repo_skill(repo, project_slug, entry).await {
-            skills.push(skill);
+        let entry_path = entry.path.clone();
+        match load_single_repo_skill(repo, project_slug, entry).await {
+            Ok(skill) => {
+                let key = skill.name.trim().to_ascii_lowercase();
+                if let Some(prev_path) = seen_names.insert(key, entry_path.clone()) {
+                    warnings.push(format!(
+                        "{entry_path}: duplicate repo skill name '{}' (also in {prev_path})",
+                        skill.name
+                    ));
+                }
+                skills.push(skill);
+            }
+            Err(reason) => {
+                warnings.push(format!("{entry_path}: {reason}"));
+            }
         }
     }
 
@@ -278,6 +299,7 @@ pub async fn load_trusted_repo_skills(
         repo_commit_sha: Some(commit_sha),
         skills,
         error: None,
+        warnings,
     }
 }
 
@@ -285,19 +307,21 @@ async fn load_single_repo_skill(
     repo: &Path,
     project_slug: &str,
     entry: TreeSkillEntry,
-) -> Option<ProjectSkill> {
+) -> Result<ProjectSkill, String> {
     // Pre-check blob size so oversized SKILL.md files fail fast without streaming.
-    let size_bytes = match run_git_bounded(repo, &["cat-file", "-s", &entry.oid], 64).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let size_bytes = run_git_bounded(repo, &["cat-file", "-s", &entry.oid], 64)
+        .await
+        .map_err(|err| {
             debug!(path = %entry.path, error = %err, "skipping unreadable repo skill size");
-            return None;
-        }
-    };
-    let Ok(blob_size) = String::from_utf8_lossy(&size_bytes).trim().parse::<usize>() else {
-        debug!(path = %entry.path, "skipping repo skill with invalid size");
-        return None;
-    };
+            format!("unreadable blob size ({err})")
+        })?;
+    let blob_size = String::from_utf8_lossy(&size_bytes)
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| {
+            debug!(path = %entry.path, "skipping repo skill with invalid size");
+            "invalid blob size".to_string()
+        })?;
     if blob_size > MAX_SKILL_FILE_BYTES {
         debug!(
             path = %entry.path,
@@ -305,28 +329,27 @@ async fn load_single_repo_skill(
             limit = MAX_SKILL_FILE_BYTES,
             "skipping oversized repo skill blob"
         );
-        return None;
+        return Err(format!(
+            "exceeds {MAX_SKILL_FILE_BYTES}-byte limit ({blob_size} bytes)"
+        ));
     }
 
-    let blob_bytes = match run_git_bounded(
+    let blob_bytes = run_git_bounded(
         repo,
         &["cat-file", "blob", &entry.oid],
         MAX_SKILL_FILE_BYTES,
     )
     .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            debug!(path = %entry.path, error = %err, "skipping unreadable repo skill blob");
-            return None;
-        }
-    };
-    let Ok(raw_text) = String::from_utf8(blob_bytes) else {
+    .map_err(|err| {
+        debug!(path = %entry.path, error = %err, "skipping unreadable repo skill blob");
+        format!("unreadable blob ({err})")
+    })?;
+    let raw_text = String::from_utf8(blob_bytes).map_err(|_| {
         debug!(path = %entry.path, "skipping non-UTF-8 repo skill blob");
-        return None;
-    };
+        "not valid UTF-8".to_string()
+    })?;
     match parse_skill_markdown(&raw_text, Some(&entry.path)) {
-        Ok(spec) => Some(ProjectSkill {
+        Ok(spec) => Ok(ProjectSkill {
             id: format!("repo:{}", entry.path),
             project_slug: project_slug.to_ascii_lowercase(),
             name: spec.name,
@@ -342,7 +365,7 @@ async fn load_single_repo_skill(
         }),
         Err(err) => {
             debug!(path = %entry.path, error = %err, "skipping invalid SKILL.md");
-            None
+            Err(format!("invalid SKILL.md ({err})"))
         }
     }
 }
@@ -551,6 +574,14 @@ mod tests {
         assert_eq!(outcome.skills[0].name, "rust-build");
         assert_eq!(outcome.skills[0].body, "Run cargo clippy before pushing.");
         assert!(!outcome.skills[0].body.contains("REPLACED"));
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains(".bridge/skills/huge-skill/SKILL.md") && w.contains("limit")),
+            "expected oversized skill warning, got: {:?}",
+            outcome.warnings
+        );
     }
 
     #[tokio::test]
@@ -594,5 +625,56 @@ mod tests {
         assert_eq!(outcome.repo_ref.as_deref(), Some("origin/main"));
         let names: Vec<&str> = outcome.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["pr-review", "rust-build"]);
+        assert_eq!(outcome.warnings, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn reports_warnings_for_malformed_and_duplicate_repo_skills() {
+        let dir = tempdir();
+        init_repo_with_main_skill(dir.path());
+
+        let bad_dir = dir.path().join(".bridge/skills/broken");
+        fs::create_dir_all(&bad_dir).expect("create broken skill dir");
+        fs::write(
+            bad_dir.join("SKILL.md"),
+            "---\nname: broken\nmodes: [typo_mode]\n---\nBody.\n",
+        )
+        .expect("write broken skill");
+
+        let dup_dir = dir.path().join(".bridge/skills/z-dup");
+        fs::create_dir_all(&dup_dir).expect("create dup skill dir");
+        fs::write(
+            dup_dir.join("SKILL.md"),
+            "---\nname: rust-build\nmodes: [build]\n---\nDuplicate body.\n",
+        )
+        .expect("write dup skill");
+
+        git(dir.path(), &["add", "."]);
+        git(
+            dir.path(),
+            &["commit", "-m", "Add broken and duplicate skills"],
+        );
+
+        let outcome = load_trusted_repo_skills(dir.path(), "bridge", "main", false).await;
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.skills.len(), 2);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains(".bridge/skills/broken/SKILL.md")
+                    && w.contains("unknown skill mode")),
+            "expected invalid SKILL.md warning, got: {:?}",
+            outcome.warnings
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains(".bridge/skills/z-dup/SKILL.md")
+                    && w.contains("duplicate repo skill name")),
+            "expected duplicate skill warning, got: {:?}",
+            outcome.warnings
+        );
     }
 }

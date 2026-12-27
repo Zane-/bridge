@@ -157,6 +157,9 @@ pub struct ProjectSkillsResponse {
     /// Non-fatal diagnostic if the local checkout could not be inspected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_error: Option<String>,
+    /// Per-file non-fatal warnings for skipped, malformed, or duplicate repo skills.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Combined trusted skills (admin skills + default-branch repo skills).
     #[serde(default)]
     pub skills: Vec<ProjectSkill>,
@@ -228,6 +231,8 @@ pub struct SelectedSkills {
     pub mode: SkillMode,
     /// Names of skills actually included in [`Self::prompt_section`], in injection order.
     pub active_names: Vec<String>,
+    /// Names of included skills whose body had to be truncated to fit the character budget.
+    pub truncated_names: Vec<String>,
     /// Number of matching enabled skills skipped because the character budget was exhausted.
     pub dropped_count: usize,
     /// Rendered `[PROJECT SKILLS]` prompt block (empty when no skills matched or budget was 0).
@@ -535,6 +540,7 @@ pub fn select_skills_for_mode(
         return SelectedSkills {
             mode,
             active_names: Vec::new(),
+            truncated_names: Vec::new(),
             dropped_count: matching.len(),
             prompt_section: String::new(),
         };
@@ -549,6 +555,7 @@ pub fn select_skills_for_mode(
         return SelectedSkills {
             mode,
             active_names: Vec::new(),
+            truncated_names: Vec::new(),
             dropped_count: matching.len(),
             prompt_section: String::new(),
         };
@@ -557,6 +564,7 @@ pub fn select_skills_for_mode(
     let mut out = header;
     let mut used = header_chars;
     let mut active_names = Vec::new();
+    let mut truncated_names = Vec::new();
     let mut dropped_count = 0_usize;
 
     for skill in matching {
@@ -575,7 +583,9 @@ pub fn select_skills_for_mode(
                 let truncated = truncate_to_char_budget(&block, remaining);
                 used += truncated.chars().count();
                 out.push_str(&truncated);
-                active_names.push(skill.name.trim().to_string());
+                let clean_name = skill.name.trim().to_string();
+                active_names.push(clean_name.clone());
+                truncated_names.push(clean_name);
             } else {
                 dropped_count += 1;
             }
@@ -593,6 +603,7 @@ pub fn select_skills_for_mode(
     SelectedSkills {
         mode,
         active_names,
+        truncated_names,
         dropped_count,
         prompt_section,
     }
@@ -787,12 +798,21 @@ Check stale PRs and open approvals.
         // Budget large enough for header + alpha, not beta or gamma.
         let sel = select_skills_for_mode(&skills, SkillMode::Build, 280);
         assert_eq!(sel.active_names, vec!["alpha"]);
+        assert_eq!(sel.truncated_names, Vec::<String>::new());
         assert_eq!(sel.dropped_count, 2);
         assert!(sel.prompt_section.chars().count() <= 280);
+
+        // Oversized first skill gets truncated and recorded in truncated_names.
+        let clipped = select_skills_for_mode(&skills, SkillMode::Build, 180);
+        assert_eq!(clipped.active_names, vec!["alpha"]);
+        assert_eq!(clipped.truncated_names, vec!["alpha"]);
+        assert_eq!(clipped.dropped_count, 2);
+        assert!(clipped.prompt_section.chars().count() <= 180);
 
         // Zero budget drops everything cleanly.
         let zero = select_skills_for_mode(&skills, SkillMode::Build, 0);
         assert_eq!(zero.active_names, Vec::<String>::new());
+        assert_eq!(zero.truncated_names, Vec::<String>::new());
         assert_eq!(zero.dropped_count, 3);
         assert_eq!(zero.prompt_section, "");
     }

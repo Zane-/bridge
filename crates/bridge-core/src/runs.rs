@@ -159,6 +159,9 @@ pub enum RunEventData {
         /// Active skill names injected into the turn prompt, in priority order.
         #[serde(default)]
         skills: Vec<String>,
+        /// Active skill names whose bodies were truncated to fit the character budget.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        truncated: Vec<String>,
         /// Number of matching skills omitted due to the prompt character budget.
         #[serde(default)]
         dropped: usize,
@@ -248,9 +251,16 @@ impl RunEventData {
             Self::Skills {
                 mode,
                 skills,
+                truncated,
                 dropped,
             } => {
                 let clean: Vec<String> = skills
+                    .into_iter()
+                    .map(|s| bound(&redact_secrets(&s), MAX_SKILL_NAME_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .take(MAX_SKILLS_PER_PROJECT)
+                    .collect();
+                let clean_truncated: Vec<String> = truncated
                     .into_iter()
                     .map(|s| bound(&redact_secrets(&s), MAX_SKILL_NAME_CHARS))
                     .filter(|s| !s.is_empty())
@@ -262,6 +272,7 @@ impl RunEventData {
                 Self::Skills {
                     mode,
                     skills: clean,
+                    truncated: clean_truncated,
                     dropped,
                 }
             }
@@ -660,12 +671,14 @@ mod tests {
             data: RunEventData::Skills {
                 mode: SkillMode::Review,
                 skills: vec!["rust-review".into(), "security".into()],
+                truncated: vec!["rust-review".into()],
                 dropped: 1,
             },
         };
         let sv: serde_json::Value = serde_json::to_value(&skills_ev).unwrap();
         assert_eq!(sv["kind"], "skills");
         assert_eq!(sv["data"]["mode"], "review");
+        assert_eq!(sv["data"]["truncated"], serde_json::json!(["rust-review"]));
         assert_eq!(sv["data"]["dropped"], 1);
         let back_skills: RunEvent = serde_json::from_value(sv).unwrap();
         assert_eq!(back_skills, skills_ev);
@@ -674,6 +687,7 @@ mod tests {
             RunEventData::Skills {
                 mode: SkillMode::Build,
                 skills: vec![],
+                truncated: vec![],
                 dropped: 0,
             }
             .sanitized()

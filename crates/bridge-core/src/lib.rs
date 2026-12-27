@@ -22,13 +22,13 @@ pub use auth::{
     verify_token_hash,
 };
 pub use autopilot::{
-    AutopilotAction, AutopilotRule, AutopilotRun, AutopilotRunOutcome, AutopilotTrigger,
-    CreateAutopilotRule, DEFAULT_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_COOLDOWN_SECS,
-    MAX_AUTOPILOT_DESCRIPTION_CHARS, MAX_AUTOPILOT_NAME_CHARS, MAX_AUTOPILOT_PROMPT_CHARS,
-    MAX_AUTOPILOT_RULES_PER_PROJECT, MAX_AUTOPILOT_RUNS_PER_RULE, MAX_SCHEDULE_INTERVAL_MINS,
-    MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS, RecordAutopilotRun,
-    UpdateAutopilotRule, ValidatedAutopilotSpec, all_required_suites_passed_for_sha,
-    render_autopilot_prompt, validate_autopilot_spec,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AutopilotAction, AutopilotRule, AutopilotRun,
+    AutopilotRunOutcome, AutopilotTrigger, CreateAutopilotRule, DEFAULT_AUTOPILOT_COOLDOWN_SECS,
+    MAX_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_DESCRIPTION_CHARS, MAX_AUTOPILOT_NAME_CHARS,
+    MAX_AUTOPILOT_PROMPT_CHARS, MAX_AUTOPILOT_RULES_PER_PROJECT, MAX_AUTOPILOT_RUNS_PER_RULE,
+    MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS,
+    RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
+    all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
 };
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use diff::{

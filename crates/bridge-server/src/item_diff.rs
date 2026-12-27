@@ -138,6 +138,12 @@ fn base_refresh_due(repo: &Path, base_ref: &str) -> bool {
 /// Best-effort, throttled `git fetch` of `origin/<base_ref>` so the merge-base doesn't lag
 /// behind PRs merged through the GitHub API. Failures keep the existing local ref.
 pub(crate) async fn refresh_base_ref(repo: &Path, base_ref: &str) {
+    refresh_base_ref_with_timeout(repo, base_ref, BASE_REFRESH_TIMEOUT).await;
+}
+
+/// Like [`refresh_base_ref`], with a caller-supplied timeout so latency-sensitive paths (such as
+/// `GET /api/projects/{slug}/skills`) can cap origin fetch well below their HTTP client timeout.
+pub(crate) async fn refresh_base_ref_with_timeout(repo: &Path, base_ref: &str, timeout: Duration) {
     if !base_refresh_due(repo, base_ref) {
         return;
     }
@@ -147,7 +153,7 @@ pub(crate) async fn refresh_base_ref(repo: &Path, base_ref: &str) {
     cmd.args(["fetch", "--no-tags", "--quiet", "origin", &refspec])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Ok(Err(err)) | Err(err) = tokio::time::timeout(BASE_REFRESH_TIMEOUT, cmd.status())
+    if let Ok(Err(err)) | Err(err) = tokio::time::timeout(timeout, cmd.status())
         .await
         .map_err(std::io::Error::other)
     {

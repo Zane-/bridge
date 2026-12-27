@@ -1103,6 +1103,7 @@ async fn execute_single_trigger(
             data: RunEventData::Skills {
                 mode: selected_skills.mode,
                 skills: selected_skills.active_names.clone(),
+                truncated: selected_skills.truncated_names.clone(),
                 dropped: selected_skills.dropped_count,
             },
         }];

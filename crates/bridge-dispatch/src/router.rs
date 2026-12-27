@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    ActiveWaiter, AgentRole, Message, MessageSource, ModelSelection, PermissionProfile,
-    ProjectDispatchSettings, SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, is_expired,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, ActiveWaiter, AgentRole, Message, MessageSource,
+    ModelSelection, PermissionProfile, ProjectDispatchSettings, SYSTEM_AUTHOR_ID, SessionRoute,
+    SkillMode, TurnPhase, is_expired,
 };
 use jiff::Timestamp;
 
@@ -208,25 +209,23 @@ pub fn resolve_turn_phase(
 /// Maps a resolved [`TurnPhase`] (from [`resolve_turn_phase`]) to a [`SkillMode`] so skill
 /// injection and per-phase model selection share one authoritative turn classifier.
 ///
-/// Autopilot health-check system wakeups always map to [`SkillMode::HealthCheck`].
+/// Only hub-authored [`MessageSource::System`] messages carrying the hub-controlled
+/// [`AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX`] (`"autopilot-health:"`) map to
+/// [`SkillMode::HealthCheck`]; untrusted body text (such as a PR title containing
+/// `"health check"`) can never hijack review or build skill selection.
 #[must_use]
 pub fn skill_mode_for_turn_phase(
     turn_phase: TurnPhase,
     turn_profile: PermissionProfile,
     trigger_message: &Message,
 ) -> SkillMode {
-    if is_bridge_system_message(trigger_message) {
-        let body_lower = trigger_message.body.to_ascii_lowercase();
-        let is_health_audit = body_lower.contains("project health audit")
-            || body_lower.contains("health check")
-            || body_lower.contains("health_check")
-            || trigger_message
-                .external_ref
-                .as_deref()
-                .is_some_and(|r| r.to_ascii_lowercase().contains("health"));
-        if is_health_audit {
-            return SkillMode::HealthCheck;
-        }
+    if is_bridge_system_message(trigger_message)
+        && trigger_message
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX))
+    {
+        return SkillMode::HealthCheck;
     }
 
     match turn_phase {

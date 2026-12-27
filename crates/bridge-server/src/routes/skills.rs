@@ -73,6 +73,7 @@ async fn list_project_skills(
         repo_ref: repo_outcome.repo_ref,
         repo_commit_sha: repo_outcome.repo_commit_sha,
         repo_error: repo_outcome.error,
+        warnings: repo_outcome.warnings,
         skills: combined,
     }))
 }

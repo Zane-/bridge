@@ -2125,12 +2125,18 @@ fn skill_mode_aligns_with_resolve_turn_phase_including_thread_reviews() {
         ),
         SkillMode::Plan
     );
+}
+
+#[test]
+fn health_check_skill_mode_requires_hub_external_ref_not_body_text() {
+    use bridge_core::SkillMode;
+    use bridge_dispatch::{ResolvedScope, infer_turn_skill_mode};
 
     let health_scope = ResolvedScope {
         scope_key: "channel:general".to_string(),
         reply_channel: "general".to_string(),
     };
-    let health_msg = sample_msg(
+    let mut health_msg = sample_msg(
         104,
         "bridge",
         "general",
@@ -2140,6 +2146,7 @@ fn skill_mode_aligns_with_resolve_turn_phase_including_thread_reviews() {
         "[Autopilot: Health Check] Project health audit for **bridge** (2 items):",
         vec!["neon-mac"],
     );
+    health_msg.external_ref = Some("autopilot-health:rule-1:sched:1".to_string());
     assert_eq!(
         infer_turn_skill_mode(
             &health_msg,
@@ -2149,6 +2156,34 @@ fn skill_mode_aligns_with_resolve_turn_phase_including_thread_reviews() {
             false
         ),
         SkillMode::HealthCheck
+    );
+
+    // Regression test for review #b715fd18: untrusted PR titles containing "health check" inside
+    // an autopilot new-head review wakeup must NOT switch off review playbooks.
+    let reviews_scope = ResolvedScope {
+        scope_key: "channel:reviews".to_string(),
+        reply_channel: "reviews".to_string(),
+    };
+    let mut review_health_title_msg = sample_msg(
+        105,
+        "bridge",
+        "reviews",
+        "bridge",
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@neon-mac [Autopilot: Review new heads] New head abcdef12 detected on PR #9 (untrusted title: \"fix: health check endpoint\"). Ready for verification and review.",
+        vec!["neon-mac"],
+    );
+    review_health_title_msg.external_ref = Some("autopilot:rule-2:head:abcdef12".to_string());
+    assert_eq!(
+        infer_turn_skill_mode(
+            &review_health_title_msg,
+            &reviews_scope,
+            PermissionProfile::ReadReviewReply,
+            None,
+            false
+        ),
+        SkillMode::Review
     );
 }
 

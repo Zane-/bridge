@@ -23,7 +23,7 @@ import {
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
-import { Icon } from '@/components/icon';
+import { Icon, type IconName } from '@/components/icon';
 import { classifyModel, formatBytes, splitMentionPreviewRuns } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -36,11 +36,12 @@ const COMPOSER_TURN_MODES: {
   key: ComposerTurnMode;
   label: string;
   hint: string;
+  icon: IconName;
 }[] = [
-  { key: 'auto', label: 'Auto', hint: 'Default routing' },
-  { key: 'discuss', label: 'Discuss', hint: 'Read-only reply' },
-  { key: 'plan', label: 'Plan', hint: 'Plan & Decision card first' },
-  { key: 'build', label: 'Build', hint: 'Edit & verify in worktree' },
+  { key: 'auto', label: 'Auto', hint: 'Use project default routing', icon: 'sparkles' },
+  { key: 'discuss', label: 'Discuss', hint: 'Read-only reply, no file edits', icon: 'message' },
+  { key: 'plan', label: 'Plan', hint: 'Outline plan or Decision card first', icon: 'clipboard' },
+  { key: 'build', label: 'Build', hint: 'Edit, test & push in a worktree', icon: 'terminal' },
 ];
 
 export interface ReplyContext {
@@ -749,6 +750,11 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             return;
           }
         }
+        if (native.key === 'Escape' && showModePicker) {
+          e.preventDefault?.();
+          setShowModePicker(false);
+          return;
+        }
         if (native.key === 'Enter' && !native.shiftKey) {
           e.preventDefault?.();
           void handleSubmit();
@@ -760,9 +766,13 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         handleSubmit,
         safeHighlight,
         selectMentionOption,
+        showModePicker,
         showPopover,
       ],
     );
+
+    const activeModeSpec =
+      COMPOSER_TURN_MODES.find((m) => m.key === turnMode) ?? COMPOSER_TURN_MODES[0];
 
     const mediaHeaders =
       Platform.OS !== 'web' && authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
@@ -909,6 +919,137 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                 );
               })}
             </ScrollView>
+          </View>
+        ) : null}
+
+        {/* Drop-Up Turn Mode Picker Menu */}
+        {showModePicker && !showPopover ? (
+          <View
+            style={{
+              marginHorizontal: spacing.md,
+              marginTop: spacing.sm,
+              maxWidth: 360,
+              backgroundColor: colors.surfaceRaised,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              boxShadow: colors.shadowCard,
+              overflow: 'hidden',
+            }}
+          >
+            <View
+              style={{
+                paddingHorizontal: spacing.md,
+                paddingVertical: 7,
+                backgroundColor: colors.surfaceMuted,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.borderSubtle,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                TURN MODE
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close turn mode menu"
+                hitSlop={8}
+                onPress={() => setShowModePicker(false)}
+              >
+                <Icon name="close" size={14} color={colors.textMuted} />
+              </Pressable>
+            </View>
+            <View style={{ paddingVertical: 4 }}>
+              {COMPOSER_TURN_MODES.map((m, idx) => {
+                const active = turnMode === m.key;
+                return (
+                  <Pressable
+                    key={m.key}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: active }}
+                    accessibilityLabel={`${m.label} mode: ${m.hint}`}
+                    onPress={() => {
+                      if (Platform.OS === 'ios') {
+                        void Haptics.selectionAsync();
+                      }
+                      setTurnMode(m.key);
+                      setShowModePicker(false);
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: spacing.sm,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: 9,
+                      minHeight: MIN_TOUCH_TARGET,
+                      backgroundColor:
+                        active || pressed ? colors.accentSoft : 'transparent',
+                      borderBottomWidth: idx < COMPOSER_TURN_MODES.length - 1 ? 1 : 0,
+                      borderBottomColor: colors.borderSubtle,
+                    })}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.sm,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 28,
+                          height: 28,
+                          borderRadius: radius.sm,
+                          backgroundColor: active ? colors.accent : colors.surfaceMuted,
+                          borderWidth: 1,
+                          borderColor: active ? colors.accent : colors.borderSubtle,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Icon
+                          name={m.icon}
+                          size={14}
+                          color={active ? colors.onAccent : colors.textSecondary}
+                        />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            typography.subhead,
+                            {
+                              color: active ? colors.accent : colors.text,
+                              fontWeight: '700',
+                            },
+                          ]}
+                        >
+                          {m.label}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          ellipsizeMode="tail"
+                          style={[
+                            typography.caption,
+                            { color: colors.textMuted, fontSize: 12 },
+                          ]}
+                        >
+                          {m.hint}
+                        </Text>
+                      </View>
+                    </View>
+                    {active ? <Icon name="check" size={14} color={colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
         ) : null}
 
@@ -1187,11 +1328,17 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             </>
           ) : null}
 
-          {/* Discuss / Plan / Build Turn Mode Toggle */}
+          {/* Discuss / Plan / Build Turn Mode Drop-Up Trigger */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Select turn mode"
-            onPress={() => setShowModePicker((prev) => !prev)}
+            accessibilityLabel={`Turn mode: ${activeModeSpec.label}`}
+            accessibilityState={{ expanded: showModePicker }}
+            onPress={() => {
+              if (Platform.OS === 'ios') {
+                void Haptics.selectionAsync();
+              }
+              setShowModePicker((prev) => !prev);
+            }}
             style={({ pressed }) => ({
               flexDirection: 'row',
               alignItems: 'center',
@@ -1211,7 +1358,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             })}
           >
             <Icon
-              name={turnMode === 'build' ? 'terminal' : turnMode === 'plan' ? 'sparkles' : 'message'}
+              name={turnMode === 'auto' ? 'message' : activeModeSpec.icon}
               size={12}
               color={turnMode !== 'auto' || showModePicker ? colors.accent : colors.textSecondary}
             />
@@ -1225,55 +1372,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                 },
               ]}
             >
-              {turnMode === 'auto'
-                ? 'Mode'
-                : COMPOSER_TURN_MODES.find((m) => m.key === turnMode)?.label ?? 'Mode'}
+              {turnMode === 'auto' ? 'Mode' : activeModeSpec.label}
             </Text>
+            <Icon
+              name={showModePicker ? 'chevron-down' : 'chevron-up'}
+              size={11}
+              color={turnMode !== 'auto' || showModePicker ? colors.accent : colors.textMuted}
+            />
           </Pressable>
-
-          {showModePicker ? (
-            <>
-              {COMPOSER_TURN_MODES.map((m) => {
-                const active = turnMode === m.key;
-                return (
-                  <Pressable
-                    key={m.key}
-                    accessibilityRole="radio"
-                    accessibilityState={{ checked: active }}
-                    accessibilityLabel={`${m.label} mode: ${m.hint}`}
-                    onPress={() => {
-                      setTurnMode(m.key);
-                      setShowModePicker(false);
-                    }}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: 9,
-                      paddingVertical: 5,
-                      borderRadius: radius.full,
-                      backgroundColor: active
-                        ? colors.accent
-                        : pressed
-                          ? colors.accentSoft
-                          : colors.surfaceRaised,
-                      borderWidth: 1,
-                      borderColor: active ? colors.accent : colors.borderSubtle,
-                    })}
-                  >
-                    <Text
-                      style={[
-                        typography.caption,
-                        {
-                          color: active ? colors.onAccent : colors.textSecondary,
-                          fontWeight: active ? '700' : '600',
-                        },
-                      ]}
-                    >
-                      {m.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </>
-          ) : null}
         </ScrollView>
 
         {/* Input Box (with Validated Mention & PR Smart Chips inside!) + Send Button */}

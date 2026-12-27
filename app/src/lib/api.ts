@@ -8,6 +8,7 @@ import type {
   ApprovalState,
   AttachmentMeta,
   BootstrapResponse,
+  ChatSearchResponse,
   ConfigSnippetsResponse,
   DispatchBootstrapSnapshot,
   DispatchControl,
@@ -28,6 +29,7 @@ import type {
   ReviewQueueEntry,
   ReviewRecord,
   ReviewVerdict,
+  SearchScope,
   SessionResponse,
   SessionRoute,
   SessionState,
@@ -78,6 +80,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       serverUrlOverride?: string;
       tokenOverride?: string;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<T> {
     const base = (opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
@@ -100,6 +103,17 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     const timeoutMs = opts?.timeoutMs ?? 15_000;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const externalSignal = opts?.signal;
+    const onExternalAbort = () => {
+      controller?.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller?.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const timeoutId =
       controller && timeoutMs > 0
         ? setTimeout(() => {
@@ -124,6 +138,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       res = await fetch(url, init);
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     }
     if (res.status === 401) {
       if (!opts?.skipAuthCallback && config.onUnauthorized) {
@@ -444,6 +459,25 @@ export function createBridgeApi(config: ApiClientConfig) {
         project_slug: projectSlug,
         name,
       }),
+
+    searchChat: (params: {
+      project?: string;
+      q: string;
+      scope?: SearchScope;
+      limit?: number;
+      signal?: AbortSignal;
+    }) =>
+      request<ChatSearchResponse>(
+        'GET',
+        `/api/search${buildQuery({
+          project: params.project,
+          q: params.q,
+          scope: params.scope,
+          limit: params.limit,
+        })}`,
+        undefined,
+        { signal: params.signal, timeoutMs: 8_000 },
+      ),
   };
 }
 

@@ -9,11 +9,11 @@ use crate::error::BridgeResult;
 use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
-    ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent,
-    ItemKind, ItemStatus, Message, MessageSource, NotificationPreferences, PermissionProfile,
-    Priority, Project, ProjectChannel, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding,
-    ReviewRecord, ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    ChatSearchHit, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
+    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, NotificationPreferences,
+    PermissionProfile, Priority, Project, ProjectChannel, PushDevice, ReleaseSeen, ResourceLock,
+    ReviewFinding, ReviewRecord, ReviewVerdict, SearchScope, SessionRoute, SessionState,
+    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
@@ -764,6 +764,24 @@ pub struct ThreadFilter {
     pub limit: Option<usize>,
 }
 
+/// Default maximum number of results returned by [`BridgeStore::search_chat`].
+pub const DEFAULT_SEARCH_LIMIT: usize = 25;
+/// Hard ceiling on results returned by [`BridgeStore::search_chat`].
+pub const MAX_SEARCH_LIMIT: usize = 50;
+
+/// Parameters for [`BridgeStore::search_chat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSearchQuery {
+    /// Optional project slug filter (`None` searches across all projects).
+    pub project_slug: Option<String>,
+    /// Raw user search text (supports multi-word, `#seq`, prefix FTS5, and fuzzy matching).
+    pub query: String,
+    /// Restrict results to channels, threads, or both.
+    pub scope: SearchScope,
+    /// Maximum hits to return (clamped to `1..=MAX_SEARCH_LIMIT`).
+    pub limit: usize,
+}
+
 /// Input for [`BridgeStore::create_token`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateToken {
@@ -1371,6 +1389,14 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "create_channel is not implemented for this store".to_string(),
         ))
+    }
+
+    // --- Scalable full-text & fuzzy chat search ---
+
+    /// Searches across chat channels, forum threads, and thread replies using FTS5 + fuzzy ranking.
+    async fn search_chat(&self, query: ChatSearchQuery) -> BridgeResult<Vec<ChatSearchHit>> {
+        let _ = query;
+        Ok(Vec::new())
     }
 
     // --- Auth tokens ---

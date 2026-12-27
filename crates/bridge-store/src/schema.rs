@@ -381,6 +381,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_session_route_columns(conn)?;
+    ensure_search_fts(conn)?;
     Ok(())
 }
 
@@ -579,6 +580,113 @@ fn ensure_session_route_columns(conn: &Connection) -> BridgeResult<()> {
             map_sqlite_err("migrate dispatch_agent_settings.permission_profile", &err)
         })?;
     }
+    Ok(())
+}
+
+/// Returns `true` if a table or virtual table named `name` already exists in `sqlite_master`.
+fn sqlite_object_exists(conn: &Connection, name: &str) -> BridgeResult<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err(&format!("check sqlite_master for {name}"), &err))?;
+    Ok(exists != 0)
+}
+
+/// Creates `FTS5` virtual tables and sync triggers for `messages` and `forum_threads`,
+/// running a one-time backfill when either index is first created.
+///
+/// `messages_fts` intentionally excludes `item:*` messages and blanks out `thread:<uuid>`
+/// channel strings so random thread UUIDs never cause false-positive search matches.
+fn ensure_search_fts(conn: &Connection) -> BridgeResult<()> {
+    let had_messages_fts = sqlite_object_exists(conn, "messages_fts")?;
+    let had_threads_fts = sqlite_object_exists(conn, "threads_fts")?;
+
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            body,
+            author_id,
+            channel,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages
+        WHEN new.channel NOT LIKE 'item:%' BEGIN
+            INSERT INTO messages_fts(rowid, body, author_id, channel)
+            VALUES (
+                new.seq,
+                new.body,
+                new.author_id,
+                CASE WHEN new.channel LIKE 'thread:%' THEN '' ELSE new.channel END
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+            DELETE FROM messages_fts WHERE rowid = old.seq;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body, author_id, channel ON messages BEGIN
+            DELETE FROM messages_fts WHERE rowid = old.seq;
+            INSERT INTO messages_fts(rowid, body, author_id, channel)
+            SELECT
+                new.seq,
+                new.body,
+                new.author_id,
+                CASE WHEN new.channel LIKE 'thread:%' THEN '' ELSE new.channel END
+            WHERE new.channel NOT LIKE 'item:%';
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS threads_fts USING fts5(
+            title,
+            body,
+            tags_json,
+            category,
+            author_id,
+            content='forum_threads',
+            content_rowid='rowid',
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS threads_fts_ai AFTER INSERT ON forum_threads BEGIN
+            INSERT INTO threads_fts(rowid, title, body, tags_json, category, author_id)
+            VALUES (new.rowid, new.title, new.body, new.tags_json, new.category, new.author_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS threads_fts_ad AFTER DELETE ON forum_threads BEGIN
+            INSERT INTO threads_fts(threads_fts, rowid, title, body, tags_json, category, author_id)
+            VALUES ('delete', old.rowid, old.title, old.body, old.tags_json, old.category, old.author_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS threads_fts_au AFTER UPDATE OF title, body, tags_json, category, author_id ON forum_threads BEGIN
+            INSERT INTO threads_fts(threads_fts, rowid, title, body, tags_json, category, author_id)
+            VALUES ('delete', old.rowid, old.title, old.body, old.tags_json, old.category, old.author_id);
+            INSERT INTO threads_fts(rowid, title, body, tags_json, category, author_id)
+            VALUES (new.rowid, new.title, new.body, new.tags_json, new.category, new.author_id);
+        END;",
+    )
+    .map_err(|err| map_sqlite_err("init search FTS5 schema", &err))?;
+
+    if !had_messages_fts {
+        conn.execute(
+            "INSERT INTO messages_fts(rowid, body, author_id, channel)
+             SELECT seq, body, author_id,
+                    CASE WHEN channel LIKE 'thread:%' THEN '' ELSE channel END
+             FROM messages
+             WHERE channel NOT LIKE 'item:%'",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("backfill messages_fts", &err))?;
+    }
+    if !had_threads_fts {
+        conn.execute(
+            "INSERT INTO threads_fts(threads_fts) VALUES ('rebuild')",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("backfill threads_fts", &err))?;
+    }
+
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+import * as Haptics from 'expo-haptics';
 import { useFocusEffect, usePathname, useRouter } from 'expo-router';
 import React, {
   forwardRef,
@@ -605,7 +606,7 @@ export function ChatScreen() {
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.canvas }}>
-      {/* Top Segmented Control: Channels | Forum */}
+      {/* Top Segmented Control: Channels | Threads + Steady "+ New" Action */}
       <View
         style={{
           paddingHorizontal: spacing.lg,
@@ -616,7 +617,7 @@ export function ChatScreen() {
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: spacing.md,
+          gap: spacing.sm,
         }}
       >
         <View
@@ -630,7 +631,7 @@ export function ChatScreen() {
             borderWidth: 1,
             borderColor: colors.border,
             flex: isDesktop ? undefined : 1,
-            minWidth: isDesktop ? 260 : undefined,
+            minWidth: isDesktop ? 260 : 0,
           }}
         >
           {(['channels', 'forum'] as const).map((tab) => {
@@ -640,7 +641,7 @@ export function ChatScreen() {
                 ? totalChannelUnread > 0
                   ? `Channels (${totalChannelUnread})`
                   : 'Channels'
-                : `Forum (${filteredThreads.length})`;
+                : `Threads (${filteredThreads.length})`;
             return (
               <Pressable
                 key={tab}
@@ -663,10 +664,11 @@ export function ChatScreen() {
                   borderColor: active ? colors.accentBorder : 'transparent',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  paddingHorizontal: spacing.md,
+                  paddingHorizontal: spacing.sm,
                 }}
               >
                 <Text
+                  numberOfLines={1}
                   style={[
                     typography.subhead,
                     {
@@ -681,6 +683,39 @@ export function ChatScreen() {
             );
           })}
         </View>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={mode === 'channels' ? 'Create new channel' : 'Create new thread'}
+          onPress={() => {
+            if (Platform.OS === 'ios') {
+              void Haptics.selectionAsync();
+            }
+            if (mode === 'channels') {
+              setCreateChannelOpen(true);
+            } else {
+              router.push('/new-thread');
+            }
+          }}
+          style={({ pressed }) => ({
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 5,
+            minHeight: 44,
+            paddingHorizontal: spacing.md,
+            borderRadius: radius.md,
+            borderCurve: 'continuous',
+            backgroundColor: colors.accent,
+            opacity: pressed ? 0.82 : 1,
+            flexShrink: 0,
+          })}
+        >
+          <Icon name="plus" size={14} color={colors.onAccent} />
+          <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+            New
+          </Text>
+        </Pressable>
       </View>
 
       {mode === 'channels' ? (
@@ -689,120 +724,85 @@ export function ChatScreen() {
           keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top + 54 : 0}
           style={{ flex: 1, minHeight: 0 }}
         >
-          {/* Channel Switcher Pills + New Channel Action */}
-          <View
+          {/* Channel Switcher Pills */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
             style={{
+              flexGrow: 0,
+              flexShrink: 0,
               backgroundColor: colors.surfaceMuted,
               borderBottomWidth: 1,
               borderBottomColor: colors.borderSubtle,
-              flexDirection: 'row',
+            }}
+            contentContainerStyle={{
+              paddingHorizontal: spacing.lg,
+              paddingVertical: spacing.sm,
+              gap: spacing.sm,
               alignItems: 'center',
             }}
           >
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={{ flex: 1, minWidth: 0 }}
-              contentContainerStyle={{
-                paddingLeft: spacing.lg,
-                paddingRight: spacing.sm,
-                paddingVertical: spacing.sm,
-                gap: spacing.sm,
-                alignItems: 'center',
-              }}
-            >
-              {channels.map((ch) => {
-                const selected = ch === activeChannel;
-                const unread = unreadByChannel[ch] ?? 0;
-                return (
-                  <Pressable
-                    key={ch}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected }}
-                    onPress={() => setActiveChannel(ch)}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 6,
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.full,
-                      backgroundColor: selected ? colors.accentSoft : colors.surface,
-                      borderWidth: 1,
-                      borderColor: selected ? colors.accentBorder : colors.border,
-                      opacity: pressed ? 0.78 : 1,
-                    })}
+            {channels.map((ch) => {
+              const selected = ch === activeChannel;
+              const unread = unreadByChannel[ch] ?? 0;
+              return (
+                <Pressable
+                  key={ch}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  onPress={() => setActiveChannel(ch)}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    minHeight: 34,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.full,
+                    backgroundColor: selected ? colors.accentSoft : colors.surface,
+                    borderWidth: 1,
+                    borderColor: selected ? colors.accentBorder : colors.border,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Text
+                    style={[
+                      typography.subhead,
+                      {
+                        color: selected ? colors.accent : colors.textSecondary,
+                        fontWeight: selected ? '600' : '500',
+                      },
+                    ]}
                   >
-                    <Text
-                      style={[
-                        typography.subhead,
-                        {
-                          color: selected ? colors.accent : colors.textSecondary,
-                          fontWeight: selected ? '600' : '500',
-                        },
-                      ]}
+                    {`#${ch}`}
+                  </Text>
+                  <ChannelTypingDot channel={ch} />
+                  {unread > 0 ? (
+                    <View
+                      style={{
+                        minWidth: 18,
+                        height: 18,
+                        borderRadius: 9,
+                        backgroundColor: colors.accent,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        paddingHorizontal: 5,
+                      }}
                     >
-                      {`#${ch}`}
-                    </Text>
-                    <ChannelTypingDot channel={ch} />
-                    {unread > 0 ? (
-                      <View
-                        style={{
-                          minWidth: 18,
-                          height: 18,
-                          borderRadius: 9,
-                          backgroundColor: colors.accent,
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          paddingHorizontal: 5,
-                        }}
+                      <Text
+                        style={[
+                          typography.caption,
+                          typography.tabular,
+                          { color: colors.onAccent, fontSize: 11, fontWeight: '700' },
+                        ]}
                       >
-                        <Text
-                          style={[
-                            typography.caption,
-                            typography.tabular,
-                            { color: colors.onAccent, fontSize: 11, fontWeight: '700' },
-                          ]}
-                        >
-                          {unread}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-            <View
-              style={{
-                paddingLeft: spacing.xs,
-                paddingRight: spacing.md,
-                paddingVertical: spacing.sm,
-                borderLeftWidth: 1,
-                borderLeftColor: colors.borderSubtle,
-              }}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Create new channel"
-                onPress={() => setCreateChannelOpen(true)}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  minHeight: 34,
-                  paddingHorizontal: spacing.sm + 2,
-                  borderRadius: radius.full,
-                  backgroundColor: colors.accent,
-                  opacity: pressed ? 0.82 : 1,
-                })}
-              >
-                <Icon name="plus" size={13} color={colors.onAccent} />
-                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                  Channel
-                </Text>
-              </Pressable>
-            </View>
-          </View>
+                        {unread}
+                      </Text>
+                    </View>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
 
           {/* Pinned Messages Strip */}
           <PinnedMessagesBar
@@ -872,28 +872,31 @@ export function ChatScreen() {
             {showJumpLatest ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Jump to latest messages"
-                onPress={() => jumpToLatest(true)}
+                accessibilityLabel="Jump to bottom"
+                onPress={() => {
+                  if (Platform.OS === 'ios') {
+                    void Haptics.selectionAsync();
+                  }
+                  jumpToLatest(true);
+                }}
                 style={({ pressed }) => ({
                   position: 'absolute',
-                  right: spacing.lg,
+                  right: spacing.md,
                   bottom: spacing.md,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: 8,
-                  borderRadius: radius.full,
+                  width: 40,
+                  height: 40,
+                  borderRadius: 20,
                   backgroundColor: colors.surfaceRaised,
                   borderWidth: 1,
                   borderColor: colors.accentBorder,
-                  opacity: pressed ? 0.8 : 0.96,
+                  boxShadow: colors.shadowCard,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: pressed ? 0.78 : 0.96,
+                  zIndex: 20,
                 })}
               >
-                <Icon name="chevron-down" size={14} color={colors.accent} />
-                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                  Latest
-                </Text>
+                <Icon name="chevron-down" size={20} color={colors.accent} />
               </Pressable>
             ) : null}
           </View>
@@ -913,95 +916,60 @@ export function ChatScreen() {
           />
         </KeyboardAvoidingView>
       ) : (
-        /* Forum View */
+        /* Threads View */
         <View style={{ flex: 1 }}>
-          {/* Category Filter Pills + New Thread Action */}
-          <View
+          {/* Category Filter Pills */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
             style={{
+              flexGrow: 0,
+              flexShrink: 0,
               backgroundColor: colors.surfaceMuted,
               borderBottomWidth: 1,
               borderBottomColor: colors.borderSubtle,
-              flexDirection: 'row',
+            }}
+            contentContainerStyle={{
+              paddingHorizontal: spacing.lg,
+              paddingVertical: spacing.sm,
+              gap: spacing.sm,
               alignItems: 'center',
             }}
           >
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={{ flex: 1, minWidth: 0 }}
-              contentContainerStyle={{
-                paddingLeft: spacing.lg,
-                paddingRight: spacing.sm,
-                paddingVertical: spacing.sm,
-                gap: spacing.sm,
-                alignItems: 'center',
-              }}
-            >
-              {FORUM_CATEGORIES.map((cat) => {
-                const selected = cat.key === forumCategory;
-                return (
-                  <Pressable
-                    key={cat.key}
-                    accessibilityRole="button"
-                    onPress={() => setForumCategory(cat.key)}
-                    style={({ pressed }) => ({
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.full,
-                      justifyContent: 'center',
-                      flexShrink: 0,
-                      backgroundColor: selected ? colors.accentSoft : colors.surface,
-                      borderWidth: 1,
-                      borderColor: selected ? colors.accentBorder : colors.border,
-                      opacity: pressed ? 0.78 : 1,
-                    })}
+            {FORUM_CATEGORIES.map((cat) => {
+              const selected = cat.key === forumCategory;
+              return (
+                <Pressable
+                  key={cat.key}
+                  accessibilityRole="button"
+                  onPress={() => setForumCategory(cat.key)}
+                  style={({ pressed }) => ({
+                    minHeight: 34,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.full,
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                    backgroundColor: selected ? colors.accentSoft : colors.surface,
+                    borderWidth: 1,
+                    borderColor: selected ? colors.accentBorder : colors.border,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      {
+                        color: selected ? colors.accent : colors.textSecondary,
+                        fontWeight: '600',
+                      },
+                    ]}
                   >
-                    <Text
-                      style={[
-                        typography.caption,
-                        {
-                          color: selected ? colors.accent : colors.textSecondary,
-                          fontWeight: '600',
-                        },
-                      ]}
-                    >
-                      {cat.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-            <View
-              style={{
-                paddingLeft: spacing.xs,
-                paddingRight: spacing.md,
-                paddingVertical: spacing.sm,
-                borderLeftWidth: 1,
-                borderLeftColor: colors.borderSubtle,
-              }}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Create new thread"
-                onPress={() => router.push('/new-thread')}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  minHeight: 34,
-                  paddingHorizontal: spacing.sm + 2,
-                  borderRadius: radius.full,
-                  backgroundColor: colors.accent,
-                  opacity: pressed ? 0.82 : 1,
-                })}
-              >
-                <Icon name="plus" size={13} color={colors.onAccent} />
-                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                  Thread
-                </Text>
-              </Pressable>
-            </View>
-          </View>
+                    {cat.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
 
           <View style={{ flex: 1, flexDirection: isDesktop ? 'row' : 'column' }}>
             {/* Thread List */}

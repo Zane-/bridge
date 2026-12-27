@@ -218,6 +218,40 @@ export function extractMentions(text: string): string[] {
   return Array.from(found).sort();
 }
 
+export interface MentionPreviewSegment {
+  kind: 'text' | 'mention';
+  text: string;
+}
+
+const COMPOSER_MENTION_RE = /(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}/g;
+
+/**
+ * Splits raw composer text into alternating plain and `@mention` spans while
+ * preserving exact 1:1 character offsets (zero added/removed characters).
+ */
+export function splitMentionPreviewRuns(text: string): MentionPreviewSegment[] {
+  if (!text) return [];
+  if (!text.includes('@')) return [{ kind: 'text', text }];
+
+  const segments: MentionPreviewSegment[] = [];
+  COMPOSER_MENTION_RE.lastIndex = 0;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = COMPOSER_MENTION_RE.exec(text)) !== null) {
+    const start = match.index;
+    const token = match[0];
+    if (start > cursor) {
+      segments.push({ kind: 'text', text: text.slice(cursor, start) });
+    }
+    segments.push({ kind: 'mention', text: token });
+    cursor = start + token.length;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: 'text', text: text.slice(cursor) });
+  }
+  return segments;
+}
+
 // ============================================================================
 // Safe Markdown AST Parser (ZERO raw HTML — pure structured tokens)
 // ============================================================================

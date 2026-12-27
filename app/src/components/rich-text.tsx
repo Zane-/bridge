@@ -134,22 +134,62 @@ export const RichText = React.memo(function RichText({
                 {run.text}
               </Text>
             );
-          case 'code':
+          case 'code': {
+            const trimmedCode = run.text.trim();
+            if (!trimmedCode) return null;
+            const codeChipStyle = [
+              typography.mono,
+              {
+                backgroundColor: colors.codeBg,
+                color: colors.accent,
+                fontSize: 13.5,
+                ...(Platform.OS === 'web' ? { borderRadius: 4 } : null),
+              },
+            ];
+            // iOS NSLayoutManager stretches NSBackgroundColorAttributeName across the remaining
+            // line width whenever a breakable ASCII space with a backgroundColor lands at a line
+            // wrap boundary. Use non-breaking spaces (\u00A0) for chip padding (and short code
+            // spans), and leave internal wrap spaces uncolored for long multi-word code snippets.
+            if (!trimmedCode.includes(' ')) {
+              return (
+                <Text key={key} style={codeChipStyle}>
+                  {`\u00A0${trimmedCode}\u00A0`}
+                </Text>
+              );
+            }
+            if (trimmedCode.length <= 24) {
+              return (
+                <Text key={key} style={codeChipStyle}>
+                  {`\u00A0${trimmedCode.replace(/ /g, '\u00A0')}\u00A0`}
+                </Text>
+              );
+            }
+            const codeParts = trimmedCode.split(/( +)/);
             return (
-              <Text
-                key={key}
-                style={[
-                  typography.mono,
-                  {
-                    backgroundColor: colors.codeBg,
-                    color: colors.accent,
-                    fontSize: 13.5,
-                  },
-                ]}
-              >
-                {` ${run.text} `}
+              <Text key={key}>
+                {codeParts.map((part, pIdx) => {
+                  if (!part) return null;
+                  if (/^ +$/.test(part)) {
+                    return (
+                      <Text
+                        key={`${key}-sp-${pIdx}`}
+                        style={[typography.mono, { fontSize: 13.5, backgroundColor: 'transparent' }]}
+                      >
+                        {part}
+                      </Text>
+                    );
+                  }
+                  const lead = pIdx === 0 ? '\u00A0' : '';
+                  const trail = pIdx === codeParts.length - 1 ? '\u00A0' : '';
+                  return (
+                    <Text key={`${key}-tk-${pIdx}`} style={codeChipStyle}>
+                      {`${lead}${part}${trail}`}
+                    </Text>
+                  );
+                })}
               </Text>
             );
+          }
           case 'mention':
             return (
               <Text
@@ -158,9 +198,10 @@ export const RichText = React.memo(function RichText({
                   color: colors.accent,
                   fontWeight: '600',
                   backgroundColor: colors.accentSoft,
+                  ...(Platform.OS === 'web' ? { borderRadius: 4 } : null),
                 }}
               >
-                {` ${run.handle} `}
+                {`\u00A0${run.handle.trim()}\u00A0`}
               </Text>
             );
           case 'pr':
@@ -177,10 +218,11 @@ export const RichText = React.memo(function RichText({
                     fontWeight: '700',
                     backgroundColor: colors.accentSoft,
                     fontSize: 13.5,
+                    ...(Platform.OS === 'web' ? { borderRadius: 4 } : null),
                   },
                 ]}
               >
-                {` ${run.raw} `}
+                {`\u00A0${run.raw.trim()}\u00A0`}
               </Text>
             );
           case 'sha':
@@ -197,15 +239,17 @@ export const RichText = React.memo(function RichText({
                     backgroundColor: colors.neutralSoft,
                     fontSize: 13,
                     fontWeight: '600',
+                    ...(Platform.OS === 'web' ? { borderRadius: 4 } : null),
                   },
                 ]}
               >
-                {` ${shortSha(run.sha, 8)} `}
+                {`\u00A0${shortSha(run.sha, 8)}\u00A0`}
               </Text>
             );
           case 'attachment': {
             const fullUrl = resolveMediaUrl(run.url);
             const isHtmlMockup = isHtmlAttachmentLabel(run.label);
+            const safeLabel = run.label.trim().replace(/ /g, '\u00A0');
             return (
               <Text
                 key={key}
@@ -221,9 +265,12 @@ export const RichText = React.memo(function RichText({
                   color: colors.accent,
                   fontWeight: '600',
                   backgroundColor: colors.accentSoft,
+                  ...(Platform.OS === 'web' ? { borderRadius: 4 } : null),
                 }}
               >
-                {isHtmlMockup ? ` ✦ Preview ${run.label} ` : ` 📎 ${run.label} `}
+                {isHtmlMockup
+                  ? `\u00A0✦\u00A0Preview\u00A0${safeLabel}\u00A0`
+                  : `\u00A0📎\u00A0${safeLabel}\u00A0`}
               </Text>
             );
           }

@@ -1,3 +1,4 @@
+import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
 import React, {
   forwardRef,
@@ -14,6 +15,9 @@ import {
   FlatList,
   Keyboard,
   KeyboardAvoidingView,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   Platform,
   Pressable,
   RefreshControl,
@@ -157,10 +161,15 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
   const composerRef = useRef<ThreadComposerHandle>(null);
   const listRef = useRef<FlatList<Message>>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpBottomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingScrollIndexRef = useRef<number | null>(null);
+  const scrollOffsetRef = useRef(0);
+  const contentHeightRef = useRef(0);
+  const viewportHeightRef = useRef(0);
   const pinningSeqRef = useRef<number | null>(null);
   pinningSeqRef.current = pinningSeq;
   const prevConnectionRef = useRef(connectionState);
@@ -168,6 +177,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (jumpBottomTimerRef.current) clearTimeout(jumpBottomTimerRef.current);
     };
   }, []);
 
@@ -456,14 +466,73 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
     [flashHighlight],
   );
 
+  const updateJumpBottomVisibility = useCallback(() => {
+    const contentH = contentHeightRef.current;
+    const viewportH = viewportHeightRef.current;
+    if (contentH <= 0 || viewportH <= 0) return;
+    const distFromBottom = contentH - (scrollOffsetRef.current + viewportH);
+    const shouldShow = distFromBottom > 120;
+    setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
+  }, []);
+
+  const handleListScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      scrollOffsetRef.current = contentOffset.y;
+      contentHeightRef.current = contentSize.height;
+      viewportHeightRef.current = layoutMeasurement.height;
+      updateJumpBottomVisibility();
+    },
+    [updateJumpBottomVisibility],
+  );
+
+  const handleListContentSizeChange = useCallback(
+    (_w: number, h: number) => {
+      contentHeightRef.current = h;
+      updateJumpBottomVisibility();
+    },
+    [updateJumpBottomVisibility],
+  );
+
+  const handleListLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      viewportHeightRef.current = e.nativeEvent.layout.height;
+      updateJumpBottomVisibility();
+    },
+    [updateJumpBottomVisibility],
+  );
+
+  const handleScrollBeginDrag = useCallback(() => {
+    if (jumpBottomTimerRef.current) {
+      clearTimeout(jumpBottomTimerRef.current);
+      jumpBottomTimerRef.current = null;
+    }
+  }, []);
+
   const handleScrollToTop = useCallback(() => {
     pendingScrollIndexRef.current = null;
+    if (jumpBottomTimerRef.current) {
+      clearTimeout(jumpBottomTimerRef.current);
+      jumpBottomTimerRef.current = null;
+    }
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
   }, []);
 
   const handleScrollToLatest = useCallback(() => {
     pendingScrollIndexRef.current = null;
+    if (Platform.OS === 'ios') {
+      void Haptics.selectionAsync();
+    }
+    if (jumpBottomTimerRef.current) {
+      clearTimeout(jumpBottomTimerRef.current);
+      jumpBottomTimerRef.current = null;
+    }
     listRef.current?.scrollToEnd({ animated: true });
+    // Second pass settles variable-height virtualized cells on long threads.
+    jumpBottomTimerRef.current = setTimeout(() => {
+      jumpBottomTimerRef.current = null;
+      listRef.current?.scrollToEnd({ animated: true });
+    }, 220);
   }, []);
 
   const handleCopyHandoff = useCallback(() => {
@@ -771,7 +840,6 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
         onTogglePin={() => void handleTogglePin()}
         onToggleLock={() => void handleToggleLock()}
         onScrollToTop={handleScrollToTop}
-        onScrollToLatest={handleScrollToLatest}
         onSelectSearchMatch={handleSelectSearchMatch}
       />
 
@@ -809,54 +877,87 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             resolveName={resolveReplyName}
             onUnpin={(msg) => void handleTogglePinReply(msg)}
           />
-          <FlatList
-            ref={listRef}
-            style={{ flex: 1, minHeight: 0 }}
-            data={replies}
-            keyExtractor={keyExtractor}
-            renderItem={renderReply}
-            ListHeaderComponent={threadHeader}
-            onScrollToIndexFailed={(info) => {
-              const approxOffset = Math.max(0, info.averageItemLength * info.index);
-              listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
-              setTimeout(() => {
-                if (pendingScrollIndexRef.current === info.index) {
-                  listRef.current?.scrollToIndex({
-                    index: info.index,
-                    animated: true,
-                    viewPosition: 0.25,
-                  });
-                }
-              }, 120);
-            }}
-            refreshControl={
-              <RefreshControl
-                refreshing={refreshing}
-                onRefresh={() => void handlePullRefresh()}
-                tintColor={colors.accent}
-              />
-            }
-            ListEmptyComponent={
-              <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                No replies yet. Start the discussion below.
-              </Text>
-            }
-            keyboardShouldPersistTaps="handled"
-            keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-            initialNumToRender={12}
-            maxToRenderPerBatch={8}
-            windowSize={7}
-            updateCellsBatchingPeriod={50}
-            removeClippedSubviews={Platform.OS !== 'web'}
-            contentContainerStyle={{
-              padding: spacing.lg,
-              paddingBottom: spacing.xxl,
-              gap: spacing.sm,
-              maxWidth: 820,
-              width: '100%',
-              alignSelf: 'center',
-            }}
-          />
+          <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+            <FlatList
+              ref={listRef}
+              style={{ flex: 1, minHeight: 0 }}
+              data={replies}
+              keyExtractor={keyExtractor}
+              renderItem={renderReply}
+              ListHeaderComponent={threadHeader}
+              onScroll={handleListScroll}
+              onContentSizeChange={handleListContentSizeChange}
+              onLayout={handleListLayout}
+              onScrollBeginDrag={handleScrollBeginDrag}
+              scrollEventThrottle={100}
+              onScrollToIndexFailed={(info) => {
+                const approxOffset = Math.max(0, info.averageItemLength * info.index);
+                listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
+                setTimeout(() => {
+                  if (pendingScrollIndexRef.current === info.index) {
+                    listRef.current?.scrollToIndex({
+                      index: info.index,
+                      animated: true,
+                      viewPosition: 0.25,
+                    });
+                  }
+                }, 120);
+              }}
+              refreshControl={
+                <RefreshControl
+                  refreshing={refreshing}
+                  onRefresh={() => void handlePullRefresh()}
+                  tintColor={colors.accent}
+                />
+              }
+              ListEmptyComponent={
+                <Text style={[typography.subhead, { color: colors.textMuted }]}>
+                  No replies yet. Start the discussion below.
+                </Text>
+              }
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              initialNumToRender={12}
+              maxToRenderPerBatch={8}
+              windowSize={7}
+              updateCellsBatchingPeriod={50}
+              removeClippedSubviews={Platform.OS !== 'web'}
+              contentContainerStyle={{
+                padding: spacing.lg,
+                paddingBottom: spacing.xxl,
+                gap: spacing.sm,
+                maxWidth: 820,
+                width: '100%',
+                alignSelf: 'center',
+              }}
+            />
+
+            {showJumpBottom && replies.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Jump to bottom"
+                onPress={handleScrollToLatest}
+                style={({ pressed }) => ({
+                  position: 'absolute',
+                  right: spacing.md,
+                  bottom: spacing.md,
+                  width: 40,
+                  height: 40,
+                  borderRadius: 20,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  boxShadow: colors.shadowCard,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: pressed ? 0.78 : 0.96,
+                  zIndex: 20,
+                })}
+              >
+                <Icon name="chevron-down" size={20} color={colors.accent} />
+              </Pressable>
+            ) : null}
+          </View>
 
           {/* Live Typing Indicator Bar */}
           <TypingIndicatorBar

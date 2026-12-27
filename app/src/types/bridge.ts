@@ -309,6 +309,34 @@ export interface AttachmentMeta {
   created_at: string;
 }
 
+export type FileKind = 'mockup' | 'image' | 'document' | 'data' | 'other';
+
+export interface FileRef {
+  channel: string;
+  message_seq: number | null;
+  author_id: string;
+  created_at: string;
+  snippet: string;
+}
+
+export interface ProjectFile {
+  id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  url: string;
+  kind: FileKind;
+  uploader_id: string;
+  created_at: string;
+  refs: FileRef[];
+}
+
+export interface ProjectFilesResponse {
+  files: ProjectFile[];
+  total: number;
+  counts: Partial<Record<FileKind, number>>;
+}
+
 export interface GitHubBridgeStatus {
   enabled: boolean;
   connected: boolean;

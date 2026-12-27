@@ -312,6 +312,16 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           <path d="M14.5 6.85l2.65 2.65" />
         </>
       );
+    case 'broadcast':
+      return (
+        <>
+          <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none" />
+          <path d="M8.5 8.5a5 5 0 0 0 0 7" />
+          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+          <path d="M5.6 5.6a9 9 0 0 0 0 12.8" />
+          <path d="M18.4 5.6a9 9 0 0 1 0 12.8" />
+        </>
+      );
   }
 }
 

@@ -277,7 +277,7 @@ export function LiveRunCard({
                 {run.permission_profile === 'worktree_edit' ? 'Worktree Edit' : 'Read-only'}
               </Text>
               {run.streams_events ? (
-                <Badge label="Live stream" tone="accent" />
+                <Badge label="Live" tone="accent" icon="broadcast" />
               ) : (
                 <Badge label={run.runtime || 'summary'} tone="muted" />
               )}

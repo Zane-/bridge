@@ -46,7 +46,8 @@ export type IconName =
   | 'link'
   | 'select-text'
   | 'settings'
-  | 'edit';
+  | 'edit'
+  | 'broadcast';
 
 export interface IconProps {
   name: IconName;
@@ -101,6 +102,7 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   'select-text': { default: 'text.cursor' },
   settings: { default: 'gearshape', filled: 'gearshape.fill' },
   edit: { default: 'pencil' },
+  broadcast: { default: 'dot.radiowaves.left.and.right' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

@@ -21,6 +21,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ActiveRunPill } from '@/components/active-run-pill';
 import { ApprovalCard } from '@/components/approval-card';
 import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
@@ -69,6 +70,7 @@ import {
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
 import { readPref, writePref } from '@/lib/prefs-storage';
+import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -126,6 +128,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     messages,
     sessionRoutes,
     activeRuns,
+    openRunInspector,
     verifications,
     projectDispatchSettings,
     listRuns,
@@ -568,6 +571,10 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const itemRuns = useMemo(
     () => (item ? matchRunsForItem(item, activeRuns).slice(0, 6) : []),
     [activeRuns, item],
+  );
+  const itemLiveRuns = useMemo(
+    () => itemRuns.filter((r) => isRunActiveState(r.state)),
+    [itemRuns],
   );
 
   const handleResetItemRoute = async (routeId: string) => {
@@ -1049,6 +1056,19 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 ) : null}
                 {item.external_id ? <Badge label={item.external_id} tone="muted" mono /> : null}
                 {item.external_readonly ? <Badge label="Mirrored" tone="muted" icon="lock" /> : null}
+                {itemLiveRuns.map((run) => {
+                  const runAgent = agents.find(
+                    (a) => a.agent_id.toLowerCase() === run.agent_id.toLowerCase(),
+                  );
+                  return (
+                    <ActiveRunPill
+                      key={run.id}
+                      run={run}
+                      agentLabel={runAgent?.display_name || run.agent_id}
+                      onPress={openRunInspector}
+                    />
+                  );
+                })}
               </View>
 
               <Text

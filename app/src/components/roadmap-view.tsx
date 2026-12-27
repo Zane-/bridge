@@ -8,10 +8,13 @@ import {
   View,
 } from 'react-native';
 
+import { ActiveRunPill } from '@/components/active-run-pill';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon } from '@/components/icon';
 import { formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
+import { isRunActiveState } from '@/lib/run-lifecycle';
+import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Milestone, MilestoneStatus, WorkItem } from '@/types/bridge';
@@ -105,6 +108,8 @@ export function RoadmapView({
   const {
     milestones,
     agents,
+    activeRuns,
+    openRunInspector,
     caller,
     activeProjectSlug,
     loading,
@@ -238,6 +243,9 @@ export function RoadmapView({
     const done = isDoneStatus(item.status);
     const pickerOpen = schedulingItemId === item.id;
     const editable = canWrite && !item.external_readonly;
+    const itemLiveRuns = matchRunsForItem(item, activeRuns).filter((r) =>
+      isRunActiveState(r.state),
+    );
 
     return (
       <View
@@ -247,7 +255,7 @@ export function RoadmapView({
           borderRadius: radius.md,
           borderCurve: 'continuous',
           borderWidth: 1,
-          borderColor: colors.borderSubtle,
+          borderColor: itemLiveRuns.length > 0 ? colors.accentBorder : colors.borderSubtle,
           overflow: 'hidden',
         }}
       >
@@ -290,6 +298,17 @@ export function RoadmapView({
                   icon="alert"
                 />
               ) : null}
+              {itemLiveRuns.map((run) => {
+                const runAgent = findAgent(run.agent_id);
+                return (
+                  <ActiveRunPill
+                    key={run.id}
+                    run={run}
+                    agentLabel={runAgent?.display_name || run.agent_id}
+                    onPress={openRunInspector}
+                  />
+                );
+              })}
             </View>
             {editable && projectMilestones.length > 0 ? (
               <Pressable

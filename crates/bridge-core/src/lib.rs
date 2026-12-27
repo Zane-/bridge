@@ -39,8 +39,8 @@ pub use diff::{
 };
 pub use error::{BridgeError, BridgeResult};
 pub use files::{
-    DEFAULT_FILES_LIMIT, FileKind, FileRef, MAX_FILE_REFS, MAX_FILES_LIMIT, ProjectFile,
-    ProjectFilesQuery, ProjectFilesResponse, extract_attachment_ids,
+    DEFAULT_FILES_LIMIT, FileKind, FileRef, MAX_FILE_REFS, MAX_FILE_SNIPPET_CHARS, MAX_FILES_LIMIT,
+    ProjectFile, ProjectFilesQuery, ProjectFilesResponse, extract_attachment_ids, file_snippet,
 };
 pub use github_repo::{
     CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,

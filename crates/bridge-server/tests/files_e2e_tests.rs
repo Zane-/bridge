@@ -168,19 +168,29 @@ async fn files_index_scopes_filters_and_pages() -> Result<()> {
     assert_eq!(names(&in_item), ["screenshot.png"]);
     assert!(in_item["files"][0]["refs"][0]["message_seq"].is_null());
 
-    // Search matches filename or uploader; `kind` narrows the page but not the tab counts.
+    // Search matches filename, uploader or the linking text; `kind` narrows the page but not the
+    // tab counts.
     let by_name = server
-        .get_json("/api/projects/penny/files?q=MOCKUP", Some(&neon))
+        .get_json("/api/projects/penny/files?q=BOARD-M", Some(&neon))
         .await?;
     assert_eq!(names(&by_name), ["board-mockup.html"]);
-    let by_uploader_and_kind = server
+    let by_snippet = server
+        .get_json("/api/projects/penny/files?q=draft", Some(&neon))
+        .await?;
+    assert_eq!(names(&by_snippet), ["board-mockup.html"]);
+    assert_eq!(
+        by_snippet["files"][0]["refs"][0]["snippet"],
+        format!("Draft: [mockup](/api/attachments/{mockup})")
+    );
+    // "zane" uploaded two files and shared two others.
+    let by_person_and_kind = server
         .get_json("/api/projects/penny/files?q=zane&kind=image", Some(&neon))
         .await?;
-    assert_eq!(names(&by_uploader_and_kind), ["screenshot.png"]);
-    assert_eq!(by_uploader_and_kind["total"], 1);
+    assert_eq!(names(&by_person_and_kind), ["screenshot.png"]);
+    assert_eq!(by_person_and_kind["total"], 1);
     assert_eq!(
-        by_uploader_and_kind["counts"],
-        json!({ "image": 1, "data": 1 })
+        by_person_and_kind["counts"],
+        json!({ "mockup": 1, "image": 1, "document": 1, "data": 1 })
     );
 
     // Paging keeps the full total.

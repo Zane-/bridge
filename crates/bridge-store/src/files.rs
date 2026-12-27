@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     BridgeResult, DEFAULT_FILES_LIMIT, FileKind, FileRef, MAX_FILE_REFS, MAX_FILES_LIMIT,
-    ProjectFile, ProjectFilesQuery, ProjectFilesResponse, extract_attachment_ids, thread_channel,
+    ProjectFile, ProjectFilesQuery, ProjectFilesResponse, extract_attachment_ids, file_snippet,
+    thread_channel,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -64,6 +65,7 @@ fn add_refs(refs: &mut RefMap, source: Source, channel: Option<&str>) {
     if channel.is_some_and(|wanted| wanted != source_channel) {
         return;
     }
+    let snippet = file_snippet(&text);
     for id in extract_attachment_ids(&text) {
         let entry = refs.entry(id).or_default();
         let already_listed = entry.iter().any(|r| {
@@ -75,6 +77,7 @@ fn add_refs(refs: &mut RefMap, source: Source, channel: Option<&str>) {
                 message_seq,
                 author_id: author_id.clone(),
                 created_at: created_at.clone(),
+                snippet: snippet.clone(),
             });
         }
     }
@@ -184,9 +187,15 @@ pub(crate) fn list_project_files(
     let mut refs = collect_refs(conn, project, channel)?;
     let mut files = load_files(conn, project, &refs, channel.is_some())?;
     if let Some(needle) = needle {
+        let matches = |text: &str| text.to_lowercase().contains(&needle);
         files.retain(|f| {
-            f.filename.to_lowercase().contains(&needle)
-                || f.uploader_id.to_lowercase().contains(&needle)
+            matches(&f.filename)
+                || matches(&f.uploader_id)
+                || refs.get(&f.id).is_some_and(|shares| {
+                    shares.iter().any(|r| {
+                        matches(&r.channel) || matches(&r.author_id) || matches(&r.snippet)
+                    })
+                })
         });
     }
 

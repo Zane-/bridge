@@ -10,6 +10,8 @@ pub const DEFAULT_FILES_LIMIT: usize = 100;
 pub const MAX_FILES_LIMIT: usize = 500;
 /// Most references listed per file (the earliest shares are kept).
 pub const MAX_FILE_REFS: usize = 20;
+/// Longest excerpt kept for a reference, before the ellipsis.
+pub const MAX_FILE_SNIPPET_CHARS: usize = 140;
 
 const ATTACHMENT_PATH: &str = "/api/attachments/";
 
@@ -54,6 +56,24 @@ pub struct FileRef {
     pub author_id: String,
     /// When it was shared there.
     pub created_at: String,
+    /// One-line excerpt of the text that linked the file.
+    pub snippet: String,
+}
+
+/// Returns `text` as a one-line excerpt of at most [`MAX_FILE_SNIPPET_CHARS`] characters,
+/// dropping image-only lines unless nothing else is left.
+#[must_use]
+pub fn file_snippet(text: &str) -> String {
+    let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut kept: Vec<&str> = lines().filter(|line| !line.starts_with("![")).collect();
+    if kept.is_empty() {
+        kept = lines().collect();
+    }
+    let joined = kept.join(" ");
+    match joined.char_indices().nth(MAX_FILE_SNIPPET_CHARS) {
+        Some((cut, _)) => format!("{}…", &joined[..cut]),
+        None => joined,
+    }
 }
 
 /// Metadata for one shared file (never its bytes).
@@ -86,7 +106,7 @@ pub struct ProjectFilesQuery {
     pub project_slug: String,
     /// Only files shared in this channel, thread or item.
     pub channel: Option<String>,
-    /// Case-insensitive match on filename or uploader.
+    /// Case-insensitive match on filename, uploader, or a reference's channel, author or excerpt.
     pub q: Option<String>,
     /// Only files of this kind.
     pub kind: Option<FileKind>,
@@ -134,6 +154,16 @@ mod tests {
                     again /api/attachments/abc-1 and a bare /api/attachments/ path";
         assert_eq!(extract_attachment_ids(text), ["abc-1", "def2"]);
         assert_eq!(extract_attachment_ids("no links"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn snippets_collapse_lines_and_clip_on_char_boundaries() {
+        assert_eq!(file_snippet("Draft:\n\n![a](/x)\n  ready "), "Draft: ready");
+        assert_eq!(file_snippet("![only](/x)"), "![only](/x)");
+        let long = "é".repeat(MAX_FILE_SNIPPET_CHARS + 1);
+        let clipped = file_snippet(&long);
+        assert_eq!(clipped.chars().count(), MAX_FILE_SNIPPET_CHARS + 1);
+        assert!(clipped.ends_with('…'));
     }
 
     #[test]

@@ -1,3 +1,9 @@
+import {
+  type BridgeLinkTarget,
+  isChannelSlug,
+  parseBridgeRefToken,
+  parseBridgeUrl,
+} from '@/lib/bridge-links';
 import type {
   ItemStatus,
   MessageSource,
@@ -266,6 +272,7 @@ export type InlineRun =
   | { kind: 'pr'; prNumber: number; raw: string }
   | { kind: 'sha'; sha: string }
   | { kind: 'attachment'; url: string; label: string }
+  | { kind: 'bridge_link'; target: BridgeLinkTarget; label: string }
   | { kind: 'link'; url: string; label: string };
 
 export type MarkdownBlock =
@@ -278,7 +285,7 @@ export type MarkdownBlock =
   | { kind: 'quote'; runs: InlineRun[] };
 
 const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*)|\[[^\]\n]+\]\((?:\/api\/attachments\/[A-Za-z0-9-]{8,64}|https?:\/\/[^)\s]+)\)|https?:\/\/[^\s<>"'`]+|(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}|(?<![a-zA-Z0-9_])#[1-9][0-9]{1,6}\b|\b[0-9a-f]{7,40}\b)/g;
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*)|\[[^\]\n]+\]\((?:\/api\/attachments\/[A-Za-z0-9-]{8,64}|bridge:\/\/[^)\s]+|\/(?:item|task|items|tasks|thread|threads|pr|prs|pull|message|msg|messages|channel|channels|chat|now|reviews|board|hub)(?:\/[^)\s]*)?(?:\?[^)\s]*)?(?:#[^)\s]*)?|https?:\/\/[^)\s]+)\)|(?:https?|bridge):\/\/[^\s<>"'`]+|\bPR\s*#[1-9][0-9]{0,6}\b|(?<![a-zA-Z0-9_/:])(?:item|task|thread):[a-zA-Z0-9][a-zA-Z0-9_-]{5,63}(?:(?:#|\?seq=)[1-9][0-9]{0,8})?\b|(?<![a-zA-Z0-9_/:])(?:msg|message):[1-9][0-9]{0,8}\b|(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}|(?<![a-zA-Z0-9_])#[1-9][0-9]{1,6}\b|(?<![a-zA-Z0-9_/:])#[a-z][a-z0-9_-]{1,31}\b|\b[0-9a-f]{7,40}\b)/g;
 
 function looksLikeCommitSha(token: string): boolean {
   if (token.length < 7 || token.length > 40) return false;
@@ -310,7 +317,13 @@ export function parseInlineRuns(text: string): InlineRun[] {
 
     if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
       const inner = token.slice(1, -1);
-      if (looksLikeCommitSha(inner)) {
+      const bridgeTarget = parseBridgeUrl(inner) ?? parseBridgeRefToken(inner);
+      if (bridgeTarget) {
+        runs.push({ kind: 'bridge_link', target: bridgeTarget, label: inner });
+      } else if (/^#[1-9][0-9]{0,6}$/.test(inner)) {
+        const num = Number.parseInt(inner.slice(1), 10);
+        runs.push({ kind: 'pr', prNumber: num, raw: inner });
+      } else if (looksLikeCommitSha(inner)) {
         runs.push({ kind: 'sha', sha: inner });
       } else {
         runs.push({ kind: 'code', text: inner });
@@ -324,16 +337,37 @@ export function parseInlineRuns(text: string): InlineRun[] {
     } else if (token.startsWith('[') && token.endsWith(')')) {
       const linkMatch = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/.exec(token);
       if (linkMatch) {
-        const safe = sanitizeAttachmentOrHttpUrl(linkMatch[2]);
-        if (safe?.startsWith('/api/attachments/')) {
-          runs.push({ kind: 'attachment', url: safe, label: linkMatch[1] });
-        } else if (safe) {
-          runs.push({ kind: 'link', url: safe, label: linkMatch[1] });
+        const bridgeTarget = parseBridgeUrl(linkMatch[2]!);
+        if (bridgeTarget) {
+          runs.push({ kind: 'bridge_link', target: bridgeTarget, label: linkMatch[1]! });
         } else {
-          runs.push({ kind: 'text', text: token });
+          const safe = sanitizeAttachmentOrHttpUrl(linkMatch[2]!);
+          if (safe?.startsWith('/api/attachments/')) {
+            runs.push({ kind: 'attachment', url: safe, label: linkMatch[1]! });
+          } else if (safe) {
+            runs.push({ kind: 'link', url: safe, label: linkMatch[1]! });
+          } else {
+            runs.push({ kind: 'text', text: token });
+          }
         }
       } else {
         runs.push({ kind: 'text', text: token });
+      }
+    } else if (token.startsWith('bridge://')) {
+      let urlPart = token;
+      let trailing = '';
+      while (/[.,;:!?)]$/.test(urlPart)) {
+        trailing = urlPart.slice(-1) + trailing;
+        urlPart = urlPart.slice(0, -1);
+      }
+      const bridgeTarget = parseBridgeUrl(urlPart);
+      if (bridgeTarget) {
+        runs.push({ kind: 'bridge_link', target: bridgeTarget, label: urlPart });
+      } else {
+        runs.push({ kind: 'text', text: urlPart });
+      }
+      if (trailing) {
+        runs.push({ kind: 'text', text: trailing });
       }
     } else if (token.startsWith('http://') || token.startsWith('https://')) {
       let urlPart = token;
@@ -351,12 +385,39 @@ export function parseInlineRuns(text: string): InlineRun[] {
       if (trailing) {
         runs.push({ kind: 'text', text: trailing });
       }
+    } else if (token.startsWith('PR')) {
+      const prMatch = /^PR\s*#([1-9][0-9]{0,6})$/.exec(token);
+      if (prMatch) {
+        runs.push({ kind: 'pr', prNumber: Number.parseInt(prMatch[1]!, 10), raw: token });
+      } else {
+        runs.push({ kind: 'text', text: token });
+      }
     } else if (token.startsWith('@')) {
       runs.push({ kind: 'mention', handle: token });
     } else if (token.startsWith('#')) {
-      const num = Number.parseInt(token.slice(1), 10);
-      if (Number.isFinite(num) && num > 0) {
+      const rest = token.slice(1);
+      if (/^[1-9][0-9]{1,6}$/.test(rest)) {
+        const num = Number.parseInt(rest, 10);
         runs.push({ kind: 'pr', prNumber: num, raw: token });
+      } else if (isChannelSlug(rest)) {
+        runs.push({
+          kind: 'bridge_link',
+          target: { kind: 'channel', channel: rest.toLowerCase() },
+          label: token,
+        });
+      } else {
+        runs.push({ kind: 'text', text: token });
+      }
+    } else if (
+      token.startsWith('item:') ||
+      token.startsWith('task:') ||
+      token.startsWith('thread:') ||
+      token.startsWith('msg:') ||
+      token.startsWith('message:')
+    ) {
+      const bridgeTarget = parseBridgeRefToken(token);
+      if (bridgeTarget) {
+        runs.push({ kind: 'bridge_link', target: bridgeTarget, label: token });
       } else {
         runs.push({ kind: 'text', text: token });
       }

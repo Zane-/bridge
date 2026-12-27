@@ -10,6 +10,7 @@ import type {
   BootstrapResponse,
   ChatSearchResponse,
   ConfigSnippetsResponse,
+  DecideApprovalInput,
   DispatchBootstrapSnapshot,
   DispatchControl,
   ForumThread,
@@ -290,12 +291,21 @@ export function createBridgeApi(config: ApiClientConfig) {
     listApprovals: (params?: { project?: string; state?: ApprovalState; limit?: number }) =>
       request<ApprovalRequest[]>('GET', `/api/approvals${buildQuery(params)}`),
 
-    decideApproval: (id: string, decision: string, note?: string) =>
-      request<{ approval: ApprovalRequest; audit_message_seq: number }>(
+    decideApproval: (
+      id: string,
+      decisionOrInput: string | DecideApprovalInput,
+      note?: string,
+    ) => {
+      const payload: DecideApprovalInput =
+        typeof decisionOrInput === 'string'
+          ? { decision: decisionOrInput, note }
+          : decisionOrInput;
+      return request<{ approval: ApprovalRequest; audit_message_seq: number }>(
         'POST',
         `/api/approvals/${encodeURIComponent(id)}/decide`,
-        { decision, note },
-      ),
+        payload,
+      );
+    },
 
     cancelApproval: (id: string) =>
       request<ApprovalRequest>('POST', `/api/approvals/${encodeURIComponent(id)}/cancel`, {}),

@@ -16,6 +16,7 @@ import {
   BUNDLED_RELEASES,
 } from '@/data/releases';
 import { ApiError, type BridgeApiClient, createBridgeApi } from '@/lib/api';
+import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import {
   clearStoredCredentials,
   getDefaultServerUrl,
@@ -42,6 +43,7 @@ import type {
   BridgesStatusResponse,
   CallerInfo,
   ConnectionState,
+  DecideApprovalInput,
   DispatchControl,
   ForumThread,
   HubEvent,
@@ -173,7 +175,11 @@ interface BridgeStoreValue {
     patch: { pinned?: boolean; locked?: boolean },
   ) => Promise<ForumThread>;
   setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
-  decideApproval: (id: string, decision: string, note?: string) => Promise<ApprovalRequest>;
+  decideApproval: (
+    id: string,
+    decisionOrInput: string | DecideApprovalInput,
+    note?: string,
+  ) => Promise<ApprovalRequest>;
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
   syncGitHub: () => Promise<void>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
@@ -264,10 +270,20 @@ const EMPTY_DISPATCH_CONTROL: DispatchControl = {
   updated_by: null,
 };
 
+export type ResolvedBridgeNavigation =
+  | { kind: 'route'; href: string }
+  | { kind: 'channel'; channel: string; seq?: number }
+  | { kind: 'quick_ref'; target: QuickRefTarget }
+  | { kind: 'not_found'; message: string };
+
 interface BridgeMediaValue {
   serverUrl: string;
   authToken: string;
   setQuickRef: (target: QuickRefTarget) => void;
+  copyText: (text: string, label?: string) => Promise<void>;
+  setActiveChannel: (channel: string) => void;
+  showToast: (message: string, tone?: ToastItem['tone']) => void;
+  resolveBridgeTarget: (target: BridgeLinkTarget) => ResolvedBridgeNavigation;
 }
 
 interface BridgeTypingValue {
@@ -588,6 +604,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const connectionStateRef = useRef<ConnectionState>(connectionState);
   const lastRenderedSyncRef = useRef<number | null>(null);
   const messagesRef = useRef<Message[]>(messages);
+  const itemsRef = useRef<WorkItem[]>(items);
+  const threadsRef = useRef<ForumThread[]>(threads);
   const loadingOlderRef = useRef<Set<string>>(new Set());
   const ackedSeqsRef = useRef<Set<number>>(new Set());
   const callerRef = useRef<CallerInfo | null>(caller);
@@ -603,6 +621,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   viewingChatRef.current = viewingChatTab;
   connectionStateRef.current = connectionState;
   messagesRef.current = messages;
+  itemsRef.current = items;
+  threadsRef.current = threads;
 
   const markSynced = useCallback((force = false) => {
     const now = Date.now();
@@ -1755,9 +1775,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const decideApprovalAction = useCallback(
-    async (id: string, decision: string, note?: string) => {
+    async (
+      id: string,
+      decisionOrInput: string | DecideApprovalInput,
+      note?: string,
+    ) => {
       try {
-        const res = await api.decideApproval(id, decision, note);
+        const res = await api.decideApproval(id, decisionOrInput, note);
         applyHubEvent({ type: 'approval_updated', data: res.approval });
         if (Platform.OS === 'ios') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -2245,13 +2269,97 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     ],
   );
 
+  const resolveBridgeTarget = useCallback(
+    (target: BridgeLinkTarget): ResolvedBridgeNavigation => {
+      switch (target.kind) {
+        case 'item': {
+          const needle = target.id.toLowerCase();
+          const matched = itemsRef.current.find(
+            (it) => it.id.toLowerCase() === needle || it.id.toLowerCase().startsWith(needle),
+          );
+          const resolvedId = matched?.id ?? (target.id.length >= 32 ? target.id : null);
+          if (resolvedId) {
+            return { kind: 'route', href: `/item/${encodeURIComponent(resolvedId)}` };
+          }
+          return { kind: 'not_found', message: `Task ${target.id} not found in current project` };
+        }
+        case 'thread': {
+          const needle = target.id.toLowerCase();
+          const matched = threadsRef.current.find(
+            (th) => th.id.toLowerCase() === needle || th.id.toLowerCase().startsWith(needle),
+          );
+          const resolvedId = matched?.id ?? (target.id.length >= 32 ? target.id : null);
+          if (resolvedId) {
+            const base = `/thread/${encodeURIComponent(resolvedId)}`;
+            return {
+              kind: 'route',
+              href: target.seq !== undefined ? `${base}?seq=${target.seq}` : base,
+            };
+          }
+          return { kind: 'not_found', message: `Thread ${target.id} not found in current project` };
+        }
+        case 'pr': {
+          const matched = itemsRef.current.find((it) => it.pr_number === target.prNumber);
+          if (matched) {
+            return { kind: 'route', href: `/item/${encodeURIComponent(matched.id)}` };
+          }
+          return { kind: 'quick_ref', target: { kind: 'pr', prNumber: target.prNumber } };
+        }
+        case 'message': {
+          const matched = messagesRef.current.find((m) => m.seq === target.seq);
+          if (!matched) {
+            return {
+              kind: 'not_found',
+              message: `Message #${target.seq} is not in loaded history`,
+            };
+          }
+          if (matched.channel.startsWith('thread:')) {
+            const tid = matched.channel.slice('thread:'.length);
+            return {
+              kind: 'route',
+              href: `/thread/${encodeURIComponent(tid)}?seq=${matched.seq}`,
+            };
+          }
+          if (matched.channel.startsWith('item:')) {
+            const iid = matched.channel.slice('item:'.length);
+            return {
+              kind: 'route',
+              href: `/item/${encodeURIComponent(iid)}`,
+            };
+          }
+          return {
+            kind: 'channel',
+            channel: matched.channel.replace(/^#/, ''),
+            seq: matched.seq,
+          };
+        }
+        case 'channel':
+          return {
+            kind: 'channel',
+            channel: target.channel,
+            ...(target.seq !== undefined ? { seq: target.seq } : {}),
+          };
+        case 'tab':
+          return {
+            kind: 'route',
+            href: target.tab === 'now' ? '/' : `/${target.tab}`,
+          };
+      }
+    },
+    [],
+  );
+
   const mediaValue = useMemo<BridgeMediaValue>(
     () => ({
       serverUrl,
       authToken: token,
       setQuickRef,
+      copyText,
+      setActiveChannel,
+      showToast,
+      resolveBridgeTarget,
     }),
-    [serverUrl, token],
+    [serverUrl, token, copyText, setActiveChannel, showToast, resolveBridgeTarget],
   );
 
   const callerAgentId = caller?.agent_id ?? null;

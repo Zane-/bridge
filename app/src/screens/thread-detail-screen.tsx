@@ -25,6 +25,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
@@ -47,10 +48,11 @@ import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
 import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
+import { formatThreadDeepLink } from '@/lib/bridge-links';
 import type { ThreadSearchCandidate, ThreadSearchMatch } from '@/lib/fuzzy-search';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
+import type { AgentPresence, ApprovalRequest, ForumThread, Message } from '@/types/bridge';
 
 interface ThreadComposerHandle {
   insertQuote: (markdown: string) => void;
@@ -139,6 +141,7 @@ export function ThreadDetailScreen({
   const {
     api,
     agents,
+    approvals,
     caller,
     connectionState,
     refreshAll,
@@ -152,6 +155,7 @@ export function ThreadDetailScreen({
     ackMessages,
     updateThread,
     copyHandoff,
+    copyText,
     showToast,
   } = useBridgeStore();
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
@@ -461,7 +465,7 @@ export function ThreadDetailScreen({
       highlightTimerRef.current = setTimeout(() => {
         highlightTimerRef.current = null;
         setHighlightedSeq(null);
-      }, 2200);
+      }, 2800);
     }
   }, []);
 
@@ -662,6 +666,24 @@ export function ThreadDetailScreen({
     void copyHandoff({ thread_id: thread.id }).finally(() => setCopyingHandoff(false));
   }, [copyHandoff, copyingHandoff, thread]);
 
+  const { approvalsBySeq, unlinkedThreadApprovals } = useMemo(() => {
+    const channel = `thread:${threadId}`;
+    const bySeq = new Map<number, ApprovalRequest[]>();
+    const replySeqs = new Set<number>(replies.map((r) => r.seq));
+    const unlinked: ApprovalRequest[] = [];
+    for (const apr of approvals) {
+      if (apr.channel !== channel) continue;
+      if (apr.message_seq != null && replySeqs.has(apr.message_seq)) {
+        const list = bySeq.get(apr.message_seq);
+        if (list) list.push(apr);
+        else bySeq.set(apr.message_seq, [apr]);
+      } else if (apr.state === 'pending') {
+        unlinked.push(apr);
+      }
+    }
+    return { approvalsBySeq: bySeq, unlinkedThreadApprovals: unlinked };
+  }, [approvals, replies, threadId]);
+
   const renderReply = useCallback(
     ({ item: reply }: { item: Message }) => {
       if (reply.seq === lastReplySeq) {
@@ -669,24 +691,48 @@ export function ThreadDetailScreen({
       }
       const agent = findAgent(reply.author_id);
       const displayName = reply.author_display || agent?.display_name || reply.author_id;
+      const linkedApprovals = approvalsBySeq.get(reply.seq);
+      if (!linkedApprovals || linkedApprovals.length === 0) {
+        return (
+          <MessageRow
+            item={reply}
+            displayName={displayName}
+            avatarUrl={agent?.avatar_url}
+            agentsById={agentsById}
+            pinBusy={pinningSeq === reply.seq}
+            variant="card"
+            foldLong
+            highlighted={highlightedSeq === reply.seq}
+            onQuote={handleQuoteReply}
+            onReply={handleReplyToMessage}
+            onTogglePin={handleTogglePinReply}
+          />
+        );
+      }
       return (
-        <MessageRow
-          item={reply}
-          displayName={displayName}
-          avatarUrl={agent?.avatar_url}
-          agentsById={agentsById}
-          pinBusy={pinningSeq === reply.seq}
-          variant="card"
-          foldLong
-          highlighted={highlightedSeq === reply.seq}
-          onQuote={handleQuoteReply}
-          onReply={handleReplyToMessage}
-          onTogglePin={handleTogglePinReply}
-        />
+        <View style={{ gap: spacing.xs }}>
+          <MessageRow
+            item={reply}
+            displayName={displayName}
+            avatarUrl={agent?.avatar_url}
+            agentsById={agentsById}
+            pinBusy={pinningSeq === reply.seq}
+            variant="card"
+            foldLong
+            highlighted={highlightedSeq === reply.seq}
+            onQuote={handleQuoteReply}
+            onReply={handleReplyToMessage}
+            onTogglePin={handleTogglePinReply}
+          />
+          {linkedApprovals.map((apr) => (
+            <ApprovalCard key={apr.id} approval={apr} compact />
+          ))}
+        </View>
       );
     },
     [
       agentsById,
+      approvalsBySeq,
       findAgent,
       handleQuoteReply,
       handleReplyToMessage,
@@ -812,6 +858,9 @@ export function ThreadDetailScreen({
                   excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
                 });
               }}
+              onCopyLink={() => {
+                void copyText(formatThreadDeepLink(thread), 'Copied thread link');
+              }}
               onTogglePin={() => void handleTogglePin()}
             />
           </View>
@@ -918,6 +967,15 @@ export function ThreadDetailScreen({
           </View>
         ) : null}
 
+        {/* Pending Decisions & Approvals not yet tied to a reply message */}
+        {unlinkedThreadApprovals.length > 0 ? (
+          <View style={{ gap: spacing.sm }}>
+            {unlinkedThreadApprovals.map((apr) => (
+              <ApprovalCard key={apr.id} approval={apr} compact />
+            ))}
+          </View>
+        ) : null}
+
         {/* Replies Heading */}
         <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
           {`Replies (${replies.length})`}
@@ -935,6 +993,7 @@ export function ThreadDetailScreen({
     colors.text,
     colors.textMuted,
     colors.textSecondary,
+    copyText,
     findAgent,
     handleResetThreadRoute,
     handleTogglePin,
@@ -943,6 +1002,7 @@ export function ThreadDetailScreen({
     resettingRouteId,
     thread,
     threadRoutes,
+    unlinkedThreadApprovals,
   ]);
 
   return (

@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 
+import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { CreateTaskModal } from '@/components/create-task-modal';
@@ -23,7 +24,7 @@ import {
 } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { WorkItem } from '@/types/bridge';
+import type { SessionRoute, WorkItem } from '@/types/bridge';
 
 function statusBadgeTone(status: WorkItem['status']): BadgeTone {
   switch (status) {
@@ -54,10 +55,12 @@ export function BoardScreen() {
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
-  const { items, agents, caller, activeProjectSlug, loading, refreshAll } = useBridgeStore();
+  const { items, agents, caller, sessionRoutes, activeProjectSlug, loading, refreshAll } =
+    useBridgeStore();
 
   const [manualSegment, setManualSegment] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [assignRunItem, setAssignRunItem] = useState<WorkItem | null>(null);
 
   useEffect(() => {
     setManualSegment(null);
@@ -94,6 +97,20 @@ export function BoardScreen() {
   const selectedSegment = manualSegment ?? defaultSegment;
   const canWrite = caller?.role !== 'read_only';
 
+  const routesByItemId = useMemo(() => {
+    const map = new Map<string, SessionRoute[]>();
+    for (const r of sessionRoutes) {
+      if (activeProjectSlug && r.project_slug !== activeProjectSlug) continue;
+      if (r.scope_key.startsWith('item:')) {
+        const iid = r.scope_key.slice(5);
+        const list = map.get(iid);
+        if (list) list.push(r);
+        else map.set(iid, [r]);
+      }
+    }
+    return map;
+  }, [activeProjectSlug, sessionRoutes]);
+
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
 
@@ -105,6 +122,9 @@ export function BoardScreen() {
     const acDone = ac.filter((c) => c.done).length;
     const subtasksCount = subtaskCountByParent[item.id] ?? 0;
     const blockersCount = item.blocked_by?.length ?? 0;
+    const itemRoutes = routesByItemId.get(item.id) ?? [];
+    const canDispatchRun =
+      canWrite && item.status !== 'merged' && item.status !== 'closed';
 
     return (
       <Pressable
@@ -176,7 +196,32 @@ export function BoardScreen() {
           </View>
         ) : null}
 
-        {/* Who is working on this? */}
+        {/* Active Scoped Runs on this item */}
+        {itemRoutes.length > 0 ? (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+            {itemRoutes.map((route) => {
+              const runAgent = findAgent(route.agent_id);
+              const tone: BadgeTone =
+                route.state === 'working'
+                  ? 'accent'
+                  : route.state === 'needs_input'
+                    ? 'warning'
+                    : route.state === 'failed'
+                      ? 'danger'
+                      : 'neutral';
+              return (
+                <Badge
+                  key={route.id}
+                  label={`${runAgent?.display_name || route.agent_id}: ${route.state.replace('_', ' ')}`}
+                  tone={tone}
+                  icon="terminal"
+                />
+              );
+            })}
+          </View>
+        ) : null}
+
+        {/* Who is working on this? + 1-tap Assign & Run */}
         <View
           style={{
             flexDirection: 'row',
@@ -202,9 +247,38 @@ export function BoardScreen() {
                 : `Unclaimed · ${owner?.display_name || item.author_id}`}
             </Text>
           </View>
-          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-            {lease ? `lease ${lease}` : formatRelativeTime(item.updated_at)}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            {canDispatchRun ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Assign and run ${item.title}`}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  setAssignRunItem(item);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: spacing.sm,
+                  paddingVertical: 4,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.accentSoft,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Icon name="terminal" size={11} color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700', fontSize: 11 }]}>
+                  Run
+                </Text>
+              </Pressable>
+            ) : null}
+            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+              {lease ? `lease ${lease}` : formatRelativeTime(item.updated_at)}
+            </Text>
+          </View>
         </View>
       </Pressable>
     );
@@ -316,6 +390,11 @@ export function BoardScreen() {
           visible={createOpen}
           onClose={() => setCreateOpen(false)}
           onCreated={(item) => router.push(`/item/${encodeURIComponent(item.id)}`)}
+        />
+        <AssignRunModal
+          visible={assignRunItem !== null}
+          item={assignRunItem}
+          onClose={() => setAssignRunItem(null)}
         />
       </View>
     );
@@ -452,6 +531,11 @@ export function BoardScreen() {
         visible={createOpen}
         onClose={() => setCreateOpen(false)}
         onCreated={(item) => router.push(`/item/${encodeURIComponent(item.id)}`)}
+      />
+      <AssignRunModal
+        visible={assignRunItem !== null}
+        item={assignRunItem}
+        onClose={() => setAssignRunItem(null)}
       />
     </View>
   );

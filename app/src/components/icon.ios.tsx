@@ -42,7 +42,8 @@ export type IconName =
   | 'file'
   | 'bell'
   | 'search'
-  | 'more';
+  | 'more'
+  | 'link';
 
 export interface IconProps {
   name: IconName;
@@ -93,6 +94,7 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   bell: { default: 'bell', filled: 'bell.fill' },
   search: { default: 'magnifyingglass' },
   more: { default: 'ellipsis' },
+  link: { default: 'link' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

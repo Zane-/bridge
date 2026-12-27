@@ -321,6 +321,8 @@ export interface SessionRoute {
   reset_at?: string | null;
 }
 
+export type ApprovalKind = 'approval' | 'decision';
+
 export type ApprovalState =
   | 'pending'
   | 'approved'
@@ -331,7 +333,16 @@ export type ApprovalState =
 
 export interface ApprovalOption {
   label: string;
-  approves: boolean;
+  approves?: boolean;
+  description?: string | null;
+  recommended?: boolean;
+}
+
+export interface DecideApprovalInput {
+  decision?: string;
+  selected_options?: string[];
+  other_text?: string;
+  note?: string;
 }
 
 export interface ApprovalRequest {
@@ -340,15 +351,22 @@ export interface ApprovalRequest {
   channel: string;
   message_seq?: number | null;
   requester_id: string;
+  kind?: ApprovalKind;
   action_kind: string;
   title: string;
   target: string;
   details: string;
   options: string[];
   option_specs?: ApprovalOption[];
+  multi_select?: boolean;
+  allow_other?: boolean;
+  min_selections?: number | null;
+  max_selections?: number | null;
   state: ApprovalState;
   decision?: string | null;
   decision_approved?: boolean | null;
+  selected_options?: string[];
+  decision_text?: string | null;
   decision_note?: string | null;
   decided_by?: string | null;
   decided_at?: string | null;

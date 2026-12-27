@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
@@ -21,6 +22,7 @@ import { Icon } from '@/components/icon';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
+import { formatItemDeepLink } from '@/lib/bridge-links';
 import {
   formatDurationRemaining,
   formatRelativeTime,
@@ -71,6 +73,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     reviewsByItem,
     reviewSummaries,
     messages,
+    sessionRoutes,
+    resetSessionRoute,
     caller,
     claimItem,
     releaseItem,
@@ -89,6 +93,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [commentText, setCommentText] = useState('');
   const [sendingComment, setSendingComment] = useState(false);
   const [subtaskModalOpen, setSubtaskModalOpen] = useState(false);
+  const [assignRunOpen, setAssignRunOpen] = useState(false);
+  const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
   const composerRef = useRef<MentionComposerHandle>(null);
 
@@ -292,6 +298,27 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     }
   };
 
+  const itemRoutes = useMemo(() => {
+    if (!item) return [];
+    const itemScope = `item:${item.id}`;
+    const prScope = item.pr_number ? `pr:${item.pr_number}` : null;
+    return sessionRoutes.filter(
+      (r) => r.scope_key === itemScope || (prScope !== null && r.scope_key === prScope),
+    );
+  }, [item, sessionRoutes]);
+
+  const handleResetItemRoute = async (routeId: string) => {
+    if (resettingRouteId) return;
+    setResettingRouteId(routeId);
+    try {
+      await resetSessionRoute(routeId);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to reset session', 'danger');
+    } finally {
+      setResettingRouteId(null);
+    }
+  };
+
   const handleSendComment = useCallback(
     async (composedBody: string) => {
       const body = composedBody.trim();
@@ -365,6 +392,29 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
 
           {item ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Copy link to task"
+                onPress={() => void copyText(formatItemDeepLink(item), 'Copied item link')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 36,
+                  paddingHorizontal: spacing.sm,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Icon name="link" size={14} color={colors.textSecondary} />
+                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                  Link
+                </Text>
+              </Pressable>
+
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Copy Handoff"
@@ -682,6 +732,166 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 ) : null}
               </View>
             </View>
+
+            {/* Scoped Agent Runs & 1-Tap Assign & Run */}
+            {itemRoutes.length > 0 ||
+            (caller?.role !== 'read_only' &&
+              item.status !== 'merged' &&
+              item.status !== 'closed') ? (
+              <View
+                style={{
+                  backgroundColor: colors.surface,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  padding: spacing.md,
+                  gap: spacing.sm,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: spacing.sm,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                    <Icon name="terminal" size={14} color={colors.accent} />
+                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                      {itemRoutes.length > 0
+                        ? `Scoped Agent Runs (${itemRoutes.length})`
+                        : 'Agent Dispatch'}
+                    </Text>
+                  </View>
+                  {caller?.role !== 'read_only' &&
+                  item.status !== 'merged' &&
+                  item.status !== 'closed' ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setAssignRunOpen(true)}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: 6,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.accent,
+                        opacity: pressed ? 0.8 : 1,
+                      })}
+                    >
+                      <Icon name="terminal" size={12} color={colors.onAccent} />
+                      <Text
+                        style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}
+                      >
+                        Assign & Run
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {itemRoutes.length === 0 ? (
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>
+                    Assign an agent to spin up an isolated worktree session directly on this item.
+                  </Text>
+                ) : (
+                  itemRoutes.map((route) => {
+                    const routeAgent = agents.find(
+                      (a) => a.agent_id.toLowerCase() === route.agent_id.toLowerCase(),
+                    );
+                    const isWorktreeEdit = route.permission_profile === 'worktree_edit';
+                    const canReset =
+                      caller?.role === 'admin' ||
+                      (caller?.agent_id &&
+                        caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+                    return (
+                      <View
+                        key={route.id}
+                        style={{
+                          backgroundColor: colors.surfaceRaised,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: colors.borderSubtle,
+                          padding: spacing.sm,
+                          gap: 4,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: spacing.xs,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              typography.caption,
+                              { color: colors.text, fontWeight: '600', flex: 1 },
+                            ]}
+                          >
+                            {`${routeAgent?.display_name || route.agent_id} (${route.runtime}) · ${route.turn_count} turns`}
+                          </Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                            <Badge
+                              label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
+                              tone={isWorktreeEdit ? 'accent' : 'muted'}
+                              icon={isWorktreeEdit ? 'code-branch' : undefined}
+                            />
+                            <Badge
+                              label={route.state.replace('_', ' ')}
+                              tone={
+                                route.state === 'working'
+                                  ? 'accent'
+                                  : route.state === 'failed'
+                                    ? 'danger'
+                                    : route.state === 'needs_input'
+                                      ? 'warning'
+                                      : 'neutral'
+                              }
+                            />
+                            {canReset ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                disabled={resettingRouteId === route.id}
+                                onPress={() => void handleResetItemRoute(route.id)}
+                                style={{
+                                  paddingHorizontal: spacing.sm,
+                                  paddingVertical: 3,
+                                  borderRadius: radius.sm,
+                                  borderWidth: 1,
+                                  borderColor: colors.border,
+                                  opacity: resettingRouteId === route.id ? 0.5 : 1,
+                                }}
+                              >
+                                <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                                  Reset
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        </View>
+                        {route.worktree_branch ? (
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                            <Icon name="code-branch" size={11} color={colors.accent} />
+                            <Text
+                              numberOfLines={1}
+                              selectable
+                              style={[typography.mono, { fontSize: 11, color: colors.textMuted, flex: 1 }]}
+                            >
+                              {route.worktree_branch}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+            ) : null}
 
             {/* Hierarchy & Blockers */}
             {parentItem || subtasks.length > 0 || blockerItems.length > 0 || (!item.parent_id && !isReadOnly) ? (
@@ -1346,6 +1556,12 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             initialParentId={item.id}
             onClose={() => setSubtaskModalOpen(false)}
             onCreated={(sub) => router.push(`/item/${encodeURIComponent(sub.id)}`)}
+          />
+          <AssignRunModal
+            visible={assignRunOpen}
+            item={item}
+            onClose={() => setAssignRunOpen(false)}
+            onDispatched={() => void loadItem()}
           />
         </>
       )}

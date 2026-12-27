@@ -36,6 +36,7 @@ export interface MessageActionsProps {
   pinBusy?: boolean;
   onQuote: () => void;
   onReply: () => void;
+  onCopyLink?: () => void;
   onTogglePin?: () => void;
 }
 
@@ -44,6 +45,7 @@ export const MessageActions = React.memo(function MessageActions({
   pinBusy = false,
   onQuote,
   onReply,
+  onCopyLink,
   onTogglePin,
 }: MessageActionsProps) {
   const { colors } = useAppTheme();
@@ -119,6 +121,36 @@ export const MessageActions = React.memo(function MessageActions({
           Reply
         </Text>
       </Pressable>
+
+      {onCopyLink ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Copy link to message"
+          hitSlop={6}
+          onPress={() => {
+            triggerHaptic();
+            onCopyLink();
+          }}
+          style={({ pressed }) => ({
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            minHeight: 28,
+            borderRadius: radius.sm,
+            borderCurve: 'continuous',
+            backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
+            borderWidth: 1,
+            borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
+          })}
+        >
+          <Icon name="link" size={12} color={colors.textSecondary} />
+          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '500' }]}>
+            Link
+          </Text>
+        </Pressable>
+      ) : null}
 
       {onTogglePin ? (
         <Pressable

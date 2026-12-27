@@ -47,6 +47,7 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   bell: '🔔',
   search: '⌕',
   more: '⋯',
+  link: '🔗',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

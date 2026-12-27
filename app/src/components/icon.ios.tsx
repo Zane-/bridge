@@ -40,7 +40,9 @@ export type IconName =
   | 'photo'
   | 'clipboard'
   | 'file'
-  | 'bell';
+  | 'bell'
+  | 'search'
+  | 'more';
 
 export interface IconProps {
   name: IconName;
@@ -89,6 +91,8 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   clipboard: { default: 'doc.on.clipboard' },
   file: { default: 'doc.text' },
   bell: { default: 'bell', filled: 'bell.fill' },
+  search: { default: 'magnifyingglass' },
+  more: { default: 'ellipsis' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

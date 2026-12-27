@@ -18,7 +18,11 @@ import type {
   MarkReleaseSeenResponse,
   Message,
   MessageReadEvent,
+  NotificationPreferences,
+  NotificationsSettingsResponse,
   Priority,
+  ProjectChannel,
+  RedactedPushDevice,
   ReleasesResponse,
   ReviewFinding,
   ReviewQueueEntry,
@@ -27,6 +31,7 @@ import type {
   SessionResponse,
   SessionRoute,
   SessionState,
+  TestPushReport,
   ThreadDetailResponse,
   ThreadFollow,
   TypingIndicator,
@@ -402,6 +407,43 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getAgentTelemetry: (project?: string) =>
       request<AgentTelemetryResponse>('GET', `/api/telemetry/agents${buildQuery({ project })}`),
+
+    getNotificationPrefs: () =>
+      request<NotificationsSettingsResponse>('GET', '/api/notifications/prefs'),
+
+    updateNotificationPrefs: (
+      patch: Partial<
+        Pick<
+          NotificationPreferences,
+          'enabled' | 'direct_mentions' | 'followed_threads' | 'prs_merged' | 'needs_you'
+        >
+      >,
+    ) => request<NotificationsSettingsResponse>('PATCH', '/api/notifications/prefs', patch),
+
+    registerPushDevice: (payload: {
+      platform: 'ios' | 'android' | 'web';
+      device_token: string;
+      bundle_id: string;
+      sandbox: boolean;
+      device_name?: string;
+    }) => request<RedactedPushDevice>('POST', '/api/push/devices', payload),
+
+    unregisterPushDevice: (deviceToken: string) =>
+      request<{ removed: boolean }>(
+        'DELETE',
+        `/api/push/devices${buildQuery({ device_token: deviceToken })}`,
+      ),
+
+    sendTestPush: () => request<TestPushReport>('POST', '/api/push/test', {}),
+
+    listChannels: (project: string) =>
+      request<ProjectChannel[]>('GET', `/api/channels${buildQuery({ project })}`),
+
+    createChannel: (projectSlug: string, name: string) =>
+      request<ProjectChannel>('POST', '/api/channels', {
+        project_slug: projectSlug,
+        name,
+      }),
   };
 }
 

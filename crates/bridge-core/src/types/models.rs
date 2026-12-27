@@ -875,3 +875,76 @@ pub struct ReleaseSeen {
     /// RFC 3339 UTC timestamp when first marked seen.
     pub seen_at: String,
 }
+
+/// Per-user push notification preferences stored on the Hub.
+#[allow(clippy::struct_excessive_bools)] // Independent user preference toggles for orthogonal event categories
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPreferences {
+    /// Normalized user or agent ID owning these preferences.
+    pub agent_id: String,
+    /// Master switch enabling push notifications for this user.
+    pub enabled: bool,
+    /// Notify when directly `@mentioned` or targeted by `@all`.
+    pub direct_mentions: bool,
+    /// Notify on new replies in forum threads this user follows.
+    pub followed_threads: bool,
+    /// Notify when a tracked PR / work item transitions to `merged`.
+    pub prs_merged: bool,
+    /// Notify on items needing attention (new approvals/decisions, `needs_input` sessions, blocked/changes-requested PRs).
+    pub needs_you: bool,
+    /// RFC 3339 UTC timestamp of the last update.
+    pub updated_at: String,
+}
+
+impl NotificationPreferences {
+    /// Returns the default enabled notification preferences for `agent_id`.
+    #[must_use]
+    pub fn defaults_for(agent_id: impl Into<String>) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            enabled: true,
+            direct_mentions: true,
+            followed_threads: true,
+            prs_merged: true,
+            needs_you: true,
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// Registered mobile/native push notification device token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushDevice {
+    /// Unique device registration ID.
+    pub id: String,
+    /// Authenticated user or agent ID owning this device.
+    pub agent_id: String,
+    /// Device platform (`"ios"`, `"android"`, `"web"`).
+    pub platform: String,
+    /// Native push token (e.g. hex APNs device token).
+    pub device_token: String,
+    /// App bundle identifier used as APNs `apns-topic` (e.g. `"com.zanebilous.bridge"`).
+    pub bundle_id: String,
+    /// Whether this token targets the APNs sandbox (`api.sandbox.push.apple.com`).
+    pub sandbox: bool,
+    /// Optional human-friendly device label (e.g. `"Zane's iPhone"`).
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC last registration/refresh timestamp.
+    pub updated_at: String,
+}
+
+/// Persisted project chat channel (in addition to default channels and channels with messages).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectChannel {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Lowercase channel slug (e.g. `"deployments"`).
+    pub name: String,
+    /// Authenticated creator ID.
+    pub created_by: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+}

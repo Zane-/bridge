@@ -2,6 +2,7 @@ export { AgentsSettingsSection } from './agents-settings-section';
 export { AppearanceSettingsSection } from './appearance-settings-section';
 export { ChangelogSettingsSection } from './changelog-settings-section';
 export { McpSettingsSection } from './mcp-settings-section';
+export { NotificationsSettingsSection } from './notifications-settings-section';
 export { ProjectSettingsSection } from './project-settings-section';
 export { SessionSettingsSection } from './session-settings-section';
 export {

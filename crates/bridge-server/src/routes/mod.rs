@@ -7,6 +7,7 @@ mod dispatch;
 mod events;
 mod handoff;
 mod items;
+mod notifications;
 mod releases;
 mod telemetry;
 mod workspace;
@@ -107,6 +108,22 @@ pub fn api_router() -> Router<AppState> {
             post(approvals::set_thread_follow),
         )
         .merge(approval_and_dispatch_routes())
+        // Custom project chat channels
+        .route(
+            "/api/channels",
+            get(notifications::list_channels).post(notifications::create_channel),
+        )
+        // Push notifications & per-user notification preferences
+        .route(
+            "/api/notifications/prefs",
+            get(notifications::get_notification_prefs)
+                .patch(notifications::update_notification_prefs),
+        )
+        .route(
+            "/api/push/devices",
+            post(notifications::register_push_device).delete(notifications::unregister_push_device),
+        )
+        .route("/api/push/test", post(notifications::send_test_push))
         // Budgeted portable handoff packets
         .route("/api/handoff", get(handoff::get_handoff))
         // Live Server-Sent Events stream

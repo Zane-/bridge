@@ -27,6 +27,7 @@ use crate::hooks::{
     check_gh_available,
 };
 use crate::http::build_router;
+use crate::push::{PushService, run_push_worker};
 use crate::state::AppState;
 
 /// Resolves effective [`BridgeConfig`] by loading `--config` (if given), merging CLI overrides,
@@ -148,6 +149,11 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         AuthConfig::fail_closed()
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let data_dir = cfg
+        .db_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let push_service = Arc::new(PushService::from_env(&data_dir));
     let state = AppState::new(
         Arc::clone(&store_dyn),
         hooks,
@@ -155,6 +161,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         bridges.clone(),
         hub_public_url,
     )
+    .with_push(Arc::clone(&push_service))
     .with_shutdown(shutdown_rx.clone());
     let router = build_router(state);
 
@@ -212,6 +219,15 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         shutdown_rx.clone(),
     ) {
         bridge_handles.push(dispatch_handle);
+    }
+
+    {
+        let push_store = Arc::clone(&store_dyn);
+        let push_svc = Arc::clone(&push_service);
+        let push_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            run_push_worker(push_store, push_svc, push_rx).await;
+        }));
     }
 
     info!(

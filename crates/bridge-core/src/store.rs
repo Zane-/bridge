@@ -10,9 +10,10 @@ use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
     ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent,
-    ItemKind, ItemStatus, Message, MessageSource, PermissionProfile, Priority, Project,
-    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
-    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ItemKind, ItemStatus, Message, MessageSource, NotificationPreferences, PermissionProfile,
+    Priority, Project, ProjectChannel, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding,
+    ReviewRecord, ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
+    TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
@@ -792,6 +793,60 @@ impl std::fmt::Debug for CreatedToken {
     }
 }
 
+/// Input for [`BridgeStore::update_notification_prefs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateNotificationPreferences {
+    /// Authenticated user or agent ID whose preferences are updated.
+    pub agent_id: String,
+    /// Optional master enable toggle.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional direct-mentions toggle.
+    #[serde(default)]
+    pub direct_mentions: Option<bool>,
+    /// Optional followed-threads toggle.
+    #[serde(default)]
+    pub followed_threads: Option<bool>,
+    /// Optional PRs-merged toggle.
+    #[serde(default)]
+    pub prs_merged: Option<bool>,
+    /// Optional needs-you toggle.
+    #[serde(default)]
+    pub needs_you: Option<bool>,
+}
+
+/// Input for [`BridgeStore::register_push_device`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterPushDevice {
+    /// Authenticated user or agent ID owning this device.
+    pub agent_id: String,
+    /// Device platform (`"ios"`, `"android"`, `"web"`).
+    pub platform: String,
+    /// Native push device token (hex APNs token on iOS).
+    pub device_token: String,
+    /// App bundle identifier used as APNs topic.
+    pub bundle_id: String,
+    /// Whether this token targets the APNs sandbox host.
+    #[serde(default = "default_true")]
+    pub sandbox: bool,
+    /// Optional human-friendly device name.
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+impl std::fmt::Debug for RegisterPushDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterPushDevice")
+            .field("agent_id", &self.agent_id)
+            .field("platform", &self.platform)
+            .field("device_token", &"[REDACTED]")
+            .field("bundle_id", &self.bundle_id)
+            .field("sandbox", &self.sandbox)
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
 /// Persistent state and event bus contract for Bridge.
 #[async_trait]
 pub trait BridgeStore: Send + Sync {
@@ -1233,6 +1288,88 @@ pub trait BridgeStore: Send + Sync {
         let _ = (id, actor_id, is_admin);
         Err(crate::BridgeError::Storage(
             "cancel_approval is not implemented for this store".to_string(),
+        ))
+    }
+
+    // --- Push notifications & per-user preferences ---
+
+    /// Loads per-user notification preferences, falling back to enabled defaults when unset.
+    async fn get_notification_prefs(
+        &self,
+        agent_id: &str,
+    ) -> BridgeResult<NotificationPreferences> {
+        Ok(NotificationPreferences::defaults_for(agent_id))
+    }
+
+    /// Updates one or more notification preference switches for `input.agent_id`.
+    async fn update_notification_prefs(
+        &self,
+        input: UpdateNotificationPreferences,
+    ) -> BridgeResult<NotificationPreferences> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "update_notification_prefs is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Registers or refreshes a native push device token for `input.agent_id`.
+    async fn register_push_device(&self, input: RegisterPushDevice) -> BridgeResult<PushDevice> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "register_push_device is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Unregisters a push device token (scoped to `agent_id` when non-empty; empty removes any owner).
+    async fn unregister_push_device(
+        &self,
+        agent_id: Option<&str>,
+        device_token: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (agent_id, device_token);
+        Ok(false)
+    }
+
+    /// Lists registered push devices (all devices when `agent_id` is `None`).
+    async fn list_push_devices(&self, agent_id: Option<&str>) -> BridgeResult<Vec<PushDevice>> {
+        let _ = agent_id;
+        Ok(Vec::new())
+    }
+
+    /// Updates a device's APNs `sandbox` flag after automatic endpoint fallback.
+    async fn update_push_device_sandbox(
+        &self,
+        device_token: &str,
+        sandbox: bool,
+    ) -> BridgeResult<()> {
+        let _ = (device_token, sandbox);
+        Ok(())
+    }
+
+    /// Lists user/agent IDs currently following `thread_id`.
+    async fn list_thread_followers(&self, thread_id: &str) -> BridgeResult<Vec<String>> {
+        let _ = thread_id;
+        Ok(Vec::new())
+    }
+
+    // --- Custom project channels ---
+
+    /// Lists explicitly created channels for `project_slug`.
+    async fn list_channels(&self, project_slug: &str) -> BridgeResult<Vec<ProjectChannel>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Creates (idempotently) a named chat channel under `project_slug`.
+    async fn create_channel(
+        &self,
+        project_slug: &str,
+        name: &str,
+        created_by: &str,
+    ) -> BridgeResult<ProjectChannel> {
+        let _ = (project_slug, name, created_by);
+        Err(crate::BridgeError::Storage(
+            "create_channel is not implemented for this store".to_string(),
         ))
     }
 

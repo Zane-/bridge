@@ -20,6 +20,7 @@ import {
   AppearanceSettingsSection,
   ChangelogSettingsSection,
   McpSettingsSection,
+  NotificationsSettingsSection,
   ProjectSettingsSection,
   SessionSettingsSection,
   SETTINGS_CATEGORIES,
@@ -52,6 +53,7 @@ export function HubScreen() {
     caller,
     connectionState,
     devNoAuth,
+    notificationPrefs,
     latestRelease,
     hasUnseenRelease,
     openWhatsNew,
@@ -102,6 +104,8 @@ export function HubScreen() {
         return <ProjectSettingsSection />;
       case 'agents':
         return <AgentsSettingsSection />;
+      case 'notifications':
+        return <NotificationsSettingsSection />;
       case 'appearance':
         return <AppearanceSettingsSection />;
       case 'mcp':
@@ -413,6 +417,15 @@ export function HubScreen() {
           <SettingsGroup title="Preferences">
             <SettingsRow
               isFirst
+              icon="bell"
+              iconTone="accent"
+              title="Notifications"
+              subtitle="iOS push for mentions, threads, PR merges, decisions"
+              value={notificationPrefs?.enabled === false ? 'Off' : 'On'}
+              showChevron
+              onPress={() => setSelectedModule('notifications')}
+            />
+            <SettingsRow
               icon={mode === 'dark' ? 'moon' : 'sun'}
               iconTone="accent"
               title="Dark Mode"

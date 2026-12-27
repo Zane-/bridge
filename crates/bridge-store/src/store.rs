@@ -13,11 +13,12 @@ use bridge_core::{
     CreateItem, CreateThread, CreateToken, CreatedToken, DEFAULT_TYPING_TTL_SECS,
     DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchControl, DispatchRouteFilter, DispatchRun,
     ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message,
-    MessageReadEvent, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent,
-    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord,
-    SessionRoute, SessionState, SetTyping, StoredAttachment, SubmitReview, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateItem, UpdateThread, UpsertProject, WorkItem,
-    is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    MessageReadEvent, MessageSource, NotificationPreferences, PostMessage, Project, ProjectChannel,
+    PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
+    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, SessionRoute, SessionState,
+    SetTyping, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateItem, UpdateNotificationPreferences, UpdateThread, UpsertProject,
+    WorkItem, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -26,8 +27,8 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, dispatch, items, locks, messages, projects, releases, reviews, schema,
-    threads, tokens,
+    approvals, attachments, dispatch, items, locks, messages, notifications, projects, releases,
+    reviews, schema, threads, tokens,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -895,6 +896,82 @@ impl BridgeStore for SqliteStore {
             .await?;
         self.emit(HubEvent::ApprovalUpdated(cancelled.clone()));
         Ok(cancelled)
+    }
+
+    async fn get_notification_prefs(
+        &self,
+        agent_id: &str,
+    ) -> BridgeResult<NotificationPreferences> {
+        let agent = agent_id.to_string();
+        self.with_conn(move |conn| notifications::get_notification_prefs(conn, &agent))
+            .await
+    }
+
+    async fn update_notification_prefs(
+        &self,
+        input: UpdateNotificationPreferences,
+    ) -> BridgeResult<NotificationPreferences> {
+        self.with_conn(move |conn| notifications::update_notification_prefs(conn, &input))
+            .await
+    }
+
+    async fn register_push_device(&self, input: RegisterPushDevice) -> BridgeResult<PushDevice> {
+        self.with_conn(move |conn| notifications::register_push_device(conn, &input))
+            .await
+    }
+
+    async fn unregister_push_device(
+        &self,
+        agent_id: Option<&str>,
+        device_token: &str,
+    ) -> BridgeResult<bool> {
+        let owner = agent_id.map(ToString::to_string);
+        let token = device_token.to_string();
+        self.with_conn(move |conn| {
+            notifications::unregister_push_device(conn, owner.as_deref(), &token)
+        })
+        .await
+    }
+
+    async fn list_push_devices(&self, agent_id: Option<&str>) -> BridgeResult<Vec<PushDevice>> {
+        let owner = agent_id.map(ToString::to_string);
+        self.with_conn(move |conn| notifications::list_push_devices(conn, owner.as_deref()))
+            .await
+    }
+
+    async fn update_push_device_sandbox(
+        &self,
+        device_token: &str,
+        sandbox: bool,
+    ) -> BridgeResult<()> {
+        let token = device_token.to_string();
+        self.with_conn(move |conn| notifications::update_push_device_sandbox(conn, &token, sandbox))
+            .await
+    }
+
+    async fn list_thread_followers(&self, thread_id: &str) -> BridgeResult<Vec<String>> {
+        let tid = thread_id.to_string();
+        self.with_conn(move |conn| notifications::list_thread_followers(conn, &tid))
+            .await
+    }
+
+    async fn list_channels(&self, project_slug: &str) -> BridgeResult<Vec<ProjectChannel>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| notifications::list_channels(conn, &slug))
+            .await
+    }
+
+    async fn create_channel(
+        &self,
+        project_slug: &str,
+        name: &str,
+        created_by: &str,
+    ) -> BridgeResult<ProjectChannel> {
+        let slug = project_slug.to_string();
+        let name = name.to_string();
+        let actor = created_by.to_string();
+        self.with_conn(move |conn| notifications::create_channel(conn, &slug, &name, &actor))
+            .await
     }
 
     async fn create_token(&self, input: CreateToken) -> BridgeResult<CreatedToken> {

@@ -8,6 +8,7 @@ use tokio::sync::watch;
 
 use crate::auth::AuthConfig;
 use crate::hooks::BridgeRuntimeStatus;
+use crate::push::PushService;
 
 /// Shared state cloned across all REST, SSE, and auth middleware handlers.
 #[derive(Clone)]
@@ -20,6 +21,8 @@ pub struct AppState {
     pub auth: AuthConfig,
     /// Runtime health status for GitHub and Discord bridges.
     pub bridges: BridgeRuntimeStatus,
+    /// Direct APNs push notification service.
+    pub push: Arc<PushService>,
     /// Public or local base URL used when generating client configuration snippets.
     pub hub_public_url: String,
     /// Graceful server shutdown signal used to close open SSE streams immediately on exit.
@@ -42,9 +45,17 @@ impl AppState {
             hooks,
             auth,
             bridges,
+            push: Arc::new(PushService::disabled()),
             hub_public_url: hub_public_url.into(),
             shutdown_rx,
         }
+    }
+
+    /// Attaches a configured [`PushService`] for direct APNs delivery.
+    #[must_use]
+    pub fn with_push(mut self, push: Arc<PushService>) -> Self {
+        self.push = push;
+        self
     }
 
     /// Attaches a live shutdown signal receiver so open SSE streams terminate on server exit.

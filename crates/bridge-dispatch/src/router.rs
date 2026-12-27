@@ -73,32 +73,72 @@ pub const fn is_trusted_source(source: MessageSource) -> bool {
     )
 }
 
-/// Returns `true` for hub-generated messages (e.g. `[Unblocked]` wakeups): `source = system`
-/// authored by the reserved [`SYSTEM_AUTHOR_ID`]. These are never admin-authored, so the turn
-/// they start always resolves to `ReadReviewReply`.
-#[must_use]
-pub fn is_bridge_system_message(msg: &Message) -> bool {
-    msg.source == MessageSource::System
-        && msg.author_id.trim().eq_ignore_ascii_case(SYSTEM_AUTHOR_ID)
-        && msg.author_role == Some(AgentRole::Agent)
-}
-
 /// Returns `true` strictly when the author role is a verified `Admin` or `Agent`.
 #[must_use]
 pub const fn is_trusted_role(role: Option<AgentRole>) -> bool {
     matches!(role, Some(AgentRole::Admin | AgentRole::Agent))
 }
 
-/// Resolves the effective [`PermissionProfile`] for a single dispatched turn.
+/// Returns `true` when `body` begins with an explicit read-only mode directive
+/// (`[mode: discuss]` or `[mode: plan]`, case-insensitive) set by the composer mode toggle.
+#[must_use]
+pub fn message_requests_read_only_mode(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    trimmed
+        .get(..15)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[mode: discuss]"))
+        || trimmed
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[mode: plan]"))
+}
+
+/// Resolves the effective [`PermissionProfile`] for a single dispatched turn on a project.
 ///
-/// Escalation to [`PermissionProfile::WorktreeEdit`] requires ALL of:
+/// Escalation to [`PermissionProfile::WorktreeEdit`] requires:
 /// 1. Explicit opt-in in local `dispatch.toml` (`configured == WorktreeEdit`)
 /// 2. Runtime driver support (`driver_max == WorktreeEdit`)
-/// 3. Verified human `Admin` trigger (`human_triggered && trigger_author_role == Some(Admin)`)
-/// 4. Direct authenticated human transport (`MessageSource::Web | MessageSource::Mcp` — NEVER
-///    `Dispatched`, `Discord`, `Github`, or `System`)
+/// 3. Trusted internal Bridge trigger:
+///    - Verified human `Admin` over `Web | Mcp` (always permitted), OR
+///    - When `allow_agent_worktree_edit` is `true` for the project: verified `Agent` over
+///      `Web | Mcp | Dispatched` (uniform thread/item sessions for peer handoffs & reviews)
 ///
-/// Agent-to-agent and non-admin turns automatically stay in `ReadReviewReply`.
+/// Untrusted external transports (`Discord`, `GitHub`, `System`) and non-`Admin`/`Agent` roles
+/// NEVER escalate to `WorktreeEdit`.
+#[must_use]
+pub const fn resolve_turn_permission_profile_for_project(
+    configured: PermissionProfile,
+    driver_max: PermissionProfile,
+    human_triggered: bool,
+    trigger_source: MessageSource,
+    trigger_author_role: Option<AgentRole>,
+    allow_agent_worktree_edit: bool,
+) -> PermissionProfile {
+    if !matches!(configured, PermissionProfile::WorktreeEdit)
+        || !matches!(driver_max, PermissionProfile::WorktreeEdit)
+    {
+        return PermissionProfile::ReadReviewReply;
+    }
+
+    let direct_admin_trigger = human_triggered
+        && matches!(trigger_author_role, Some(AgentRole::Admin))
+        && matches!(trigger_source, MessageSource::Web | MessageSource::Mcp);
+    let trusted_agent_trigger = allow_agent_worktree_edit
+        && matches!(trigger_author_role, Some(AgentRole::Agent))
+        && matches!(
+            trigger_source,
+            MessageSource::Web | MessageSource::Mcp | MessageSource::Dispatched
+        );
+
+    if direct_admin_trigger || trusted_agent_trigger {
+        PermissionProfile::WorktreeEdit
+    } else {
+        PermissionProfile::ReadReviewReply
+    }
+}
+
+/// Resolves the effective [`PermissionProfile`] for a single dispatched turn (strict admin-only
+/// escalation; use [`resolve_turn_permission_profile_for_project`] when a project opts into
+/// uniform agent `worktree_edit` thread sessions).
 #[must_use]
 pub const fn resolve_turn_permission_profile(
     configured: PermissionProfile,
@@ -107,17 +147,25 @@ pub const fn resolve_turn_permission_profile(
     trigger_source: MessageSource,
     trigger_author_role: Option<AgentRole>,
 ) -> PermissionProfile {
-    let direct_admin_trigger = human_triggered
-        && matches!(trigger_author_role, Some(AgentRole::Admin))
-        && matches!(trigger_source, MessageSource::Web | MessageSource::Mcp);
-    if matches!(configured, PermissionProfile::WorktreeEdit)
-        && matches!(driver_max, PermissionProfile::WorktreeEdit)
-        && direct_admin_trigger
-    {
-        PermissionProfile::WorktreeEdit
-    } else {
-        PermissionProfile::ReadReviewReply
-    }
+    resolve_turn_permission_profile_for_project(
+        configured,
+        driver_max,
+        human_triggered,
+        trigger_source,
+        trigger_author_role,
+        false,
+    )
+}
+
+/// Returns `true` for hub-generated system messages (e.g. blocker wakeups): `System` source,
+/// authored by the reserved `bridge` handle with role `Agent`. REST rejects clients posting as
+/// `System` or `bridge`, so only the hub can produce these. They may trigger a dispatch, but
+/// `System` triggers always resolve to `ReadReviewReply`.
+#[must_use]
+pub fn is_bridge_system_message(msg: &Message) -> bool {
+    msg.source == MessageSource::System
+        && msg.author_id.trim().eq_ignore_ascii_case(SYSTEM_AUTHOR_ID)
+        && msg.author_role == Some(AgentRole::Agent)
 }
 
 /// Evaluates whether `msg` explicitly addresses `agent` via `@agent_id`, `@display_name`, or `@all`.

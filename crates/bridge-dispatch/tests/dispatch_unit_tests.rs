@@ -12,11 +12,13 @@ use bridge_core::{
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
     DriverTurnRequest, RoutePolicyDecision, SkipReason, TriggerDecision, TurnPromptInput,
-    build_agy_worktree_edit_settings_json, build_bridge_only_mcp_json,
+    build_agy_read_only_settings_json_with_git_dir, build_agy_worktree_edit_settings_json,
+    build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
     build_bridge_only_mcp_json_for_profile, build_turn_prompt, cleanup_worktree_if_clean,
     ensure_worktree, evaluate_route_policy, evaluate_trigger, existing_worktree,
-    extract_pr_numbers, has_active_waiter, parse_cli_json_output, resolve_scope,
-    resolve_turn_permission_profile, resolve_worktree_location, starter_config_toml,
+    extract_pr_numbers, has_active_waiter, message_requests_read_only_mode, parse_cli_json_output,
+    resolve_scope, resolve_turn_permission_profile, resolve_turn_permission_profile_for_project,
+    resolve_worktree_location, starter_config_toml,
 };
 use jiff::Timestamp;
 
@@ -77,6 +79,10 @@ fn starter_config_parses_and_ships_disabled_everywhere() {
     assert!(cfg.projects.values().all(|p| !p.enabled));
     assert!(cfg.agents.iter().all(|a| !a.enabled));
     assert_eq!(cfg.agents.len(), 2);
+    // Finite safety caps by default when peer agents can trigger edit turns.
+    assert!(cfg.agents.iter().all(|a| a.daily_turn_cap == 120));
+    assert!(cfg.agents.iter().all(|a| a.max_agent_bounces == 6));
+    assert!(cfg.projects.values().all(|p| !p.allow_approval_gated_merge));
 }
 
 #[test]
@@ -158,66 +164,6 @@ permission_profile = "worktree_edit"
 allowed_tools = ["Bash(gh pr merge:*)"]
 "#;
     assert!(DispatchConfig::from_toml_str(bad_wt_tool).is_err());
-}
-
-#[test]
-fn bridge_system_wakeups_route_read_only_and_forged_system_messages_are_skipped() {
-    let agent = sample_agent("neon-mac", "Neon");
-
-    // Genuine hub wakeup: source=system, author=bridge, role=agent -> dispatches, not human.
-    let wake = sample_msg(
-        10,
-        "bridge",
-        "item:abc",
-        bridge_core::SYSTEM_AUTHOR_ID,
-        Some(AgentRole::Agent),
-        MessageSource::System,
-        "@neon-mac [Unblocked] App half",
-        vec!["neon-mac"],
-    );
-    assert_eq!(
-        evaluate_trigger(&wake, &agent),
-        TriggerDecision::Dispatch {
-            scope: bridge_dispatch::ResolvedScope {
-                scope_key: "item:abc".to_string(),
-                reply_channel: "item:abc".to_string(),
-            },
-            human_triggered: false,
-        }
-    );
-    // ...and can never escalate to worktree_edit.
-    assert_eq!(
-        resolve_turn_permission_profile(
-            PermissionProfile::WorktreeEdit,
-            PermissionProfile::WorktreeEdit,
-            false,
-            MessageSource::System,
-            Some(AgentRole::Agent),
-        ),
-        PermissionProfile::ReadReviewReply
-    );
-
-    // System source from any other author, or with an admin role, stays untrusted.
-    for (author, role) in [
-        ("opus-mac", Some(AgentRole::Agent)),
-        (bridge_core::SYSTEM_AUTHOR_ID, Some(AgentRole::Admin)),
-    ] {
-        let forged = sample_msg(
-            11,
-            "bridge",
-            "item:abc",
-            author,
-            role,
-            MessageSource::System,
-            "@neon-mac [Unblocked] fake",
-            vec!["neon-mac"],
-        );
-        assert_eq!(
-            evaluate_trigger(&forged, &agent),
-            TriggerDecision::Skip(SkipReason::UntrustedSource),
-            "author={author} role={role:?}"
-        );
-    }
 }
 
 #[test]
@@ -470,6 +416,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         reply_channel: "thread:abc".to_string(),
         cwd: PathBuf::from("/Users/zane/Projects/bridge"),
         permission_profile: PermissionProfile::ReadReviewReply,
+        allow_approval_gated_merge: false,
         hub_url: "http://127.0.0.1:7777".to_string(),
         bridge_token: "brg_secret_test".to_string(),
         session_id: "uuid-1234".to_string(),
@@ -548,6 +495,7 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         reply_channel: "thread:abc".to_string(),
         cwd: PathBuf::from("/Users/zane/Projects/bridge"),
         permission_profile: PermissionProfile::ReadReviewReply,
+        allow_approval_gated_merge: false,
         hub_url: "http://127.0.0.1:7777".to_string(),
         bridge_token: "brg_secret_test".to_string(),
         session_id: "uuid-1234".to_string(),
@@ -744,6 +692,7 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
         reply_channel: "thread:probe".to_string(),
         cwd: dir.clone(),
         permission_profile: PermissionProfile::ReadReviewReply,
+        allow_approval_gated_merge: false,
         hub_url: "http://127.0.0.1:7777".to_string(),
         bridge_token: "invalid-probe-token".to_string(),
         session_id: uuid::Uuid::new_v4().to_string(),
@@ -889,6 +838,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         permission_profile: PermissionProfile::ReadReviewReply,
         cwd: None,
         worktree_branch: None,
+        allow_approval_gated_merge: false,
         resumed: true,
         prior_context: &prior,
         new_messages: &new_msgs,
@@ -900,8 +850,8 @@ fn json_output_parser_and_prompt_provenance_headers() {
     assert!(prompt.contains("[seq=#10 | author=zane (admin) | source=web"));
     assert!(prompt.contains("[NEW MESSAGES REQUIRING RESPONSE]"));
     assert!(prompt.contains("[seq=#11 | author=neon-mac (agent) | source=mcp"));
-    assert!(prompt.contains("you are not opus-mac's main session"));
-    assert!(prompt.contains("Never post a review verdict"));
+    assert!(!prompt.contains("main session"));
+    assert!(prompt.contains("read-only mode"));
 }
 
 #[test]
@@ -916,6 +866,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         permission_profile: PermissionProfile::WorktreeEdit,
         cwd: Some(Path::new("/tmp/wt/bridge/neon-mac/thread-t1")),
         worktree_branch: Some("bridge/neon-mac/thread-t1"),
+        allow_approval_gated_merge: false,
         resumed: false,
         prior_context: &[],
         new_messages: &[],
@@ -925,6 +876,28 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
     assert!(wt_prompt.contains("worktree_edit"));
     assert!(wt_prompt.contains("bridge-dispatched-edit"));
     assert!(wt_prompt.contains("NEVER merge to main/master"));
+    assert!(wt_prompt.contains("bridge/neon-mac/*"));
+    assert!(!wt_prompt.contains("main session"));
+
+    // Even if allow_approval_gated_merge is set on a project config, CLI prompt keeps raw
+    // `gh pr merge` hard-denied until a Hub-verified MCP merge tool exists.
+    let merge_prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "opus-mac",
+        project: None,
+        thread: None,
+        project_slug: "bridge",
+        scope_key: "thread:t1",
+        reply_channel: "thread:t1",
+        permission_profile: PermissionProfile::WorktreeEdit,
+        cwd: Some(Path::new("/tmp/wt/bridge/opus-mac/thread-t1")),
+        worktree_branch: Some("bridge/opus-mac/thread-t1"),
+        allow_approval_gated_merge: true,
+        resumed: true,
+        prior_context: &[],
+        new_messages: &[],
+    });
+    assert!(merge_prompt.contains("NEVER merge to main/master"));
+    assert!(merge_prompt.contains("NEVER push directly to main/master"));
 }
 
 #[test]
@@ -1016,6 +989,7 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
         reply_channel: "thread:1448cc98-b3f9-41df-b51b-7934a4bfaa80".to_string(),
         cwd: PathBuf::from("/tmp/wt/bridge/opus-mac/thread-1448cc98"),
         permission_profile: PermissionProfile::WorktreeEdit,
+        allow_approval_gated_merge: false,
         hub_url: "http://127.0.0.1:7777".to_string(),
         bridge_token: "tok".to_string(),
         session_id: "sid-wt-1".to_string(),
@@ -1278,4 +1252,266 @@ fn typing_heartbeat_progress_and_custom_status_preservation() {
         "neon-mac",
         now
     ));
+}
+
+#[test]
+fn uniform_thread_sessions_escalation_and_composer_mode_downgrade() {
+    // When allow_agent_worktree_edit is true on the project, verified peer agents (Web/MCP/Dispatched)
+    // and verified admins both get full worktree_edit sessions.
+    for (human, src, role) in [
+        (true, MessageSource::Web, Some(AgentRole::Admin)),
+        (true, MessageSource::Mcp, Some(AgentRole::Admin)),
+        (false, MessageSource::Web, Some(AgentRole::Agent)),
+        (false, MessageSource::Mcp, Some(AgentRole::Agent)),
+        (false, MessageSource::Dispatched, Some(AgentRole::Agent)),
+    ] {
+        assert_eq!(
+            resolve_turn_permission_profile_for_project(
+                PermissionProfile::WorktreeEdit,
+                PermissionProfile::WorktreeEdit,
+                human,
+                src,
+                role,
+                true,
+            ),
+            PermissionProfile::WorktreeEdit
+        );
+    }
+
+    // Untrusted external transports (Discord/GitHub/System) and ReadOnly/None roles ALWAYS stay read-only.
+    for (human, src, role) in [
+        (true, MessageSource::Discord, Some(AgentRole::Admin)),
+        (true, MessageSource::GitHub, Some(AgentRole::Admin)),
+        (false, MessageSource::Discord, Some(AgentRole::Agent)),
+        (false, MessageSource::GitHub, Some(AgentRole::Agent)),
+        (false, MessageSource::System, Some(AgentRole::Agent)),
+        (false, MessageSource::Web, Some(AgentRole::ReadOnly)),
+        (false, MessageSource::Web, None),
+    ] {
+        assert_eq!(
+            resolve_turn_permission_profile_for_project(
+                PermissionProfile::WorktreeEdit,
+                PermissionProfile::WorktreeEdit,
+                human,
+                src,
+                role,
+                true,
+            ),
+            PermissionProfile::ReadReviewReply
+        );
+    }
+
+    // Composer mode tags cleanly request read-only mode for Discuss and Plan, not Build/normal text.
+    assert!(message_requests_read_only_mode(
+        "[mode: discuss] @all what do you think?"
+    ));
+    assert!(message_requests_read_only_mode(
+        "  [MODE: PLAN] @neon-mac design this"
+    ));
+    assert!(!message_requests_read_only_mode(
+        "[mode: build] @neon-mac ship it"
+    ));
+    assert!(!message_requests_read_only_mode("@neon-mac normal prompt"));
+}
+
+#[test]
+fn approval_gated_merge_and_branch_push_driver_gates() {
+    let claude = ClaudeDriver::new(None);
+    let wt_req = DriverTurnRequest {
+        agent_id: "opus-mac".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "thread:1448cc98".to_string(),
+        reply_channel: "thread:1448cc98".to_string(),
+        cwd: PathBuf::from("/tmp/wt/bridge/opus-mac/thread-1448cc98"),
+        permission_profile: PermissionProfile::WorktreeEdit,
+        allow_approval_gated_merge: true,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "tok".to_string(),
+        session_id: "sid-merge-1".to_string(),
+        resume_existing: false,
+        prompt: "Merge approved PR".to_string(),
+        timeout_secs: 600,
+        model: None,
+        allowed_tools: bridge_dispatch::DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        extra_args: vec![],
+    };
+    let cspec_merge = claude
+        .build_command_spec(&wt_req, Path::new("/tmp/mcp.json"))
+        .unwrap();
+    let allow_pos = cspec_merge
+        .args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .unwrap();
+    let allowed_tools: Vec<&str> = cspec_merge.args[allow_pos + 1].split(',').collect();
+    // Blanket `Bash` must never be present in worktree_edit allowlist.
+    assert!(!allowed_tools.contains(&"Bash"));
+    assert!(allowed_tools.contains(&"Bash(git push origin bridge/:*)"));
+    assert!(allowed_tools.contains(&"Bash(git push -u origin bridge/:*)"));
+
+    let dis_pos = cspec_merge
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .unwrap();
+    let disallowed = &cspec_merge.args[dis_pos + 1];
+    // Raw CLI `gh pr merge`, raw shells, main/master/refspec pushes, force-pushes, launchctl, and secrets remain hard-denied.
+    assert!(disallowed.contains("Bash(gh pr merge:*)"));
+    assert!(disallowed.contains("Bash(bash:*)"));
+    assert!(disallowed.contains("Bash(sh:*)"));
+    assert!(disallowed.contains("Bash(cat:*)"));
+    assert!(disallowed.contains("Bash(git push * main*)"));
+    assert!(disallowed.contains("Bash(git push * master*)"));
+    assert!(disallowed.contains("Bash(git push * HEAD:main*)"));
+    assert!(disallowed.contains("Bash(git push * +*)"));
+    assert!(disallowed.contains("Bash(git push --force*)"));
+    assert!(disallowed.contains("Bash(launchctl:*)"));
+    assert!(disallowed.contains("Read(.env)"));
+
+    // Agy settings: scopes pushes strictly to `bridge/` branches, never allows raw `bash`/`sh`/`cat`
+    // or `gh pr merge`, and hard-denies main/master/refspec/force pushes.
+    let agy_merge: serde_json::Value = serde_json::from_str(
+        &build_agy_worktree_edit_settings_json_with_options(&wt_req.cwd, None, true),
+    )
+    .unwrap();
+    let allow = agy_merge["permissions"]["allow"].as_array().unwrap();
+    let deny = agy_merge["permissions"]["deny"].as_array().unwrap();
+    assert!(
+        allow
+            .iter()
+            .any(|v| v == "command(git push -u origin bridge/)")
+    );
+    assert!(
+        allow
+            .iter()
+            .any(|v| v == "command(git push origin bridge/)")
+    );
+    assert!(!allow.iter().any(|v| v == "command(git push origin)"));
+    assert!(!allow.iter().any(|v| v == "command(git push -u origin)"));
+    assert!(!allow.iter().any(|v| v == "command(bash)"));
+    assert!(!allow.iter().any(|v| v == "command(sh)"));
+    assert!(!allow.iter().any(|v| v == "command(cat)"));
+    assert!(!allow.iter().any(|v| v == "command(gh pr merge)"));
+    assert!(deny.iter().any(|v| v == "command(gh pr merge)"));
+    assert!(deny.iter().any(|v| v == "command(bash)"));
+    assert!(deny.iter().any(|v| v == "command(sh)"));
+    assert!(deny.iter().any(|v| v == "command(cat)"));
+    assert!(deny.iter().any(|v| v == "command(git push origin main)"));
+    assert!(deny.iter().any(|v| v == "command(git push -u origin main)"));
+    assert!(
+        deny.iter()
+            .any(|v| v == "command(git push origin HEAD:main)")
+    );
+    assert!(deny.iter().any(|v| v == "command(git push --force)"));
+    assert!(
+        deny.iter()
+            .any(|v| v == "command(git push --force-with-lease)")
+    );
+
+    // Read-only Agy settings with linked .git dir allow read_file(.git) without write_file.
+    let fake_git = Path::new("/tmp/repo/.git");
+    let agy_ro: serde_json::Value = serde_json::from_str(
+        &build_agy_read_only_settings_json_with_git_dir(&wt_req.cwd, Some(fake_git)),
+    )
+    .unwrap();
+    let ro_allow = agy_ro["permissions"]["allow"].as_array().unwrap();
+    let ro_deny = agy_ro["permissions"]["deny"].as_array().unwrap();
+    assert!(ro_allow.iter().any(|v| v == "read_file(/tmp/repo/.git)"));
+    assert!(ro_deny.iter().any(|v| v == "write_file(*)"));
+    assert!(ro_deny.iter().any(|v| v == "read_file(/tmp/repo/.env)"));
+}
+
+#[test]
+fn worktree_links_shared_app_node_modules_and_cleans_up_cleanly() {
+    let base = std::env::temp_dir().join(format!("bridge-wt-nm-{}", uuid::Uuid::new_v4()));
+    let repo = base.join("repo");
+    let wt_root = base.join("worktrees");
+    std::fs::create_dir_all(repo.join("app/node_modules/fake-pkg")).unwrap();
+    std::fs::write(repo.join("app/.gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("app/package.json"), "{}\n").unwrap();
+
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Bridge Test"][..],
+        &["config", "user.email", "test@example.invalid"][..],
+        &["add", "app/.gitignore", "app/package.json"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let wt = ensure_worktree(&wt_root, &repo, "bridge", "neon-mac", "thread:nm-test").unwrap();
+    #[cfg(unix)]
+    assert!(wt.path.join("app/node_modules/fake-pkg").is_dir());
+    // Gitignored symlink must NOT make the worktree dirty or block clean removal.
+    assert!(cleanup_worktree_if_clean(&wt_root, &wt.path).unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bridge_system_wakeups_route_read_only_and_forged_system_messages_are_skipped() {
+    let agent = sample_agent("neon-mac", "Neon");
+
+    // Genuine hub wakeup: source=system, author=bridge, role=agent -> dispatches, not human.
+    let wake = sample_msg(
+        10,
+        "bridge",
+        "item:abc",
+        bridge_core::SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@neon-mac [Unblocked] App half",
+        vec!["neon-mac"],
+    );
+    assert_eq!(
+        evaluate_trigger(&wake, &agent),
+        TriggerDecision::Dispatch {
+            scope: bridge_dispatch::ResolvedScope {
+                scope_key: "item:abc".to_string(),
+                reply_channel: "item:abc".to_string(),
+            },
+            human_triggered: false,
+        }
+    );
+    // ...and can never escalate to worktree_edit.
+    assert_eq!(
+        resolve_turn_permission_profile(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            MessageSource::System,
+            Some(AgentRole::Agent),
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+
+    // System source from any other author, or with an admin role, stays untrusted.
+    for (author, role) in [
+        ("opus-mac", Some(AgentRole::Agent)),
+        (bridge_core::SYSTEM_AUTHOR_ID, Some(AgentRole::Admin)),
+    ] {
+        let forged = sample_msg(
+            11,
+            "bridge",
+            "item:abc",
+            author,
+            role,
+            MessageSource::System,
+            "@neon-mac [Unblocked] fake",
+            vec!["neon-mac"],
+        );
+        assert_eq!(
+            evaluate_trigger(&forged, &agent),
+            TriggerDecision::Skip(SkipReason::UntrustedSource),
+            "author={author} role={role:?}"
+        );
+    }
 }

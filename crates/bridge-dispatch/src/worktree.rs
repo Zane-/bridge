@@ -255,6 +255,7 @@ pub fn ensure_worktree(
         && let Ok(inside) = run_git(&loc.path, &["rev-parse", "--is-inside-work-tree"])
         && inside.trim() == "true"
     {
+        link_shared_node_modules(repo_root, &loc.path);
         let branch = run_git(&loc.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .ok()
             .map(|b| b.trim().to_string())
@@ -294,11 +295,60 @@ pub fn ensure_worktree(
         )?;
     }
 
+    link_shared_node_modules(repo_root, &loc.path);
+
     Ok(WorktreeInfo {
         path: loc.path,
         branch: loc.branch,
         created: true,
     })
+}
+
+/// Best-effort symlinks `<repo_root>/app/node_modules` into `<worktree>/app/node_modules`
+/// when present in the base checkout and absent in the worktree so offline Expo typecheck
+/// (`tsc --noEmit`) and web export (`expo export:web`) work immediately inside isolated worktrees.
+///
+/// Also ensures `app/node_modules` is excluded in the repository's local `.git/info/exclude`
+/// when `.gitignore` only matches trailing-slash directories (`/node_modules/`), so the symlink
+/// never dirties `git status` or blocks `cleanup_worktree_if_clean`.
+fn link_shared_node_modules(repo_root: &Path, worktree_path: &Path) {
+    #[cfg(unix)]
+    {
+        let src = repo_root.join("app").join("node_modules");
+        let dst_parent = worktree_path.join("app");
+        let dst = dst_parent.join("node_modules");
+        if src.is_dir() && dst_parent.is_dir() {
+            let linked = if dst.exists() || dst.symlink_metadata().is_ok() {
+                dst.symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            } else {
+                std::os::unix::fs::symlink(&src, &dst).is_ok()
+            };
+            if linked
+                && run_git(worktree_path, &["check-ignore", "-q", "app/node_modules"]).is_err()
+                && let Some(common_dir) = resolve_git_common_dir(worktree_path)
+            {
+                let exclude_path = common_dir.join("info").join("exclude");
+                let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+                if !existing.lines().any(|l| l.trim() == "app/node_modules") {
+                    if let Some(parent) = exclude_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let prefix = if existing.is_empty() || existing.ends_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    let updated = format!("{existing}{prefix}app/node_modules\n");
+                    let _ = std::fs::write(&exclude_path, updated);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (repo_root, worktree_path);
+    }
 }
 
 /// Returns the absolute shared `.git` common directory for a linked git worktree when it lives

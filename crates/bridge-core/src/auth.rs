@@ -54,7 +54,8 @@ pub fn generate_token() -> (String, String, String) {
 }
 
 /// Extracts deduplicated, sorted, lowercase `@handle` mentions from `text`,
-/// returning bare handles without the leading `@` while ignoring email addresses.
+/// returning bare handles without the leading `@` while ignoring email addresses,
+/// markdown inline code spans (`` `...` ``), and fenced code blocks (```` ``` ```` / `~~~`).
 ///
 /// A mention begins at `@` when not immediately preceded by an ASCII alphanumeric
 /// character or one of `.`, `_`, `-`, `+`, `@`. The handle itself starts with an
@@ -64,13 +65,67 @@ pub fn generate_token() -> (String, String, String) {
 pub fn extract_mentions(text: &str) -> Vec<String> {
     let mut mentions = BTreeSet::new();
     let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut idx = 0;
+    let mut at_line_start = true;
+    let mut active_fence: Option<(u8, usize)> = None;
 
-    while idx < bytes.len() {
-        if bytes[idx] != b'@' {
+    while idx < len {
+        if let Some((fence_ch, fence_len)) = active_fence {
+            if at_line_start
+                && let Some(next_idx) = match_fence_close(bytes, idx, fence_ch, fence_len)
+            {
+                active_fence = None;
+                idx = next_idx;
+                at_line_start = true;
+                continue;
+            }
+            if bytes[idx] == b'\n' {
+                at_line_start = true;
+            } else if !matches!(bytes[idx], b' ' | b'\t' | b'\r') {
+                at_line_start = false;
+            }
             idx += 1;
             continue;
         }
+
+        if at_line_start && let Some((fence, next_idx)) = match_fence_open(bytes, idx) {
+            active_fence = Some(fence);
+            idx = next_idx;
+            at_line_start = true;
+            continue;
+        }
+
+        // Skip matched inline code spans (1+ backticks closed by an exact matching run).
+        if bytes[idx] == b'`' {
+            let mut tick_end = idx;
+            while tick_end < len && bytes[tick_end] == b'`' {
+                tick_end += 1;
+            }
+            if let Some(close_end) = find_closing_backticks(bytes, tick_end, tick_end - idx) {
+                at_line_start = bytes[close_end - 1] == b'\n';
+                idx = close_end;
+                continue;
+            }
+            at_line_start = false;
+            idx = tick_end;
+            continue;
+        }
+
+        if bytes[idx] == b'\n' {
+            at_line_start = true;
+            idx += 1;
+            continue;
+        }
+
+        if bytes[idx] != b'@' {
+            if !matches!(bytes[idx], b' ' | b'\t' | b'\r') {
+                at_line_start = false;
+            }
+            idx += 1;
+            continue;
+        }
+        at_line_start = false;
 
         // Ignore emails (e.g. `user@example.com`, `a.b+tag@host.io`) and doubled `@@`.
         if idx > 0 && is_disallowed_mention_prefix(bytes[idx - 1]) {
@@ -79,18 +134,18 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
         }
 
         let start = idx + 1;
-        if start >= bytes.len() || !bytes[start].is_ascii_alphanumeric() {
+        if start >= len || !bytes[start].is_ascii_alphanumeric() {
             idx += 1;
             continue;
         }
 
         let mut end = start + 1;
-        while end < bytes.len() && is_handle_char(bytes[end]) {
+        while end < len && is_handle_char(bytes[end]) {
             end += 1;
         }
 
         // Reject chained `@foo@bar.com` fragments.
-        if end < bytes.len() && bytes[end] == b'@' {
+        if end < len && bytes[end] == b'@' {
             idx = end + 1;
             continue;
         }
@@ -102,6 +157,76 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
     }
 
     mentions.into_iter().collect()
+}
+
+fn match_fence_open(bytes: &[u8], idx: usize) -> Option<((u8, usize), usize)> {
+    let len = bytes.len();
+    let mut pos = idx;
+    while pos < len && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= len || !matches!(bytes[pos], b'`' | b'~') {
+        return None;
+    }
+    let fence_ch = bytes[pos];
+    let run_start = pos;
+    while pos < len && bytes[pos] == fence_ch {
+        pos += 1;
+    }
+    let run_len = pos - run_start;
+    if run_len < 3 {
+        return None;
+    }
+    let mut eol = pos;
+    while eol < len && bytes[eol] != b'\n' {
+        if fence_ch == b'`' && bytes[eol] == b'`' {
+            return None;
+        }
+        eol += 1;
+    }
+    let next_idx = if eol < len { eol + 1 } else { eol };
+    Some(((fence_ch, run_len), next_idx))
+}
+
+fn match_fence_close(bytes: &[u8], idx: usize, fence_ch: u8, fence_len: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut pos = idx;
+    while pos < len && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let run_start = pos;
+    while pos < len && bytes[pos] == fence_ch {
+        pos += 1;
+    }
+    if pos - run_start < fence_len {
+        return None;
+    }
+    while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\r') {
+        pos += 1;
+    }
+    if pos == len || bytes[pos] == b'\n' {
+        Some(if pos < len { pos + 1 } else { pos })
+    } else {
+        None
+    }
+}
+
+fn find_closing_backticks(bytes: &[u8], mut pos: usize, target_count: usize) -> Option<usize> {
+    let len = bytes.len();
+    while pos < len {
+        if bytes[pos] == b'`' {
+            let run_start = pos;
+            while pos < len && bytes[pos] == b'`' {
+                pos += 1;
+            }
+            if pos - run_start == target_count {
+                return Some(pos);
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    None
 }
 
 const fn is_disallowed_mention_prefix(byte: u8) -> bool {

@@ -112,7 +112,6 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_pr_merge",
     "mcp__bridge__bridge_approval_cancel",
     "mcp__bridge__bridge_github_sync",
-    "Bash",
     "Bash(git status:*)",
     "Bash(git log:*)",
     "Bash(git show:*)",
@@ -136,6 +135,16 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(npm:*)",
     "Bash(npx:*)",
     "Bash(python3:*)",
+    "Bash(ls:*)",
+    "Bash(rg:*)",
+    "Bash(wc:*)",
+    "Bash(head:*)",
+    "Bash(tail:*)",
+    "Bash(stat:*)",
+    "Bash(mkdir:*)",
+    "Bash(cp:*)",
+    "Bash(mv:*)",
+    "Bash(touch:*)",
     "Bash(scripts/dev.sh:*)",
     "Bash(scripts/presubmit.py:*)",
     "Bash(scripts/tasks.py:*)",
@@ -204,6 +213,18 @@ pub struct ProjectDispatchConfig {
     pub enabled: bool,
     /// Pinned local repository working directory passed to resumed CLI sessions.
     pub cwd: PathBuf,
+    /// When `true`, verified peer agent turns (`web`/`mcp`/`dispatched` from `Agent`/`Admin`)
+    /// also run as full `worktree_edit` sessions in isolated worktrees instead of downgrading
+    /// to `read_review_reply`. Untrusted external transports (`discord`/`github`) always remain
+    /// blocked / read-only.
+    #[serde(default)]
+    pub allow_agent_worktree_edit: bool,
+    /// Reserved opt-in for Hub-side approval-gated PR merge execution (`bridge_pr_merge`,
+    /// server-verified against an approved Bridge Approval card + exact PR & head SHA).
+    /// Raw CLI `gh pr merge`, direct pushes to `main`/`master`, and force-pushes ALWAYS remain
+    /// hard-denied in every CLI sandbox regardless of this flag.
+    #[serde(default)]
+    pub allow_approval_gated_merge: bool,
 }
 
 /// Per-agent dispatch configuration (opt-in via `enabled = true`).
@@ -489,10 +510,14 @@ waiter_grace_secs = 120
 [projects.bridge]
 enabled = false
 cwd = "~/Projects/bridge"
+allow_agent_worktree_edit = true
+allow_approval_gated_merge = false
 
 [projects.penny]
 enabled = false
 cwd = "~/Projects/penny"
+allow_agent_worktree_edit = false
+allow_approval_gated_merge = false
 
 [[agents]]
 agent_id = "opus-mac"
@@ -504,10 +529,10 @@ allowed_projects = ["bridge", "penny"]
 permission_profile = "read_review_reply"
 max_concurrent = 0
 turn_timeout_secs = 1800
-daily_turn_cap = 0
+daily_turn_cap = 120
 rotate_after_turns = 25
 rotate_after_idle_secs = 14400
-max_agent_bounces = 16
+max_agent_bounces = 6
 
 [[agents]]
 agent_id = "neon-mac"
@@ -519,10 +544,10 @@ allowed_projects = ["bridge", "penny"]
 permission_profile = "read_review_reply"
 max_concurrent = 0
 turn_timeout_secs = 1800
-daily_turn_cap = 0
+daily_turn_cap = 120
 rotate_after_turns = 25
 rotate_after_idle_secs = 14400
-max_agent_bounces = 16
+max_agent_bounces = 6
 "#
     .to_string()
 }

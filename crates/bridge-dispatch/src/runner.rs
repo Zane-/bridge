@@ -78,7 +78,10 @@ impl DynamicConcurrencyGate {
     }
 
     async fn acquire(self: &Arc<Self>, max_concurrent: usize) -> DynamicPermit {
-        let limit = max_concurrent.max(1);
+        // `0` disables the per-agent concurrency cap (per-scope serialization still applies).
+        if max_concurrent == 0 {
+            return DynamicPermit { gate: None };
+        }
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -88,10 +91,10 @@ impl DynamicConcurrencyGate {
                     .active
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *guard < limit {
+                if *guard < max_concurrent {
                     *guard += 1;
                     return DynamicPermit {
-                        gate: Arc::clone(self),
+                        gate: Some(Arc::clone(self)),
                     };
                 }
             }
@@ -101,19 +104,21 @@ impl DynamicConcurrencyGate {
 }
 
 struct DynamicPermit {
-    gate: Arc<DynamicConcurrencyGate>,
+    gate: Option<Arc<DynamicConcurrencyGate>>,
 }
 
 impl Drop for DynamicPermit {
     fn drop(&mut self) {
-        let mut guard = self
-            .gate
+        let Some(ref gate) = self.gate else {
+            return;
+        };
+        let mut guard = gate
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = guard.saturating_sub(1);
         drop(guard);
-        self.gate.notify.notify_waiters();
+        gate.notify.notify_waiters();
     }
 }
 
@@ -130,7 +135,7 @@ fn effective_agent_config(
             merged.enabled = enabled;
         }
         if let Some(mc) = ov.max_concurrent
-            && (1..=16).contains(&mc)
+            && mc <= 64
         {
             merged.max_concurrent = mc;
         }
@@ -140,7 +145,7 @@ fn effective_agent_config(
             merged.daily_turn_cap = cap;
         }
         if let Some(secs) = ov.turn_timeout_secs
-            && (30..=3_600).contains(&secs)
+            && (secs == 0 || (30..=7_200).contains(&secs))
         {
             merged.turn_timeout_secs = secs;
         }

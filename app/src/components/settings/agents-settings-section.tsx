@@ -13,18 +13,16 @@ import type { AgentDispatchSettings, DerivedAgentState } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
 
-const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8];
 const DAILY_CAP_OPTIONS: { label: string; value: number }[] = [
-  { label: '30/day', value: 30 },
   { label: '60/day', value: 60 },
   { label: '200/day', value: 200 },
   { label: 'Unlimited', value: 0 },
 ];
 const TIMEOUT_OPTIONS: { label: string; value: number }[] = [
-  { label: '3m', value: 180 },
-  { label: '5m', value: 300 },
   { label: '10m', value: 600 },
-  { label: '20m', value: 1200 },
+  { label: '30m', value: 1800 },
+  { label: '60m', value: 3600 },
+  { label: 'Unlimited', value: 0 },
 ];
 const BOUNCE_OPTIONS: { label: string; value: number }[] = [
   { label: '4', value: 4 },
@@ -132,17 +130,15 @@ function AgentDispatchControls({
   const [expanded, setExpanded] = useState(false);
 
   const enabled = settings?.enabled ?? false;
-  const maxConcurrent = settings?.max_concurrent ?? 2;
-  const dailyCap = settings?.daily_turn_cap ?? 60;
-  const timeoutSecs = settings?.turn_timeout_secs ?? 300;
-  const maxBounces = settings?.max_agent_bounces ?? 4;
+  const dailyCap = settings?.daily_turn_cap ?? 0;
+  const timeoutSecs = settings?.turn_timeout_secs ?? 1800;
+  const maxBounces = settings?.max_agent_bounces ?? 16;
   const allowedProjects = settings?.allowed_projects ?? allProjectSlugs;
 
   const summaryParts = [
     enabled ? 'Auto-routing on' : 'Auto-routing off',
-    `${maxConcurrent} parallel`,
     dailyCap === 0 ? 'Unlimited/day' : `${dailyCap}/day`,
-    `${Math.round(timeoutSecs / 60)}m timeout`,
+    timeoutSecs === 0 ? 'No timeout' : `${Math.round(timeoutSecs / 60)}m timeout`,
     maxBounces === 0 ? 'Unlimited bounces' : `${maxBounces} bounces`,
   ];
 
@@ -249,23 +245,6 @@ function AgentDispatchControls({
               </View>
             </View>
           ) : null}
-
-          <View style={{ gap: spacing.xs }}>
-            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Max concurrent sessions
-            </Text>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-              {CONCURRENCY_OPTIONS.map((n) => (
-                <OptionPill
-                  key={n}
-                  label={String(n)}
-                  selected={maxConcurrent === n}
-                  disabled={!isAdmin || saving}
-                  onPress={() => onPatch(agentId, { max_concurrent: n })}
-                />
-              ))}
-            </View>
-          </View>
 
           <View style={{ gap: spacing.xs }}>
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>

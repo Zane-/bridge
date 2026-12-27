@@ -633,7 +633,7 @@ export function NowScreen() {
                             })}
                           >
                             <Text style={[typography.caption, { color: colors.warning, fontWeight: '700', fontSize: 11 }]}>
-                              {`${agent.review_queue_count} review owed`}
+                              {`${agent.review_queue_count} ${agent.review_queue_count === 1 ? 'review' : 'reviews'} owed`}
                             </Text>
                           </Pressable>
                         ) : null}

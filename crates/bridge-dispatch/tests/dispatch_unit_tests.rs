@@ -1057,6 +1057,33 @@ fn git_worktree_lifecycle_isolates_agents_and_preserves_dirty_work() {
     assert_eq!(wt1.branch, "bridge/neon-mac/thread-1448cc98");
     assert!(wt1.path.join("README.md").exists());
 
+    // Linked worktree resolves the parent repo's `.git` common dir for AgyDriver sandbox access.
+    let common_git =
+        bridge_dispatch::resolve_git_common_dir(&wt1.path).expect("resolve git common dir");
+    assert_eq!(
+        std::fs::canonicalize(&common_git).unwrap(),
+        std::fs::canonicalize(repo.join(".git")).unwrap()
+    );
+    let agy_wt_with_git: serde_json::Value = serde_json::from_str(
+        &bridge_dispatch::build_agy_worktree_edit_settings_json_with_git_dir(
+            &wt1.path,
+            Some(&common_git),
+        ),
+    )
+    .unwrap();
+    let allow = agy_wt_with_git["permissions"]["allow"].as_array().unwrap();
+    let deny = agy_wt_with_git["permissions"]["deny"].as_array().unwrap();
+    assert!(
+        allow
+            .iter()
+            .any(|v| v == &format!("write_file({})", common_git.to_string_lossy()))
+    );
+    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    assert!(
+        deny.iter()
+            .any(|v| v == &format!("read_file({})", canon_repo.join(".env").to_string_lossy()))
+    );
+
     // Second call reuses existing worktree cleanly.
     let wt1_again =
         ensure_worktree(&wt_root, &repo, "bridge", "neon-mac", scope).expect("reuse wt1");

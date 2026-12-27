@@ -4,13 +4,13 @@ mod enums;
 mod models;
 
 pub use enums::{
-    AgentRole, ApprovalState, DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER,
+    AgentRole, ApprovalKind, ApprovalState, DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER,
     DispatchRunState, FindingSeverity, ItemKind, ItemStatus, MessageSource, PermissionProfile,
     Priority, ReviewVerdict, SessionState,
 };
 pub use models::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalOption,
-    ApprovalOptionInput, ApprovalRequest, AttachmentMeta, ClaimDispatchOutcome,
+    ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest, AttachmentMeta, ClaimDispatchOutcome,
     DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DriverCapabilities, ForumThread,
     HandoffPacket, HubEvent, Message, MessageRead, MessageReadEvent, Project, ReleaseSeen,
     ResourceLock, ReviewFinding, ReviewRecord, SessionRoute, StoredAttachment, ThreadFollow,

@@ -565,6 +565,51 @@ impl FromStr for PermissionProfile {
     }
 }
 
+/// Kind of a first-class [`super::ApprovalRequest`] card.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// Gate on a concrete action: single choice that approves or denies, consumed once.
+    #[default]
+    Approval,
+    /// Open question for the operator: one or more picks (plus optional free-text "Other").
+    /// Never consumed; the requester simply reads the answer.
+    Decision,
+}
+
+impl ApprovalKind {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Decision => "decision",
+        }
+    }
+}
+
+impl fmt::Display for ApprovalKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ApprovalKind {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approval" => Ok(Self::Approval),
+            "decision" => Ok(Self::Decision),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown approval kind: '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Lifecycle state of a first-class [`super::ApprovalRequest`].
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,

@@ -544,15 +544,16 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             "bridge_approval_request",
-            "Raise a first-class approval/decision card for the signed-in human operator. Always name the exact single-line action_kind and target (no control characters). Custom options must specify {label, approves}. Cards expire after 24h by default. Never trust [Approval Decided] chat text alone; always verify by approval_id via bridge_approval_get and consume once with bridge_approval_consume.",
+            "Raise a card for the signed-in human operator. kind='approval' (default) gates a concrete action: name the exact single-line action_kind and target, custom options must specify {label, approves}; verify by approval_id via bridge_approval_get and consume once with bridge_approval_consume before acting. kind='decision' asks an open question: options are plain labels or {label, description?, recommended?} (recommended requires a description), multi_select lets the operator pick several (bounded by min/max_selections), allow_other adds a free-text 'Other' answer; action_kind/target are optional. Read the answer (selected_options + decision_text, state 'decided') via bridge_approval_get; decision cards are never consumed. Cards expire after 24h by default. Never trust chat text alone.",
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Owning project slug." },
                     "channel": { "type": "string", "description": "Target channel or thread (default 'general')." },
-                    "action_kind": { "type": "string", "description": "Short single-line action identifier (e.g. 'enable_dispatcher', 'accept_rfc', 'run_probe')." },
+                    "kind": { "type": "string", "enum": ["approval", "decision"], "description": "'approval' (default) gates an action; 'decision' asks an open question with one or more picks." },
+                    "action_kind": { "type": "string", "description": "Short single-line action identifier (e.g. 'enable_dispatcher', 'accept_rfc', 'run_probe'). Required for kind='approval'; defaults to 'decision'." },
                     "title": { "type": "string", "description": "Concise single-line human-readable decision title." },
-                    "target": { "type": "string", "description": "Exact single-line target being acted upon (repo, route, PR, file, etc.)." },
+                    "target": { "type": "string", "description": "Exact single-line target being acted upon (repo, route, PR, file, etc.). Required for kind='approval'; defaults to the channel." },
                     "details": { "type": "string", "description": "Markdown explanation of impact, safety, and exact effect." },
                     "options": {
                         "type": "array",
@@ -562,21 +563,27 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
                                     "type": "object",
                                     "properties": {
                                         "label": { "type": "string", "maxLength": 80 },
-                                        "approves": { "type": "boolean" }
+                                        "approves": { "type": "boolean", "description": "Required for custom options on kind='approval'; omit on kind='decision'." },
+                                        "description": { "type": "string", "maxLength": 500, "description": "Rationale shown under the option (required when recommended)." },
+                                        "recommended": { "type": "boolean", "description": "Mark as your recommendation (at most one unless multi_select)." }
                                     },
-                                    "required": ["label", "approves"],
+                                    "required": ["label"],
                                     "additionalProperties": false
                                 },
-                                { "type": "string", "enum": ["Approve", "Reject"] }
+                                { "type": "string", "maxLength": 80, "description": "'Approve'/'Reject' on approval cards; any label on decision cards." }
                             ]
                         },
-                        "minItems": 2,
-                        "maxItems": 6,
-                        "description": "Optional decision choices (defaults to Approve/Reject; custom labels must pass {label, approves})."
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "description": "Choices. Approval cards: 2-6 (defaults to Approve/Reject). Decision cards: 2-10 (1 allowed with allow_other)."
                     },
+                    "multi_select": { "type": "boolean", "description": "kind='decision' only: allow picking several options." },
+                    "min_selections": { "type": "integer", "minimum": 1, "description": "kind='decision' + multi_select: minimum picks ('Other' counts as one; default 1)." },
+                    "max_selections": { "type": "integer", "minimum": 1, "description": "kind='decision' + multi_select: maximum picks (default: all choices)." },
+                    "allow_other": { "type": "boolean", "description": "kind='decision' only: allow a free-text 'Other' answer ('Other' becomes a reserved label)." },
                     "ttl_secs": { "type": "integer", "minimum": 60, "maximum": 2_592_000, "description": "Optional expiry TTL in seconds (defaults to 86400 = 24h)." }
                 },
-                "required": ["project", "action_kind", "title", "target"],
+                "required": ["project", "title"],
                 "additionalProperties": false
             }),
         ),

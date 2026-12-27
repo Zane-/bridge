@@ -25,11 +25,11 @@ pub use store::{
     DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_LEASE_SECS,
     DEFAULT_LOCK_TTL_SECS, DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT,
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchRouteFilter,
-    ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_LIMIT,
-    MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage,
-    ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ReviewQueueFilter, SetTyping,
-    SubmitReview, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateItem, UpdateThread,
-    UpsertProject, thread_channel, thread_op_external_ref,
+    ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_DECISION_OPTIONS,
+    MAX_DECISION_OTHER_CHARS, MAX_MESSAGE_LIMIT, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS,
+    MIN_APPROVAL_TTL_SECS, PostMessage, ReadMessagesFilter, RegisterAgent, ReleaseItem,
+    ReleaseLock, ReviewQueueFilter, SetTyping, SubmitReview, THREAD_OP_EXTERNAL_REF_PREFIX,
+    ThreadFilter, UpdateItem, UpdateThread, UpsertProject, thread_channel, thread_op_external_ref,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
@@ -37,11 +37,12 @@ pub use time::{
 };
 pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
-    ApprovalOption, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
-    ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DISPATCHED_PROFILE_HEADER,
-    DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun, DispatchRunState, DriverCapabilities,
-    FindingSeverity, ForumThread, HandoffPacket, HubEvent, ItemKind, ItemStatus, Message,
-    MessageRead, MessageReadEvent, MessageSource, PermissionProfile, Priority, Project,
-    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute,
-    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest,
+    ApprovalState, AttachmentMeta, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
+    DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
+    DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
+    ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource, PermissionProfile,
+    Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
+    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
+    WorkItem,
 };

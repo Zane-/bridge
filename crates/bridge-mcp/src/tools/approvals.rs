@@ -7,8 +7,8 @@
 use std::str::FromStr;
 
 use bridge_core::{
-    AgentRole, ApprovalFilter, ApprovalOptionInput, ApprovalState, BridgeError, CreateApproval,
-    MessageSource,
+    AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalState, BridgeError,
+    CreateApproval, MessageSource,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,9 +22,21 @@ struct ApprovalRequestArgs {
     project: String,
     #[serde(default = "default_channel")]
     channel: String,
+    #[serde(default)]
+    kind: ApprovalKind,
+    #[serde(default)]
     action_kind: String,
     title: String,
+    #[serde(default)]
     target: String,
+    #[serde(default)]
+    multi_select: bool,
+    #[serde(default)]
+    min_selections: Option<u32>,
+    #[serde(default)]
+    max_selections: Option<u32>,
+    #[serde(default)]
+    allow_other: bool,
     #[serde(default)]
     details: String,
     #[serde(default)]
@@ -45,9 +57,16 @@ pub(super) async fn handle_approval_request(
     let args: ApprovalRequestArgs = parse_args(raw_args)?;
     let project_slug = require_non_empty("project", &args.project)?;
     let channel = require_non_empty("channel", &args.channel)?;
-    let action_kind = require_non_empty("action_kind", &args.action_kind)?;
     let title = require_non_empty("title", &args.title)?;
-    let target = require_non_empty("target", &args.target)?;
+    // Approval gates must name their exact action and target; decision cards may default them
+    // (store fills `"decision"` and the channel).
+    let (action_kind, target) = match args.kind {
+        ApprovalKind::Approval => (
+            require_non_empty("action_kind", &args.action_kind)?,
+            require_non_empty("target", &args.target)?,
+        ),
+        ApprovalKind::Decision => (args.action_kind, args.target),
+    };
 
     let created = state
         .store
@@ -56,9 +75,14 @@ pub(super) async fn handle_approval_request(
             channel,
             requester_id: caller.agent_id.clone(),
             requester_role: Some(caller.role),
+            kind: args.kind,
             action_kind,
             title,
             target,
+            multi_select: args.multi_select,
+            min_selections: args.min_selections,
+            max_selections: args.max_selections,
+            allow_other: args.allow_other,
             details: args.details,
             options: args.options,
             ttl_secs: args.ttl_secs,

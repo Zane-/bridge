@@ -128,6 +128,7 @@ export interface CreateGithubRepoProjectResponse {
   project: Project;
   repo: CreatedGithubRepoInfo;
   local_path?: string | null;
+  clone_error?: string | null;
 }
 
 export interface GithubLicenseOption {
@@ -348,15 +349,20 @@ export interface AgentDispatchSettings {
   updated_by?: string | null;
 }
 
-export type ProjectPermissionCap = PermissionProfile | 'read_only';
+export interface ProjectDispatchLocalBaseline {
+  enabled: boolean;
+  allow_agent_worktree_edit: boolean;
+  lead_agent?: string | null;
+}
 
 export interface ProjectDispatchSettings {
   project_slug: string;
   enabled?: boolean | null;
   allow_agent_worktree_edit?: boolean | null;
-  max_permission_profile?: ProjectPermissionCap | null;
+  max_permission_profile?: PermissionProfile | null;
   allowed_agents?: string[] | null;
   lead_agent?: string | null;
+  local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
 }

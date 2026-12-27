@@ -23,21 +23,31 @@ function buildProjectSubtitle(
   if (project.repo) parts.push(project.repo);
   else parts.push(project.slug);
 
-  if (settings?.enabled === false) {
+  const hasLocal = settings?.local != null;
+  const effectiveEnabled = hasLocal
+    ? settings!.local!.enabled && (settings?.enabled ?? true)
+    : settings?.local === null
+      ? false
+      : settings?.enabled ?? null;
+  const effectiveAuto = hasLocal
+    ? settings!.local!.allow_agent_worktree_edit && (settings?.allow_agent_worktree_edit ?? true)
+    : settings?.local === null
+      ? false
+      : settings?.allow_agent_worktree_edit ?? null;
+  const effectiveLead = settings?.lead_agent || settings?.local?.lead_agent || null;
+
+  if (effectiveEnabled === false) {
     parts.push('Dispatch off');
-  } else if (settings?.allow_agent_worktree_edit === true) {
+  } else if (effectiveAuto === true) {
     parts.push('Autonomous');
   }
 
-  if (
-    settings?.max_permission_profile === 'read_review_reply' ||
-    settings?.max_permission_profile === 'read_only'
-  ) {
+  if (settings?.max_permission_profile === 'read_review_reply') {
     parts.push('Read-only cap');
   }
 
-  if (settings?.lead_agent) {
-    parts.push(`Lead: @${settings.lead_agent}`);
+  if (effectiveLead) {
+    parts.push(`Lead: @${effectiveLead}`);
   }
 
   return parts.join(' · ');
@@ -136,11 +146,23 @@ export function ProjectSettingsSection() {
           {sortedProjects.map((project, idx) => {
             const isActive = project.slug === activeProjectSlug;
             const settings = settingsBySlug.get(project.slug.toLowerCase());
+            const hasLocal = settings?.local != null;
+            const effectiveEnabled = hasLocal
+              ? settings!.local!.enabled && (settings?.enabled ?? true)
+              : settings?.local === null
+                ? false
+                : settings?.enabled ?? null;
+            const effectiveAuto = hasLocal
+              ? settings!.local!.allow_agent_worktree_edit &&
+                (settings?.allow_agent_worktree_edit ?? true)
+              : settings?.local === null
+                ? false
+                : settings?.allow_agent_worktree_edit ?? null;
             const badge = isActive
               ? { label: 'Active', tone: 'accent' as const }
-              : settings?.allow_agent_worktree_edit
+              : effectiveAuto === true
                 ? { label: 'Auto', tone: 'success' as const }
-                : settings?.enabled === false
+                : effectiveEnabled === false
                   ? { label: 'Paused', tone: 'muted' as const }
                   : undefined;
 

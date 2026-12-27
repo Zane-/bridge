@@ -200,11 +200,16 @@ export function ProjectCreateForm({
     setSubmitting(true);
     try {
       if (createGithubRepo) {
+        const singleLineDescription = goal
+          .trim()
+          .replace(/[\r\n\t]+/g, ' ')
+          .replace(/\s{2,}/g, ' ')
+          .slice(0, 350);
         const res = await createProjectWithGithubRepo({
           owner: ghOwner.trim(),
           name: ghRepoName.trim(),
           visibility,
-          description: goal.trim() || undefined,
+          description: singleLineDescription || undefined,
           add_readme: addReadme,
           gitignore: gitignore || undefined,
           license: license || undefined,

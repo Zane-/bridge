@@ -1710,7 +1710,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     async (payload: CreateGithubRepoProjectInput) => {
       const res = await api.createProjectWithGithubRepo(payload);
       setProjects((prev) => upsertByKey(prev, res.project, (p) => p.slug.toLowerCase()));
-      showToast(`Created ${res.repo.full_name} & project "${res.project.name}"`, 'success');
+      if (res.clone_error) {
+        showToast(
+          `Created ${res.repo.full_name}, but local clone failed: ${res.clone_error}`,
+          'warning',
+        );
+      } else {
+        showToast(`Created ${res.repo.full_name} & project "${res.project.name}"`, 'success');
+      }
       return res;
     },
     [api, showToast],

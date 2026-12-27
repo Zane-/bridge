@@ -19,7 +19,6 @@ import type {
   Project,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
-  ProjectPermissionCap,
 } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
@@ -68,10 +67,6 @@ function OptionPill({
       </Text>
     </Pressable>
   );
-}
-
-function isReadOnlyCap(cap?: ProjectPermissionCap | null): boolean {
-  return cap === 'read_review_reply' || cap === 'read_only';
 }
 
 export function ProjectDetailView({
@@ -236,6 +231,22 @@ export function ProjectDetailView({
     color: colors.text,
   };
 
+  const hasLocalBlock = settings?.local != null;
+  const localKnownMissing = settings?.local === null;
+  const localEnabled = settings?.local?.enabled ?? false;
+  const localAutonomous = settings?.local?.allow_agent_worktree_edit ?? false;
+  const localLead = settings?.local?.lead_agent ?? null;
+
+  const effectiveEnabled = hasLocalBlock
+    ? localEnabled && (settings?.enabled ?? true)
+    : settings?.enabled ?? false;
+  const effectiveAutonomous = hasLocalBlock
+    ? localAutonomous && (settings?.allow_agent_worktree_edit ?? true)
+    : settings?.allow_agent_worktree_edit ?? false;
+  const canToggleEnabled = isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localEnabled);
+  const canToggleAutonomous =
+    isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localAutonomous);
+
   const hasAnyOverride =
     settings?.enabled != null ||
     settings?.allow_agent_worktree_edit != null ||
@@ -392,9 +403,11 @@ export function ProjectDetailView({
         </View>
 
         <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
-          {isAdmin
-            ? 'Changes apply live on the next message without restarting the Hub. Overrides can narrow dispatch.toml permissions and never widen local security caps.'
-            : 'Read-only view — sign in as an admin to change project permissions.'}
+          {localKnownMissing
+            ? `Not configured in dispatch.toml yet — add a [projects.${project.slug}] block on the Hub host to enable auto-dispatch.`
+            : isAdmin
+              ? 'Changes apply live on the next message without restarting the Hub. Overrides can narrow dispatch.toml permissions and never widen local security caps.'
+              : 'Read-only view — sign in as an admin to change project permissions.'}
         </Text>
 
         {/* Auto-Dispatch Enabled */}
@@ -414,12 +427,16 @@ export function ProjectDetailView({
               <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                 Auto-dispatch enabled
               </Text>
-              {settings?.enabled == null ? (
+              {hasLocalBlock && !localEnabled ? (
+                <Badge label="Off in toml" tone="muted" />
+              ) : settings?.enabled == null ? (
                 <Badge label="toml default" tone="muted" />
               ) : null}
             </View>
             <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Allow Bridge to wake agents automatically on mentions in this project
+              {hasLocalBlock && !localEnabled
+                ? 'Disabled in dispatch.toml — enable locally first (live overrides can only narrow)'
+                : 'Allow Bridge to wake agents automatically on mentions in this project'}
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
@@ -434,8 +451,8 @@ export function ProjectDetailView({
               </Pressable>
             ) : null}
             <Switch
-              value={settings?.enabled ?? true}
-              disabled={!isAdmin || savingPerms}
+              value={effectiveEnabled}
+              disabled={!canToggleEnabled}
               onValueChange={(next) => void patchPerms({ enabled: next })}
               trackColor={{ false: colors.border, true: colors.accent }}
             />
@@ -459,12 +476,16 @@ export function ProjectDetailView({
               <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                 Autonomous mode (agent-to-agent edits)
               </Text>
-              {settings?.allow_agent_worktree_edit == null ? (
+              {hasLocalBlock && !localAutonomous ? (
+                <Badge label="Off in toml" tone="muted" />
+              ) : settings?.allow_agent_worktree_edit == null ? (
                 <Badge label="toml default" tone="muted" />
               ) : null}
             </View>
             <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Let peer agent @mentions and wakeups edit isolated worktrees (PR merges still require human approval)
+              {hasLocalBlock && !localAutonomous
+                ? 'Disabled in dispatch.toml — set allow_agent_worktree_edit = true locally first'
+                : 'Let peer agent @mentions and wakeups edit isolated worktrees (PR merges still require human approval)'}
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
@@ -479,8 +500,8 @@ export function ProjectDetailView({
               </Pressable>
             ) : null}
             <Switch
-              value={settings?.allow_agent_worktree_edit ?? false}
-              disabled={!isAdmin || savingPerms}
+              value={effectiveAutonomous}
+              disabled={!canToggleAutonomous}
               onValueChange={(next) => void patchPerms({ allow_agent_worktree_edit: next })}
               trackColor={{ false: colors.border, true: colors.accent }}
             />
@@ -511,7 +532,7 @@ export function ProjectDetailView({
             />
             <OptionPill
               label="Read & Reply"
-              selected={isReadOnlyCap(settings?.max_permission_profile)}
+              selected={settings?.max_permission_profile === 'read_review_reply'}
               disabled={!isAdmin || savingPerms}
               onPress={() => void patchPerms({ max_permission_profile: 'read_review_reply' })}
             />
@@ -594,7 +615,7 @@ export function ProjectDetailView({
             </Text>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, paddingTop: 2 }}>
               <OptionPill
-                label="Default (toml)"
+                label={localLead ? `Default (@${localLead})` : 'Default (toml)'}
                 selected={!settings?.lead_agent}
                 disabled={!isAdmin || savingPerms}
                 onPress={() => void patchPerms({ lead_agent: null })}

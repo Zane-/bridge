@@ -913,13 +913,16 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                     {!isReadOnly ? (
                       <Pressable
                         accessibilityRole="button"
+                        accessibilityLabel={editing ? 'Cancel Edit' : 'Edit task'}
                         onPress={() => (editing ? setEditing(false) : startEditing())}
                         style={({ pressed }) => ({
                           flexDirection: 'row',
                           alignItems: 'center',
-                          gap: 4,
+                          justifyContent: 'center',
+                          gap: 5,
+                          minWidth: 36,
                           minHeight: 36,
-                          paddingHorizontal: spacing.sm,
+                          paddingHorizontal: showFilesGear && !editing ? 0 : spacing.sm,
                           borderRadius: radius.md,
                           backgroundColor: editing ? colors.accentSoft : colors.surfaceRaised,
                           borderWidth: 1,
@@ -927,17 +930,24 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                           opacity: pressed ? 0.78 : 1,
                         })}
                       >
-                        <Text
-                          style={[
-                            typography.caption,
-                            {
-                              color: editing ? colors.accent : colors.textSecondary,
-                              fontWeight: '600',
-                            },
-                          ]}
-                        >
-                          {editing ? 'Cancel Edit' : 'Edit'}
-                        </Text>
+                        <Icon
+                          name={editing ? 'close' : 'edit'}
+                          size={14}
+                          color={editing ? colors.accent : colors.textSecondary}
+                        />
+                        {!showFilesGear || editing ? (
+                          <Text
+                            style={[
+                              typography.caption,
+                              {
+                                color: editing ? colors.accent : colors.textSecondary,
+                                fontWeight: '600',
+                              },
+                            ]}
+                          >
+                            {editing ? 'Cancel Edit' : 'Edit'}
+                          </Text>
+                        ) : null}
                       </Pressable>
                     ) : null}
 

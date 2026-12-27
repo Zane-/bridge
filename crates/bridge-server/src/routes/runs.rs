@@ -7,7 +7,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
     AgentRole, AgentRunStats, BridgeError, DispatchRun, DispatchRunFilter, DispatchRunState,
-    RunEvent, RunEventInput, format_timestamp, now_utc,
+    MAX_STEER_CHARS, Message, MessageSource, PostMessage, RunEvent, RunEventInput, SteerMode,
+    format_timestamp, now_utc,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/cancel", post(cancel_run))
+        .route("/api/runs/{id}/steer", post(steer_run))
         .route("/api/agents/{id}/stats", get(agent_stats))
         .route("/api/dispatch/runs/{id}/events", post(ingest_events))
 }
@@ -157,6 +159,96 @@ pub async fn cancel_run(
         .request_run_cancel(&run.id, &caller.agent_id)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(RunResponse { run })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerRequest {
+    pub text: String,
+    #[serde(default)]
+    pub mode: SteerMode,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SteerResponse {
+    pub run: DispatchRun,
+    /// Reserved for a future dedicated follow-up run; steers are currently delivered by the
+    /// normal per-scope dispatch queue, so this is always `null`.
+    pub queued_run: Option<DispatchRun>,
+    /// The `@agent [steer] …` message posted to the run's reply channel.
+    pub message: Message,
+}
+
+/// `POST /api/runs/{id}/steer {text, mode}`: records a `steer` event and posts an
+/// `@agent [steer] …` message in the run's reply channel so the dispatcher delivers it as the
+/// agent's next turn. `mode = "interrupt"` also requests a cancel of the current turn (409 once
+/// the run has finished). Admin, or the human who triggered the run.
+pub async fn steer_run(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<SteerRequest>,
+) -> ApiResult<(StatusCode, Json<SteerResponse>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let text = body.text.trim();
+    if text.is_empty() {
+        return Err(ApiError::bad_request("steer text must not be empty"));
+    }
+    if text.chars().count() > MAX_STEER_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "steer text exceeds {MAX_STEER_CHARS} characters"
+        )));
+    }
+    let run = load_run(&state, &id).await?;
+    let is_trigger_author = run.trigger_author_id.eq_ignore_ascii_case(&caller.agent_id);
+    if caller.role != AgentRole::Admin && !is_trigger_author {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    if run.reply_channel.trim().is_empty() {
+        return Err(ApiError(BridgeError::Conflict(format!(
+            "dispatch run '{}' has no reply channel to steer",
+            run.id
+        ))));
+    }
+    if body.mode == SteerMode::Interrupt {
+        if run.state.is_terminal() {
+            return Err(ApiError(BridgeError::Conflict(format!(
+                "dispatch run '{}' already finished ({}); use mode 'queue'",
+                run.id, run.state
+            ))));
+        }
+        state
+            .store
+            .request_run_cancel(&run.id, &caller.agent_id)
+            .await?;
+    }
+    let (run, _events) = state
+        .store
+        .record_run_steer(&run.id, &caller.agent_id, text, body.mode)
+        .await?;
+    let message = state
+        .store
+        .post_message(PostMessage {
+            project_slug: run.project_slug.clone(),
+            channel: run.reply_channel.clone(),
+            author_id: caller.agent_id.clone(),
+            author_display: None,
+            author_role: Some(caller.role),
+            body: format!("@{} [steer] {text}", run.agent_id),
+            mentions: vec![run.agent_id.clone()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SteerResponse {
+            run,
+            queued_run: None,
+            message,
+        }),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]

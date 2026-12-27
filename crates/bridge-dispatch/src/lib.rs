@@ -9,6 +9,8 @@ pub mod driver;
 pub mod hub_client;
 pub mod prompt;
 pub mod router;
+mod run_live;
+pub mod run_stream;
 pub mod runner;
 pub mod worktree;
 
@@ -24,12 +26,12 @@ pub use config::{
 pub use driver::{
     AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
     CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS, CLAUDE_WORKTREE_EDIT_TOOLS, ClaudeDriver, CommandSpec,
-    DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver, ParsedCliOutput,
+    DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver, ParsedCliOutput, TurnHooks,
     build_agy_read_only_settings_json, build_agy_read_only_settings_json_with_git_dir,
     build_agy_worktree_edit_settings_json, build_agy_worktree_edit_settings_json_with_git_dir,
     build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
     build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
-    parse_cli_json_output,
+    execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
 };
 pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
@@ -41,6 +43,7 @@ pub use router::{
     resolve_lead_routing, resolve_scope, resolve_turn_permission_profile,
     resolve_turn_permission_profile_for_project,
 };
+pub use run_stream::{claude_stream_events, final_usage};
 pub use runner::{
     AgentMessageProgress, DispatchStats, DispatcherRunner, RunOptions,
     classify_agent_message_progress, has_fresh_custom_typing, post_ack_typing_status,

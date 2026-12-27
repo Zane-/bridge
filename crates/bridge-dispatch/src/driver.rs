@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bridge_core::{
     DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile,
+    RunUsage, UsdCost,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -138,6 +139,9 @@ pub enum DriverError {
         /// Timeout duration in seconds.
         timeout_secs: u64,
     },
+    /// An operator cancelled the turn; the process group was stopped.
+    #[error("driver turn cancelled by operator")]
+    Cancelled,
     /// Child process exited with a non-zero exit code.
     #[error("driver process exited with code {code:?}: {stderr}")]
     NonZeroExit {
@@ -184,6 +188,18 @@ pub struct DriverTurnRequest {
     pub allowed_tools: Vec<String>,
     /// Extra CLI flags.
     pub extra_args: Vec<String>,
+    /// Live hooks: operator cancel signal and stdout line streaming.
+    pub hooks: TurnHooks,
+}
+
+/// Live hooks for one turn. Both are optional; drivers that cannot honor one simply ignore it
+/// (and say so in [`DriverCapabilities`]).
+#[derive(Debug, Clone, Default)]
+pub struct TurnHooks {
+    /// Flips to `true` when an operator asks to cancel the turn.
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Receives each stdout line as the CLI prints it (used for live run events).
+    pub stdout_lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 /// Structured result of one completed driver turn.
@@ -195,6 +211,8 @@ pub struct DriverTurnOutput {
     pub summary: Option<String>,
     /// Raw bounded stdout captured from the CLI process.
     pub raw_stdout: String,
+    /// Final token/cost usage, when the CLI reports it.
+    pub usage: Option<RunUsage>,
 }
 
 /// Pure, inspectable subprocess specification produced before spawning.
@@ -344,7 +362,8 @@ impl ClaudeDriver {
         let mut args = vec![
             "-p".to_string(),
             "--output-format".to_string(),
-            "json".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
             "--restricted".to_string(),
             "--tools".to_string(),
             tools_arg.to_string(),
@@ -645,6 +664,11 @@ impl AgentDriver for ClaudeDriver {
             enforces_strict_mcp_isolation: true,
             supports_stdin_prompt: true,
             max_supported_profile: PermissionProfile::WorktreeEdit,
+            // `--output-format stream-json --verbose` prints one JSON event per line.
+            streams_events: true,
+            reports_usage: true,
+            supports_cancel: true,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -656,7 +680,7 @@ impl AgentDriver for ClaudeDriver {
         );
         let guard = TempFileGuard::write_restricted("bridge-claude-mcp", &mcp_json)?;
         let spec = self.build_command_spec(&req, guard.path())?;
-        let raw = execute_command_spec(&spec, req.timeout_secs).await?;
+        let raw = execute_command_spec_with_hooks(&spec, req.timeout_secs, &req.hooks).await?;
         let parsed = parse_cli_json_output(&raw);
         let confirmed_sid = parsed
             .session_id
@@ -665,6 +689,7 @@ impl AgentDriver for ClaudeDriver {
             session_id: confirmed_sid,
             summary: parsed.summary,
             raw_stdout: raw,
+            usage: parsed.usage,
         })
     }
 }
@@ -760,6 +785,12 @@ impl AgentDriver for AgyDriver {
             enforces_strict_mcp_isolation: false,
             supports_stdin_prompt: false,
             max_supported_profile: PermissionProfile::WorktreeEdit,
+            // `agy --output-format json` prints one document at exit; transcript tailing is a
+            // follow-up. Usage is forwarded only if that document happens to include it.
+            streams_events: false,
+            reports_usage: false,
+            supports_cancel: true,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -781,7 +812,7 @@ impl AgentDriver for AgyDriver {
         };
         let guard = TempFileGuard::write_restricted("bridge-agy-settings", &settings_json)?;
         let spec = self.build_command_spec(&req, guard.path())?;
-        let raw = execute_command_spec(&spec, req.timeout_secs).await?;
+        let raw = execute_command_spec_with_hooks(&spec, req.timeout_secs, &req.hooks).await?;
         let parsed = parse_cli_json_output(&raw);
         let confirmed_sid = parsed
             .session_id
@@ -812,7 +843,9 @@ impl AgentDriver for AgyDriver {
                     req.permission_profile, req.project_slug, req.reply_channel
                 );
                 let rec_spec = self.build_command_spec(&recovery_req, guard.path())?;
-                let rec_raw = execute_command_spec(&rec_spec, req.timeout_secs).await?;
+                let rec_raw =
+                    execute_command_spec_with_hooks(&rec_spec, req.timeout_secs, &req.hooks)
+                        .await?;
                 let rec_parsed = parse_cli_json_output(&rec_raw);
                 let rec_sid = rec_parsed.session_id.or(confirmed_sid);
                 let still_aborted = !rec_parsed.denied_actions.is_empty()
@@ -833,6 +866,7 @@ impl AgentDriver for AgyDriver {
                     session_id: rec_sid,
                     summary: rec_parsed.summary,
                     raw_stdout: rec_raw,
+                    usage: rec_parsed.usage,
                 });
             }
             return Err(DriverError::NonZeroExit {
@@ -845,6 +879,7 @@ impl AgentDriver for AgyDriver {
             session_id: confirmed_sid,
             summary: parsed.summary,
             raw_stdout: raw,
+            usage: parsed.usage,
         })
     }
 }
@@ -904,6 +939,10 @@ impl AgentDriver for MockDriver {
             enforces_strict_mcp_isolation: true,
             supports_stdin_prompt: true,
             max_supported_profile: PermissionProfile::WorktreeEdit,
+            streams_events: true,
+            reports_usage: true,
+            supports_cancel: true,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -911,9 +950,21 @@ impl AgentDriver for MockDriver {
         if let Ok(mut guard) = self.calls.lock() {
             guard.push(req.clone());
         }
+        // Emit Claude-shaped stream-json lines so the runner's live event path is exercised.
+        if let Some(ref lines) = req.hooks.stdout_lines {
+            let _ = lines.send(MOCK_TOOL_USE_LINE.to_string());
+            let _ = lines.send(MOCK_TOOL_RESULT_LINE.to_string());
+        }
         let sleep_dur = self.delay.lock().ok().and_then(|g| *g);
         if let Some(dur) = sleep_dur {
-            tokio::time::sleep(dur).await;
+            let mut cancel = req.hooks.cancel.clone();
+            tokio::select! {
+                () = tokio::time::sleep(dur) => {}
+                () = wait_for_cancel(cancel.as_mut()) => return Err(DriverError::Cancelled),
+            }
+        }
+        if let Some(ref lines) = req.hooks.stdout_lines {
+            let _ = lines.send(MOCK_RESULT_LINE.to_string());
         }
         let forced_err = self.next_error.lock().ok().and_then(|mut g| g.take());
         if let Some(err) = forced_err {
@@ -934,7 +985,33 @@ impl AgentDriver for MockDriver {
                 req.agent_id, req.scope_key
             )),
             raw_stdout: r#"{"ok":true}"#.to_string(),
+            usage: Some(RunUsage {
+                input_tokens: Some(120),
+                output_tokens: Some(30),
+                cache_read_tokens: None,
+                cost_usd: Some(UsdCost::from_usd(0.001)),
+            }),
         })
+    }
+}
+
+const MOCK_TOOL_USE_LINE: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Checking the tests."},{"type":"tool_use","id":"mock-1","name":"Bash","input":{"command":"cargo test -p bridge-store"}}]}}"#;
+const MOCK_TOOL_RESULT_LINE: &str = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"mock-1","is_error":false,"content":"test result: ok"}]}}"#;
+const MOCK_RESULT_LINE: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":120,"output_tokens":30},"total_cost_usd":0.001}"#;
+
+/// Resolves once `cancel` flips to `true`; never resolves when there is no cancel hook or the
+/// sender is gone without cancelling.
+async fn wait_for_cancel(cancel: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = cancel else {
+        return std::future::pending().await;
+    };
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
     }
 }
 
@@ -957,6 +1034,28 @@ pub struct ParsedCliOutput {
     pub summary: Option<String>,
     /// Concise descriptions of any `denied_actions` reported by the CLI (e.g. `agy` headless `Ask` aborts).
     pub denied_actions: Vec<String>,
+    /// Token/cost usage from the final result document, when present.
+    pub usage: Option<RunUsage>,
+}
+
+/// Reads `usage` / `total_cost_usd` from a CLI result document (Claude `result` shape; other
+/// CLIs only when they use the same keys). Returns `None` when nothing is reported.
+#[must_use]
+pub fn usage_from_result(val: &Value) -> Option<RunUsage> {
+    let usage = val.get("usage");
+    let tokens = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_i64);
+    let cost = val
+        .get("total_cost_usd")
+        .or_else(|| val.get("cost_usd"))
+        .and_then(Value::as_f64)
+        .map(UsdCost::from_usd);
+    let out = RunUsage {
+        input_tokens: tokens("input_tokens"),
+        output_tokens: tokens("output_tokens"),
+        cache_read_tokens: tokens("cache_read_input_tokens"),
+        cost_usd: cost,
+    };
+    (out != RunUsage::default()).then_some(out)
 }
 
 /// Extracts `session_id`/`conversation_id`, summary, and `denied_actions` from CLI JSON output without panicking.
@@ -968,6 +1067,7 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
             session_id: None,
             summary: None,
             denied_actions: Vec::new(),
+            usage: None,
         };
     }
 
@@ -985,6 +1085,7 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
             session_id: None,
             summary: (!excerpt.is_empty()).then_some(excerpt),
             denied_actions: Vec::new(),
+            usage: None,
         };
     };
 
@@ -1051,6 +1152,7 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
         session_id,
         summary,
         denied_actions,
+        usage: usage_from_result(&val),
     }
 }
 
@@ -1068,6 +1170,66 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String 
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Longest single stdout line forwarded to the live event stream; longer lines are cut.
+const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
+
+/// Like [`read_bounded`], but also forwards each complete line to `lines` as it arrives.
+async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    lines: tokio::sync::mpsc::UnboundedSender<String>,
+) -> String {
+    let mut buf = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 4_096];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let remaining = MAX_CAPTURE_BYTES.saturating_sub(buf.len());
+        if remaining > 0 {
+            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                let _ = lines.send(String::from_utf8_lossy(&pending).into_owned());
+                pending.clear();
+            } else if pending.len() < MAX_STREAM_LINE_BYTES {
+                pending.push(b);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let _ = lines.send(String::from_utf8_lossy(&pending).into_owned());
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Grace period between SIGTERM and SIGKILL when an operator cancels a turn.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// SIGTERM the whole process group, wait up to [`CANCEL_GRACE`], then SIGKILL.
+async fn graceful_terminate(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if tokio::time::timeout(CANCEL_GRACE, child.wait())
+            .await
+            .is_ok()
+        {
+            // Leader exited; still sweep any stragglers left in the group.
+            terminate_process_group(child, pgid).await;
+            return;
+        }
+    }
+    terminate_process_group(child, pgid).await;
 }
 
 async fn terminate_process_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
@@ -1133,6 +1295,21 @@ pub async fn execute_command_spec(
     spec: &CommandSpec,
     timeout_secs: u64,
 ) -> Result<String, DriverError> {
+    execute_command_spec_with_hooks(spec, timeout_secs, &TurnHooks::default()).await
+}
+
+/// [`execute_command_spec`] plus live hooks: each stdout line is forwarded to
+/// `hooks.stdout_lines`, and when `hooks.cancel` flips to `true` the process group gets SIGTERM,
+/// then SIGKILL after a short grace period, and the call returns [`DriverError::Cancelled`].
+///
+/// # Errors
+/// Returns [`DriverError::Io`], [`DriverError::TimedOut`], [`DriverError::Cancelled`], or
+/// [`DriverError::NonZeroExit`].
+pub async fn execute_command_spec_with_hooks(
+    spec: &CommandSpec,
+    timeout_secs: u64,
+    hooks: &TurnHooks,
+) -> Result<String, DriverError> {
     let mut cmd = Command::new(&spec.program);
     configure_sanitized_env(&mut cmd);
     cmd.args(&spec.args)
@@ -1156,10 +1333,12 @@ pub async fn execute_command_spec(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
+    let line_tx = hooks.stdout_lines.clone();
     let mut stdout_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(r) => read_bounded(r).await,
-            None => String::new(),
+        match (stdout_pipe, line_tx) {
+            (Some(r), Some(tx)) => read_bounded_streaming(r, tx).await,
+            (Some(r), None) => read_bounded(r).await,
+            (None, _) => String::new(),
         }
     });
     let mut stderr_task = tokio::spawn(async move {
@@ -1190,10 +1369,23 @@ pub async fn execute_command_spec(
         Ok::<_, DriverError>((status, stdout, stderr))
     };
 
-    let outcome = if timeout_secs == 0 {
-        Ok(full_turn.await)
-    } else {
-        tokio::time::timeout(Duration::from_secs(timeout_secs), full_turn).await
+    let timed = async {
+        if timeout_secs == 0 {
+            Ok(full_turn.await)
+        } else {
+            tokio::time::timeout(Duration::from_secs(timeout_secs), full_turn).await
+        }
+    };
+    let mut cancel = hooks.cancel.clone();
+    let outcome = tokio::select! {
+        res = timed => Some(res),
+        () = wait_for_cancel(cancel.as_mut()) => None,
+    };
+    let Some(outcome) = outcome else {
+        graceful_terminate(&mut child, pgid).await;
+        stdout_task.abort();
+        stderr_task.abort();
+        return Err(DriverError::Cancelled);
     };
     let (status, stdout, stderr) = match outcome {
         Ok(Ok(res)) => res,

@@ -17,10 +17,10 @@ use bridge_core::{
     NotificationPreferences, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
     ProjectDispatchSettingsPatch, PushDevice, ReadMessagesFilter, RegisterAgent,
     RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
-    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, StoredAttachment,
-    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateItem,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
-    now_utc, rfc3339_after_secs_from,
+    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode,
+    StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateItem, UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired,
+    now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -770,6 +770,23 @@ impl BridgeStore for SqliteStore {
             .await?;
         self.emit(HubEvent::RunUpdated(run.clone()));
         Ok(run)
+    }
+
+    async fn record_run_steer(
+        &self,
+        run_id: &str,
+        author_id: &str,
+        text: &str,
+        mode: SteerMode,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let id = run_id.to_string();
+        let author = author_id.to_string();
+        let body = text.to_string();
+        let (run, events) = self
+            .with_conn(move |conn| runs::record_run_steer(conn, &id, &author, &body, mode))
+            .await?;
+        self.emit_run_events(&run, events.clone());
+        Ok((run, events))
     }
 
     async fn link_run_reply(&self, message: &Message) -> BridgeResult<Option<DispatchRun>> {

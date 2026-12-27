@@ -9,7 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message,
-    PermissionProfile, Project, SessionRoute, SessionState, TypingIndicator, now_rfc3339, now_utc,
+    PermissionProfile, Project, RunEventData, RunEventInput, SessionRoute, SessionState,
+    TypingIndicator, now_rfc3339, now_utc,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -26,6 +27,7 @@ use crate::router::{
     message_requests_read_only_mode, resolve_lead_routing,
     resolve_turn_permission_profile_for_project,
 };
+use crate::run_live::LiveRun;
 use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
 
 /// Runtime options controlling [`DispatcherRunner`].
@@ -989,7 +991,7 @@ async fn execute_single_trigger(
         trigger_author_role: trigger.message.author_role,
         worker_id: worker_id.to_string(),
         force_rotate,
-        streams_events: false,
+        streams_events: caps.streams_events,
     };
 
     let outcome = match agent.client.claim_dispatch(&claim).await {
@@ -1011,6 +1013,16 @@ async fn execute_single_trigger(
     let (Some(route), Some(run)) = (outcome.route, outcome.run) else {
         return;
     };
+    let running = [RunEventInput {
+        ts: None,
+        data: RunEventData::State {
+            state: DispatchRunState::Running,
+            reason: None,
+        },
+    }];
+    if let Err(err) = agent.client.append_run_events(&run.id, &running).await {
+        debug!(run_id = %run.id, error = %err, "failed to mark run running");
+    }
 
     // 6. Gather bounded context & build provenance-tagged stdin prompt.
     let project_meta: Option<Project> = agent
@@ -1106,7 +1118,14 @@ async fn execute_single_trigger(
         }
     });
 
-    // 8. Execute the underlying runtime driver.
+    // 8. Execute the underlying runtime driver, streaming events and honoring cancels.
+    let (live, hooks) = LiveRun::start(
+        &agent.client,
+        &run.id,
+        effective_cwd.clone(),
+        caps.streams_events,
+        caps.supports_cancel,
+    );
     let turn_req = DriverTurnRequest {
         agent_id: agent_id.clone(),
         project_slug: project_slug.clone(),
@@ -1124,8 +1143,10 @@ async fn execute_single_trigger(
         model: effective.model.clone(),
         allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
         extra_args: effective.extra_args.clone(),
+        hooks,
     };
     let driver_res = agent.driver.run_turn(turn_req).await;
+    let streamed_lines = live.finish().await;
 
     typing_task.abort();
     agent
@@ -1153,6 +1174,25 @@ async fn execute_single_trigger(
                 human_triggered: trigger.human_triggered,
                 summary: output.summary,
                 error: None,
+                expected_agent_id: None,
+                usage: output.usage,
+            }
+        }
+        Err(DriverError::Cancelled) => {
+            info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, "routed turn cancelled");
+            // Keep the session so a queued steer can resume it, unless a cold start was stopped
+            // before the CLI produced any output (the session may never have been created).
+            let session_started = resume_existing || streamed_lines > 0;
+            CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::Cancelled,
+                session_state: SessionState::Idle,
+                session_id: None,
+                clear_session_id: !session_started,
+                last_dispatched_seq: Some(highest_seq),
+                human_triggered: trigger.human_triggered,
+                summary: None,
+                error: Some("cancelled by operator".to_string()),
                 expected_agent_id: None,
                 usage: None,
             }

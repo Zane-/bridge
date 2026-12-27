@@ -12,7 +12,7 @@ use bridge_core::{
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
     DriverTurnRequest, EffectiveProjectPolicy, LeadRouting, ProjectDispatchConfig,
-    RoutePolicyDecision, SkipReason, TriggerDecision, TurnPromptInput,
+    RoutePolicyDecision, SkipReason, TriggerDecision, TurnHooks, TurnPromptInput,
     build_agy_read_only_settings_json_with_git_dir, build_agy_worktree_edit_settings_json,
     build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
     build_bridge_only_mcp_json_for_profile, build_turn_prompt, cleanup_worktree_if_clean,
@@ -431,6 +431,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
             "mcp__bridge__bridge_post".to_string(),
         ],
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let spec = claude
         .build_command_spec(&req, Path::new("/tmp/mcp.json"))
@@ -506,6 +507,7 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         model: None,
         allowed_tools: vec![],
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let mut resume_req = req.clone();
     resume_req.resume_existing = true;
@@ -588,6 +590,47 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
     assert!(
         elapsed < std::time::Duration::from_secs(4),
         "expected process-group kill within timeout, took {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group() {
+    let spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            // Two lines, then a grandchild that would hold the pipe for 30s.
+            "echo one; echo two; sleep 30 & sleep 30".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+    };
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let hooks = TurnHooks {
+        cancel: Some(cancel_rx),
+        stdout_lines: Some(line_tx),
+    };
+    let run = tokio::spawn(async move {
+        bridge_dispatch::execute_command_spec_with_hooks(&spec, 60, &hooks).await
+    });
+
+    assert_eq!(line_rx.recv().await.as_deref(), Some("one"));
+    assert_eq!(line_rx.recv().await.as_deref(), Some("two"));
+
+    let start = std::time::Instant::now();
+    cancel_tx.send(true).unwrap();
+    let res = run.await.unwrap();
+    assert!(
+        matches!(res, Err(bridge_dispatch::DriverError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+    // SIGTERM ends `sleep` immediately; well inside the 5s SIGKILL grace.
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(4),
+        "cancel took {:?}",
+        start.elapsed()
     );
 }
 
@@ -717,6 +760,7 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let out = driver
         .run_turn(req)
@@ -1098,6 +1142,7 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let cspec = claude
         .build_command_spec(&wt_req, Path::new("/tmp/mcp.json"))
@@ -1433,6 +1478,7 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let cspec_merge = claude
         .build_command_spec(&wt_req, Path::new("/tmp/mcp.json"))

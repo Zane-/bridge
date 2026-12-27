@@ -806,3 +806,167 @@ async fn phase2_worktree_edit_human_escalation_and_agent_downgrade_e2e() -> Resu
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
+
+async fn seed_penny(server: &TestServer) -> Result<()> {
+    server
+        .store
+        .upsert_project(UpsertProject {
+            slug: "penny".to_string(),
+            name: "Penny".to_string(),
+            repo: Some("Zane-/penny".to_string()),
+            default_branch: "main".to_string(),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn post_admin_mention(server: &TestServer, body: &str) -> Result<i64> {
+    let msg = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "general".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: body.to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    Ok(msg.seq)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn runner_streams_run_events_records_usage_and_honours_cancel() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_penny(&server).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok.clone());
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        make_test_config(&server.base_url, 3),
+        &admin_tok,
+        &agent_tokens,
+        &drivers,
+        false,
+    )?;
+
+    // 1. A normal turn: streamed tool events land in the run log and usage is recorded.
+    post_admin_mention(&server, "@opus-mac run the store tests").await?;
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(0),
+        })
+        .await?;
+    let runs = server
+        .get_json(
+            "/api/runs?project=penny&agent_id=opus-mac",
+            Some(&admin_tok),
+        )
+        .await?;
+    let first = &runs["runs"][0];
+    assert_eq!(first["state"], "succeeded");
+    assert_eq!(first["streams_events"], true);
+    assert_eq!(first["input_tokens"], 120);
+    assert_eq!(first["output_tokens"], 30);
+    assert!(first["duration_ms"].is_i64());
+    let run_id = first["id"].as_str().unwrap().to_string();
+    let detail = server
+        .get_json(&format!("/api/runs/{run_id}"), Some(&admin_tok))
+        .await?;
+    let kinds: Vec<&str> = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    for kind in ["state", "text", "tool_call", "tool_result"] {
+        assert!(kinds.contains(&kind), "missing {kind} in {kinds:?}");
+    }
+    let tool_call = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "tool_call")
+        .unwrap();
+    assert_eq!(tool_call["data"]["tool"], "Bash");
+    assert_eq!(tool_call["data"]["summary"], "cargo test -p bridge-store");
+
+    // 2. A long turn is cancelled mid-flight via the API.
+    mock.set_delay(Some(std::time::Duration::from_secs(30)));
+    let seq = post_admin_mention(&server, "@opus-mac do the long thing").await?;
+    let started = std::time::Instant::now();
+    let cancel_flow = async {
+        let mut cancelled_id = None;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let active = server
+                .get_json(
+                    "/api/runs?project=penny&agent_id=opus-mac&active=true",
+                    Some(&admin_tok),
+                )
+                .await
+                .unwrap();
+            if let Some(id) = active["runs"][0]["id"].as_str() {
+                server
+                    .post_expect_json(
+                        &format!("/api/runs/{id}/cancel"),
+                        Some(&admin_tok),
+                        json!({}),
+                        reqwest::StatusCode::ACCEPTED,
+                    )
+                    .await
+                    .unwrap();
+                cancelled_id = Some(id.to_string());
+                break;
+            }
+        }
+        cancelled_id
+    };
+    let (run_result, cancelled_id) = tokio::join!(
+        runner.run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(seq - 1),
+        }),
+        cancel_flow
+    );
+    run_result?;
+    let cancelled_id = cancelled_id.expect("long run never became active");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "cancel did not stop the 30s turn early"
+    );
+    let detail = server
+        .get_json(&format!("/api/runs/{cancelled_id}"), Some(&admin_tok))
+        .await?;
+    assert_eq!(detail["run"]["state"], "cancelled");
+    assert_eq!(detail["run"]["cancel_requested_by"], "zane");
+    assert!(
+        detail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "tool_call"),
+        "events streamed before the cancel must be kept"
+    );
+    Ok(())
+}

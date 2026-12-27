@@ -683,6 +683,19 @@ pub struct DriverCapabilities {
     pub supports_stdin_prompt: bool,
     /// Highest permission profile this driver honestly supports enforcing.
     pub max_supported_profile: PermissionProfile,
+    /// Whether the driver streams live run events (tool calls, text, usage) while running.
+    #[serde(default)]
+    pub streams_events: bool,
+    /// Whether the driver reports token/cost usage.
+    #[serde(default)]
+    pub reports_usage: bool,
+    /// Whether an in-flight turn can be stopped on an operator cancel request.
+    #[serde(default)]
+    pub supports_cancel: bool,
+    /// Whether new input can be injected into a turn that is already running. No current CLI
+    /// supports this; "interrupt" steers cancel and resume the session instead.
+    #[serde(default)]
+    pub supports_mid_turn_steer: bool,
 }
 
 /// Persistent session binding for one `(agent_id, project_slug, scope_key)` route.

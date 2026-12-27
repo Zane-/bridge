@@ -6,7 +6,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
-use crate::runs::{AgentRunStats, RunEvent, RunEventInput, RunUsage};
+use crate::runs::{AgentRunStats, RunEvent, RunEventInput, RunUsage, SteerMode};
 use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
@@ -1294,6 +1294,21 @@ pub trait BridgeStore: Send + Sync {
         let _ = (run_id, requested_by);
         Err(crate::BridgeError::Storage(
             "request_run_cancel is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records an operator `steer` event on a run (allowed on finished runs, since a queued
+    /// steer is delivered to the next turn). Returns the run and the stored event.
+    async fn record_run_steer(
+        &self,
+        run_id: &str,
+        author_id: &str,
+        text: &str,
+        mode: SteerMode,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let _ = (run_id, author_id, text, mode);
+        Err(crate::BridgeError::Storage(
+            "record_run_steer is not implemented for this store".to_string(),
         ))
     }
 

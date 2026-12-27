@@ -263,3 +263,111 @@ async fn run_events_ingest_stream_replay_cancel_and_stats() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn steer_records_event_posts_mention_and_interrupt_requests_cancel() -> Result<()> {
+    let srv = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+
+    let claim = srv
+        .post_expect_json(
+            "/api/dispatch/claim",
+            Some(&opus),
+            claim_body(600, "channel:general"),
+            StatusCode::OK,
+        )
+        .await?;
+    let run_id = claim["run"]["id"].as_str().unwrap().to_string();
+    let steer_path = format!("/api/runs/{run_id}/steer");
+
+    // RBAC + validation.
+    assert_eq!(
+        srv.post_status(&steer_path, Some(&neon), json!({ "text": "stop" }))
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.post_status(&steer_path, Some(&admin), json!({ "text": "   " }))
+            .await?,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Queue steer on a live run: event + mention message, no cancel.
+    let queued = srv
+        .post_expect_json(
+            &steer_path,
+            Some(&admin),
+            json!({ "text": "also update the docs" }),
+            StatusCode::ACCEPTED,
+        )
+        .await?;
+    assert!(queued["queued_run"].is_null());
+    assert!(queued["run"]["cancel_requested_at"].is_null());
+    assert_eq!(queued["message"]["author_id"], "zane");
+    assert_eq!(queued["message"]["channel"], "general");
+    assert_eq!(
+        queued["message"]["body"],
+        "@opus-mac [steer] also update the docs"
+    );
+    // The human's steer message must not be linked as the agent's reply.
+    let after_queue = srv
+        .get_json(&format!("/api/runs/{run_id}"), Some(&admin))
+        .await?;
+    assert!(after_queue["run"]["reply_message_seq"].is_null());
+
+    // Interrupt steer requests a cancel.
+    let interrupt = srv
+        .post_expect_json(
+            &steer_path,
+            Some(&admin),
+            json!({ "text": "wrong file, use runs.rs", "mode": "interrupt" }),
+            StatusCode::ACCEPTED,
+        )
+        .await?;
+    assert_eq!(interrupt["run"]["cancel_requested_by"], "zane");
+
+    let detail = srv
+        .get_json(&format!("/api/runs/{run_id}"), Some(&admin))
+        .await?;
+    let events = detail["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["kind"], "steer");
+    assert_eq!(events[0]["data"]["mode"], "queue");
+    assert_eq!(events[1]["data"]["mode"], "interrupt");
+    assert_eq!(events[1]["data"]["author_id"], "zane");
+
+    srv.post_expect_json(
+        &format!("/api/dispatch/runs/{run_id}/complete"),
+        Some(&opus),
+        json!({
+            "run_state": "cancelled",
+            "session_state": "idle",
+            "human_triggered": true,
+            "error": "cancelled by operator"
+        }),
+        StatusCode::OK,
+    )
+    .await?;
+
+    // Finished run: interrupt is a conflict, queue still delivers a follow-up message.
+    assert_eq!(
+        srv.post_status(
+            &steer_path,
+            Some(&admin),
+            json!({ "text": "x", "mode": "interrupt" })
+        )
+        .await?,
+        StatusCode::CONFLICT
+    );
+    srv.post_expect_json(
+        &steer_path,
+        Some(&admin),
+        json!({ "text": "follow-up after cancel" }),
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    Ok(())
+}

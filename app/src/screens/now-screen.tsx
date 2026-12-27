@@ -13,6 +13,7 @@ import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { Icon, type IconName } from '@/components/icon';
+import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import {
@@ -132,6 +133,8 @@ export function NowScreen() {
     dispatchControl,
     sessionRoutes,
     activeWaiters,
+    activeRuns,
+    listRuns,
     agentTelemetry,
     refreshAgentTelemetry,
     setDispatchPaused,
@@ -144,6 +147,29 @@ export function NowScreen() {
   } = useBridgeStore();
   const [togglingPause, setTogglingPause] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
+  const [showRecentRuns, setShowRecentRuns] = useState(false);
+
+  useEffect(() => {
+    void listRuns({
+      project: activeProject?.slug,
+      limit: 12,
+    }).catch(() => {});
+  }, [activeProject?.slug, listRuns]);
+
+  const projectRuns = useMemo(() => {
+    return activeRuns.filter(
+      (r) => !activeProject?.slug || r.project_slug === activeProject.slug,
+    );
+  }, [activeProject?.slug, activeRuns]);
+
+  const liveActiveRuns = useMemo(
+    () => projectRuns.filter((r) => isRunActive(r.state)),
+    [projectRuns],
+  );
+  const recentCompletedRuns = useMemo(
+    () => projectRuns.filter((r) => !isRunActive(r.state)).slice(0, 6),
+    [projectRuns],
+  );
 
   // Refresh server-derived telemetry every 30s so silent agents decay visibly even with zero new SSE traffic.
   useEffect(() => {
@@ -514,6 +540,55 @@ export function NowScreen() {
           </View>
         ) : null}
       </View>
+
+      {/* Live & Recent Agent Runs (t3code-style observability) */}
+      {liveActiveRuns.length > 0 || recentCompletedRuns.length > 0 ? (
+        <View style={{ gap: spacing.sm }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.sm,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Icon name="terminal" size={14} color={colors.accent} />
+              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                {liveActiveRuns.length > 0 ? 'Live Agent Runs' : 'Recent Agent Runs'}
+              </Text>
+              {liveActiveRuns.length > 0 ? (
+                <Badge label={`${liveActiveRuns.length} active`} tone="accent" />
+              ) : null}
+            </View>
+
+            {recentCompletedRuns.length > 0 && liveActiveRuns.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowRecentRuns((v) => !v)}
+                style={{ paddingHorizontal: spacing.xs, paddingVertical: 2 }}
+              >
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                  {showRecentRuns
+                    ? 'Hide recent'
+                    : `Show ${recentCompletedRuns.length} recent`}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          <View style={{ gap: spacing.sm }}>
+            {liveActiveRuns.map((run) => (
+              <LiveRunCard key={run.id} run={run} />
+            ))}
+            {(liveActiveRuns.length === 0 || showRecentRuns)
+              ? recentCompletedRuns.slice(0, liveActiveRuns.length === 0 ? 3 : 6).map((run) => (
+                  <LiveRunCard key={run.id} run={run} compact />
+                ))
+              : null}
+          </View>
+        </View>
+      ) : null}
 
       {/* Responsive 2-column grid on desktop, crisp stacked sections on mobile */}
       <View

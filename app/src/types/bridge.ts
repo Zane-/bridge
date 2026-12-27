@@ -464,12 +464,143 @@ export interface ThreadFollow {
   updated_at: string;
 }
 
+export type DispatchRunState =
+  | 'queued'
+  | 'claimed'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'retired';
+
+export type SteerMode = 'queue' | 'interrupt';
+
+export interface DispatchRun {
+  id: string;
+  route_id?: string | null;
+  agent_id: string;
+  project_slug: string;
+  scope_key: string;
+  trigger_seq: number;
+  trigger_author_id: string;
+  state: DispatchRunState;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+  reply_channel: string;
+  permission_profile: PermissionProfile;
+  runtime: string;
+  streams_events: boolean;
+  reply_message_seq?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cost_usd?: number | null;
+  duration_ms?: number | null;
+  event_count: number;
+  cancel_requested_at?: string | null;
+  cancel_requested_by?: string | null;
+}
+
+export interface RunUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cost_usd?: number | null;
+}
+
+export type RunEvent =
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'state';
+      data: { state: DispatchRunState; reason?: string | null };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'text';
+      data: { text: string };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'tool_call';
+      data: {
+        call_id: string;
+        tool: string;
+        summary: string;
+        files: string[];
+      };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'tool_result';
+      data: {
+        call_id: string;
+        ok: boolean;
+        exit_code?: number | null;
+        summary?: string | null;
+      };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'usage';
+      data: RunUsage;
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'steer';
+      data: { author_id: string; text: string; mode: SteerMode };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'error';
+      data: { message: string };
+    };
+
+export interface RunDetailResponse {
+  run: DispatchRun;
+  events: RunEvent[];
+  has_more: boolean;
+  truncated: boolean;
+}
+
+export interface AgentRunStats {
+  agent_id: string;
+  days: number;
+  runs: number;
+  succeeded: number;
+  failed: number;
+  timed_out: number;
+  cancelled: number;
+  active: number;
+  success_rate?: number | null;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  p50_duration_ms?: number | null;
+}
+
 export interface DispatchBootstrapSnapshot {
   control: DispatchControl;
   routes: SessionRoute[];
   waiters: ActiveWaiter[];
   agent_settings?: AgentDispatchSettings[];
   project_settings?: ProjectDispatchSettings[];
+  active_runs?: DispatchRun[];
 }
 
 export type DerivedAgentState =
@@ -726,6 +857,16 @@ export type HubEvent =
       };
     }
   | { type: 'session_updated'; data: SessionRoute }
-  | { type: 'approval_updated'; data: ApprovalRequest };
+  | { type: 'approval_updated'; data: ApprovalRequest }
+  | { type: 'run_updated'; data: DispatchRun }
+  | {
+      type: 'run_event';
+      data: {
+        project_slug: string;
+        scope_key: string;
+        agent_id: string;
+        event: RunEvent;
+      };
+    };
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

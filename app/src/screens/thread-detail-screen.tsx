@@ -31,6 +31,7 @@ import { Badge } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
 import { KeyboardSpacer } from '@/components/keyboard-spacer';
+import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import {
   MentionComposer,
   type MentionComposerHandle,
@@ -150,6 +151,8 @@ export function ThreadDetailScreen({
     setThreadFollow,
     messages,
     sessionRoutes,
+    activeRuns,
+    listRuns,
     resetSessionRoute,
     pinMessage,
     ackMessages,
@@ -760,6 +763,19 @@ export function ThreadDetailScreen({
     return sessionRoutes.filter((r) => r.scope_key === scope);
   }, [sessionRoutes, threadId]);
 
+  useEffect(() => {
+    if (!threadId) return;
+    void listRuns({ scope_key: `thread:${threadId}`, limit: 4 }).catch(() => {});
+  }, [listRuns, threadId]);
+
+  const threadLiveRuns = useMemo(() => {
+    const scope = `thread:${threadId}`;
+    const matching = activeRuns.filter((r) => r.scope_key === scope);
+    const active = matching.filter((r) => isRunActive(r.state));
+    if (active.length > 0) return active;
+    return matching.slice(0, 1);
+  }, [activeRuns, threadId]);
+
   const handleResetThreadRoute = useCallback(
     async (routeId: string) => {
       if (resettingRouteId) return;
@@ -865,6 +881,15 @@ export function ThreadDetailScreen({
             />
           </View>
         </View>
+
+        {/* Live or Latest Run for this Thread */}
+        {threadLiveRuns.length > 0 ? (
+          <View style={{ gap: spacing.xs }}>
+            {threadLiveRuns.map((run) => (
+              <LiveRunCard key={run.id} run={run} compact />
+            ))}
+          </View>
+        ) : null}
 
         {/* Bound Scoped Sessions (if any) */}
         {threadRoutes.length > 0 ? (
@@ -1001,6 +1026,7 @@ export function ThreadDetailScreen({
     replies.length,
     resettingRouteId,
     thread,
+    threadLiveRuns,
     threadRoutes,
     unlinkedThreadApprovals,
   ]);

@@ -1,0 +1,329 @@
+import React, { useMemo, useState } from 'react';
+import { ActivityIndicator, Pressable, Text, View } from 'react-native';
+
+import { Avatar } from '@/components/avatar';
+import { Badge, type BadgeTone } from '@/components/badge';
+import { Icon } from '@/components/icon';
+import { RelativeTime } from '@/components/relative-time';
+import { useBridgeStore } from '@/state/bridge-store';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
+import type { DispatchRun, DispatchRunState, RunEvent } from '@/types/bridge';
+
+export function isRunActive(state: DispatchRunState): boolean {
+  return state === 'queued' || state === 'claimed' || state === 'running';
+}
+
+export function runStateBadge(run: DispatchRun): { label: string; tone: BadgeTone } {
+  if (isRunActive(run.state) && run.cancel_requested_at) {
+    return { label: 'Cancelling…', tone: 'warning' };
+  }
+  switch (run.state) {
+    case 'running':
+      return { label: 'Running', tone: 'accent' };
+    case 'claimed':
+      return { label: 'Starting', tone: 'accent' };
+    case 'queued':
+      return { label: 'Queued', tone: 'neutral' };
+    case 'succeeded':
+      return { label: 'Succeeded', tone: 'success' };
+    case 'failed':
+      return { label: 'Failed', tone: 'danger' };
+    case 'timed_out':
+      return { label: 'Timed out', tone: 'warning' };
+    case 'cancelled':
+      return { label: 'Cancelled', tone: 'muted' };
+    case 'retired':
+    default:
+      return { label: 'Retired', tone: 'muted' };
+  }
+}
+
+export function formatRunDuration(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
+}
+
+export function formatTokenCount(n?: number | null): string {
+  if (n == null || !Number.isFinite(n) || n < 0) return '';
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 1_000_000).toFixed(2)}M`;
+}
+
+export function formatUsd(usd?: number | null): string {
+  if (usd == null || !Number.isFinite(usd) || usd < 0) return '';
+  if (usd === 0) return '$0.00';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+export function formatRunScope(scopeKey: string): string {
+  if (scopeKey.startsWith('pr:')) return `PR #${scopeKey.slice(3)}`;
+  if (scopeKey.startsWith('channel:')) return `#${scopeKey.slice(8)}`;
+  if (scopeKey.startsWith('thread:')) return `Thread ${scopeKey.slice(7, 15)}`;
+  if (scopeKey.startsWith('item:')) return `Item ${scopeKey.slice(5, 13)}`;
+  return scopeKey;
+}
+
+function summarizeLatestEvent(events: RunEvent[]): string | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (!ev) continue;
+    switch (ev.kind) {
+      case 'tool_call':
+        return `${ev.data.tool}: ${ev.data.summary}`;
+      case 'tool_result':
+        if (ev.data.summary) return `${ev.data.ok ? '✓' : '✕'} ${ev.data.summary}`;
+        break;
+      case 'error':
+        return `Error: ${ev.data.message}`;
+      case 'text': {
+        const line = ev.data.text.trim().split('\n')[0] ?? '';
+        if (line) return line;
+        break;
+      }
+      case 'steer':
+        return `Steer (${ev.data.mode}): ${ev.data.text}`;
+      default:
+        break;
+    }
+  }
+  return null;
+}
+
+export function LiveRunCard({
+  run,
+  compact = false,
+}: {
+  run: DispatchRun;
+  compact?: boolean;
+}) {
+  const { colors } = useAppTheme();
+  const {
+    agents,
+    caller,
+    runEventsByRunId,
+    openRunInspector,
+    cancelRun,
+    showToast,
+  } = useBridgeStore();
+  const [cancelling, setCancelling] = useState(false);
+
+  const agent = useMemo(
+    () => agents.find((a) => a.agent_id.toLowerCase() === run.agent_id.toLowerCase()),
+    [agents, run.agent_id],
+  );
+  const displayName = agent?.display_name || run.agent_id;
+  const active = isRunActive(run.state);
+  const badge = runStateBadge(run);
+  const events = runEventsByRunId[run.id] ?? [];
+  const latestPreview = useMemo(() => summarizeLatestEvent(events), [events]);
+
+  const canCancel =
+    active &&
+    !run.cancel_requested_at &&
+    (caller?.role === 'admin' ||
+      (caller?.agent_id &&
+        caller.agent_id.toLowerCase() === run.trigger_author_id.toLowerCase()));
+
+  const totalTokens =
+    run.input_tokens != null || run.output_tokens != null
+      ? (run.input_tokens ?? 0) + (run.output_tokens ?? 0)
+      : null;
+
+  const handleCancel = async () => {
+    if (!canCancel || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelRun(run.id);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to cancel run', 'danger');
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Inspect run by ${displayName}`}
+      onPress={() => openRunInspector(run.id)}
+      style={({ pressed }) => ({
+        backgroundColor: colors.surface,
+        borderRadius: radius.md,
+        borderCurve: 'continuous',
+        borderWidth: 1,
+        borderColor: active ? colors.accentBorder : colors.border,
+        padding: compact ? spacing.sm + 2 : spacing.md,
+        gap: spacing.xs + 2,
+        opacity: pressed ? 0.85 : 1,
+      })}
+    >
+      {/* Top Row: Agent + State + Streaming Honesty + Quick Cancel */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: spacing.sm,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          <Avatar
+            name={displayName}
+            agentId={run.agent_id}
+            avatarUrl={agent?.avatar_url}
+            size={compact ? 26 : 32}
+            online={active}
+          />
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.xs,
+                flexWrap: 'wrap',
+              }}
+            >
+              <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
+                {displayName}
+              </Text>
+              <Badge label={badge.label} tone={badge.tone} />
+              {active && !run.cancel_requested_at ? (
+                <ActivityIndicator size="small" color={colors.accent} />
+              ) : null}
+            </View>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                flexWrap: 'wrap',
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {formatRunScope(run.scope_key)}
+              </Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {run.permission_profile === 'worktree_edit' ? 'Worktree Edit' : 'Read-only'}
+              </Text>
+              {run.streams_events ? (
+                <Badge label="Live stream" tone="accent" />
+              ) : (
+                <Badge label={run.runtime || 'summary'} tone="muted" />
+              )}
+            </View>
+          </View>
+        </View>
+
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+          {canCancel ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Cancel run by ${displayName}`}
+              disabled={cancelling}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                void handleCancel();
+              }}
+              style={({ pressed }) => ({
+                minHeight: 30,
+                paddingHorizontal: spacing.sm,
+                borderRadius: radius.sm,
+                justifyContent: 'center',
+                backgroundColor: colors.dangerSoft,
+                borderWidth: 1,
+                borderColor: colors.dangerBorder,
+                opacity: cancelling ? 0.5 : pressed ? 0.78 : 1,
+              })}
+            >
+              <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                {cancelling ? '…' : 'Cancel'}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Icon name="chevron-right" size={16} color={colors.textMuted} />
+        </View>
+      </View>
+
+      {/* Latest Live Event Preview or Error */}
+      {latestPreview || run.error ? (
+        <View
+          style={{
+            paddingHorizontal: spacing.sm,
+            paddingVertical: 5,
+            borderRadius: radius.sm,
+            backgroundColor: run.error ? colors.dangerSoft : colors.surfaceRaised,
+            borderWidth: 1,
+            borderColor: run.error ? colors.dangerBorder : colors.borderSubtle,
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={[
+              typography.mono,
+              {
+                fontSize: 11.5,
+                color: run.error ? colors.danger : colors.textSecondary,
+              },
+            ]}
+          >
+            {latestPreview || run.error}
+          </Text>
+        </View>
+      ) : null}
+
+      {/* Telemetry Footer */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+          flexWrap: 'wrap',
+        }}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
+          <RelativeTime
+            iso={run.started_at}
+            prefix="Started "
+            style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
+          />
+          {run.duration_ms != null ? (
+            <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+              {`· ${formatRunDuration(run.duration_ms)}`}
+            </Text>
+          ) : null}
+          {totalTokens != null ? (
+            <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+              {`· ${formatTokenCount(totalTokens)} tok`}
+            </Text>
+          ) : null}
+          {run.cost_usd != null ? (
+            <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+              {`· ${formatUsd(run.cost_usd)}`}
+            </Text>
+          ) : null}
+        </View>
+
+        <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontWeight: '600' }]}>
+          {run.event_count > 0 ? `${run.event_count} events · Inspect` : 'Inspect timeline'}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}

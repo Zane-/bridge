@@ -35,6 +35,7 @@ import type {
   ActiveWaiter,
   AgentDispatchSettings,
   AgentPresence,
+  AgentRunStats,
   AgentTelemetry,
   ApnsStatus,
   ApprovalRequest,
@@ -47,6 +48,8 @@ import type {
   CreateGithubRepoProjectResponse,
   DecideApprovalInput,
   DispatchControl,
+  DispatchRun,
+  DispatchRunState,
   ForumThread,
   GithubRepoOptionsResponse,
   HubEvent,
@@ -68,7 +71,10 @@ import type {
   ReviewRecord,
   ReviewSummary,
   ReviewVerdict,
+  RunDetailResponse,
+  RunEvent,
   SessionRoute,
+  SteerMode,
   TestPushReport,
   TypingIndicator,
   UpsertProjectInput,
@@ -119,6 +125,9 @@ interface BridgeStoreValue {
   activeWaiters: ActiveWaiter[];
   agentDispatchSettings: AgentDispatchSettings[];
   projectDispatchSettings: ProjectDispatchSettings[];
+  activeRuns: DispatchRun[];
+  runEventsByRunId: Record<string, RunEvent[]>;
+  inspectedRunId: string | null;
   agentTelemetry: AgentTelemetry[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
@@ -273,6 +282,23 @@ interface BridgeStoreValue {
   openWhatsNew: (version?: string) => void;
   closeWhatsNew: (markSeen?: boolean, version?: string) => Promise<void>;
   refreshAgentTelemetry: () => Promise<void>;
+  openRunInspector: (runId: string) => void;
+  closeRunInspector: () => void;
+  listRuns: (params?: {
+    project?: string;
+    scope_key?: string;
+    agent_id?: string;
+    state?: DispatchRunState;
+    active?: boolean;
+    limit?: number;
+  }) => Promise<DispatchRun[]>;
+  fetchRunDetail: (
+    runId: string,
+    params?: { after_seq?: number; limit?: number },
+  ) => Promise<RunDetailResponse>;
+  cancelRun: (runId: string) => Promise<DispatchRun>;
+  steerRun: (runId: string, text: string, mode: SteerMode) => Promise<DispatchRun>;
+  getAgentStats: (agentId: string, days?: number) => Promise<AgentRunStats>;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -314,6 +340,34 @@ const BridgeTypingContext = createContext<BridgeTypingValue | null>(null);
 
 const OLDER_MESSAGES_PAGE_SIZE = 40;
 const BOOTSTRAP_FULL_THRESHOLD = 60;
+const MAX_CACHED_RUN_EVENTS = 600;
+const MAX_CACHED_RUNS = 40;
+
+function isRunActiveState(state: DispatchRunState): boolean {
+  return state === 'queued' || state === 'claimed' || state === 'running';
+}
+
+function mergeRunList(existing: DispatchRun[], incoming: DispatchRun[]): DispatchRun[] {
+  if (incoming.length === 0) return existing;
+  const byId = new Map<string, DispatchRun>();
+  for (const r of existing) byId.set(r.id, r);
+  for (const r of incoming) byId.set(r.id, r);
+  const all = Array.from(byId.values()).sort((a, b) => b.started_at.localeCompare(a.started_at));
+  const active = all.filter((r) => isRunActiveState(r.state));
+  const terminal = all.filter((r) => !isRunActiveState(r.state)).slice(0, MAX_CACHED_RUNS);
+  return [...active, ...terminal];
+}
+
+function mergeRunEvents(existing: RunEvent[], incoming: RunEvent[]): RunEvent[] {
+  if (incoming.length === 0) return existing;
+  const bySeq = new Map<number, RunEvent>();
+  for (const ev of existing) bySeq.set(ev.seq, ev);
+  for (const ev of incoming) bySeq.set(ev.seq, ev);
+  const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return sorted.length > MAX_CACHED_RUN_EVENTS
+    ? sorted.slice(sorted.length - MAX_CACHED_RUN_EVENTS)
+    : sorted;
+}
 
 function upsertByKey<T>(list: T[], item: T, keyOf: (v: T) => string): T[] {
   const key = keyOf(item);
@@ -580,6 +634,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [projectDispatchSettings, setProjectDispatchSettings] = useState<ProjectDispatchSettings[]>(
     [],
   );
+  const [activeRuns, setActiveRuns] = useState<DispatchRun[]>([]);
+  const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
+  const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
@@ -772,6 +829,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           setProjectDispatchSettings((prev) =>
             reconcileByJson(prev, data.dispatch!.project_settings ?? []),
           );
+        }
+        if (data.dispatch.active_runs) {
+          setActiveRuns((prev) => mergeRunList(prev, data.dispatch!.active_runs ?? []));
         }
       }
       if (data.agent_telemetry) {
@@ -1086,6 +1146,22 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
               })
               .catch(() => {});
           }
+          break;
+        }
+        case 'run_updated': {
+          const run = event.data;
+          if (!run?.id) return;
+          setActiveRuns((prev) => mergeRunList(prev, [run]));
+          break;
+        }
+        case 'run_event': {
+          const payload = event.data;
+          const ev = payload?.event;
+          if (!ev?.run_id) return;
+          setRunEventsByRunId((prev) => ({
+            ...prev,
+            [ev.run_id]: mergeRunEvents(prev[ev.run_id] ?? [], [ev]),
+          }));
           break;
         }
       }
@@ -1899,6 +1975,87 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
+  const openRunInspector = useCallback((runId: string) => {
+    setInspectedRunId(runId);
+  }, []);
+
+  const closeRunInspector = useCallback(() => {
+    setInspectedRunId(null);
+  }, []);
+
+  const listRunsAction = useCallback(
+    async (params?: {
+      project?: string;
+      scope_key?: string;
+      agent_id?: string;
+      state?: DispatchRunState;
+      active?: boolean;
+      limit?: number;
+    }) => {
+      const res = await api.listRuns(params);
+      const runs = res.runs ?? [];
+      if (runs.length > 0) {
+        setActiveRuns((prev) => mergeRunList(prev, runs));
+      }
+      return runs;
+    },
+    [api],
+  );
+
+  const fetchRunDetailAction = useCallback(
+    async (runId: string, params?: { after_seq?: number; limit?: number }) => {
+      const detail = await api.getRun(runId, params);
+      setActiveRuns((prev) => mergeRunList(prev, [detail.run]));
+      if (detail.events.length > 0) {
+        setRunEventsByRunId((prev) => ({
+          ...prev,
+          [detail.run.id]: mergeRunEvents(prev[detail.run.id] ?? [], detail.events),
+        }));
+      }
+      return detail;
+    },
+    [api],
+  );
+
+  const cancelRunAction = useCallback(
+    async (runId: string) => {
+      const res = await api.cancelRun(runId);
+      setActiveRuns((prev) => mergeRunList(prev, [res.run]));
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
+      showToast('Cancel requested — stopping run…', 'info');
+      return res.run;
+    },
+    [api, showToast],
+  );
+
+  const steerRunAction = useCallback(
+    async (runId: string, text: string, mode: SteerMode) => {
+      const res = await api.steerRun(runId, { text, mode });
+      const updates = res.queued_run ? [res.run, res.queued_run] : [res.run];
+      setActiveRuns((prev) => mergeRunList(prev, updates));
+      if (Platform.OS === 'ios') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
+      showToast(
+        mode === 'interrupt'
+          ? 'Interrupting run with your steering note…'
+          : 'Steering note queued for next turn',
+        'success',
+      );
+      return res.run;
+    },
+    [api, showToast],
+  );
+
+  const getAgentStatsAction = useCallback(
+    async (agentId: string, days = 7) => {
+      return api.getAgentStats(agentId, days);
+    },
+    [api],
+  );
+
   const updateAgentDispatchSettingsAction = useCallback(
     async (
       agentId: string,
@@ -2180,6 +2337,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeWaiters,
       agentDispatchSettings,
       projectDispatchSettings,
+      activeRuns,
+      runEventsByRunId,
+      inspectedRunId,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2249,6 +2409,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      openRunInspector,
+      closeRunInspector,
+      listRuns: listRunsAction,
+      fetchRunDetail: fetchRunDetailAction,
+      cancelRun: cancelRunAction,
+      steerRun: steerRunAction,
+      getAgentStats: getAgentStatsAction,
     }),
     [
       api,
@@ -2279,6 +2446,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       activeWaiters,
       agentDispatchSettings,
       projectDispatchSettings,
+      activeRuns,
+      runEventsByRunId,
+      inspectedRunId,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -2346,6 +2516,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      openRunInspector,
+      closeRunInspector,
+      listRunsAction,
+      fetchRunDetailAction,
+      cancelRunAction,
+      steerRunAction,
+      getAgentStatsAction,
     ],
   );
 

@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 import type {
   AcceptanceCriterion,
   AgentDispatchSettings,
+  AgentRunStats,
   AgentTelemetryResponse,
   ApprovalRequest,
   ApprovalState,
@@ -15,6 +16,8 @@ import type {
   DecideApprovalInput,
   DispatchBootstrapSnapshot,
   DispatchControl,
+  DispatchRun,
+  DispatchRunState,
   ForumThread,
   GithubRepoOptionsResponse,
   HandoffPacket,
@@ -36,10 +39,12 @@ import type {
   ReviewQueueEntry,
   ReviewRecord,
   ReviewVerdict,
+  RunDetailResponse,
   SearchScope,
   SessionResponse,
   SessionRoute,
   SessionState,
+  SteerMode,
   TestPushReport,
   ThreadDetailResponse,
   ThreadFollow,
@@ -458,6 +463,37 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getAgentTelemetry: (project?: string) =>
       request<AgentTelemetryResponse>('GET', `/api/telemetry/agents${buildQuery({ project })}`),
+
+    listRuns: (params?: {
+      project?: string;
+      scope_key?: string;
+      agent_id?: string;
+      state?: DispatchRunState;
+      active?: boolean;
+      limit?: number;
+    }) => request<{ runs: DispatchRun[] }>('GET', `/api/runs${buildQuery(params)}`),
+
+    getRun: (id: string, params?: { after_seq?: number; limit?: number }) =>
+      request<RunDetailResponse>(
+        'GET',
+        `/api/runs/${encodeURIComponent(id)}${buildQuery(params)}`,
+      ),
+
+    cancelRun: (id: string) =>
+      request<{ run: DispatchRun }>('POST', `/api/runs/${encodeURIComponent(id)}/cancel`, {}),
+
+    steerRun: (id: string, payload: { text: string; mode: SteerMode }) =>
+      request<{ run: DispatchRun; queued_run?: DispatchRun | null }>(
+        'POST',
+        `/api/runs/${encodeURIComponent(id)}/steer`,
+        payload,
+      ),
+
+    getAgentStats: (agentId: string, days = 7) =>
+      request<AgentRunStats>(
+        'GET',
+        `/api/agents/${encodeURIComponent(agentId)}/stats${buildQuery({ days })}`,
+      ),
 
     getNotificationPrefs: () =>
       request<NotificationsSettingsResponse>('GET', '/api/notifications/prefs'),

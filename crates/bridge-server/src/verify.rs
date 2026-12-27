@@ -7,7 +7,9 @@
 //! 3. symlinks the suite's `link_paths` (e.g. `app/node_modules`) from the main checkout;
 //! 4. runs each suite's argv directly (no shell) with a cleared environment, in its own process
 //!    group, under a timeout (the whole group is killed on timeout);
-//! 5. records state, exit code, duration and a bounded combined log tail per run;
+//! 5. publishes the live output tail every 2s while a suite runs (as `verification_updated`
+//!    events on the still-`running` run), then records state, exit code, duration and the
+//!    final bounded combined log tail;
 //! 6. removes the worktree.
 //!
 //! This is **not a sandbox**: the code under test runs as the hub user. The guarantees are that
@@ -28,6 +30,8 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
+/// How often new output of a running suite is published as a live log snapshot.
+const LIVE_LOG_INTERVAL: Duration = Duration::from_secs(2);
 /// Grace period for output readers to drain after the suite process exits or is killed.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound for the git plumbing commands (fetch/worktree) run around a job.
@@ -105,7 +109,12 @@ async fn run_one(
         return;
     }
     let link_log = link_paths(repo_dir, worktree, &suite.link_paths).await;
-    let outcome = execute_suite(worktree, suite).await;
+    let live = LiveLog {
+        store,
+        run_id: &run.id,
+        prefix: &link_log,
+    };
+    let outcome = execute_suite(worktree, suite, Some(&live)).await;
     let log = if link_log.is_empty() {
         outcome.log
     } else {
@@ -237,10 +246,13 @@ async fn symlink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
 #[derive(Default)]
 struct LogBuf {
     bytes: Vec<u8>,
+    /// Total bytes ever pushed (monotonic), used to detect new output for live snapshots.
+    total: u64,
 }
 
 impl LogBuf {
     fn push(&mut self, chunk: &[u8]) {
+        self.total = self.total.saturating_add(chunk.len() as u64);
         self.bytes.extend_from_slice(chunk);
         let keep = VERIFY_LOG_TAIL_BYTES * 2;
         if self.bytes.len() > keep {
@@ -296,9 +308,84 @@ async fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Where to publish live log snapshots of a running suite.
+pub(crate) struct LiveLog<'a> {
+    pub store: &'a dyn BridgeStore,
+    pub run_id: &'a str,
+    /// Text prepended to every snapshot (e.g. `link_paths` notes).
+    pub prefix: &'a str,
+}
+
+impl LiveLog<'_> {
+    /// Publishes the current output tail while the run stays `running` (emits
+    /// `verification_updated`, so the app and `bridge_wait` listeners see progress live).
+    async fn publish(&self, buf: &Mutex<LogBuf>) {
+        let Some(snapshot) = buf
+            .lock()
+            .ok()
+            .map(|guard| String::from_utf8_lossy(&guard.bytes).into_owned())
+        else {
+            return;
+        };
+        let update = UpdateVerificationRun {
+            state: VerificationState::Running,
+            log_tail: Some(format!("{}{snapshot}", self.prefix)),
+            ..UpdateVerificationRun::default()
+        };
+        if let Err(err) = self
+            .store
+            .update_verification_run(self.run_id, update)
+            .await
+        {
+            warn!(run = %self.run_id, error = %err, "failed to publish live verification log");
+        }
+    }
+}
+
+fn buffered_total(buf: &Mutex<LogBuf>) -> u64 {
+    buf.lock().map_or(0, |guard| guard.total)
+}
+
+/// Waits for `child` up to `timeout` (`Err(())` on timeout), publishing new output through
+/// `live` every [`LIVE_LOG_INTERVAL`] in the meantime.
+async fn wait_publishing_live(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+    buf: &Mutex<LogBuf>,
+    live: Option<&LiveLog<'_>>,
+) -> Result<std::io::Result<std::process::ExitStatus>, ()> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut tick = tokio::time::interval(LIVE_LOG_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // the first tick fires immediately; skip it
+    let mut published_total = 0_u64;
+    // `Child::wait` is cancel-safe, so polling it inside `select!` loses nothing.
+    loop {
+        tokio::select! {
+            status = child.wait() => return Ok(status),
+            () = &mut deadline => return Err(()),
+            _ = tick.tick() => {
+                if let Some(live) = live {
+                    let total = buffered_total(buf);
+                    if total != published_total {
+                        published_total = total;
+                        live.publish(buf).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Executes one suite in `dir` and returns its outcome. Never fails: spawn errors map to
-/// [`VerificationState::Error`].
-pub(crate) async fn execute_suite(dir: &Path, suite: &VerifySuite) -> SuiteOutcome {
+/// [`VerificationState::Error`]. With `live`, new output is published every
+/// [`LIVE_LOG_INTERVAL`] while the suite runs.
+pub(crate) async fn execute_suite(
+    dir: &Path,
+    suite: &VerifySuite,
+    live: Option<&LiveLog<'_>>,
+) -> SuiteOutcome {
     let started = Instant::now();
     let elapsed_ms = |at: Instant| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
     let Some((program, args)) = suite.command.split_first() else {
@@ -343,7 +430,7 @@ pub(crate) async fn execute_suite(dir: &Path, suite: &VerifySuite) -> SuiteOutco
     }
 
     let timeout = Duration::from_secs(suite.effective_timeout_secs());
-    let waited = tokio::time::timeout(timeout, child.wait()).await;
+    let waited = wait_publishing_live(&mut child, timeout, &buf, live).await;
     // Reap anything the suite left behind in its group (also the timeout kill).
     kill_group(pid).await;
     let (state, exit_code, note) = match waited {
@@ -361,7 +448,7 @@ pub(crate) async fn execute_suite(dir: &Path, suite: &VerifySuite) -> SuiteOutco
             None,
             Some(format!("[bridge] failed waiting for suite: {err}")),
         ),
-        Err(_) => {
+        Err(()) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
             (
@@ -421,6 +508,7 @@ mod tests {
         let ok = execute_suite(
             &dir,
             &suite(&["sh", "-c", "echo out-$SUITE_VAR; echo err >&2"], None),
+            None,
         )
         .await;
         assert_eq!(ok.state, VerificationState::Passed);
@@ -428,15 +516,24 @@ mod tests {
         assert!(ok.log.contains("out-hello"), "{}", ok.log);
         assert!(ok.log.contains("err"), "{}", ok.log);
 
-        let fail = execute_suite(&dir, &suite(&["sh", "-c", "exit 3"], None)).await;
+        let fail = execute_suite(&dir, &suite(&["sh", "-c", "exit 3"], None), None).await;
         assert_eq!(fail.state, VerificationState::Failed);
         assert_eq!(fail.exit_code, Some(3));
 
-        let missing =
-            execute_suite(&dir, &suite(&["definitely-not-a-real-binary-xyz"], None)).await;
+        let missing = execute_suite(
+            &dir,
+            &suite(&["definitely-not-a-real-binary-xyz"], None),
+            None,
+        )
+        .await;
         assert_eq!(missing.state, VerificationState::Error);
 
-        let slow = execute_suite(&dir, &suite(&["sh", "-c", "sleep 30 & sleep 30"], Some(1))).await;
+        let slow = execute_suite(
+            &dir,
+            &suite(&["sh", "-c", "sleep 30 & sleep 30"], Some(1)),
+            None,
+        )
+        .await;
         assert_eq!(slow.state, VerificationState::TimedOut);
         assert!(slow.duration_ms < 15_000, "took {}ms", slow.duration_ms);
     }
@@ -448,6 +545,7 @@ mod tests {
         let out = execute_suite(
             &std::env::temp_dir(),
             &suite(&["sh", "-c", "echo pkg=[$CARGO_PKG_NAME] ci=[$CI]"], None),
+            None,
         )
         .await;
         assert_eq!(out.state, VerificationState::Passed);

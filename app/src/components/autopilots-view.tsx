@@ -167,7 +167,14 @@ function outcomeBadge(outcome: AutopilotRunOutcome): {
   }
 }
 
-export function AutopilotsView() {
+export interface AutopilotsViewProps {
+  /** Override project slug (e.g. when opened from Project Settings for a specific project). */
+  projectSlug?: string;
+  /** Render inline inside a parent ScrollView (Project Settings submenu) without a nested ScrollView. */
+  embedded?: boolean;
+}
+
+export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsViewProps = {}) {
   const { colors } = useAppTheme();
   const {
     activeProjectSlug,
@@ -183,6 +190,7 @@ export function AutopilotsView() {
     showToast,
   } = useBridgeStore();
 
+  const targetProjectSlug = projectSlug ?? activeProjectSlug;
   const isAdmin = caller?.role === 'admin';
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -208,16 +216,16 @@ export function AutopilotsView() {
   const [savingCustom, setSavingCustom] = useState(false);
 
   useEffect(() => {
-    if (!activeProjectSlug) return;
-    void loadAutopilots(activeProjectSlug);
-  }, [activeProjectSlug, loadAutopilots]);
+    if (!targetProjectSlug) return;
+    void loadAutopilots(targetProjectSlug);
+  }, [targetProjectSlug, loadAutopilots]);
 
   const projectRules = useMemo(
     () =>
       autopilots.filter(
-        (r) => !activeProjectSlug || r.project_slug === activeProjectSlug,
+        (r) => !targetProjectSlug || r.project_slug === targetProjectSlug,
       ),
-    [activeProjectSlug, autopilots],
+    [targetProjectSlug, autopilots],
   );
 
   const existingNames = useMemo(
@@ -233,11 +241,11 @@ export function AutopilotsView() {
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await loadAutopilots(activeProjectSlug);
+      await loadAutopilots(targetProjectSlug);
     } finally {
       setRefreshing(false);
     }
-  }, [activeProjectSlug, loadAutopilots]);
+  }, [targetProjectSlug, loadAutopilots]);
 
   const fetchRunsForRule = useCallback(
     async (ruleId: string) => {
@@ -289,7 +297,7 @@ export function AutopilotsView() {
     if (!isAdmin || busyId) return;
     setBusyId(recipe.key);
     try {
-      await createAutopilot(recipe.spec);
+      await createAutopilot({ ...recipe.spec, project_slug: targetProjectSlug || undefined });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to add autopilot recipe', 'danger');
     } finally {
@@ -370,6 +378,7 @@ export function AutopilotsView() {
     setSavingCustom(true);
     try {
       await createAutopilot({
+        project_slug: targetProjectSlug || undefined,
         name: cleanName,
         description: description.trim(),
         enabled: true,
@@ -404,26 +413,8 @@ export function AutopilotsView() {
     color: colors.text,
   };
 
-  return (
-    <ScrollView
-      contentInsetAdjustmentBehavior="automatic"
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={() => void handleRefresh()}
-          tintColor={colors.accent}
-        />
-      }
-      style={{ flex: 1, backgroundColor: colors.canvas }}
-      contentContainerStyle={{
-        padding: spacing.lg,
-        paddingBottom: spacing.xxl + 24,
-        gap: spacing.lg,
-        maxWidth: 920,
-        width: '100%',
-        alignSelf: 'center',
-      }}
-    >
+  const body = (
+    <>
       {/* Header & Guardrail Summary */}
       <View
         style={{
@@ -1150,6 +1141,34 @@ export function AutopilotsView() {
           })
         )}
       </View>
+    </>
+  );
+
+  if (embedded) {
+    return <View style={{ gap: spacing.lg }}>{body}</View>;
+  }
+
+  return (
+    <ScrollView
+      contentInsetAdjustmentBehavior="automatic"
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={() => void handleRefresh()}
+          tintColor={colors.accent}
+        />
+      }
+      style={{ flex: 1, backgroundColor: colors.canvas }}
+      contentContainerStyle={{
+        padding: spacing.lg,
+        paddingBottom: spacing.xxl + 24,
+        gap: spacing.lg,
+        maxWidth: 920,
+        width: '100%',
+        alignSelf: 'center',
+      }}
+    >
+      {body}
     </ScrollView>
   );
 }

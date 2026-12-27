@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 
+import { AutopilotsView } from '@/components/autopilots-view';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
-import { radius, spacing, typography, useAppTheme } from '@/theme';
+import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Project, ProjectDispatchSettings } from '@/types/bridge';
 
 import { ProjectCreateForm } from './project-create-form';
@@ -13,7 +14,8 @@ import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-prim
 type ProjectsSubView =
   | { kind: 'list' }
   | { kind: 'create' }
-  | { kind: 'detail'; slug: string };
+  | { kind: 'detail'; slug: string }
+  | { kind: 'autopilots'; slug: string };
 
 function buildProjectSubtitle(
   project: Project,
@@ -87,6 +89,46 @@ export function ProjectSettingsSection() {
     );
   }
 
+  if (subView.kind === 'autopilots') {
+    const selectedProject = projects.find(
+      (p) => p.slug.toLowerCase() === subView.slug.toLowerCase(),
+    );
+    if (selectedProject) {
+      return (
+        <View style={{ gap: spacing.md }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.sm,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Back to ${selectedProject.name}`}
+              onPress={() => setSubView({ kind: 'detail', slug: selectedProject.slug })}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingRight: spacing.md,
+                opacity: pressed ? 0.7 : 1,
+              })}
+            >
+              <Icon name="chevron-left" size={18} color={colors.accent} />
+              <Text style={[typography.headline, { color: colors.accent }]}>
+                {selectedProject.name}
+              </Text>
+            </Pressable>
+          </View>
+          <AutopilotsView projectSlug={selectedProject.slug} embedded />
+        </View>
+      );
+    }
+  }
+
   if (subView.kind === 'detail') {
     const selectedProject = projects.find(
       (p) => p.slug.toLowerCase() === subView.slug.toLowerCase(),
@@ -97,6 +139,9 @@ export function ProjectSettingsSection() {
           project={selectedProject}
           settings={settingsBySlug.get(selectedProject.slug.toLowerCase())}
           onBack={() => setSubView({ kind: 'list' })}
+          onOpenAutopilots={() =>
+            setSubView({ kind: 'autopilots', slug: selectedProject.slug })
+          }
         />
       );
     }

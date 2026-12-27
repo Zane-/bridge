@@ -177,3 +177,49 @@ async fn non_resolving_updates_never_wake() {
     set_status(&store, &blocker, ItemStatus::Approved).await;
     assert!(item_messages(&store, &dep).await.is_empty());
 }
+
+#[tokio::test]
+async fn mentions_in_titles_are_defanged_and_wakeup_refs_are_reserved() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let blocker = store
+        .create_item(task("Ask @neon-mac about it", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+    let dependent = store
+        .create_item(task(
+            "Ping @zane later",
+            "opus-mac",
+            vec![blocker.id.clone()],
+        ))
+        .await
+        .unwrap();
+
+    // A client cannot squat on a reserved `wakeup:` ref (which would roll back the item update).
+    let squat = store
+        .post_message(bridge_core::PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: format!("item:{}", dependent.id),
+            author_id: "neon-mac".to_string(),
+            author_display: None,
+            author_role: None,
+            body: "squatting".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::Mcp,
+            external_ref: Some(format!("wakeup:{}:{}", dependent.id, blocker.id)),
+        })
+        .await;
+    assert!(squat.is_err(), "wakeup: external_ref must be reserved");
+
+    set_status(&store, &blocker, ItemStatus::Closed).await;
+    let msgs = item_messages(&store, &dependent).await;
+    assert_eq!(msgs.len(), 1);
+    let wake = &msgs[0];
+    assert!(wake.body.starts_with("@opus-mac [Unblocked]"));
+    assert!(wake.body.contains("@\u{200B}neon-mac"), "{}", wake.body);
+    assert!(wake.body.contains("@\u{200B}zane"), "{}", wake.body);
+    assert!(
+        !wake.mentions.iter().any(|m| m == "neon-mac" || m == "zane"),
+        "titles must not ping: {:?}",
+        wake.mentions
+    );
+}

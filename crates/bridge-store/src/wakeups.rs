@@ -77,25 +77,33 @@ fn wakeup_owner(item: &WorkItem) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Neutralizes `@handle` text inside user-controlled titles (zero-width space after `@`) so a
+/// wakeup only ever pings the item's owner.
+fn defang_mentions(text: &str) -> String {
+    text.replace('@', "@\u{200B}")
+}
+
 fn wakeup_body(owner: &str, dependent: &WorkItem, blocker: &WorkItem) -> String {
+    let dependent_title = defang_mentions(&dependent.title);
+    let blocker_title = defang_mentions(&blocker.title);
     let others = dependent.blocked_by.len().saturating_sub(1);
     let resolved_line = if others == 0 {
         format!(
             "Its only blocker **{}** is now {}.",
-            blocker.title,
+            blocker_title,
             blocker.status.as_str()
         )
     } else {
         format!(
             "Its last open blocker **{}** is now {} (all {} blockers are resolved).",
-            blocker.title,
+            blocker_title,
             blocker.status.as_str(),
             dependent.blocked_by.len()
         )
     };
     format!(
         "@{owner} [Unblocked] {title}\n{resolved_line}\nItem: {id} · Status: {status} · Priority: {priority}\nNext: pick it back up, or say what's still in the way.",
-        title = dependent.title,
+        title = dependent_title,
         id = dependent.id,
         status = dependent.status.as_str(),
         priority = dependent.priority.as_str(),

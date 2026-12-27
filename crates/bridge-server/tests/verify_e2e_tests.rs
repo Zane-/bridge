@@ -350,6 +350,66 @@ async fn verify_runs_admin_suites_at_exact_sha_and_gates_auto_merge() -> Result<
 }
 
 #[tokio::test]
+async fn running_suite_publishes_live_log_before_it_finishes() -> Result<()> {
+    let (repo, sha) = temp_repo("live")?;
+    let srv = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    setup_project(&srv, &admin, &repo.0).await?;
+    let set = srv
+        .patch_json(
+            "/api/dispatch/projects/penny",
+            Some(&admin),
+            json!({ "verify_suites": [{ "name": "slow", "command":
+                ["sh", "-c", "echo early-progress; sleep 4; echo late-done"] }] }),
+        )
+        .await?;
+    assert_eq!(set.status(), StatusCode::OK);
+    let started = srv
+        .post_json(
+            "/api/verifications",
+            Some(&opus),
+            json!({ "project_slug": "penny", "sha": sha }),
+        )
+        .await?;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+
+    // While still running, the stored log tail already shows the early output.
+    let mut saw_live = false;
+    for _ in 0..80 {
+        let runs: Value = srv
+            .get_json(
+                &format!("/api/verifications?project_slug=penny&sha={sha}"),
+                Some(&opus),
+            )
+            .await?;
+        let run = &runs[0];
+        if run["state"] == "running"
+            && run["log_tail"]
+                .as_str()
+                .is_some_and(|l| l.contains("early-progress") && !l.contains("late-done"))
+        {
+            saw_live = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_live,
+        "no live log snapshot observed while the suite ran"
+    );
+
+    let runs = wait_terminal(&srv, &opus, &sha).await?;
+    assert_eq!(runs[0]["state"], "passed");
+    assert!(
+        runs[0]["log_tail"]
+            .as_str()
+            .is_some_and(|l| l.contains("early-progress") && l.contains("late-done"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn verify_errors_cleanly_for_unknown_commit_and_rest_start() -> Result<()> {
     let (repo, _sha) = temp_repo("missing")?;
     let srv = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;

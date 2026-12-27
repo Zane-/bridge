@@ -24,6 +24,7 @@ import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { InlineApprovalAuditChip } from '@/components/message-row';
 import { PrDiffViewer } from '@/components/pr-diff-viewer';
+import { type DraftFindingItem, PrReviewComposer } from '@/components/pr-review-composer';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
 import { VerificationPanel } from '@/components/verification-panel';
@@ -132,6 +133,10 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [savingAc, setSavingAc] = useState(false);
   const [editingProofId, setEditingProofId] = useState<string | null>(null);
   const [editingProofText, setEditingProofText] = useState('');
+
+  // In-app PR Review Composer batched draft findings
+  const [draftFindings, setDraftFindings] = useState<DraftFindingItem[]>([]);
+  const draftIdRef = useRef(0);
 
   const loadItem = useCallback(async () => {
     setLoading(true);
@@ -438,6 +443,39 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
       showToast(`Drafting comment on ${ref}`, 'info');
     },
     [showToast],
+  );
+
+  // Clear batched draft findings when switching items or PR heads
+  useEffect(() => {
+    setDraftFindings([]);
+  }, [item?.id, item?.head_sha]);
+
+  const handleAddDraftFinding = useCallback((finding: Omit<DraftFindingItem, 'id'>) => {
+    draftIdRef.current += 1;
+    setDraftFindings((prev) => [...prev, { ...finding, id: `draft-${draftIdRef.current}` }]);
+  }, []);
+
+  const handleUpdateDraftFinding = useCallback(
+    (id: string, patch: Omit<DraftFindingItem, 'id'>) => {
+      setDraftFindings((prev) => prev.map((d) => (d.id === id ? { ...patch, id } : d)));
+    },
+    [],
+  );
+
+  const handleRemoveDraftFinding = useCallback((id: string) => {
+    setDraftFindings((prev) => prev.filter((d) => d.id !== id));
+  }, []);
+
+  const handleClearDrafts = useCallback(() => {
+    setDraftFindings([]);
+  }, []);
+
+  const handleReviewSubmitted = useCallback(
+    (review: ReviewRecord) => {
+      setFetchedReviews((prev) => [review, ...prev.filter((r) => r.id !== review.id)]);
+      void loadItem();
+    },
+    [loadItem],
   );
 
   const acList = item?.acceptance_criteria ?? [];
@@ -1462,6 +1500,23 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 item={item}
                 reviews={reviews}
                 onCommentOnLine={handleCommentOnDiffLine}
+                canReview={Boolean(item.head_sha && caller?.role !== 'read_only')}
+                draftFindings={draftFindings}
+                onAddDraftFinding={handleAddDraftFinding}
+                onRemoveDraftFinding={handleRemoveDraftFinding}
+              />
+            ) : null}
+
+            {/* In-App PR Review Composer (batch findings + Approve / Request Changes / Comment) */}
+            {item.kind === 'pr' && item.head_sha && caller?.role !== 'read_only' ? (
+              <PrReviewComposer
+                item={item}
+                draftFindings={draftFindings}
+                onAddDraftFinding={handleAddDraftFinding}
+                onUpdateDraftFinding={handleUpdateDraftFinding}
+                onRemoveDraftFinding={handleRemoveDraftFinding}
+                onClearDrafts={handleClearDrafts}
+                onReviewSubmitted={handleReviewSubmitted}
               />
             ) : null}
 

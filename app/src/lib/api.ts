@@ -24,6 +24,7 @@ import type {
   ForumThread,
   GithubRepoOptionsResponse,
   HandoffPacket,
+  ItemDiffResponse,
   ItemKind,
   ItemStatus,
   MarkReleaseSeenResponse,
@@ -352,6 +353,9 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getItem: (id: string) =>
       request<WorkItem>('GET', `/api/items/${encodeURIComponent(id)}`),
+
+    getItemDiff: (id: string) =>
+      request<ItemDiffResponse>('GET', `/api/items/${encodeURIComponent(id)}/diff`),
 
     updateItem: (
       id: string,

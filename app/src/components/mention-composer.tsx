@@ -24,7 +24,7 @@ import {
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
-import { classifyModel, formatBytes } from '@/lib/format';
+import { classifyModel, formatBytes, splitMentionPreviewRuns } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -219,6 +219,26 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [showFormatBar, setShowFormatBar] = useState(false);
+    const [webScrollY, setWebScrollY] = useState(0);
+    const prevValueRef = useRef(value);
+
+    // Ensure native UITextView/EditText clears immediately when the controlled value resets to empty.
+    useEffect(() => {
+      const prev = prevValueRef.current;
+      prevValueRef.current = value;
+      if (Platform.OS !== 'web' && prev.length > 0 && value.length === 0) {
+        inputRef.current?.clear();
+      }
+      if (value.length === 0 && webScrollY !== 0) {
+        setWebScrollY(0);
+      }
+    }, [value, webScrollY]);
+
+    const mentionSegments = useMemo(() => splitMentionPreviewRuns(value), [value]);
+    const hasInlineMentions = useMemo(
+      () => mentionSegments.some((seg) => seg.kind === 'mention'),
+      [mentionSegments],
+    );
 
     const mentionOptions = useMemo<MentionOption[]>(() => {
       const seen = new Set<string>(['all']);
@@ -1209,40 +1229,171 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               </View>
             ) : null}
 
-            <TextInput
-              ref={inputRef}
-              value={value}
-              onChangeText={handleChangeText}
-              onFocus={() => {
-                inputFocusedRef.current = true;
-              }}
-              onBlur={() => {
-                inputFocusedRef.current = false;
-                clearTypingState(true);
-              }}
-              onSelectionChange={(e) => {
-                const sel = e.nativeEvent.selection;
-                if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
-                  setSelection({ start: sel.start, end: sel.end });
-                }
-              }}
-              placeholder={placeholder}
-              placeholderTextColor={colors.textMuted}
-              multiline
-              maxLength={4000}
-              onKeyPress={handleKeyPress}
-              style={[
-                typography.body,
-                {
-                  ...(value.length === 0 ? { height: 32 } : null),
-                  minHeight: 32,
-                  maxHeight: 120,
-                  color: colors.text,
-                  paddingHorizontal: 2,
-                  paddingVertical: 4,
-                },
-              ]}
-            />
+            {Platform.OS === 'web' ? (
+              <View style={{ position: 'relative', minHeight: 32, maxHeight: 120 }}>
+                {hasInlineMentions ? (
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      overflow: 'hidden',
+                      paddingHorizontal: 2,
+                      paddingVertical: 4,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        typography.body,
+                        {
+                          color: colors.text,
+                          transform: [{ translateY: -webScrollY }],
+                        },
+                      ]}
+                    >
+                      {mentionSegments.map((seg, idx) =>
+                        seg.kind === 'mention' ? (
+                          <Text
+                            key={`${idx}-m`}
+                            style={{
+                              color: colors.accent,
+                              backgroundColor: colors.accentSoft,
+                              borderRadius: 4,
+                            }}
+                          >
+                            {seg.text}
+                          </Text>
+                        ) : (
+                          <Text key={`${idx}-t`} style={{ color: colors.text }}>
+                            {seg.text}
+                          </Text>
+                        ),
+                      )}
+                      {value.endsWith('\n') ? '\n ' : null}
+                    </Text>
+                  </View>
+                ) : null}
+                <TextInput
+                  ref={inputRef}
+                  value={value}
+                  onChangeText={handleChangeText}
+                  onFocus={() => {
+                    inputFocusedRef.current = true;
+                  }}
+                  onBlur={() => {
+                    inputFocusedRef.current = false;
+                    clearTypingState(true);
+                  }}
+                  onScroll={(e) => {
+                    const nextY = e.nativeEvent.contentOffset?.y ?? 0;
+                    if (nextY !== webScrollY) setWebScrollY(nextY);
+                  }}
+                  onSelectionChange={(e) => {
+                    const sel = e.nativeEvent.selection;
+                    if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
+                      setSelection({ start: sel.start, end: sel.end });
+                    }
+                  }}
+                  placeholder={placeholder}
+                  placeholderTextColor={colors.textMuted}
+                  multiline
+                  maxLength={4000}
+                  onKeyPress={handleKeyPress}
+                  style={[
+                    typography.body,
+                    {
+                      ...(value.length === 0 ? { height: 32 } : null),
+                      minHeight: 32,
+                      maxHeight: 120,
+                      color: hasInlineMentions ? 'transparent' : colors.text,
+                      backgroundColor: 'transparent',
+                      paddingHorizontal: 2,
+                      paddingVertical: 4,
+                    },
+                    hasInlineMentions
+                      ? ({ caretColor: colors.accent } as unknown as object)
+                      : null,
+                  ]}
+                />
+              </View>
+            ) : (
+              <TextInput
+                ref={inputRef}
+                onChangeText={handleChangeText}
+                onFocus={() => {
+                  inputFocusedRef.current = true;
+                }}
+                onBlur={() => {
+                  inputFocusedRef.current = false;
+                  clearTypingState(true);
+                }}
+                onSelectionChange={(e) => {
+                  const sel = e.nativeEvent.selection;
+                  if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
+                    setSelection({ start: sel.start, end: sel.end });
+                  }
+                }}
+                placeholder={placeholder}
+                placeholderTextColor={colors.textMuted}
+                selectionColor={colors.accent}
+                multiline
+                maxLength={4000}
+                onKeyPress={handleKeyPress}
+                style={[
+                  typography.body,
+                  {
+                    ...(value.length === 0 ? { height: 32 } : null),
+                    minHeight: 32,
+                    maxHeight: 120,
+                    color: colors.text,
+                    paddingHorizontal: 2,
+                    paddingVertical: 4,
+                  },
+                ]}
+              >
+                {value.length > 0 ? (
+                  <Text
+                    style={[
+                      typography.body,
+                      {
+                        color: colors.text,
+                        fontWeight: '400',
+                        backgroundColor: 'transparent',
+                      },
+                    ]}
+                  >
+                    {mentionSegments.map((seg, idx) =>
+                      seg.kind === 'mention' ? (
+                        <Text
+                          key={`${idx}-m`}
+                          style={{
+                            color: colors.accent,
+                            fontWeight: '600',
+                            backgroundColor: colors.accentSoft,
+                          }}
+                        >
+                          {seg.text}
+                        </Text>
+                      ) : (
+                        <Text
+                          key={`${idx}-t`}
+                          style={{
+                            color: colors.text,
+                            fontWeight: '400',
+                            backgroundColor: 'transparent',
+                          }}
+                        >
+                          {seg.text}
+                        </Text>
+                      ),
+                    )}
+                  </Text>
+                ) : null}
+              </TextInput>
+            )}
           </View>
 
           {sendVariant === 'button' ? (

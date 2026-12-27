@@ -37,7 +37,6 @@ export interface ThreadHeaderBarProps {
   onTogglePin: () => void;
   onToggleLock: () => void;
   onScrollToTop: () => void;
-  onScrollToLatest: () => void;
   onSelectSearchMatch: (match: ThreadSearchMatch) => void;
 }
 
@@ -146,7 +145,6 @@ export function ThreadHeaderBar({
   onTogglePin,
   onToggleLock,
   onScrollToTop,
-  onScrollToLatest,
   onSelectSearchMatch,
 }: ThreadHeaderBarProps) {
   const { colors } = useAppTheme();
@@ -616,11 +614,6 @@ export function ThreadHeaderBar({
                 icon="chevron-up"
                 label="Jump to opening post"
                 onPress={() => runMenuAction(onScrollToTop)}
-              />
-              <OverflowMenuRow
-                icon="chevron-down"
-                label="Jump to latest reply"
-                onPress={() => runMenuAction(onScrollToLatest)}
               />
             </Pressable>
           </Pressable>

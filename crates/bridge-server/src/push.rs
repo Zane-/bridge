@@ -884,6 +884,7 @@ pub async fn run_push_worker(
     let mut seen_pending_approvals: BTreeSet<String> = store
         .list_approvals(bridge_core::ApprovalFilter {
             project_slug: None,
+            channel: None,
             state: Some(ApprovalState::Pending),
             limit: Some(200),
         })

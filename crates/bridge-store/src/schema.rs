@@ -334,6 +334,9 @@ CREATE TABLE IF NOT EXISTS approvals (
 CREATE INDEX IF NOT EXISTS idx_approvals_project_state_created
     ON approvals (project_slug, state, created_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_approvals_project_channel_created
+    ON approvals (project_slug, channel, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS thread_follows (
     thread_id TEXT NOT NULL REFERENCES forum_threads(id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL,

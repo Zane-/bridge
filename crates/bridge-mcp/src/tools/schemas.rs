@@ -624,11 +624,12 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_approval_list",
-            "List pending or decided approval/decision cards, optionally filtered by project and state.",
+            "List pending or decided approval/decision cards, optionally filtered by project, channel/thread, and state.",
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Optional project slug filter." },
+                    "channel": { "type": "string", "description": "Optional channel or thread filter (e.g. 'general', 'thread:<id>', 'item:<id>')." },
                     "state": { "type": "string", "enum": ["pending", "approved", "rejected", "decided", "cancelled", "expired"] },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 },

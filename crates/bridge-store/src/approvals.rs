@@ -785,6 +785,15 @@ pub(crate) fn list_approvals(
         sql.push_str(" AND project_slug = ?");
         values.push(Value::Text(proj.to_string()));
     }
+    if let Some(channel) = filter
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(" AND channel = ?");
+        values.push(Value::Text(channel.to_string()));
+    }
     if let Some(state) = filter.state {
         sql.push_str(" AND state = ?");
         values.push(Value::Text(state.as_str().to_string()));

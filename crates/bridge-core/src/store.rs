@@ -828,6 +828,10 @@ pub struct ApprovalFilter {
     /// Restrict to a specific project slug.
     #[serde(default)]
     pub project_slug: Option<String>,
+    /// Restrict to cards raised in one channel or thread (e.g. `"general"`, `"thread:<id>"`),
+    /// so a chat view can hydrate every inline card it shows (all states) in one call.
+    #[serde(default)]
+    pub channel: Option<String>,
     /// Restrict to a specific lifecycle state.
     #[serde(default)]
     pub state: Option<ApprovalState>,

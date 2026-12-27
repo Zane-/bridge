@@ -62,6 +62,7 @@ async fn load_bootstrap_approvals(
         .store
         .list_approvals(ApprovalFilter {
             project_slug: active_project.map(ToString::to_string),
+            channel: None,
             state: None,
             limit: Some(50),
         })
@@ -70,6 +71,7 @@ async fn load_bootstrap_approvals(
         .store
         .list_approvals(ApprovalFilter {
             project_slug: None,
+            channel: None,
             state: Some(ApprovalState::Pending),
             limit: Some(PENDING_APPROVALS_BOOTSTRAP_LIMIT),
         })

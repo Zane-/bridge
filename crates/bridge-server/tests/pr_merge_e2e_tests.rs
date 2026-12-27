@@ -237,6 +237,53 @@ async fn pr_merge_requires_requesters_approved_card_for_exact_pr_and_live_head()
 }
 
 #[tokio::test]
+async fn approvals_list_filters_by_channel_across_all_states() -> Result<()> {
+    let srv = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let thread = "reviews";
+    let mut ids = Vec::new();
+    for channel in [thread, thread, "general"] {
+        let created = srv
+            .post_expect_json(
+                "/api/approvals",
+                Some(&opus),
+                json!({ "project_slug": "penny", "channel": channel, "kind": "decision",
+                        "title": "Pick one", "options": ["A", "B"] }),
+                StatusCode::OK,
+            )
+            .await?;
+        ids.push(created["id"].as_str().context("id")?.to_string());
+    }
+    // Decide one thread card so the channel listing must include non-pending states too.
+    srv.post_expect_json(
+        &format!("/api/approvals/{}/decide", ids[0]),
+        Some(&admin),
+        json!({ "decision": "A" }),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let listed: Value = srv
+        .get_json(
+            "/api/approvals?project=penny&channel=reviews&limit=200",
+            Some(&opus),
+        )
+        .await?;
+    let listed = listed.as_array().context("approvals array")?;
+    let mut got: Vec<&str> = listed.iter().filter_map(|a| a["id"].as_str()).collect();
+    got.sort_unstable();
+    let mut want = vec![ids[0].as_str(), ids[1].as_str()];
+    want.sort_unstable();
+    assert_eq!(got, want, "only the thread's cards, in every state");
+    assert!(listed.iter().all(|a| a["channel"] == thread));
+    assert!(listed.iter().any(|a| a["state"] == "decided"));
+    assert!(listed.iter().all(|a| a["message_seq"].is_number()));
+    Ok(())
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn auto_merge_is_admin_opt_in_and_requires_cross_model_approval_at_head() -> Result<()> {
     let srv = TestServer::spawn(

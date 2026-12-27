@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod autopilot;
 pub mod config;
+pub mod diff;
 pub mod error;
 pub mod github_repo;
 pub mod handoff;
@@ -28,6 +29,11 @@ pub use autopilot::{
     render_autopilot_prompt, validate_autopilot_spec,
 };
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
+pub use diff::{
+    DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,
+    DiffFileStatus, DiffHunk, DiffLimits, DiffLine, DiffLineKind, DiffSource, ItemDiffResponse,
+    ParsedDiff, parse_unified_diff,
+};
 pub use error::{BridgeError, BridgeResult};
 pub use github_repo::{
     CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,

@@ -62,6 +62,7 @@ async fn load_bootstrap_approvals(
         .store
         .list_approvals(ApprovalFilter {
             project_slug: active_project.map(ToString::to_string),
+            channel: None,
             state: None,
             limit: Some(50),
         })
@@ -70,6 +71,7 @@ async fn load_bootstrap_approvals(
         .store
         .list_approvals(ApprovalFilter {
             project_slug: None,
+            channel: None,
             state: Some(ApprovalState::Pending),
             limit: Some(PENDING_APPROVALS_BOOTSTRAP_LIMIT),
         })
@@ -181,11 +183,25 @@ pub async fn get_bootstrap(
         })
         .collect();
     let agent_settings = state.store.list_agent_dispatch_settings().await?;
+    let project_settings = state
+        .dispatch_baseline
+        .annotate(state.store.list_project_dispatch_settings().await?);
+    let active_runs = state
+        .store
+        .query_dispatch_runs(bridge_core::DispatchRunFilter {
+            project_slug: active_project.clone(),
+            active_only: true,
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await?;
     let dispatch = json!({
         "control": control,
         "routes": routes,
         "waiters": waiters,
         "agent_settings": agent_settings,
+        "project_settings": project_settings,
+        "active_runs": active_runs,
     });
 
     let messages = state
@@ -221,6 +237,10 @@ pub async fn get_bootstrap(
     } else {
         Vec::new()
     };
+    let milestones = match active_project.as_deref() {
+        Some(slug) => state.store.list_milestones(slug).await?,
+        None => Vec::new(),
+    };
     let notification_prefs = state.store.get_notification_prefs(&caller.agent_id).await?;
     let bridges = state
         .bridges
@@ -235,6 +255,7 @@ pub async fn get_bootstrap(
         "active_project": active_project,
         "agents": agents,
         "items": items,
+        "milestones": milestones,
         "reviews": reviews,
         "review_summaries": review_summaries,
         "locks": locks,

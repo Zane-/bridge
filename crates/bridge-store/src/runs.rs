@@ -1,0 +1,496 @@
+//! Run events: per-run event log, run queries, cancel requests, reply linking, and per-agent
+//! aggregates for live streaming and replay.
+
+use bridge_core::{
+    AgentRunStats, BridgeError, BridgeResult, DispatchRun, DispatchRunFilter, DispatchRunState,
+    EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, Message, RunEvent, RunEventData,
+    RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost, now_rfc3339, parse_timestamp,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+
+use crate::dispatch::{RUN_COLUMNS, fetch_run_by_id, row_to_run};
+use crate::helpers::{decode_json, encode_json, map_sqlite_err, require_non_empty, usize_to_i64};
+
+const ACTIVE_STATES_SQL: &str = "('queued', 'claimed', 'running')";
+const DEFAULT_RUN_LIMIT: usize = 50;
+const MAX_RUN_LIMIT: usize = 200;
+const MAX_EVENT_PAGE: usize = 1000;
+
+/// Milliseconds between two RFC 3339 timestamps (`None` when either fails to parse).
+pub(crate) fn duration_ms(started_at: &str, finished_at: &str) -> Option<i64> {
+    let start = parse_timestamp(started_at).ok()?;
+    let end = parse_timestamp(finished_at).ok()?;
+    Some((end.as_millisecond() - start.as_millisecond()).max(0))
+}
+
+fn normalize_ts(ts: Option<&str>, fallback: &str) -> String {
+    ts.map(str::trim)
+        .filter(|t| parse_timestamp(t).is_ok())
+        .map_or_else(|| fallback.to_string(), ToString::to_string)
+}
+
+/// Appends sanitized events inside an open transaction.
+///
+/// * `internal == false` (dispatcher ingest): finished runs are rejected with `Conflict`, and the
+///   only lifecycle change accepted is `claimed → running`; terminal states must come through
+///   `complete_dispatch_run`.
+/// * `internal == true` (completion / steer bookkeeping): events are recorded without state checks.
+///
+/// `usage` events overwrite the run's running totals. Past [`MAX_RUN_EVENTS`] a single
+/// `events_truncated` marker is stored and later events are dropped.
+pub(crate) fn append_events_tx(
+    conn: &Connection,
+    run_id: &str,
+    inputs: Vec<RunEventInput>,
+    internal: bool,
+) -> BridgeResult<Vec<RunEvent>> {
+    let run = fetch_run_by_id(conn, run_id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("dispatch run '{run_id}'")))?;
+    if !internal && run.state.is_terminal() {
+        return Err(BridgeError::Conflict(format!(
+            "dispatch run '{run_id}' already finished ({})",
+            run.state
+        )));
+    }
+
+    let now = now_rfc3339();
+    let mut state = run.state;
+    let mut next_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM dispatch_run_events WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("read max run event seq", &err))?;
+    let mut truncated = next_seq >= MAX_RUN_EVENTS;
+    let mut stored = Vec::new();
+
+    for input in inputs {
+        let Some(data) = input.data.sanitized() else {
+            continue;
+        };
+        if !internal && let RunEventData::State { state: next, .. } = &data {
+            if *next != DispatchRunState::Running {
+                return Err(BridgeError::InvalidInput(format!(
+                    "run events may only move a run to 'running' (got '{next}'); finish runs via complete"
+                )));
+            }
+            if state == DispatchRunState::Running {
+                continue;
+            }
+        }
+        if truncated {
+            continue;
+        }
+        let data = if next_seq + 1 >= MAX_RUN_EVENTS {
+            truncated = true;
+            RunEventData::State {
+                state,
+                reason: Some(EVENTS_TRUNCATED_REASON.to_string()),
+            }
+        } else {
+            data
+        };
+        next_seq += 1;
+        let event = RunEvent {
+            run_id: run_id.to_string(),
+            seq: next_seq,
+            ts: normalize_ts(input.ts.as_deref(), &now),
+            data,
+        };
+        conn.execute(
+            "INSERT INTO dispatch_run_events (run_id, seq, ts, kind, data_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                event.run_id,
+                event.seq,
+                event.ts,
+                event.data.kind(),
+                encode_json("dispatch_run_events.data", &event.data)?,
+            ],
+        )
+        .map_err(|err| map_sqlite_err("insert dispatch_run_event", &err))?;
+
+        if apply_event_effects(conn, run_id, &event.data, internal)? {
+            state = DispatchRunState::Running;
+        }
+        stored.push(event);
+    }
+
+    if !stored.is_empty() {
+        conn.execute(
+            "UPDATE dispatch_runs SET event_count = ?1 WHERE id = ?2",
+            params![next_seq, run_id],
+        )
+        .map_err(|err| map_sqlite_err("update dispatch_run event_count", &err))?;
+    }
+    Ok(stored)
+}
+
+/// Applies an event's side effects to the run row. Returns `true` when the run moved to
+/// `running`.
+fn apply_event_effects(
+    conn: &Connection,
+    run_id: &str,
+    data: &RunEventData,
+    internal: bool,
+) -> BridgeResult<bool> {
+    match data {
+        RunEventData::State {
+            state: DispatchRunState::Running,
+            ..
+        } if !internal => {
+            conn.execute(
+                "UPDATE dispatch_runs SET state = 'running' WHERE id = ?1 AND state = 'claimed'",
+                params![run_id],
+            )
+            .map_err(|err| map_sqlite_err("mark dispatch_run running", &err))?;
+            Ok(true)
+        }
+        RunEventData::Usage(usage) => {
+            conn.execute(
+                "UPDATE dispatch_runs
+                 SET input_tokens = COALESCE(?1, input_tokens),
+                     output_tokens = COALESCE(?2, output_tokens),
+                     cache_read_tokens = COALESCE(?3, cache_read_tokens),
+                     cost_micros = COALESCE(?4, cost_micros)
+                 WHERE id = ?5",
+                params![
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cost_usd.map(|c| c.0),
+                    run_id
+                ],
+            )
+            .map_err(|err| map_sqlite_err("update dispatch_run usage", &err))?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Records the final `usage` (when reported) and terminal `state` events for a completing run.
+pub(crate) fn record_completion_events(
+    conn: &Connection,
+    run_id: &str,
+    usage: Option<RunUsage>,
+    state: DispatchRunState,
+    reason: Option<String>,
+) -> BridgeResult<Vec<RunEvent>> {
+    let mut inputs = Vec::new();
+    if let Some(usage) = usage {
+        inputs.push(RunEventInput {
+            ts: None,
+            data: RunEventData::Usage(usage),
+        });
+    }
+    inputs.push(RunEventInput {
+        ts: None,
+        data: RunEventData::State { state, reason },
+    });
+    append_events_tx(conn, run_id, inputs, true)
+}
+
+/// Dispatcher ingest: validates ownership and batch size, then appends atomically.
+pub(crate) fn append_run_events(
+    conn: &mut Connection,
+    run_id: &str,
+    inputs: Vec<RunEventInput>,
+    expected_agent_id: Option<&str>,
+) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+    let run_id = require_non_empty("run_id", run_id)?.to_string();
+    if inputs.len() > MAX_RUN_EVENT_BATCH {
+        return Err(BridgeError::InvalidInput(format!(
+            "at most {MAX_RUN_EVENT_BATCH} events per batch"
+        )));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin append_run_events tx", &err))?;
+    let run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("dispatch run '{run_id}'")))?;
+    if let Some(expected) = expected_agent_id.map(str::trim).filter(|s| !s.is_empty())
+        && !run.agent_id.eq_ignore_ascii_case(expected)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+    let events = append_events_tx(&tx, &run_id, inputs, false)?;
+    let run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::Storage("dispatch_run disappeared".to_string()))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit append_run_events tx", &err))?;
+    Ok((run, events))
+}
+
+pub(crate) fn record_run_steer(
+    conn: &mut Connection,
+    run_id: &str,
+    author_id: &str,
+    text: &str,
+    mode: SteerMode,
+) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+    let run_id = require_non_empty("run_id", run_id)?.to_string();
+    let author = require_non_empty("author_id", author_id)?.to_string();
+    let text = require_non_empty("text", text)?.to_string();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin record_run_steer tx", &err))?;
+    let events = append_events_tx(
+        &tx,
+        &run_id,
+        vec![RunEventInput {
+            ts: None,
+            data: RunEventData::Steer {
+                author_id: author,
+                text,
+                mode,
+            },
+        }],
+        true,
+    )?;
+    let run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::Storage("dispatch_run disappeared".to_string()))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit record_run_steer tx", &err))?;
+    Ok((run, events))
+}
+
+pub(crate) fn list_run_events(
+    conn: &Connection,
+    run_id: &str,
+    after_seq: i64,
+    limit: usize,
+) -> BridgeResult<(Vec<RunEvent>, bool)> {
+    let page = limit.clamp(1, MAX_EVENT_PAGE);
+    let mut stmt = conn
+        .prepare(
+            "SELECT run_id, seq, ts, data_json FROM dispatch_run_events
+             WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_run_events", &err))?;
+    let rows = stmt
+        .query_map(
+            params![run_id, after_seq.max(0), usize_to_i64("limit", page + 1)?],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .map_err(|err| map_sqlite_err("query list_run_events", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (run_id, seq, ts, data_json) =
+            row.map_err(|err| map_sqlite_err("decode dispatch_run_event", &err))?;
+        out.push(RunEvent {
+            run_id,
+            seq,
+            ts,
+            data: decode_json("dispatch_run_events.data", &data_json)?,
+        });
+    }
+    let has_more = out.len() > page;
+    out.truncate(page);
+    Ok((out, has_more))
+}
+
+pub(crate) fn query_dispatch_runs(
+    conn: &Connection,
+    filter: &DispatchRunFilter,
+) -> BridgeResult<Vec<DispatchRun>> {
+    let limit = filter
+        .limit
+        .unwrap_or(DEFAULT_RUN_LIMIT)
+        .clamp(1, MAX_RUN_LIMIT);
+    let mut sql = format!("SELECT {RUN_COLUMNS} FROM dispatch_runs WHERE 1 = 1");
+    let mut values: Vec<Value> = Vec::new();
+    let text = |s: &Option<String>| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    if let Some(project) = text(&filter.project_slug) {
+        sql.push_str(" AND project_slug = ?");
+        values.push(Value::Text(project));
+    }
+    if let Some(agent) = text(&filter.agent_id) {
+        sql.push_str(" AND LOWER(agent_id) = LOWER(?)");
+        values.push(Value::Text(agent));
+    }
+    if let Some(scope) = text(&filter.scope_key) {
+        sql.push_str(" AND scope_key = ?");
+        values.push(Value::Text(scope));
+    }
+    if let Some(state) = filter.state {
+        sql.push_str(" AND state = ?");
+        values.push(Value::Text(state.as_str().to_string()));
+    }
+    if filter.active_only {
+        sql.push_str(" AND state IN ");
+        sql.push_str(ACTIVE_STATES_SQL);
+    }
+    sql.push_str(" ORDER BY started_at DESC, id DESC LIMIT ?");
+    values.push(Value::Integer(usize_to_i64("limit", limit)?));
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare query_dispatch_runs", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| Ok(row_to_run(row)))
+        .map_err(|err| map_sqlite_err("query query_dispatch_runs", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("decode dispatch_run", &err))??);
+    }
+    Ok(out)
+}
+
+pub(crate) fn request_run_cancel(
+    conn: &mut Connection,
+    run_id: &str,
+    requested_by: &str,
+) -> BridgeResult<DispatchRun> {
+    let run_id = require_non_empty("run_id", run_id)?.to_string();
+    let actor = require_non_empty("requested_by", requested_by)?.to_string();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin request_run_cancel tx", &err))?;
+    let run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("dispatch run '{run_id}'")))?;
+    if run.state.is_terminal() {
+        return Err(BridgeError::Conflict(format!(
+            "dispatch run '{run_id}' already finished ({})",
+            run.state
+        )));
+    }
+    if run.cancel_requested_at.is_none() {
+        tx.execute(
+            "UPDATE dispatch_runs SET cancel_requested_at = ?1, cancel_requested_by = ?2
+             WHERE id = ?3",
+            params![now_rfc3339(), actor, run_id],
+        )
+        .map_err(|err| map_sqlite_err("record run cancel request", &err))?;
+    }
+    let run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::Storage("dispatch_run disappeared".to_string()))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit request_run_cancel tx", &err))?;
+    Ok(run)
+}
+
+/// Links `message` to its author's newest unfinished run replying in the same channel, if that
+/// run has no reply yet.
+pub(crate) fn link_run_reply(
+    conn: &Connection,
+    message: &Message,
+) -> BridgeResult<Option<DispatchRun>> {
+    let sql = format!(
+        "SELECT id FROM dispatch_runs
+         WHERE LOWER(agent_id) = LOWER(?1) AND project_slug = ?2 AND reply_channel = ?3
+           AND state IN {ACTIVE_STATES_SQL} AND reply_message_seq IS NULL
+         ORDER BY started_at DESC LIMIT 1"
+    );
+    let run_id: Option<String> = conn
+        .query_row(
+            &sql,
+            params![message.author_id, message.project_slug, message.channel],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("find run for reply link", &err))?;
+    let Some(run_id) = run_id else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE dispatch_runs SET reply_message_seq = ?1
+         WHERE id = ?2 AND reply_message_seq IS NULL",
+        params![message.seq, run_id],
+    )
+    .map_err(|err| map_sqlite_err("link run reply", &err))?;
+    fetch_run_by_id(conn, &run_id)
+}
+
+pub(crate) fn agent_run_stats(
+    conn: &Connection,
+    agent_id: &str,
+    since_iso: &str,
+    days: u32,
+) -> BridgeResult<AgentRunStats> {
+    let agent = require_non_empty("agent_id", agent_id)?.to_string();
+    let mut stmt = conn
+        .prepare(
+            "SELECT state, input_tokens, output_tokens, cost_micros, duration_ms
+             FROM dispatch_runs
+             WHERE LOWER(agent_id) = LOWER(?1) AND started_at >= ?2 AND state != 'retired'",
+        )
+        .map_err(|err| map_sqlite_err("prepare agent_run_stats", &err))?;
+    let rows = stmt
+        .query_map(params![agent, since_iso], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query agent_run_stats", &err))?;
+
+    let mut stats = AgentRunStats {
+        agent_id: agent,
+        days,
+        ..AgentRunStats::default()
+    };
+    let mut durations = Vec::new();
+    let mut cost: i64 = 0;
+    for row in rows {
+        let (run_state, tokens_in, tokens_out, micros, duration) =
+            row.map_err(|err| map_sqlite_err("decode agent_run_stats row", &err))?;
+        stats.runs += 1;
+        match run_state.as_str() {
+            "succeeded" => stats.succeeded += 1,
+            "failed" => stats.failed += 1,
+            "timed_out" => stats.timed_out += 1,
+            "cancelled" => stats.cancelled += 1,
+            _ => stats.active += 1,
+        }
+        stats.input_tokens = stats.input_tokens.saturating_add(tokens_in.unwrap_or(0));
+        stats.output_tokens = stats.output_tokens.saturating_add(tokens_out.unwrap_or(0));
+        cost = cost.saturating_add(micros.unwrap_or(0));
+        if let Some(d) = duration {
+            durations.push(d);
+        }
+    }
+    stats.cost_usd = UsdCost(cost);
+    stats.success_rate = SuccessRate::from_counts(
+        stats.succeeded,
+        stats.succeeded + stats.failed + stats.timed_out,
+    );
+    durations.sort_unstable();
+    stats.p50_duration_ms = durations.get(durations.len() / 2).copied();
+    Ok(stats)
+}
+
+/// Run events older than this are pruned; run rows are kept.
+pub(crate) const RUN_EVENT_RETENTION_DAYS: i64 = 14;
+
+/// Deletes events older than [`RUN_EVENT_RETENTION_DAYS`] (run rows are kept). Returns rows
+/// removed.
+pub(crate) fn prune_run_events(conn: &Connection) -> BridgeResult<usize> {
+    let cutoff = bridge_core::now_utc()
+        .checked_sub(jiff::SignedDuration::from_hours(
+            RUN_EVENT_RETENTION_DAYS * 24,
+        ))
+        .map_err(|err| BridgeError::Storage(format!("run event retention cutoff: {err}")))?;
+    conn.execute(
+        "DELETE FROM dispatch_run_events WHERE ts < ?1",
+        params![bridge_core::format_timestamp(cutoff)],
+    )
+    .map_err(|err| map_sqlite_err("prune dispatch_run_events", &err))
+}

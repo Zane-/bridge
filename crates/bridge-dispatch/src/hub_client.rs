@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
-    DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, SessionRoute,
-    SessionState, TypingIndicator,
+    DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, ProjectDispatchSettings,
+    RunEventInput, SessionRoute, SessionState, TypingIndicator,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -50,6 +50,8 @@ struct DispatchStatusResponse {
     routes: Vec<SessionRoute>,
     #[serde(default)]
     agent_settings: Vec<AgentDispatchSettings>,
+    #[serde(default)]
+    project_settings: Vec<ProjectDispatchSettings>,
 }
 
 /// Snapshot returned by `GET /api/dispatch/status`.
@@ -63,6 +65,8 @@ pub struct DispatchSnapshot {
     pub routes: Vec<SessionRoute>,
     /// Live runtime-tunable per-agent overrides stored on the Hub.
     pub agent_settings: Vec<AgentDispatchSettings>,
+    /// Live runtime-tunable per-project overrides stored on the Hub (narrow `dispatch.toml`).
+    pub project_settings: Vec<ProjectDispatchSettings>,
 }
 
 impl HubClient {
@@ -204,6 +208,7 @@ impl HubClient {
             waiters: parsed.waiters,
             routes: parsed.routes,
             agent_settings: parsed.agent_settings,
+            project_settings: parsed.project_settings,
         })
     }
 
@@ -266,6 +271,7 @@ impl HubClient {
             "human_triggered": input.human_triggered,
             "summary": input.summary,
             "error": input.error,
+            "usage": input.usage,
         });
         let resp = self
             .http
@@ -285,6 +291,52 @@ impl HubClient {
             .await
             .context("decode complete_dispatch_run")?;
         Ok((parsed.run, parsed.route))
+    }
+
+    /// Appends a batch of run events (the hub sanitizes and assigns `seq`).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn append_run_events(&self, run_id: &str, events: &[RunEventInput]) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/dispatch/runs/{run_id}/events",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(&json!({ "events": events }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/dispatch/runs/{id}/events")?;
+        ensure_ok(resp, "POST /api/dispatch/runs/{id}/events").await?;
+        Ok(())
+    }
+
+    /// Fetches one run (used to watch for operator cancel requests).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn get_run(&self, run_id: &str) -> Result<DispatchRun> {
+        #[derive(Deserialize)]
+        struct RunDetail {
+            run: DispatchRun,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/runs/{run_id}?limit=1", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("GET /api/runs/{id}")?;
+        let parsed: RunDetail = ensure_ok(resp, "GET /api/runs/{id}")
+            .await?
+            .json()
+            .await
+            .context("decode GET /api/runs/{id}")?;
+        Ok(parsed.run)
     }
 
     /// Updates a route's server-owned state (e.g. `needs_input` when bounce cap triggers).

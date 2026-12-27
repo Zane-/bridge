@@ -121,6 +121,8 @@ struct ApprovalListArgs {
     #[serde(default, alias = "project_slug")]
     project: Option<String>,
     #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
     state: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
@@ -142,6 +144,7 @@ pub(super) async fn handle_approval_list(
         .store
         .list_approvals(ApprovalFilter {
             project_slug: args.project,
+            channel: args.channel,
             state: parsed_state,
             limit: args.limit,
         })

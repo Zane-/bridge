@@ -6,7 +6,8 @@ use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, SessionRoute, SessionState,
+    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, RunUsage, SessionRoute, SessionState,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -57,6 +58,9 @@ pub async fn get_dispatch_status(
         )
         .await?;
     let agent_settings = state.store.list_agent_dispatch_settings().await?;
+    let project_settings = state
+        .dispatch_baseline
+        .annotate(state.store.list_project_dispatch_settings().await?);
 
     Ok(Json(json!({
         "control": control,
@@ -64,7 +68,41 @@ pub async fn get_dispatch_status(
         "routes": routes,
         "recent_runs": recent_runs,
         "agent_settings": agent_settings,
+        "project_settings": project_settings,
     })))
+}
+
+/// `GET /api/dispatch/projects`
+pub async fn list_project_settings(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<Vec<ProjectDispatchSettings>>> {
+    let _caller = extract_caller(caller_ext)?;
+    Ok(Json(state.dispatch_baseline.annotate(
+        state.store.list_project_dispatch_settings().await?,
+    )))
+}
+
+/// `PATCH /api/dispatch/projects/{slug}` (admin only). Merge-patch: an omitted field is left
+/// unchanged, an explicit `null` clears the override (inherit `dispatch.toml`). The store
+/// applies it atomically.
+pub async fn update_project_settings(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+    Json(body): Json<ProjectDispatchSettingsPatch>,
+) -> ApiResult<Json<ProjectDispatchSettings>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let slug = slug.trim().to_ascii_lowercase();
+    if state.store.get_project(&slug).await?.is_none() {
+        return Err(BridgeError::NotFound(format!("project '{slug}' not found")).into());
+    }
+    let updated = state
+        .store
+        .patch_project_dispatch_settings(&slug, body, &caller.agent_id)
+        .await?;
+    Ok(Json(state.dispatch_baseline.annotate_one(updated)))
 }
 
 /// `GET /api/dispatch/agents`
@@ -267,6 +305,8 @@ pub struct ClaimDispatchRequest {
     pub worker_id: String,
     #[serde(default)]
     pub force_rotate: bool,
+    #[serde(default)]
+    pub streams_events: bool,
 }
 
 /// `POST /api/dispatch/claim`
@@ -298,6 +338,7 @@ pub async fn claim_dispatch(
             trigger_author_role: body.trigger_author_role,
             worker_id: body.worker_id,
             force_rotate: body.force_rotate,
+            streams_events: body.streams_events,
         })
         .await?;
     Ok(Json(outcome))
@@ -319,6 +360,8 @@ pub struct CompleteRunRequest {
     pub summary: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub usage: Option<RunUsage>,
 }
 
 /// `POST /api/dispatch/runs/{id}/complete`
@@ -348,6 +391,7 @@ pub async fn complete_run(
             summary: body.summary,
             error: body.error,
             expected_agent_id,
+            usage: body.usage,
         })
         .await?;
     Ok(Json(json!({ "run": run, "route": route })))

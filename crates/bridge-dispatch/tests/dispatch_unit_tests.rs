@@ -7,18 +7,19 @@ use std::path::{Path, PathBuf};
 
 use bridge_core::{
     ActiveWaiter, AgentRole, DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, Message,
-    MessageSource, PermissionProfile, Project, SessionRoute, SessionState,
+    MessageSource, PermissionProfile, Project, ProjectDispatchSettings, SessionRoute, SessionState,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
-    DriverTurnRequest, RoutePolicyDecision, SkipReason, TriggerDecision, TurnPromptInput,
+    DriverTurnRequest, EffectiveProjectPolicy, LeadRouting, ProjectDispatchConfig,
+    RoutePolicyDecision, SkipReason, TriggerDecision, TurnHooks, TurnPromptInput,
     build_agy_read_only_settings_json_with_git_dir, build_agy_worktree_edit_settings_json,
     build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
     build_bridge_only_mcp_json_for_profile, build_turn_prompt, cleanup_worktree_if_clean,
     ensure_worktree, evaluate_route_policy, evaluate_trigger, existing_worktree,
     extract_pr_numbers, has_active_waiter, message_requests_read_only_mode, parse_cli_json_output,
-    resolve_scope, resolve_turn_permission_profile, resolve_turn_permission_profile_for_project,
-    resolve_worktree_location, starter_config_toml,
+    resolve_lead_routing, resolve_scope, resolve_turn_permission_profile,
+    resolve_turn_permission_profile_for_project, resolve_worktree_location, starter_config_toml,
 };
 use jiff::Timestamp;
 
@@ -430,6 +431,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
             "mcp__bridge__bridge_post".to_string(),
         ],
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let spec = claude
         .build_command_spec(&req, Path::new("/tmp/mcp.json"))
@@ -505,6 +507,7 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         model: None,
         allowed_tools: vec![],
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let mut resume_req = req.clone();
     resume_req.resume_existing = true;
@@ -587,6 +590,47 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
     assert!(
         elapsed < std::time::Duration::from_secs(4),
         "expected process-group kill within timeout, took {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group() {
+    let spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            // Two lines, then a grandchild that would hold the pipe for 30s.
+            "echo one; echo two; sleep 30 & sleep 30".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+    };
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let hooks = TurnHooks {
+        cancel: Some(cancel_rx),
+        stdout_lines: Some(line_tx),
+    };
+    let run = tokio::spawn(async move {
+        bridge_dispatch::execute_command_spec_with_hooks(&spec, 60, &hooks).await
+    });
+
+    assert_eq!(line_rx.recv().await.as_deref(), Some("one"));
+    assert_eq!(line_rx.recv().await.as_deref(), Some("two"));
+
+    let start = std::time::Instant::now();
+    cancel_tx.send(true).unwrap();
+    let res = run.await.unwrap();
+    assert!(
+        matches!(res, Err(bridge_dispatch::DriverError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+    // SIGTERM ends `sleep` immediately; well inside the 5s SIGKILL grace.
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(4),
+        "cancel took {:?}",
+        start.elapsed()
     );
 }
 
@@ -716,6 +760,7 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let out = driver
         .run_turn(req)
@@ -842,6 +887,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         resumed: true,
         prior_context: &prior,
         new_messages: &new_msgs,
+        lead_roster: None,
     });
     assert!(prompt.contains("[FORUM THREAD CONTEXT]"));
     assert!(prompt.contains("Title: Migrate web to react native?"));
@@ -870,6 +916,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         resumed: false,
         prior_context: &[],
         new_messages: &[],
+        lead_roster: None,
     });
     assert!(wt_prompt.contains("Worktree branch: bridge/neon-mac/thread-t1"));
     assert!(wt_prompt.contains("Working directory: /tmp/wt/bridge/neon-mac/thread-t1"));
@@ -895,9 +942,102 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         resumed: true,
         prior_context: &[],
         new_messages: &[],
+        lead_roster: None,
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
+    assert!(!merge_prompt.contains("[LEAD TRIAGE]"));
+
+    let roster = vec!["neon-mac".to_string()];
+    let lead_prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "opus-mac",
+        project: None,
+        thread: None,
+        project_slug: "bridge",
+        scope_key: "thread:t1",
+        reply_channel: "thread:t1",
+        permission_profile: PermissionProfile::WorktreeEdit,
+        cwd: None,
+        worktree_branch: None,
+        allow_approval_gated_merge: false,
+        resumed: true,
+        prior_context: &[],
+        new_messages: &[],
+        lead_roster: Some(&roster),
+    });
+    assert!(lead_prompt.contains("[LEAD TRIAGE]"));
+    assert!(lead_prompt.contains("Other agents on this project: @neon-mac."));
+    assert!(lead_prompt.contains("Never reply with `@all`"));
+}
+
+#[test]
+fn lead_routing_sends_all_only_messages_to_the_lead() {
+    let opus = sample_agent("opus-mac", "Tuppence");
+    let neon = sample_agent("neon-mac", "Neon");
+    let msg = |author: &str, mentions: Vec<&str>| {
+        sample_msg(
+            40,
+            "bridge",
+            "thread:t1",
+            author,
+            Some(AgentRole::Admin),
+            MessageSource::Web,
+            "hey team",
+            mentions,
+        )
+    };
+    let lead = Some("opus-mac");
+
+    // @all only: the lead triages, everyone else defers.
+    let all = msg("zane", vec!["all"]);
+    assert_eq!(
+        resolve_lead_routing(&all, &opus, lead),
+        LeadRouting::LeadTriage
+    );
+    assert_eq!(
+        resolve_lead_routing(&all, &neon, lead),
+        LeadRouting::DeferToLead
+    );
+
+    // No lead configured, or blank: @all fans out as before.
+    assert_eq!(
+        resolve_lead_routing(&all, &neon, None),
+        LeadRouting::NotApplicable
+    );
+    assert_eq!(
+        resolve_lead_routing(&all, &neon, Some("  ")),
+        LeadRouting::NotApplicable
+    );
+
+    // Explicit mentions win, by handle or display name, even alongside @all.
+    let named = msg("zane", vec!["all", "neon-mac"]);
+    assert_eq!(
+        resolve_lead_routing(&named, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+    let by_display = msg("zane", vec!["all", "Neon"]);
+    assert_eq!(
+        resolve_lead_routing(&by_display, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+
+    // An @all broadcast by the lead itself reaches everyone.
+    let from_lead = msg("opus-mac", vec!["all"]);
+    assert_eq!(
+        resolve_lead_routing(&from_lead, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+
+    // Messages without @all are untouched.
+    let direct = msg("zane", vec!["neon-mac"]);
+    assert_eq!(
+        resolve_lead_routing(&direct, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+    assert_eq!(
+        resolve_lead_routing(&direct, &opus, lead),
+        LeadRouting::NotApplicable
+    );
 }
 
 #[test]
@@ -1002,6 +1142,7 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let cspec = claude
         .build_command_spec(&wt_req, Path::new("/tmp/mcp.json"))
@@ -1337,6 +1478,7 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        hooks: TurnHooks::default(),
     };
     let cspec_merge = claude
         .build_command_spec(&wt_req, Path::new("/tmp/mcp.json"))
@@ -1349,8 +1491,10 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
     let allowed_tools: Vec<&str> = cspec_merge.args[allow_pos + 1].split(',').collect();
     // Blanket `Bash` must never be present in worktree_edit allowlist.
     assert!(!allowed_tools.contains(&"Bash"));
-    assert!(allowed_tools.contains(&"Bash(git push origin bridge/:*)"));
-    assert!(allowed_tools.contains(&"Bash(git push -u origin bridge/:*)"));
+    assert!(allowed_tools.contains(&"Bash(git push origin bridge/*)"));
+    assert!(allowed_tools.contains(&"Bash(git push -u origin bridge/*)"));
+    // `bridge/:*` only matches at a word boundary, so it never allowed a real branch push.
+    assert!(!allowed_tools.iter().any(|t| t.contains("bridge/:*")));
 
     let dis_pos = cspec_merge
         .args
@@ -1366,6 +1510,9 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
     assert!(disallowed.contains("Bash(git push * main*)"));
     assert!(disallowed.contains("Bash(git push * master*)"));
     assert!(disallowed.contains("Bash(git push * HEAD:main*)"));
+    // `bridge/x:main` style refspecs can't ride the `bridge/*` allow glob.
+    assert!(disallowed.contains("Bash(git push *:main*)"));
+    assert!(disallowed.contains("Bash(git push *:refs/*)"));
     assert!(disallowed.contains("Bash(git push * +*)"));
     assert!(disallowed.contains("Bash(git push --force*)"));
     assert!(disallowed.contains("Bash(launchctl:*)"));
@@ -1514,4 +1661,61 @@ fn bridge_system_wakeups_route_read_only_and_forged_system_messages_are_skipped(
             "author={author} role={role:?}"
         );
     }
+}
+
+#[test]
+fn live_project_settings_only_narrow_dispatch_toml() {
+    let base = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/bridge"),
+        allow_agent_worktree_edit: true,
+        allow_approval_gated_merge: false,
+        lead_agent: Some("neon-mac".to_string()),
+    };
+
+    // No live row: the local block applies unchanged.
+    let p = EffectiveProjectPolicy::resolve(&base, "bridge", &[]);
+    assert!(p.enabled && p.allow_agent_worktree_edit && !p.caps_to_read_only());
+    assert!(p.allows_agent("anyone"));
+    assert_eq!(p.lead_agent.as_deref(), Some("neon-mac"));
+
+    // Live row narrows: pause, autonomy off, read-only cap, allow-list, lead swap.
+    let live = ProjectDispatchSettings {
+        project_slug: "Bridge".to_string(),
+        enabled: Some(false),
+        allow_agent_worktree_edit: Some(false),
+        max_permission_profile: Some(PermissionProfile::ReadReviewReply),
+        allowed_agents: Some(vec!["opus-mac".to_string()]),
+        lead_agent: Some("opus-mac".to_string()),
+        ..Default::default()
+    };
+    let p = EffectiveProjectPolicy::resolve(&base, "bridge", std::slice::from_ref(&live));
+    assert!(!p.enabled);
+    assert!(!p.allow_agent_worktree_edit);
+    assert!(p.caps_to_read_only());
+    assert!(p.allows_agent("Opus-Mac"));
+    assert!(!p.allows_agent("neon-mac"));
+    assert_eq!(p.lead_agent.as_deref(), Some("opus-mac"));
+
+    // Live row can never widen a locally disabled / non-autonomous project.
+    let local_off = ProjectDispatchConfig {
+        enabled: false,
+        allow_agent_worktree_edit: false,
+        ..base.clone()
+    };
+    let widen = ProjectDispatchSettings {
+        project_slug: "bridge".to_string(),
+        enabled: Some(true),
+        allow_agent_worktree_edit: Some(true),
+        max_permission_profile: Some(PermissionProfile::WorktreeEdit),
+        ..Default::default()
+    };
+    let p = EffectiveProjectPolicy::resolve(&local_off, "bridge", std::slice::from_ref(&widen));
+    assert!(!p.enabled);
+    assert!(!p.allow_agent_worktree_edit);
+    assert!(!p.caps_to_read_only());
+
+    // Rows for other projects are ignored.
+    let p = EffectiveProjectPolicy::resolve(&base, "penny", std::slice::from_ref(&live));
+    assert!(p.enabled && p.allows_agent("neon-mac"));
 }

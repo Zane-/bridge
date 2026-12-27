@@ -9,22 +9,25 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message,
-    PermissionProfile, Project, SessionRoute, SessionState, TypingIndicator, now_rfc3339, now_utc,
+    PermissionProfile, Project, RunEventData, RunEventInput, SessionRoute, SessionState,
+    TypingIndicator, now_rfc3339, now_utc,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::config::{AgentDispatchConfig, DispatchConfig};
+use crate::config::{AgentDispatchConfig, DispatchConfig, EffectiveProjectPolicy};
 use crate::driver::{AgentDriver, DriverError, DriverTurnRequest, driver_for_agent};
 use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
 use crate::router::{
-    ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown, evaluate_route_policy,
-    evaluate_trigger, evaluate_waiter_standdown, message_requests_read_only_mode,
+    LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
+    evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
+    message_requests_read_only_mode, resolve_lead_routing,
     resolve_turn_permission_profile_for_project,
 };
+use crate::run_live::LiveRun;
 use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
 
 /// Runtime options controlling [`DispatcherRunner`].
@@ -58,6 +61,9 @@ struct PendingTrigger {
     human_triggered: bool,
     escalate_worktree: bool,
     allow_approval_gated_merge: bool,
+    /// `Some(roster)` when this agent is the project's triage lead handling an `@all` message;
+    /// `roster` lists the other agents it can hand off to.
+    lead_roster: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -491,18 +497,44 @@ impl DispatcherRunner {
         }
         let cwd = DispatchConfig::expand_tilde(&proj_cfg.cwd);
 
-        let live_overrides = self
-            .hub
-            .get_dispatch_status(None)
-            .await
-            .map_or_else(|_| Vec::new(), |s| s.agent_settings);
+        let (live_overrides, project_overrides) =
+            self.hub.get_dispatch_status(None).await.map_or_else(
+                |_| (Vec::new(), Vec::new()),
+                |s| (s.agent_settings, s.project_settings),
+            );
+        let policy =
+            EffectiveProjectPolicy::resolve(proj_cfg, &msg.project_slug, &project_overrides);
+        if !policy.enabled && !self.dry_run {
+            debug!(project = %msg.project_slug, seq = msg.seq, "project paused by live settings");
+            return stats;
+        }
 
-        for agent in &self.agents {
-            let effective_cfg = effective_agent_config(&agent.config, &live_overrides);
-            if !effective_cfg.enabled && !self.dry_run {
-                continue;
-            }
-            match evaluate_trigger(msg, &effective_cfg) {
+        let effective: Vec<_> = self
+            .agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent,
+                    effective_agent_config(&agent.config, &live_overrides),
+                )
+            })
+            .filter(|(_, cfg)| cfg.enabled || self.dry_run)
+            .filter(|(_, cfg)| policy.allows_agent(&cfg.agent_id))
+            .collect();
+        // Agents that could actually take a turn on this project.
+        let roster: Vec<String> = effective
+            .iter()
+            .filter(|(_, cfg)| cfg.allows_project(&msg.project_slug))
+            .map(|(_, cfg)| cfg.agent_id.trim().to_string())
+            .collect();
+        // The lead only applies when it is one of them; otherwise `@all` fans out as before.
+        let lead = policy
+            .lead_agent
+            .as_deref()
+            .filter(|lead| roster.iter().any(|a| a.eq_ignore_ascii_case(lead)));
+
+        for (agent, effective_cfg) in &effective {
+            match evaluate_trigger(msg, effective_cfg) {
                 TriggerDecision::Skip(reason) => {
                     debug!(
                         agent = %agent.config.agent_id,
@@ -516,12 +548,33 @@ impl DispatcherRunner {
                     scope,
                     human_triggered,
                 } => {
+                    let lead_roster = match resolve_lead_routing(msg, effective_cfg, lead) {
+                        LeadRouting::DeferToLead => {
+                            debug!(
+                                agent = %agent.config.agent_id,
+                                seq = msg.seq,
+                                lead = ?lead,
+                                "skipping @all message: project lead triages it"
+                            );
+                            stats.skipped += 1;
+                            continue;
+                        }
+                        LeadRouting::LeadTriage => Some(
+                            roster
+                                .iter()
+                                .filter(|a| !a.eq_ignore_ascii_case(&effective_cfg.agent_id))
+                                .cloned()
+                                .collect(),
+                        ),
+                        LeadRouting::NotApplicable => None,
+                    };
                     self.dispatch_or_coalesce_agent(
                         agent,
                         msg,
                         scope,
                         human_triggered,
-                        proj_cfg,
+                        lead_roster,
+                        &policy,
                         &cwd,
                         tasks,
                         &mut stats,
@@ -541,13 +594,15 @@ impl DispatcherRunner {
         msg: &Message,
         scope: ResolvedScope,
         human_triggered: bool,
-        proj_cfg: &crate::config::ProjectDispatchConfig,
+        lead_roster: Option<Vec<String>>,
+        policy: &EffectiveProjectPolicy,
         cwd: &Path,
         tasks: &mut JoinSet<()>,
         stats: &mut DispatchStats,
     ) {
         let caps = agent.driver.capabilities();
-        let explicit_read_only = message_requests_read_only_mode(&msg.body);
+        let explicit_read_only =
+            message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only();
         let escalate_worktree = !explicit_read_only
             && resolve_turn_permission_profile_for_project(
                 agent.config.permission_profile,
@@ -555,9 +610,9 @@ impl DispatcherRunner {
                 human_triggered,
                 msg.source,
                 msg.author_role,
-                proj_cfg.allow_agent_worktree_edit,
+                policy.allow_agent_worktree_edit,
             ) == PermissionProfile::WorktreeEdit;
-        let allow_approval_gated_merge = escalate_worktree && proj_cfg.allow_approval_gated_merge;
+        let allow_approval_gated_merge = escalate_worktree && policy.allow_approval_gated_merge;
 
         if self.dry_run {
             info!(
@@ -570,6 +625,7 @@ impl DispatcherRunner {
                 human_triggered,
                 escalate_worktree,
                 allow_approval_gated_merge,
+                lead_triage = lead_roster.is_some(),
                 cwd = %cwd.display(),
                 "[dry-run] would dispatch turn"
             );
@@ -588,6 +644,7 @@ impl DispatcherRunner {
             human_triggered,
             escalate_worktree,
             allow_approval_gated_merge,
+            lead_roster,
         };
 
         let spawn_trigger = {
@@ -604,6 +661,11 @@ impl DispatcherRunner {
                 trigger.human_triggered |= prev_human;
                 trigger.escalate_worktree |= prev_escalate;
                 trigger.allow_approval_gated_merge |= prev_merge;
+                // Keep triage duty if any coalesced trigger was an @all the lead must triage.
+                if trigger.lead_roster.is_none() {
+                    trigger.lead_roster =
+                        entry.pending.as_ref().and_then(|p| p.lead_roster.clone());
+                }
                 entry.pending = Some(trigger);
                 None
             } else {
@@ -929,6 +991,7 @@ async fn execute_single_trigger(
         trigger_author_role: trigger.message.author_role,
         worker_id: worker_id.to_string(),
         force_rotate,
+        streams_events: caps.streams_events,
     };
 
     let outcome = match agent.client.claim_dispatch(&claim).await {
@@ -950,6 +1013,16 @@ async fn execute_single_trigger(
     let (Some(route), Some(run)) = (outcome.route, outcome.run) else {
         return;
     };
+    let running = [RunEventInput {
+        ts: None,
+        data: RunEventData::State {
+            state: DispatchRunState::Running,
+            reason: None,
+        },
+    }];
+    if let Err(err) = agent.client.append_run_events(&run.id, &running).await {
+        debug!(run_id = %run.id, error = %err, "failed to mark run running");
+    }
 
     // 6. Gather bounded context & build provenance-tagged stdin prompt.
     let project_meta: Option<Project> = agent
@@ -1000,6 +1073,7 @@ async fn execute_single_trigger(
         resumed: resume_existing,
         prior_context: &prior_context,
         new_messages: &new_messages,
+        lead_roster: trigger.lead_roster.as_deref(),
     });
 
     // 7. Keep an honest live typing heartbeat running for the entire turn:
@@ -1044,7 +1118,14 @@ async fn execute_single_trigger(
         }
     });
 
-    // 8. Execute the underlying runtime driver.
+    // 8. Execute the underlying runtime driver, streaming events and honoring cancels.
+    let (live, hooks) = LiveRun::start(
+        &agent.client,
+        &run.id,
+        effective_cwd.clone(),
+        caps.streams_events,
+        caps.supports_cancel,
+    );
     let turn_req = DriverTurnRequest {
         agent_id: agent_id.clone(),
         project_slug: project_slug.clone(),
@@ -1062,8 +1143,10 @@ async fn execute_single_trigger(
         model: effective.model.clone(),
         allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
         extra_args: effective.extra_args.clone(),
+        hooks,
     };
     let driver_res = agent.driver.run_turn(turn_req).await;
+    let streamed_lines = live.finish().await;
 
     typing_task.abort();
     agent
@@ -1092,6 +1175,26 @@ async fn execute_single_trigger(
                 summary: output.summary,
                 error: None,
                 expected_agent_id: None,
+                usage: output.usage,
+            }
+        }
+        Err(DriverError::Cancelled) => {
+            info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, "routed turn cancelled");
+            // Keep the session so a queued steer can resume it, unless a cold start was stopped
+            // before the CLI produced any output (the session may never have been created).
+            let session_started = resume_existing || streamed_lines > 0;
+            CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::Cancelled,
+                session_state: SessionState::Idle,
+                session_id: None,
+                clear_session_id: !session_started,
+                last_dispatched_seq: Some(highest_seq),
+                human_triggered: trigger.human_triggered,
+                summary: None,
+                error: Some("cancelled by operator".to_string()),
+                expected_agent_id: None,
+                usage: None,
             }
         }
         Err(DriverError::TimedOut { timeout_secs }) => {
@@ -1107,6 +1210,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(format!("turn timed out after {timeout_secs}s")),
                 expected_agent_id: None,
+                usage: None,
             }
         }
         Err(err) => {
@@ -1122,6 +1226,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(err.to_string()),
                 expected_agent_id: None,
+                usage: None,
             }
         }
     };

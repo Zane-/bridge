@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use bridge_core::PermissionProfile;
+use bridge_core::{PermissionProfile, ProjectDispatchSettings};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -118,8 +118,11 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(git diff:*)",
     "Bash(git add:*)",
     "Bash(git commit:*)",
-    "Bash(git push -u origin bridge/:*)",
-    "Bash(git push origin bridge/:*)",
+    // Glob, not `bridge/:*`: Claude's `:*` prefix form only matches at a word boundary, so
+    // `bridge/:*` never matched a real `bridge/<agent>/<scope>` branch and blocked every push.
+    // Refspecs that target main/master or `refs/` are hard-denied in the disallowed list.
+    "Bash(git push -u origin bridge/*)",
+    "Bash(git push origin bridge/*)",
     "Bash(git branch:*)",
     "Bash(git checkout:*)",
     "Bash(git rev-parse:*)",
@@ -225,6 +228,89 @@ pub struct ProjectDispatchConfig {
     /// hard-denied in every CLI sandbox regardless of this flag.
     #[serde(default)]
     pub allow_approval_gated_merge: bool,
+    /// Optional triage lead for this project. When set to an enabled agent allowed on the
+    /// project, a message whose only targeting is `@all` dispatches just the lead (with a
+    /// triage protocol + roster in its prompt) instead of every agent. Explicit `@handle`
+    /// mentions still route directly, and an `@all` posted by the lead itself fans out normally.
+    #[serde(default)]
+    pub lead_agent: Option<String>,
+}
+
+/// Effective per-project dispatch policy: the local `dispatch.toml` project block narrowed by
+/// the Hub's live [`ProjectDispatchSettings`] (Settings → Projects).
+///
+/// Live settings can only *narrow* the local config, never widen it:
+/// - `enabled` / `allow_agent_worktree_edit`: local AND live (absent live value = `true`).
+/// - `max_permission_profile`: a live `read_review_reply` cap forces read-only turns.
+/// - `allowed_agents`: when set, only those agents are dispatched on the project.
+/// - `lead_agent`: the live value replaces the local one (it routes, it doesn't grant access).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveProjectPolicy {
+    /// Whether auto-routing runs on this project at all.
+    pub enabled: bool,
+    /// Whether verified agent-authored triggers may escalate to `worktree_edit`.
+    pub allow_agent_worktree_edit: bool,
+    /// Reserved local-only opt-in (never live-tunable).
+    pub allow_approval_gated_merge: bool,
+    /// Optional permission cap for every turn on this project.
+    pub max_permission_profile: Option<PermissionProfile>,
+    /// Optional allow-list of agent handles (lowercase).
+    pub allowed_agents: Option<Vec<String>>,
+    /// Optional triage lead for `@all`-only messages.
+    pub lead_agent: Option<String>,
+}
+
+impl EffectiveProjectPolicy {
+    /// Merges the live override for `slug` (if any) over the local project block.
+    #[must_use]
+    pub fn resolve(
+        base: &ProjectDispatchConfig,
+        slug: &str,
+        overrides: &[ProjectDispatchSettings],
+    ) -> Self {
+        let live = overrides
+            .iter()
+            .find(|s| s.project_slug.trim().eq_ignore_ascii_case(slug.trim()));
+        let lead_agent = live
+            .and_then(|s| s.lead_agent.as_deref())
+            .or(base.lead_agent.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self {
+            enabled: base.enabled && live.and_then(|s| s.enabled).unwrap_or(true),
+            allow_agent_worktree_edit: base.allow_agent_worktree_edit
+                && live
+                    .and_then(|s| s.allow_agent_worktree_edit)
+                    .unwrap_or(true),
+            allow_approval_gated_merge: base.allow_approval_gated_merge,
+            max_permission_profile: live.and_then(|s| s.max_permission_profile),
+            allowed_agents: live.and_then(|s| s.allowed_agents.clone()).map(|list| {
+                list.into_iter()
+                    .map(|a| a.trim().trim_start_matches('@').to_ascii_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect()
+            }),
+            lead_agent,
+        }
+    }
+
+    /// Returns `true` when `agent_id` may be dispatched on this project.
+    #[must_use]
+    pub fn allows_agent(&self, agent_id: &str) -> bool {
+        self.allowed_agents
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|a| a.eq_ignore_ascii_case(agent_id.trim())))
+    }
+
+    /// Returns `true` when the live cap forces every turn on this project to read-only.
+    #[must_use]
+    pub const fn caps_to_read_only(&self) -> bool {
+        matches!(
+            self.max_permission_profile,
+            Some(PermissionProfile::ReadReviewReply)
+        )
+    }
 }
 
 /// Per-agent dispatch configuration (opt-in via `enabled = true`).
@@ -512,6 +598,8 @@ enabled = false
 cwd = "~/Projects/bridge"
 allow_agent_worktree_edit = true
 allow_approval_gated_merge = false
+# Optional triage lead: an @all-only message wakes just this agent, which answers or hands off.
+# lead_agent = "opus-mac"
 
 [projects.penny]
 enabled = false

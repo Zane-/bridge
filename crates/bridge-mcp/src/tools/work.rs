@@ -2,16 +2,17 @@
 
 use bridge_core::{
     AcceptanceCriterion, AgentRole, BridgeError, BridgeResult, ClaimItem, CreateItem,
-    DEFAULT_MESSAGE_LIMIT, HandoffScope, ItemFilter, ItemKind, ItemStatus, MAX_MESSAGE_LIMIT,
-    Priority, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem, UpdateItem, UpsertProject,
-    build_handoff_packet, is_expired, now_rfc3339, now_utc, redact_webhook_url, thread_channel,
-    validate_discord_webhook_url, validate_http_url,
+    CreateMilestone, DEFAULT_MESSAGE_LIMIT, HandoffScope, ItemFilter, ItemKind, ItemStatus,
+    MAX_MESSAGE_LIMIT, MilestoneStatus, Priority, Project, ReadMessagesFilter, RegisterAgent,
+    ReleaseItem, UpdateItem, UpdateMilestone, UpsertProject, build_handoff_packet, is_expired,
+    now_rfc3339, now_utc, redact_webhook_url, thread_channel, validate_discord_webhook_url,
+    validate_http_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::state::{McpCaller, McpState};
-use crate::tools::{parse_args, require_non_empty, resolve_actor};
+use crate::tools::{parse_args, require_non_empty, resolve_actor, resolve_self_actor};
 
 #[derive(Debug, Deserialize)]
 struct RegisterArgs {
@@ -253,6 +254,8 @@ struct ItemCreateArgs {
     acceptance_criteria: Vec<AcceptanceCriterion>,
     #[serde(default)]
     external_readonly: bool,
+    #[serde(default)]
+    milestone_id: Option<String>,
 }
 
 pub(crate) async fn handle_item_create(
@@ -263,7 +266,7 @@ pub(crate) async fn handle_item_create(
     let args: ItemCreateArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let title = require_non_empty("title", &args.title)?;
-    let author_id = resolve_actor(args.author_id, caller, "author_id")?;
+    let author_id = resolve_self_actor(args.author_id, caller, "author_id")?;
 
     let item = state
         .store
@@ -287,6 +290,7 @@ pub(crate) async fn handle_item_create(
             blocked_by: args.blocked_by,
             acceptance_criteria: args.acceptance_criteria,
             external_readonly: args.external_readonly,
+            milestone_id: args.milestone_id,
             from_github_sync: false,
         })
         .await?;
@@ -323,6 +327,10 @@ struct ItemUpdateArgs {
     blocked_by: Option<Vec<String>>,
     #[serde(default)]
     acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
+    #[serde(default)]
+    milestone_id: Option<String>,
+    #[serde(default)]
+    clear_milestone: bool,
 }
 
 pub(crate) async fn handle_item_update(state: &McpState, raw: Value) -> BridgeResult<Value> {
@@ -349,6 +357,8 @@ pub(crate) async fn handle_item_update(state: &McpState, raw: Value) -> BridgeRe
                 clear_parent: args.clear_parent,
                 blocked_by: args.blocked_by,
                 acceptance_criteria: args.acceptance_criteria,
+                milestone_id: args.milestone_id,
+                clear_milestone: args.clear_milestone,
                 from_github_sync: false,
             },
         )
@@ -532,6 +542,8 @@ struct ItemListArgs {
     #[serde(default)]
     assignee_id: Option<String>,
     #[serde(default)]
+    milestone_id: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
@@ -545,6 +557,7 @@ pub(crate) async fn handle_item_list(state: &McpState, raw: Value) -> BridgeResu
             status: args.status,
             priority: args.priority,
             assignee_id: args.assignee_id,
+            milestone_id: args.milestone_id,
             limit: args.limit,
         })
         .await?;
@@ -662,4 +675,89 @@ pub(crate) async fn handle_release(
         .await?;
 
     serde_json::to_value(item).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct MilestoneListArgs {
+    #[serde(alias = "project")]
+    project_slug: String,
+}
+
+pub(crate) async fn handle_milestone_list(state: &McpState, raw: Value) -> BridgeResult<Value> {
+    let args: MilestoneListArgs = parse_args(raw)?;
+    let project_slug = require_non_empty("project_slug", &args.project_slug)?;
+    let milestones = state.store.list_milestones(&project_slug).await?;
+    Ok(json!({
+        "count": milestones.len(),
+        "milestones": milestones,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct MilestoneUpsertArgs {
+    #[serde(default)]
+    milestone_id: Option<String>,
+    #[serde(default, alias = "project")]
+    project_slug: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    status: Option<MilestoneStatus>,
+    #[serde(default)]
+    target_date: Option<String>,
+    #[serde(default)]
+    sort_order: Option<i64>,
+}
+
+pub(crate) async fn handle_milestone_upsert(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: MilestoneUpsertArgs = parse_args(raw)?;
+    let existing_id = args
+        .milestone_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let milestone = if let Some(id) = existing_id {
+        let clear_target_date = args
+            .target_date
+            .as_deref()
+            .is_some_and(|d| d.trim().is_empty());
+        state
+            .store
+            .update_milestone(
+                &id,
+                UpdateMilestone {
+                    title: args.title,
+                    description: args.description,
+                    status: args.status,
+                    target_date: args.target_date.filter(|_| !clear_target_date),
+                    clear_target_date,
+                    sort_order: args.sort_order,
+                },
+            )
+            .await?
+    } else {
+        let project_slug =
+            require_non_empty("project_slug", args.project_slug.as_deref().unwrap_or(""))?;
+        let title = require_non_empty("title", args.title.as_deref().unwrap_or(""))?;
+        state
+            .store
+            .create_milestone(CreateMilestone {
+                project_slug,
+                title,
+                description: args.description.unwrap_or_default(),
+                status: args.status,
+                target_date: args.target_date,
+                sort_order: args.sort_order,
+                created_by: caller.agent_id.clone(),
+            })
+            .await?
+    };
+    serde_json::to_value(milestone).map_err(|err| BridgeError::Storage(err.to_string()))
 }

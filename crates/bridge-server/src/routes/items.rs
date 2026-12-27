@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
 use crate::review_summary::{ReviewSummary, compute_review_summary};
-use crate::routes::{clean_opt, extract_caller, resolve_actor};
+use crate::routes::{clean_opt, extract_caller, resolve_actor, resolve_self_actor};
 use crate::state::AppState;
 
 #[derive(Debug, Default, Deserialize)]
@@ -32,6 +32,9 @@ pub struct ListItemsQuery {
     pub priority: Option<String>,
     #[serde(default)]
     pub assignee_id: Option<String>,
+    /// Milestone ID, or `none` for unscheduled items.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -61,6 +64,7 @@ pub async fn list_items(
             status,
             priority,
             assignee_id: clean_opt(query.assignee_id),
+            milestone_id: clean_opt(query.milestone_id),
             limit: query.limit,
         })
         .await?;
@@ -103,6 +107,8 @@ pub struct CreateItemRequest {
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
     #[serde(default)]
     pub external_readonly: bool,
+    #[serde(default)]
+    pub milestone_id: Option<String>,
 }
 
 /// `POST /api/items`
@@ -113,7 +119,7 @@ pub async fn create_item(
 ) -> ApiResult<(StatusCode, Json<WorkItem>)> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
-    let author_id = resolve_actor(body.author_id, &caller)?;
+    let author_id = resolve_self_actor(body.author_id, &caller)?;
 
     let item = state
         .store
@@ -137,6 +143,7 @@ pub async fn create_item(
             blocked_by: body.blocked_by,
             acceptance_criteria: body.acceptance_criteria,
             external_readonly: body.external_readonly,
+            milestone_id: body.milestone_id,
             from_github_sync: false,
         })
         .await?;
@@ -293,7 +300,7 @@ pub async fn submit_review(
         ));
     }
 
-    let reviewer_id = resolve_actor(body.reviewer_id, &caller)?;
+    let reviewer_id = resolve_self_actor(body.reviewer_id, &caller)?;
     let item = state
         .store
         .get_item(&item_id)

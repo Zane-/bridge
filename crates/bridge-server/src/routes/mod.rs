@@ -1,14 +1,18 @@
 //! Protected REST and SSE route handlers mounted under `/api/*`.
 
 mod approvals;
+mod assign;
 mod attachments;
 mod board;
 mod dispatch;
 mod events;
 mod handoff;
 mod items;
+mod milestones;
 mod notifications;
 mod releases;
+mod repos;
+mod runs;
 mod search;
 mod telemetry;
 mod workspace;
@@ -41,6 +45,9 @@ pub fn api_router() -> Router<AppState> {
             "/api/projects",
             get(workspace::list_projects).post(workspace::upsert_project),
         )
+        .merge(repos::routes())
+        .merge(runs::routes())
+        .merge(milestones::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/agents",
@@ -63,6 +70,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/items/{id}/claim", post(items::claim_item))
         .route("/api/items/{id}/release", post(items::release_item))
+        .route("/api/items/{id}/assign", post(assign::assign_item))
         .route(
             "/api/items/{id}/reviews",
             get(items::list_reviews).post(items::submit_review),
@@ -109,6 +117,15 @@ pub fn api_router() -> Router<AppState> {
             post(approvals::set_thread_follow),
         )
         .merge(approval_and_dispatch_routes())
+        .merge(channels_search_and_notifications_routes())
+        // Budgeted portable handoff packets
+        .route("/api/handoff", get(handoff::get_handoff))
+        // Live Server-Sent Events stream
+        .route("/api/events", get(events::stream_events))
+}
+
+fn channels_search_and_notifications_routes() -> Router<AppState> {
+    Router::new()
         // Custom project chat channels
         .route(
             "/api/channels",
@@ -127,10 +144,6 @@ pub fn api_router() -> Router<AppState> {
             post(notifications::register_push_device).delete(notifications::unregister_push_device),
         )
         .route("/api/push/test", post(notifications::send_test_push))
-        // Budgeted portable handoff packets
-        .route("/api/handoff", get(handoff::get_handoff))
-        // Live Server-Sent Events stream
-        .route("/api/events", get(events::stream_events))
 }
 
 fn approval_and_dispatch_routes() -> Router<AppState> {
@@ -159,6 +172,14 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
         .route(
             "/api/dispatch/agents/{agent_id}",
             patch(dispatch::update_agent_settings),
+        )
+        .route(
+            "/api/dispatch/projects",
+            get(dispatch::list_project_settings),
+        )
+        .route(
+            "/api/dispatch/projects/{slug}",
+            patch(dispatch::update_project_settings),
         )
         .route("/api/dispatch/pause", post(dispatch::set_dispatch_paused))
         .route("/api/dispatch/waiters", get(dispatch::list_waiters))
@@ -195,6 +216,19 @@ pub(crate) fn clean_opt(value: Option<String>) -> Option<String> {
     value
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Like [`resolve_actor`], but only an admin may act as someone else (review `reviewer_id` and
+/// item `author_id` feed the auto-merge policy, so agents must not forge them).
+pub(crate) fn resolve_self_actor(
+    explicit: Option<String>,
+    caller: &McpCaller,
+) -> ApiResult<String> {
+    let actor = resolve_actor(explicit, caller)?;
+    if !caller.role.is_admin() && !actor.eq_ignore_ascii_case(caller.agent_id.trim()) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    Ok(actor)
 }
 
 /// Resolves an optional actor override, falling back to `caller.agent_id`.

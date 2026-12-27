@@ -261,6 +261,18 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_runs_started_at
 CREATE INDEX IF NOT EXISTS idx_dispatch_runs_agent_started
     ON dispatch_runs (agent_id, started_at DESC);
 
+CREATE TABLE IF NOT EXISTS dispatch_run_events (
+    run_id TEXT NOT NULL REFERENCES dispatch_runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_run_events_ts
+    ON dispatch_run_events (ts);
+
 CREATE TABLE IF NOT EXISTS dispatch_agent_settings (
     agent_id TEXT PRIMARY KEY NOT NULL,
     enabled INTEGER,
@@ -273,6 +285,18 @@ CREATE TABLE IF NOT EXISTS dispatch_agent_settings (
     allowed_projects_json TEXT,
     updated_at TEXT NOT NULL,
     updated_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_project_settings (
+    project_slug TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER,
+    allow_agent_worktree_edit INTEGER,
+    max_permission_profile TEXT,
+    allowed_agents_json TEXT,
+    lead_agent TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT,
+    auto_merge INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -309,6 +333,9 @@ CREATE TABLE IF NOT EXISTS approvals (
 
 CREATE INDEX IF NOT EXISTS idx_approvals_project_state_created
     ON approvals (project_slug, state, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_project_channel_created
+    ON approvals (project_slug, channel, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS thread_follows (
     thread_id TEXT NOT NULL REFERENCES forum_threads(id) ON DELETE CASCADE,
@@ -367,6 +394,22 @@ CREATE TABLE IF NOT EXISTS project_channels (
 
 CREATE INDEX IF NOT EXISTS idx_project_channels_project_created
     ON project_channels (project_slug, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS milestones (
+    id TEXT PRIMARY KEY,
+    project_slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'planned',
+    target_date TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_milestones_project_order
+    ON milestones (project_slug, sort_order ASC, created_at ASC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -381,7 +424,95 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_session_route_columns(conn)?;
+    ensure_dispatch_run_columns(conn)?;
+    ensure_project_settings_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `dispatch_project_settings` gains the admin `auto_merge` policy column.
+fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "dispatch_project_settings")?;
+    if !columns.contains("auto_merge") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN auto_merge INTEGER",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.auto_merge", &err))?;
+    }
+    Ok(())
+}
+
+/// Ensures `dispatch_runs` gains the run-events lifecycle, usage, and cancel columns.
+fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "dispatch_runs")?;
+    let migrations = [
+        (
+            "reply_channel",
+            "ALTER TABLE dispatch_runs ADD COLUMN reply_channel TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "permission_profile",
+            "ALTER TABLE dispatch_runs ADD COLUMN permission_profile TEXT NOT NULL DEFAULT 'read_review_reply'",
+        ),
+        (
+            "runtime",
+            "ALTER TABLE dispatch_runs ADD COLUMN runtime TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "streams_events",
+            "ALTER TABLE dispatch_runs ADD COLUMN streams_events INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "reply_message_seq",
+            "ALTER TABLE dispatch_runs ADD COLUMN reply_message_seq INTEGER",
+        ),
+        (
+            "input_tokens",
+            "ALTER TABLE dispatch_runs ADD COLUMN input_tokens INTEGER",
+        ),
+        (
+            "output_tokens",
+            "ALTER TABLE dispatch_runs ADD COLUMN output_tokens INTEGER",
+        ),
+        (
+            "cache_read_tokens",
+            "ALTER TABLE dispatch_runs ADD COLUMN cache_read_tokens INTEGER",
+        ),
+        (
+            "cost_micros",
+            "ALTER TABLE dispatch_runs ADD COLUMN cost_micros INTEGER",
+        ),
+        (
+            "duration_ms",
+            "ALTER TABLE dispatch_runs ADD COLUMN duration_ms INTEGER",
+        ),
+        (
+            "event_count",
+            "ALTER TABLE dispatch_runs ADD COLUMN event_count INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "cancel_requested_at",
+            "ALTER TABLE dispatch_runs ADD COLUMN cancel_requested_at TEXT",
+        ),
+        (
+            "cancel_requested_by",
+            "ALTER TABLE dispatch_runs ADD COLUMN cancel_requested_by TEXT",
+        ),
+    ];
+    for (column, ddl) in migrations {
+        if !columns.contains(column) {
+            conn.execute(ddl, [])
+                .map_err(|err| map_sqlite_err(&format!("migrate dispatch_runs.{column}"), &err))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_dispatch_runs_scope_started
+             ON dispatch_runs (scope_key, started_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_dispatch_runs_active
+             ON dispatch_runs (state) WHERE state IN ('queued', 'claimed', 'running');",
+    )
+    .map_err(|err| map_sqlite_err("create dispatch_runs run-event indexes", &err))?;
     Ok(())
 }
 
@@ -545,6 +676,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "is_draft",
             "ALTER TABLE work_items ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "milestone_id",
+            "ALTER TABLE work_items ADD COLUMN milestone_id TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -557,6 +692,11 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         [],
     )
     .map_err(|err| map_sqlite_err("create idx_work_items_parent", &err))?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_items_milestone ON work_items (milestone_id) WHERE milestone_id IS NOT NULL",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("create idx_work_items_milestone", &err))?;
     Ok(())
 }
 

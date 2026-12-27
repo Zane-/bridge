@@ -8,9 +8,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateItem, ItemFilter, ItemKind, ItemStatus,
-    PrMergeMethod, Priority, ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem,
-    parse_timestamp,
+    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, GitHubRepoInfo,
+    ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority, ReviewRecord, ReviewVerdict,
+    SubmitReview, UpdateItem, WorkItem, parse_timestamp,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -300,6 +300,90 @@ impl GitHubBridge {
             merged: true,
             ..state
         })
+    }
+
+    /// Creates a new GitHub repository with `gh repo create` (argv only, never a shell).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for an invalid spec, [`BridgeError::Conflict`]
+    /// when the repository already exists, and [`BridgeError::Connector`] when `gh` fails
+    /// (with only the first line of its stderr).
+    pub async fn create_repo(&self, spec: CreateGitHubRepo) -> BridgeResult<GitHubRepoInfo> {
+        let spec = spec.normalized()?;
+        let output = self.runner.run("gh", &spec.gh_create_args(), None).await?;
+        if !output.is_success() {
+            let first_line = first_stderr_line(&output.stderr);
+            if first_line.to_ascii_lowercase().contains("already exists") {
+                return Err(BridgeError::Conflict(format!(
+                    "GitHub repository {} already exists",
+                    spec.full_name()
+                )));
+            }
+            return Err(BridgeError::Connector(format!(
+                "gh repo create failed for {} (exit {}): {first_line}",
+                spec.full_name(),
+                output.status_code
+            )));
+        }
+        let url = output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("https://github.com/"))
+            .map_or_else(
+                || format!("https://github.com/{}", spec.full_name()),
+                str::to_string,
+            );
+        Ok(GitHubRepoInfo {
+            full_name: spec.full_name(),
+            url,
+            visibility: spec.visibility,
+        })
+    }
+
+    /// Clones `owner/name` into `dest` with `gh repo clone` (argv only). `dest` must be an
+    /// absolute path that does not exist yet.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for a relative path or invalid repo name,
+    /// [`BridgeError::Conflict`] when `dest` already exists, and [`BridgeError::Connector`]
+    /// when `gh` fails.
+    pub async fn clone_repo(&self, full_name: &str, dest: &std::path::Path) -> BridgeResult<()> {
+        let valid_name = full_name.split_once('/').is_some_and(|(owner, name)| {
+            bridge_core::github_repo::is_valid_github_owner(owner)
+                && bridge_core::github_repo::is_valid_github_repo_name(name)
+        });
+        if !valid_name {
+            return Err(BridgeError::InvalidInput(format!(
+                "invalid repository name {full_name:?}"
+            )));
+        }
+        if !dest.is_absolute() {
+            return Err(BridgeError::InvalidInput(
+                "clone destination must be an absolute path".to_string(),
+            ));
+        }
+        if dest.exists() {
+            return Err(BridgeError::Conflict(format!(
+                "clone destination {} already exists",
+                dest.display()
+            )));
+        }
+        let args = vec![
+            "repo".to_string(),
+            "clone".to_string(),
+            full_name.to_string(),
+            dest.display().to_string(),
+        ];
+        let output = self.runner.run("gh", &args, None).await?;
+        if !output.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "gh repo clone failed for {full_name} (exit {}): {}",
+                output.status_code,
+                first_stderr_line(&output.stderr)
+            )));
+        }
+        Ok(())
     }
 
     async fn fetch_prs(
@@ -892,6 +976,7 @@ fn build_pr_create_input(
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
+        milestone_id: None,
         from_github_sync: true,
     }
 }
@@ -1001,6 +1086,18 @@ fn validate_repo_and_pr(repo: &str, pr_number: u64) -> BridgeResult<&str> {
         ));
     }
     Ok(repo)
+}
+
+/// First non-empty stderr line, capped at 200 characters (keeps `gh` noise out of API errors).
+fn first_stderr_line(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no error output")
+        .chars()
+        .take(200)
+        .collect()
 }
 
 /// Returns `true` when `sha` is a full 40-character lowercase-or-uppercase hex commit SHA.

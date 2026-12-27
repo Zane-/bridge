@@ -235,3 +235,231 @@ async fn pr_merge_requires_requesters_approved_card_for_exact_pr_and_live_head()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn approvals_list_filters_by_channel_across_all_states() -> Result<()> {
+    let srv = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let thread = "reviews";
+    let mut ids = Vec::new();
+    for channel in [thread, thread, "general"] {
+        let created = srv
+            .post_expect_json(
+                "/api/approvals",
+                Some(&opus),
+                json!({ "project_slug": "penny", "channel": channel, "kind": "decision",
+                        "title": "Pick one", "options": ["A", "B"] }),
+                StatusCode::OK,
+            )
+            .await?;
+        ids.push(created["id"].as_str().context("id")?.to_string());
+    }
+    // Decide one thread card so the channel listing must include non-pending states too.
+    srv.post_expect_json(
+        &format!("/api/approvals/{}/decide", ids[0]),
+        Some(&admin),
+        json!({ "decision": "A" }),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let listed: Value = srv
+        .get_json(
+            "/api/approvals?project=penny&channel=reviews&limit=200",
+            Some(&opus),
+        )
+        .await?;
+    let listed = listed.as_array().context("approvals array")?;
+    let mut got: Vec<&str> = listed.iter().filter_map(|a| a["id"].as_str()).collect();
+    got.sort_unstable();
+    let mut want = vec![ids[0].as_str(), ids[1].as_str()];
+    want.sort_unstable();
+    assert_eq!(got, want, "only the thread's cards, in every state");
+    assert!(listed.iter().all(|a| a["channel"] == thread));
+    assert!(listed.iter().any(|a| a["state"] == "decided"));
+    assert!(listed.iter().all(|a| a["message_seq"].is_number()));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn auto_merge_is_admin_opt_in_and_requires_cross_model_approval_at_head() -> Result<()> {
+    let srv = TestServer::spawn(
+        AuthConfig::default(),
+        vec![
+            // Happy path: hub pre-check, connector re-check, then the pinned merge.
+            pr_view(SHA),
+            pr_view(SHA),
+            gh_ok(String::new()),
+        ],
+    )
+    .await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let opus_sid = srv.mcp_initialize(&opus).await?;
+    let neon_sid = srv.mcp_initialize(&neon).await?;
+    let auto_args = json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA });
+
+    // neon-mac (gemini) authors the PR item at SHA.
+    let (err, item) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_item_create",
+        json!({
+            "project_slug": "penny", "title": "Feature PR", "kind": "pr", "status": "in_review",
+            "pr_number": 7, "head_sha": SHA, "author_model": "gemini-3-pro"
+        }),
+    )
+    .await?;
+    assert!(!err, "item create: {item}");
+    let item_id = item["id"].as_str().context("item id")?.to_string();
+
+    // Off by default: no card means no merge, and nothing reaches GitHub.
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(err, "auto-merge must be off by default: {body}");
+    // Agents can never turn it on themselves.
+    assert_eq!(
+        srv.patch_status(
+            "/api/dispatch/projects/penny",
+            Some(&neon),
+            json!({ "auto_merge": true }),
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    let on = srv
+        .patch_json(
+            "/api/dispatch/projects/penny",
+            Some(&admin),
+            json!({ "auto_merge": true }),
+        )
+        .await?;
+    assert_eq!(on.status(), StatusCode::OK);
+    let on: Value = on.json().await?;
+    assert_eq!(on["auto_merge"], true);
+
+    // On, but no review yet -> refused.
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(err, "unreviewed PR must not auto-merge: {body}");
+
+    // An agent cannot forge a peer's approval (MCP or REST) or a peer's authorship.
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_review_submit",
+        json!({ "item_id": item_id, "head_sha": SHA, "verdict": "approved", "summary": "lgtm",
+                "reviewer_id": "opus-mac", "reviewer_model": "claude-opus-5-5" }),
+    )
+    .await?;
+    assert!(err, "spoofed reviewer_id must be refused: {body}");
+    let forged = srv
+        .post_json(
+            &format!("/api/items/{item_id}/reviews"),
+            Some(&neon),
+            json!({ "head_sha": SHA, "verdict": "approved", "summary": "lgtm",
+                    "reviewer_id": "opus-mac", "reviewer_model": "claude-opus-5-5" }),
+        )
+        .await?;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_item_create",
+        json!({ "project_slug": "penny", "title": "x", "kind": "task", "author_id": "opus-mac" }),
+    )
+    .await?;
+    assert!(err, "spoofed author_id must be refused: {body}");
+
+    // Same-model approval does not count.
+    let (_, gem) = srv.mint_token("gem-2", AgentRole::Agent).await?;
+    let gem_sid = srv.mcp_initialize(&gem).await?;
+    let (err, body) = call(
+        &srv,
+        &gem,
+        &gem_sid,
+        "bridge_review_submit",
+        json!({ "item_id": item_id, "head_sha": SHA, "verdict": "approved",
+                "summary": "lgtm", "reviewer_model": "gemini-3-pro" }),
+    )
+    .await?;
+    assert!(!err, "review submit: {body}");
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(err, "same-model approval must not auto-merge: {body}");
+    assert!(
+        srv.gh_runner.calls().is_empty(),
+        "no GitHub calls before the policy passes"
+    );
+
+    // Cross-model approval at the exact head -> merged, pinned, audited in #merges.
+    let (err, body) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_review_submit",
+        json!({ "item_id": item_id, "head_sha": SHA, "verdict": "approved",
+                "summary": "lgtm", "reviewer_model": "claude-opus-5-5" }),
+    )
+    .await?;
+    assert!(!err, "review submit: {body}");
+
+    // Pausing dispatch is the kill switch: even a qualifying PR is refused while paused.
+    srv.post_expect_json(
+        "/api/dispatch/pause",
+        Some(&admin),
+        json!({ "paused": true }),
+        StatusCode::OK,
+    )
+    .await?;
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(err, "paused dispatch must block auto-merge: {body}");
+    assert!(srv.gh_runner.calls().is_empty(), "paused: no GitHub calls");
+    srv.post_expect_json(
+        "/api/dispatch/pause",
+        Some(&admin),
+        json!({ "paused": false }),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let (err, merged) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(!err, "auto-merge should succeed: {merged}");
+    assert_eq!(merged["merged"], true);
+    assert_eq!(merged["auto_merge"], true);
+    assert_eq!(merged["review"]["reviewer_id"], "opus-mac");
+    let merge_call = srv
+        .gh_runner
+        .calls()
+        .into_iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some("merge"))
+        .context("gh pr merge was not called")?;
+    assert!(
+        merge_call
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--match-head-commit" && w[1] == SHA)
+    );
+    assert!(!merge_call.args.iter().any(|a| a == "--admin"));
+
+    let msgs: Value = srv
+        .get_json(
+            "/api/messages?project=penny&channel=merges&limit=100",
+            Some(&opus),
+        )
+        .await?;
+    let audited = msgs
+        .as_array()
+        .or_else(|| msgs["messages"].as_array())
+        .context("messages array")?
+        .iter()
+        .filter_map(|m| m["body"].as_str())
+        .any(|b| b.starts_with("[PR Auto-Merged] acme/penny#7") && b.contains("opus-mac"));
+    assert!(audited, "missing [PR Auto-Merged] audit in #merges");
+    Ok(())
+}

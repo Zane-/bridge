@@ -21,6 +21,9 @@ use crate::state::AppState;
 pub struct ListApprovalsQuery {
     #[serde(default, alias = "project_slug")]
     pub project: Option<String>,
+    /// Optional channel/thread filter (`general`, `thread:<id>`, `item:<id>`, ...).
+    #[serde(default)]
+    pub channel: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -41,6 +44,7 @@ pub async fn list_approvals(
         .store
         .list_approvals(ApprovalFilter {
             project_slug: clean_opt(query.project),
+            channel: clean_opt(query.channel),
             state: parsed_state,
             limit: query.limit,
         })

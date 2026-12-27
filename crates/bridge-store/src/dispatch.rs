@@ -4,7 +4,8 @@
 use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, SessionRoute, SessionState, now_rfc3339,
+    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState, UsdCost, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -20,10 +21,12 @@ const ROUTE_COLUMNS: &str = "
     last_dispatched_seq, last_error, created_at, updated_at, reset_at
 ";
 
-const RUN_COLUMNS: &str = "
+pub(crate) const RUN_COLUMNS: &str = "
     id, route_id, agent_id, project_slug, scope_key, trigger_seq, trigger_source,
     trigger_author_id, trigger_author_role, state, worker_id, summary, error,
-    started_at, finished_at
+    started_at, finished_at, reply_channel, permission_profile, runtime, streams_events,
+    reply_message_seq, input_tokens, output_tokens, cache_read_tokens, cost_micros,
+    duration_ms, event_count, cancel_requested_at, cancel_requested_by
 ";
 
 fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
@@ -90,7 +93,36 @@ fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
     })
 }
 
-fn row_to_run(row: &Row<'_>) -> BridgeResult<DispatchRun> {
+pub(crate) fn row_to_run(row: &Row<'_>) -> BridgeResult<DispatchRun> {
+    let base = row_to_run_base(row)?;
+    let col = |name: &str, err: &rusqlite::Error| {
+        map_sqlite_err(&format!("read dispatch_runs.{name}"), err)
+    };
+    let profile_raw: String = row.get(16).map_err(|e| col("permission_profile", &e))?;
+    let streams: i64 = row.get(18).map_err(|e| col("streams_events", &e))?;
+    let cost: Option<i64> = row.get(23).map_err(|e| col("cost_micros", &e))?;
+    Ok(DispatchRun {
+        reply_channel: row.get(15).map_err(|e| col("reply_channel", &e))?,
+        permission_profile: parse_stored_enum::<PermissionProfile>(
+            "dispatch_runs.permission_profile",
+            &profile_raw,
+        )?,
+        runtime: row.get(17).map_err(|e| col("runtime", &e))?,
+        streams_events: streams != 0,
+        reply_message_seq: row.get(19).map_err(|e| col("reply_message_seq", &e))?,
+        input_tokens: row.get(20).map_err(|e| col("input_tokens", &e))?,
+        output_tokens: row.get(21).map_err(|e| col("output_tokens", &e))?,
+        cache_read_tokens: row.get(22).map_err(|e| col("cache_read_tokens", &e))?,
+        cost_usd: cost.map(UsdCost),
+        duration_ms: row.get(24).map_err(|e| col("duration_ms", &e))?,
+        event_count: row.get(25).map_err(|e| col("event_count", &e))?,
+        cancel_requested_at: row.get(26).map_err(|e| col("cancel_requested_at", &e))?,
+        cancel_requested_by: row.get(27).map_err(|e| col("cancel_requested_by", &e))?,
+        ..base
+    })
+}
+
+fn row_to_run_base(row: &Row<'_>) -> BridgeResult<DispatchRun> {
     let source_raw: String = row
         .get(6)
         .map_err(|err| map_sqlite_err("read dispatch_runs.trigger_source", &err))?;
@@ -146,6 +178,19 @@ fn row_to_run(row: &Row<'_>) -> BridgeResult<DispatchRun> {
         finished_at: row
             .get(14)
             .map_err(|err| map_sqlite_err("read dispatch_runs.finished_at", &err))?,
+        reply_channel: String::new(),
+        permission_profile: PermissionProfile::default(),
+        runtime: String::new(),
+        streams_events: false,
+        reply_message_seq: None,
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cost_usd: None,
+        duration_ms: None,
+        event_count: 0,
+        cancel_requested_at: None,
+        cancel_requested_by: None,
     })
 }
 
@@ -474,6 +519,208 @@ pub(crate) fn upsert_agent_dispatch_settings(
     Ok(merged)
 }
 
+const PROJECT_SETTINGS_COLUMNS: &str = "
+    project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
+    allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge
+";
+
+fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSettings> {
+    let read = |idx: usize, col: &str| -> BridgeResult<Option<i64>> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))
+    };
+    let enabled = read(1, "enabled")?;
+    let allow_edit = read(2, "allow_agent_worktree_edit")?;
+    let profile_raw: Option<String> = row.get(3).map_err(|err| {
+        map_sqlite_err(
+            "read dispatch_project_settings.max_permission_profile",
+            &err,
+        )
+    })?;
+    let max_permission_profile = profile_raw
+        .as_deref()
+        .map(|raw| {
+            parse_stored_enum::<PermissionProfile>(
+                "dispatch_project_settings.max_permission_profile",
+                raw,
+            )
+        })
+        .transpose()?;
+    let agents_raw: Option<String> = row.get(4).map_err(|err| {
+        map_sqlite_err("read dispatch_project_settings.allowed_agents_json", &err)
+    })?;
+    let allowed_agents = agents_raw
+        .as_deref()
+        .map(|raw| decode_json::<Vec<String>>("dispatch_project_settings.allowed_agents_json", raw))
+        .transpose()?;
+    Ok(ProjectDispatchSettings {
+        project_slug: row
+            .get(0)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.project_slug", &err))?,
+        enabled: enabled.map(|v| v != 0),
+        allow_agent_worktree_edit: allow_edit.map(|v| v != 0),
+        max_permission_profile,
+        allowed_agents,
+        lead_agent: row
+            .get(5)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.lead_agent", &err))?,
+        updated_at: row
+            .get(6)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_at", &err))?,
+        updated_by: row
+            .get(7)
+            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_by", &err))?,
+        auto_merge: read(8, "auto_merge")?.map(|v| v != 0),
+        local: None,
+    })
+}
+
+pub(crate) fn list_project_dispatch_settings(
+    conn: &Connection,
+) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {PROJECT_SETTINGS_COLUMNS} FROM dispatch_project_settings
+             ORDER BY project_slug ASC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_project_dispatch_settings", &err))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_project_settings(row)))
+        .map_err(|err| map_sqlite_err("query list_project_dispatch_settings", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("read project settings row", &err))??);
+    }
+    Ok(out)
+}
+
+fn is_valid_agent_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= 64
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+/// Normalizes and validates a full per-project settings row: lowercase/dedupes agent handles,
+/// treats a blank `lead_agent` as unset, and requires the lead to be in `allowed_agents` when
+/// both are set.
+fn normalize_project_dispatch_settings(
+    mut settings: ProjectDispatchSettings,
+) -> BridgeResult<ProjectDispatchSettings> {
+    settings.project_slug =
+        require_non_empty("project_slug", &settings.project_slug)?.to_ascii_lowercase();
+    if let Some(list) = settings.allowed_agents.take() {
+        let mut set = std::collections::BTreeSet::new();
+        for raw in list {
+            let handle = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+            if handle.is_empty() {
+                continue;
+            }
+            if !is_valid_agent_handle(&handle) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "allowed_agents contains an invalid agent handle: {handle:?}"
+                )));
+            }
+            set.insert(handle);
+        }
+        if set.len() > 64 {
+            return Err(BridgeError::InvalidInput(
+                "allowed_agents may list at most 64 agents".to_string(),
+            ));
+        }
+        settings.allowed_agents = Some(set.into_iter().collect());
+    }
+    settings.lead_agent = settings
+        .lead_agent
+        .map(|raw| raw.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(lead) = settings.lead_agent.as_deref() {
+        if !is_valid_agent_handle(lead) {
+            return Err(BridgeError::InvalidInput(format!(
+                "lead_agent is not a valid agent handle: {lead:?}"
+            )));
+        }
+        if let Some(allowed) = settings.allowed_agents.as_ref()
+            && !allowed.iter().any(|a| a == lead)
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "lead_agent {lead:?} must be one of allowed_agents"
+            )));
+        }
+    }
+    Ok(settings)
+}
+
+/// Applies a merge-patch to one project's settings row in a single `IMMEDIATE` transaction, so
+/// concurrent admin patch requests touching different fields never clobber each other.
+pub(crate) fn patch_project_dispatch_settings(
+    conn: &mut Connection,
+    project_slug: &str,
+    patch: ProjectDispatchSettingsPatch,
+    updated_by: &str,
+) -> BridgeResult<ProjectDispatchSettings> {
+    let actor = require_non_empty("updated_by", updated_by)?.to_string();
+    let slug = require_non_empty("project_slug", project_slug)?.to_ascii_lowercase();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin patch_project_dispatch_settings tx", &err))?;
+    let current = tx
+        .query_row(
+            &format!(
+                "SELECT {PROJECT_SETTINGS_COLUMNS} FROM dispatch_project_settings
+                 WHERE project_slug = ?1"
+            ),
+            params![&slug],
+            |row| Ok(row_to_project_settings(row)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query dispatch_project_settings", &err))?
+        .transpose()?
+        .unwrap_or_else(|| ProjectDispatchSettings {
+            project_slug: slug.clone(),
+            ..Default::default()
+        });
+    let mut row = normalize_project_dispatch_settings(patch.apply(current))?;
+    row.updated_at = Some(now_rfc3339());
+    row.updated_by = Some(actor);
+    let agents_json = row
+        .allowed_agents
+        .as_ref()
+        .map(|list| encode_json("dispatch_project_settings.allowed_agents_json", list))
+        .transpose()?;
+    tx.execute(
+        "INSERT INTO dispatch_project_settings (
+            project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
+            allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(project_slug) DO UPDATE SET
+            enabled = excluded.enabled,
+            allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
+            max_permission_profile = excluded.max_permission_profile,
+            allowed_agents_json = excluded.allowed_agents_json,
+            lead_agent = excluded.lead_agent,
+            updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by,
+            auto_merge = excluded.auto_merge",
+        params![
+            row.project_slug,
+            row.enabled.map(i64::from),
+            row.allow_agent_worktree_edit.map(i64::from),
+            row.max_permission_profile.map(PermissionProfile::as_str),
+            agents_json,
+            row.lead_agent,
+            row.updated_at.as_deref().unwrap_or(""),
+            row.updated_by.as_deref(),
+            row.auto_merge.map(i64::from),
+        ],
+    )
+    .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit patch_project_dispatch_settings tx", &err))?;
+    Ok(row)
+}
+
 pub(crate) fn list_session_routes(
     conn: &Connection,
     filter: &DispatchRouteFilter,
@@ -615,6 +862,7 @@ struct NormalizedClaim {
     worktree_branch: Option<String>,
     preassigned: Option<String>,
     force_rotate: bool,
+    streams_events: bool,
 }
 
 fn normalize_claim(input: &ClaimDispatch) -> BridgeResult<NormalizedClaim> {
@@ -645,6 +893,7 @@ fn normalize_claim(input: &ClaimDispatch) -> BridgeResult<NormalizedClaim> {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         force_rotate: input.force_rotate,
+        streams_events: input.streams_events,
     })
 }
 
@@ -807,8 +1056,10 @@ pub(crate) fn claim_dispatch(
         "INSERT INTO dispatch_runs (
             id, route_id, agent_id, project_slug, scope_key, trigger_seq,
             trigger_source, trigger_author_id, trigger_author_role, state,
-            worker_id, summary, error, started_at, finished_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL)",
+            worker_id, summary, error, started_at, finished_at,
+            reply_channel, permission_profile, runtime, streams_events
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL,
+                   ?12, ?13, ?14, ?15)",
         params![
             run_id,
             route_id,
@@ -821,29 +1072,18 @@ pub(crate) fn claim_dispatch(
             claim.trigger_author_role.map(AgentRole::as_str),
             claim.worker_id,
             now,
+            claim.reply_channel,
+            claim.permission_profile.as_str(),
+            claim.runtime,
+            i64::from(claim.streams_events),
         ],
     )
     .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;
 
     let route = fetch_route_by_id(&tx, &route_id)?
         .ok_or_else(|| BridgeError::Storage("claimed session_route disappeared".to_string()))?;
-    let run = DispatchRun {
-        id: run_id,
-        route_id,
-        agent_id: claim.agent_id,
-        project_slug: claim.project_slug,
-        scope_key: claim.scope_key,
-        trigger_seq: claim.trigger_seq,
-        trigger_source: claim.trigger_source,
-        trigger_author_id: claim.trigger_author_id,
-        trigger_author_role: claim.trigger_author_role,
-        state: DispatchRunState::Claimed,
-        worker_id: claim.worker_id,
-        summary: None,
-        error: None,
-        started_at: now,
-        finished_at: None,
-    };
+    let run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::Storage("claimed dispatch_run disappeared".to_string()))?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit claim_dispatch tx", &err))?;
@@ -859,19 +1099,14 @@ pub(crate) fn claim_dispatch(
 pub(crate) fn complete_dispatch_run(
     conn: &mut Connection,
     input: &CompleteDispatchRun,
-) -> BridgeResult<(DispatchRun, SessionRoute)> {
+) -> BridgeResult<(DispatchRun, SessionRoute, Vec<RunEvent>)> {
     let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
     let now = now_rfc3339();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin complete_dispatch_run tx", &err))?;
 
-    let select_run_sql = format!("SELECT {RUN_COLUMNS} FROM dispatch_runs WHERE id = ?1");
-    let existing_run = tx
-        .query_row(&select_run_sql, params![run_id], |row| Ok(row_to_run(row)))
-        .optional()
-        .map_err(|err| map_sqlite_err("query dispatch_run by id", &err))?
-        .transpose()?
+    let existing_run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::NotFound(format!("dispatch run '{run_id}'")))?;
 
     if let Some(expected) = input
@@ -884,26 +1119,31 @@ pub(crate) fn complete_dispatch_run(
         return Err(BridgeError::Forbidden);
     }
 
-    let summary = input
-        .summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let error = input
-        .error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let clean = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let summary = clean(&input.summary);
+    let error = clean(&input.error);
 
+    let duration_ms = crate::runs::duration_ms(&existing_run.started_at, &now);
+    let state = input.run_state.as_str();
     tx.execute(
         "UPDATE dispatch_runs
-         SET state = ?1, summary = ?2, error = ?3, finished_at = ?4
-         WHERE id = ?5",
-        params![input.run_state.as_str(), summary, error, now, run_id],
+         SET state = ?1, summary = ?2, error = ?3, finished_at = ?4, duration_ms = ?5
+         WHERE id = ?6",
+        params![state, summary, error, now, duration_ms, run_id],
     )
     .map_err(|err| map_sqlite_err("update dispatch_run completion", &err))?;
+    let events = crate::runs::record_completion_events(
+        &tx,
+        &run_id,
+        input.usage.clone(),
+        input.run_state,
+        error.clone(),
+    )?;
 
     let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
@@ -958,17 +1198,20 @@ pub(crate) fn complete_dispatch_run(
 
     let updated_route = fetch_route_by_id(&tx, &route.id)?
         .ok_or_else(|| BridgeError::Storage("updated session_route missing".to_string()))?;
-    let updated_run = DispatchRun {
-        state: input.run_state,
-        summary,
-        error,
-        finished_at: Some(now),
-        ..existing_run
-    };
+    let updated_run = fetch_run_by_id(&tx, &run_id)?
+        .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit complete_dispatch_run tx", &err))?;
-    Ok((updated_run, updated_route))
+    Ok((updated_run, updated_route, events))
+}
+
+pub(crate) fn fetch_run_by_id(conn: &Connection, id: &str) -> BridgeResult<Option<DispatchRun>> {
+    let sql = format!("SELECT {RUN_COLUMNS} FROM dispatch_runs WHERE id = ?1");
+    conn.query_row(&sql, params![id], |row| Ok(row_to_run(row)))
+        .optional()
+        .map_err(|err| map_sqlite_err("query dispatch_run by id", &err))?
+        .transpose()
 }
 
 pub(crate) fn list_dispatch_runs(

@@ -6,7 +6,8 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use bridge_connectors::{GitHubBridge, PrMergeState};
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, PrMergeMethod, ReviewRecord, WorkItem, now_rfc3339,
+    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
+    ReviewRecord, WorkItem, now_rfc3339,
 };
 use bridge_mcp::{BridgeHooks, PullRequestState};
 use serde::{Deserialize, Serialize};
@@ -338,6 +339,14 @@ impl BridgeHooks for GitHubBridgeHooks {
             .merge_pr(&repo, pr_number, head_sha, method)
             .await?;
         Ok(to_hook_state(state))
+    }
+
+    async fn create_github_repo(&self, spec: CreateGitHubRepo) -> BridgeResult<GitHubRepoInfo> {
+        self.bridge.create_repo(spec).await
+    }
+
+    async fn clone_github_repo(&self, full_name: &str, dest: &std::path::Path) -> BridgeResult<()> {
+        self.bridge.clone_repo(full_name, dest).await
     }
 }
 

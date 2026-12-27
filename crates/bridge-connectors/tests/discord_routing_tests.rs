@@ -107,6 +107,7 @@ async fn discord_per_project_channels_route_outbound_events() {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            milestone_id: None,
             from_github_sync: false,
         })
         .await

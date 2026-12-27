@@ -34,6 +34,7 @@ fn pr_item(
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
+        milestone_id: None,
         from_github_sync: false,
     }
 }

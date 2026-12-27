@@ -2,8 +2,13 @@
 //!
 //! Keeping this hook trait in `bridge-mcp` decouples the MCP layer from `bridge-connectors`.
 
+use std::path::Path;
+
 use async_trait::async_trait;
-use bridge_core::{BridgeError, BridgeResult, PrMergeMethod, ReviewRecord, WorkItem};
+use bridge_core::{
+    BridgeError, BridgeResult, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, ReviewRecord,
+    WorkItem,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -64,6 +69,18 @@ pub trait BridgeHooks: Send + Sync {
         method: PrMergeMethod,
     ) -> BridgeResult<PullRequestState> {
         let _ = (project, pr_number, head_sha, method);
+        Err(github_not_configured())
+    }
+
+    /// Creates a new GitHub repository. Callers are responsible for authorization (admin-only).
+    async fn create_github_repo(&self, spec: CreateGitHubRepo) -> BridgeResult<GitHubRepoInfo> {
+        let _ = spec;
+        Err(github_not_configured())
+    }
+
+    /// Clones `full_name` (`owner/name`) into the absolute, not-yet-existing `dest`.
+    async fn clone_github_repo(&self, full_name: &str, dest: &Path) -> BridgeResult<()> {
+        let _ = (full_name, dest);
         Err(github_not_configured())
     }
 }

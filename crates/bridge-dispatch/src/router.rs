@@ -168,6 +168,64 @@ pub fn is_bridge_system_message(msg: &Message) -> bool {
         && msg.author_role == Some(AgentRole::Agent)
 }
 
+/// How an `@all` message reaches `agent` when its project has a triage lead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadRouting {
+    /// No lead applies (no lead, no `@all`, the lead broadcast it, or `agent` is named directly).
+    NotApplicable,
+    /// `agent` is the lead and should triage this `@all` message for the whole roster.
+    LeadTriage,
+    /// `agent` was only reached via `@all`; the lead handles it, so skip this agent.
+    DeferToLead,
+}
+
+/// Returns `true` when `msg` names `agent` directly by `@agent_id` or `@display_name`.
+#[must_use]
+pub fn message_names_agent(msg: &Message, agent: &AgentDispatchConfig) -> bool {
+    let id_target = agent.agent_id.trim();
+    let display_target = agent
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    msg.mentions.iter().any(|m| {
+        let handle = m.trim();
+        handle.eq_ignore_ascii_case(id_target)
+            || display_target.is_some_and(|d| handle.eq_ignore_ascii_case(d))
+    })
+}
+
+/// Decides whether an `@all` message should go to `agent` directly, to it as triage lead, or be
+/// left to the lead. `lead` must already be resolved to an enabled agent allowed on the project.
+///
+/// Explicit `@handle` mentions always win, and an `@all` authored by the lead itself fans out to
+/// everyone (the lead is broadcasting, not asking for triage).
+#[must_use]
+pub fn resolve_lead_routing(
+    msg: &Message,
+    agent: &AgentDispatchConfig,
+    lead: Option<&str>,
+) -> LeadRouting {
+    let Some(lead) = lead.map(str::trim).filter(|l| !l.is_empty()) else {
+        return LeadRouting::NotApplicable;
+    };
+    let mentions_all = msg
+        .mentions
+        .iter()
+        .any(|m| m.trim().eq_ignore_ascii_case("all"));
+    if !mentions_all
+        || msg.author_id.trim().eq_ignore_ascii_case(lead)
+        || message_names_agent(msg, agent)
+    {
+        return LeadRouting::NotApplicable;
+    }
+    if agent.agent_id.trim().eq_ignore_ascii_case(lead) {
+        LeadRouting::LeadTriage
+    } else {
+        LeadRouting::DeferToLead
+    }
+}
+
 /// Evaluates whether `msg` explicitly addresses `agent` via `@agent_id`, `@display_name`, or `@all`.
 #[must_use]
 pub fn message_targets_agent(msg: &Message, agent: &AgentDispatchConfig) -> bool {

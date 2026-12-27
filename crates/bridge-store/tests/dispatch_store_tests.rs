@@ -31,6 +31,7 @@ fn sample_claim(
         trigger_author_role: Some(AgentRole::Admin),
         worker_id: worker_id.to_string(),
         force_rotate: false,
+        streams_events: false,
     }
 }
 
@@ -93,6 +94,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("hijack".to_string()),
             error: None,
             expected_agent_id: Some("neon-mac".to_string()),
+            usage: None,
         })
         .await
         .expect_err("wrong agent must be forbidden");
@@ -111,6 +113,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("replied".to_string()),
             error: None,
             expected_agent_id: Some("opus-mac".to_string()),
+            usage: None,
         })
         .await
         .expect("complete run");
@@ -145,6 +148,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: None,
             error: None,
             expected_agent_id: None,
+            usage: None,
         })
         .await
         .expect("complete run 2");

@@ -6,14 +6,16 @@ use tokio::sync::broadcast;
 
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
+use crate::runs::{AgentRunStats, RunEvent, RunEventInput, RunUsage, SteerMode};
 use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
     ChatSearchHit, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
-    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, NotificationPreferences,
-    PermissionProfile, Priority, Project, ProjectChannel, PushDevice, ReleaseSeen, ResourceLock,
-    ReviewFinding, ReviewRecord, ReviewVerdict, SearchScope, SessionRoute, SessionState,
-    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, Milestone,
+    MilestoneStatus, NotificationPreferences, PermissionProfile, Priority, Project, ProjectChannel,
+    ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
+    TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
@@ -228,6 +230,9 @@ pub struct CreateItem {
     /// When `true`, marks this item as a read-only mirror of an external tracker (e.g. git tasks).
     #[serde(default)]
     pub external_readonly: bool,
+    /// Optional roadmap milestone ID (must belong to the same project).
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
@@ -286,9 +291,100 @@ pub struct UpdateItem {
     /// Replacement proof-linked acceptance criteria checklist.
     #[serde(default)]
     pub acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
+    /// Updated roadmap milestone ID (same project). Ignored when `clear_milestone == true`.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
+    /// When `true`, unschedules the item (clears `milestone_id`).
+    #[serde(default)]
+    pub clear_milestone: bool,
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+}
+
+/// Input for [`BridgeStore::create_milestone`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMilestone {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Short title.
+    pub title: String,
+    /// Markdown description.
+    #[serde(default)]
+    pub description: String,
+    /// Initial status (defaults to `planned`).
+    #[serde(default)]
+    pub status: Option<MilestoneStatus>,
+    /// Optional `YYYY-MM-DD` target date.
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// Optional display order (defaults to after the last milestone in the project).
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+    /// Creator handle.
+    pub created_by: String,
+}
+
+/// Partial update for [`BridgeStore::update_milestone`]. `None` fields are left unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMilestone {
+    /// Updated title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Updated status.
+    #[serde(default)]
+    pub status: Option<MilestoneStatus>,
+    /// Updated `YYYY-MM-DD` target date. Ignored when `clear_target_date == true`.
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// When `true`, clears `target_date`.
+    #[serde(default)]
+    pub clear_target_date: bool,
+    /// Updated display order.
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+}
+
+/// Validates a milestone `target_date` as a real `YYYY-MM-DD` calendar date.
+///
+/// # Errors
+/// Returns [`crate::BridgeError::InvalidInput`] for anything else.
+pub fn validate_target_date(raw: &str) -> crate::BridgeResult<String> {
+    let trimmed = raw.trim();
+    let invalid = || {
+        crate::BridgeError::InvalidInput(format!(
+            "target_date '{trimmed}' must be a calendar date in YYYY-MM-DD form"
+        ))
+    };
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let year: u32 = trimmed[0..4].parse().map_err(|_| invalid())?;
+    let month: u32 = trimmed[5..7].parse().map_err(|_| invalid())?;
+    let day: u32 = trimmed[8..10].parse().map_err(|_| invalid())?;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if year < 1970 || day == 0 || day > max_day {
+        return Err(invalid());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Query filter for [`BridgeStore::list_items`].
@@ -309,6 +405,9 @@ pub struct ItemFilter {
     /// Restrict to a specific assignee ID.
     #[serde(default)]
     pub assignee_id: Option<String>,
+    /// Restrict to one milestone ID, or to unscheduled items when set to `"none"`.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     /// Maximum number of items to return.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -505,6 +604,32 @@ pub struct ClaimDispatch {
     /// When `true`, forces rotating the underlying `session_id` before starting this turn.
     #[serde(default)]
     pub force_rotate: bool,
+    /// Whether the driver streams live run events (recorded on the run for honest UI labels).
+    #[serde(default)]
+    pub streams_events: bool,
+}
+
+/// Query filter for [`BridgeStore::query_dispatch_runs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchRunFilter {
+    /// Restrict to a project slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// Restrict to an agent handle (case-insensitive).
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Restrict to a routing scope key.
+    #[serde(default)]
+    pub scope_key: Option<String>,
+    /// Restrict to one state.
+    #[serde(default)]
+    pub state: Option<DispatchRunState>,
+    /// Only unfinished runs (`queued`, `claimed`, `running`).
+    #[serde(default)]
+    pub active_only: bool,
+    /// Maximum rows (clamped to `1..=200`, default 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Completion update for [`BridgeStore::complete_dispatch_run`].
@@ -539,6 +664,9 @@ pub struct CompleteDispatchRun {
     /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
     #[serde(default)]
     pub expected_agent_id: Option<String>,
+    /// Final usage totals reported by the driver, if any.
+    #[serde(default)]
+    pub usage: Option<RunUsage>,
 }
 
 const fn default_true() -> bool {
@@ -603,6 +731,69 @@ pub struct CreateApproval {
     pub source: MessageSource,
 }
 
+/// Deserializes a field so that "absent" (`None`) and explicit `null` (`Some(None)`) differ.
+// `Option<Option<T>>` is the standard serde idiom for JSON merge-patch tri-state fields.
+#[allow(clippy::option_option)]
+fn tri_state<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
+
+/// Merge-patch input for [`BridgeStore::patch_project_dispatch_settings`]: an omitted field is
+/// left unchanged, an explicit `null` clears the override (inherit `dispatch.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::option_option)]
+pub struct ProjectDispatchSettingsPatch {
+    /// Auto-dispatch on/off override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub enabled: Option<Option<bool>>,
+    /// Autonomous-mode override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub allow_agent_worktree_edit: Option<Option<bool>>,
+    /// Per-turn permission cap override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub max_permission_profile: Option<Option<PermissionProfile>>,
+    /// Agent allow-list override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub allowed_agents: Option<Option<Vec<String>>>,
+    /// Triage lead override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub lead_agent: Option<Option<String>>,
+    /// Auto-merge policy opt-in (`null` clears it back to off).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub auto_merge: Option<Option<bool>>,
+}
+
+impl ProjectDispatchSettingsPatch {
+    /// Applies the patch on top of `current`.
+    #[must_use]
+    pub fn apply(self, mut current: ProjectDispatchSettings) -> ProjectDispatchSettings {
+        if let Some(v) = self.enabled {
+            current.enabled = v;
+        }
+        if let Some(v) = self.allow_agent_worktree_edit {
+            current.allow_agent_worktree_edit = v;
+        }
+        if let Some(v) = self.max_permission_profile {
+            current.max_permission_profile = v;
+        }
+        if let Some(v) = self.allowed_agents {
+            current.allowed_agents = v;
+        }
+        if let Some(v) = self.lead_agent {
+            current.lead_agent = v;
+        }
+        if let Some(v) = self.auto_merge {
+            current.auto_merge = v;
+        }
+        current
+    }
+}
+
 /// Input for [`BridgeStore::decide_approval`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideApproval {
@@ -637,6 +828,10 @@ pub struct ApprovalFilter {
     /// Restrict to a specific project slug.
     #[serde(default)]
     pub project_slug: Option<String>,
+    /// Restrict to cards raised in one channel or thread (e.g. `"general"`, `"thread:<id>"`),
+    /// so a chat view can hydrate every inline card it shows (all states) in one call.
+    #[serde(default)]
+    pub channel: Option<String>,
     /// Restrict to a specific lifecycle state.
     #[serde(default)]
     pub state: Option<ApprovalState>,
@@ -1154,6 +1349,143 @@ pub trait BridgeStore: Send + Sync {
         Ok(0)
     }
 
+    /// Lists a project's roadmap milestones in `(sort_order, created_at)` order with rollups.
+    async fn list_milestones(&self, project_slug: &str) -> BridgeResult<Vec<Milestone>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Lists milestones across every project (bootstrap hydration).
+    async fn list_all_milestones(&self) -> BridgeResult<Vec<Milestone>> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches one milestone with its rollup.
+    async fn get_milestone(&self, milestone_id: &str) -> BridgeResult<Option<Milestone>> {
+        let _ = milestone_id;
+        Ok(None)
+    }
+
+    /// Creates a milestone.
+    async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_milestone is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Applies a partial update to a milestone.
+    async fn update_milestone(
+        &self,
+        milestone_id: &str,
+        patch: UpdateMilestone,
+    ) -> BridgeResult<Milestone> {
+        let _ = (milestone_id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_milestone is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Deletes a milestone, unscheduling its items. Returns the number of items unscheduled.
+    async fn delete_milestone(&self, milestone_id: &str) -> BridgeResult<usize> {
+        let _ = milestone_id;
+        Err(crate::BridgeError::Storage(
+            "delete_milestone is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Fetches one dispatch run by id.
+    async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
+        let _ = run_id;
+        Ok(None)
+    }
+
+    /// Lists dispatch runs matching `filter`, newest first.
+    async fn query_dispatch_runs(
+        &self,
+        filter: DispatchRunFilter,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Sanitizes and appends `events` to a run (assigning per-run `seq`), applies `state` and
+    /// `usage` events to the run row, and returns the updated run plus the stored events.
+    /// `expected_agent_id` (non-admin callers) must own the run. Finished runs reject events.
+    async fn append_run_events(
+        &self,
+        run_id: &str,
+        events: Vec<RunEventInput>,
+        expected_agent_id: Option<&str>,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let _ = (run_id, events, expected_agent_id);
+        Err(crate::BridgeError::Storage(
+            "append_run_events is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists a run's events with `seq > after_seq` in ascending order, returning
+    /// `(events, has_more)`.
+    async fn list_run_events(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let _ = (run_id, after_seq, limit);
+        Ok((Vec::new(), false))
+    }
+
+    /// Records an operator's cancel request on an unfinished run (idempotent). Finished runs
+    /// return [`crate::BridgeError::Conflict`].
+    async fn request_run_cancel(
+        &self,
+        run_id: &str,
+        requested_by: &str,
+    ) -> BridgeResult<DispatchRun> {
+        let _ = (run_id, requested_by);
+        Err(crate::BridgeError::Storage(
+            "request_run_cancel is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records an operator `steer` event on a run (allowed on finished runs, since a queued
+    /// steer is delivered to the next turn). Returns the run and the stored event.
+    async fn record_run_steer(
+        &self,
+        run_id: &str,
+        author_id: &str,
+        text: &str,
+        mode: SteerMode,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let _ = (run_id, author_id, text, mode);
+        Err(crate::BridgeError::Storage(
+            "record_run_steer is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Links an agent's newly posted message to its in-flight run on that reply channel
+    /// (first reply only). Returns the updated run when one was linked.
+    async fn link_run_reply(&self, message: &Message) -> BridgeResult<Option<DispatchRun>> {
+        let _ = message;
+        Ok(None)
+    }
+
+    /// Aggregates an agent's runs started at or after `since_iso`.
+    async fn agent_run_stats(
+        &self,
+        agent_id: &str,
+        since_iso: &str,
+        days: u32,
+    ) -> BridgeResult<AgentRunStats> {
+        let _ = since_iso;
+        Ok(AgentRunStats {
+            agent_id: agent_id.to_string(),
+            days,
+            ..AgentRunStats::default()
+        })
+    }
+
     /// Lists all persisted per-agent auto-routing runtime overrides.
     async fn list_agent_dispatch_settings(&self) -> BridgeResult<Vec<AgentDispatchSettings>> {
         Ok(Vec::new())
@@ -1168,6 +1500,25 @@ pub trait BridgeStore: Send + Sync {
         let _ = (settings, updated_by);
         Err(crate::BridgeError::Storage(
             "upsert_agent_dispatch_settings is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists all persisted per-project auto-routing runtime overrides.
+    async fn list_project_dispatch_settings(&self) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically applies a merge-patch to the per-project auto-routing overrides for
+    /// `project_slug` (read + merge + write in one transaction).
+    async fn patch_project_dispatch_settings(
+        &self,
+        project_slug: &str,
+        patch: ProjectDispatchSettingsPatch,
+        updated_by: &str,
+    ) -> BridgeResult<ProjectDispatchSettings> {
+        let _ = (project_slug, patch, updated_by);
+        Err(crate::BridgeError::Storage(
+            "patch_project_dispatch_settings is not implemented for this store".to_string(),
         ))
     }
 

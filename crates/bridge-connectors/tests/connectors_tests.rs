@@ -1028,6 +1028,45 @@ fn pr_state_json(state: &str, head: &str, draft: bool) -> String {
 }
 
 #[tokio::test]
+async fn github_clone_repo_guards_destination_and_uses_argv_only() {
+    let runner = FakeCommandRunner::new(vec![Ok(ok_out(String::new()))]);
+    let bridge = GitHubBridge::new(InMemoryStore::new(), runner.clone());
+
+    // Relative paths, existing destinations and malformed names never reach `gh`.
+    assert!(
+        bridge
+            .clone_repo("acme/widget", std::path::Path::new("widget"))
+            .await
+            .is_err()
+    );
+    let existing = std::env::temp_dir();
+    assert!(matches!(
+        bridge.clone_repo("acme/widget", &existing).await,
+        Err(BridgeError::Conflict(_))
+    ));
+    let dest = std::env::temp_dir().join(format!("bridge-clone-{}", std::process::id()));
+    assert!(bridge.clone_repo("--upload-pack=x", &dest).await.is_err());
+    assert!(bridge.clone_repo("acme/-rf", &dest).await.is_err());
+    assert_eq!(runner.calls().len(), 0);
+
+    bridge
+        .clone_repo("acme/widget", &dest)
+        .await
+        .expect("clone succeeds");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].args,
+        [
+            "repo".to_string(),
+            "clone".to_string(),
+            "acme/widget".to_string(),
+            dest.display().to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn github_merge_pr_pins_head_sha_and_never_uses_admin() {
     let runner = FakeCommandRunner::new(vec![
         Ok(ok_out(pr_state_json("OPEN", MERGE_SHA, false))),

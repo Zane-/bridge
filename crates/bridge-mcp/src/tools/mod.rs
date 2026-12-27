@@ -20,8 +20,8 @@ use crate::state::{McpCaller, McpState};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 
-/// All supported MCP tool names in deterministic order (32 tools).
-pub const TOOL_NAMES: [&str; 32] = [
+/// All supported MCP tool names in deterministic order (34 tools).
+pub const TOOL_NAMES: [&str; 34] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -54,6 +54,8 @@ pub const TOOL_NAMES: [&str; 32] = [
     "bridge_approval_consume",
     "bridge_pr_merge",
     "bridge_approval_cancel",
+    "bridge_milestone_list",
+    "bridge_milestone_upsert",
 ];
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
@@ -81,6 +83,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_approval_consume"
             | "bridge_approval_cancel"
             | "bridge_pr_merge"
+            | "bridge_milestone_upsert"
     )
 }
 
@@ -117,6 +120,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_approval_consume"
                 | "bridge_approval_cancel"
                 | "bridge_pr_merge"
+                | "bridge_milestone_upsert"
         ),
     }
 }
@@ -231,6 +235,8 @@ pub(crate) async fn dispatch_tool(
             approvals::handle_approval_cancel(state, caller, raw_args).await
         }
         "bridge_pr_merge" => merge::handle_pr_merge(state, caller, raw_args).await,
+        "bridge_milestone_list" => work::handle_milestone_list(state, raw_args).await,
+        "bridge_milestone_upsert" => work::handle_milestone_upsert(state, caller, raw_args).await,
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     };
 
@@ -254,6 +260,21 @@ pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<String, Brid
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Like [`resolve_actor`], but only an admin may act as someone else. Used for identities that
+/// gate privileged flows (review `reviewer_id`, item `author_id` feed the auto-merge policy), so
+/// an agent can never forge a peer's approval or authorship.
+pub(crate) fn resolve_self_actor(
+    explicit: Option<String>,
+    caller: &McpCaller,
+    field: &str,
+) -> Result<String, BridgeError> {
+    let actor = resolve_actor(explicit, caller, field)?;
+    if !caller.role.is_admin() && !actor.trim().eq_ignore_ascii_case(caller.agent_id.trim()) {
+        return Err(BridgeError::Forbidden);
+    }
+    Ok(actor)
 }
 
 /// Resolves an optional caller-overridable handle, defaulting to `caller.agent_id`.

@@ -190,7 +190,9 @@ fn item_update_tool_definition() -> ToolDefinition {
                     "type": "array",
                     "items": acceptance_criterion_schema(),
                     "maxItems": 30
-                }
+                },
+                "milestone_id": { "type": "string", "description": "Schedule the item under this roadmap milestone (same project)." },
+                "clear_milestone": { "type": "boolean", "description": "When true, unschedules the item (removes milestone_id)." }
             },
             "required": ["item_id"],
             "additionalProperties": false
@@ -232,7 +234,8 @@ fn item_create_tool_definition() -> ToolDefinition {
                     "maxItems": 30,
                     "description": "Optional proof-linked acceptance criteria checklist."
                 },
-                "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. Penny git task)." }
+                "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. Penny git task)." },
+                "milestone_id": { "type": "string", "description": "Optional roadmap milestone ID in the same project." }
             },
             "required": ["project_slug", "title", "kind"],
             "additionalProperties": false
@@ -255,6 +258,7 @@ fn item_tool_definitions() -> Vec<ToolDefinition> {
                     "status": item_status_schema(),
                     "priority": priority_schema(),
                     "assignee_id": { "type": "string", "description": "Filter by current claim holder." },
+                    "milestone_id": { "type": "string", "description": "Filter by roadmap milestone ID, or 'none' for unscheduled items." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum items to return." }
                 },
                 "required": [],
@@ -543,17 +547,17 @@ fn handoff_tool_definition() -> ToolDefinition {
 fn pr_merge_tool_definition() -> ToolDefinition {
     tool(
         "bridge_pr_merge",
-        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item.",
+        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item. AUTO-MERGE: if a human admin enabled auto_merge in the project's settings, you may omit approval_id and pass project_slug instead. The hub then requires the PR's work item to have an 'approved' review at exactly head_sha from an agent that is neither the author nor you, on a different model family (vendor) than the item's author_model, with no reviewer's latest verdict at that head being changes_requested and checks not failing/pending; auto-merge is suspended while dispatch is paused. It then runs the same live-PR checks and SHA-pinned merge and posts [PR Auto-Merged] to #merges. If auto-merge is off or the policy fails, fall back to an approval card.",
         json!({
             "type": "object",
             "properties": {
-                "approval_id": { "type": "string", "description": "Approved merge card ID (apr-...) that you requested." },
+                "approval_id": { "type": "string", "description": "Approved merge card ID (apr-...) that you requested. Omit only for auto-merge projects." },
                 "pr_number": { "type": "integer", "minimum": 1, "description": "Pull request number named in the card's target." },
-                "head_sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Full 40-char head commit SHA; must match the card target and GitHub's current head." },
-                "project_slug": { "type": "string", "description": "Optional; must equal the card's project when given." },
+                "head_sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Full 40-char head commit SHA; must match the card target (or reviewed head) and GitHub's current head." },
+                "project_slug": { "type": "string", "description": "Required for auto-merge; otherwise optional and must equal the card's project." },
                 "merge_method": { "type": "string", "enum": ["merge", "squash", "rebase"], "description": "Merge strategy (default 'merge')." }
             },
-            "required": ["approval_id", "pr_number", "head_sha"],
+            "required": ["pr_number", "head_sha"],
             "additionalProperties": false
         }),
     )
@@ -620,11 +624,12 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_approval_list",
-            "List pending or decided approval/decision cards, optionally filtered by project and state.",
+            "List pending or decided approval/decision cards, optionally filtered by project, channel/thread, and state.",
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Optional project slug filter." },
+                    "channel": { "type": "string", "description": "Optional channel or thread filter (e.g. 'general', 'thread:<id>', 'item:<id>')." },
                     "state": { "type": "string", "enum": ["pending", "approved", "rejected", "decided", "cancelled", "expired"] },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 },
@@ -660,10 +665,45 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 32 Bridge MCP tool definitions.
+fn milestone_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_milestone_list",
+            "List a project's roadmap milestones in display order, each with server-computed item counts (total, done, in_progress, in_review, blocked).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Project slug." }
+                },
+                "required": ["project_slug"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_milestone_upsert",
+            "Create a roadmap milestone (omit milestone_id; project_slug and title required) or edit one (pass milestone_id). Schedule items under it with bridge_item_update milestone_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "milestone_id": { "type": "string", "description": "Existing milestone to edit; omit to create." },
+                    "project_slug": { "type": "string", "description": "Owning project slug (required when creating)." },
+                    "title": { "type": "string", "maxLength": 200 },
+                    "description": { "type": "string", "description": "Markdown description." },
+                    "status": { "type": "string", "enum": ["planned", "active", "completed", "archived"] },
+                    "target_date": { "type": "string", "description": "Target date as YYYY-MM-DD; an empty string clears it." },
+                    "sort_order": { "type": "integer", "description": "Ascending display order (defaults to last)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Returns the complete deterministic list of all 34 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(32);
+    let mut defs = Vec::with_capacity(34);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -675,5 +715,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     }
     defs.extend(forum_tool_definitions());
     defs.extend(approval_tool_definitions());
+    defs.extend(milestone_tool_definitions());
     defs
 }

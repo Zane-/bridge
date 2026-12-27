@@ -173,7 +173,7 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array missing");
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 34);
 
     let expected = [
         "bridge_register",
@@ -346,12 +346,68 @@ async fn claims_locks_and_who_workflow() {
     assert!(!is_err && items["count"] == 1);
 }
 
+/// Seeds an item authored by a *peer* agent straight through the store: agents can no longer
+/// create items under another agent's `author_id` over MCP (see `resolve_self_actor`).
+#[allow(clippy::expect_used)]
+async fn seed_peer_item(store: &MockStore, fields: Value) -> String {
+    let input: bridge_core::CreateItem =
+        serde_json::from_value(fields).expect("valid CreateItem fixture");
+    store.create_item(input).await.expect("seed peer item").id
+}
+
+#[tokio::test]
+async fn agents_cannot_forge_peer_reviews_or_authorship() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) =
+        spawn_mcp_server(state, Some(make_caller("claude-opus", AgentRole::Agent)))
+            .await
+            .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let (is_err, _) = call_tool(
+        &client,
+        &base,
+        "bridge_item_create",
+        json!({ "project_slug": "penny", "title": "t", "kind": "pr", "author_id": "antigravity-neon" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err, "author_id spoofing must be refused");
+    let item_id = seed_peer_item(
+        &store,
+        json!({ "project_slug": "penny", "title": "t", "kind": "pr", "author_id": "antigravity-neon" }),
+    )
+    .await;
+    let (is_err, _) = call_tool(
+        &client,
+        &base,
+        "bridge_review_submit",
+        json!({ "item_id": item_id, "head_sha": "abc1234", "verdict": "approved",
+                "summary": "x", "reviewer_id": "someone-else" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err, "reviewer_id spoofing must be refused");
+    // Naming yourself explicitly (any case) is still fine.
+    let (is_err, _) = call_tool(
+        &client,
+        &base,
+        "bridge_review_submit",
+        json!({ "item_id": item_id, "head_sha": "abc1234", "verdict": "approved",
+                "summary": "x", "reviewer_id": "Claude-Opus" }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+}
+
 #[tokio::test]
 async fn reviews_item_thread_and_github_post_hook() {
     let store = Arc::new(MockStore::new());
     let hooks = Arc::new(RecordingHooks::default());
     let state = Arc::new(McpState::with_hooks(
-        store,
+        Arc::clone(&store) as Arc<dyn BridgeStore>,
         Arc::clone(&hooks) as Arc<dyn BridgeHooks>,
     ));
     let (addr, _handle) =
@@ -361,10 +417,8 @@ async fn reviews_item_thread_and_github_post_hook() {
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
-    let (is_err, item) = call_tool(
-        &client,
-        &base,
-        "bridge_item_create",
+    let item_id = seed_peer_item(
+        &store,
         json!({
             "project_slug": "penny",
             "title": "Fix order state machine",
@@ -376,10 +430,7 @@ async fn reviews_item_thread_and_github_post_hook() {
             "head_sha": "abc1234"
         }),
     )
-    .await
-    .unwrap();
-    assert!(!is_err);
-    let item_id = item["id"].as_str().unwrap().to_string();
+    .await;
 
     let (is_err, queue) = call_tool(
         &client,
@@ -466,35 +517,25 @@ async fn draft_in_progress_pr_review_queue_approval_and_head_sha_advance() {
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
-    let (is_err, draft) = call_tool(
-        &client,
-        &base,
-        "bridge_item_create",
+    let draft_id = seed_peer_item(
+        &store,
         json!({
             "project_slug": "penny", "title": "Draft PR #101", "kind": "pr",
             "status": "in_progress", "priority": "P0", "author_id": "antigravity-neon",
             "author_model": "gemini-3-pro", "pr_number": 101, "head_sha": "sha-draft-1"
         }),
     )
-    .await
-    .unwrap();
-    assert!(!is_err);
-    let draft_id = draft["id"].as_str().unwrap().to_string();
+    .await;
 
-    let (is_err, ready) = call_tool(
-        &client,
-        &base,
-        "bridge_item_create",
+    let ready_id = seed_peer_item(
+        &store,
         json!({
             "project_slug": "penny", "title": "Ready PR #102", "kind": "pr",
             "status": "in_review", "priority": "P2", "author_id": "antigravity-neon",
             "author_model": "gemini-3-pro", "pr_number": 102, "head_sha": "sha-ready-1"
         }),
     )
-    .await
-    .unwrap();
-    assert!(!is_err);
-    let ready_id = ready["id"].as_str().unwrap().to_string();
+    .await;
 
     let queue_args = json!({
         "project_slug": "penny", "reviewer_id": "claude-opus",

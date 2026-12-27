@@ -7,19 +7,20 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalFilter,
+    AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRunStats, ApprovalFilter,
     ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ChatSearchHit,
     ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
-    CreateApproval, CreateAttachment, CreateItem, CreateThread, CreateToken, CreatedToken,
-    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DispatchControl,
-    DispatchRouteFilter, DispatchRun, ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
-    MAX_TYPING_TTL_SECS, Message, MessageReadEvent, MessageSource, NotificationPreferences,
-    PostMessage, Project, ProjectChannel, PushDevice, ReadMessagesFilter, RegisterAgent,
-    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
-    ReviewRecord, SessionRoute, SessionState, SetTyping, StoredAttachment, SubmitReview,
-    ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateItem,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
-    now_utc, rfc3339_after_secs_from,
+    CreateApproval, CreateAttachment, CreateItem, CreateMilestone, CreateThread, CreateToken,
+    CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval,
+    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent,
+    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent,
+    MessageSource, Milestone, NotificationPreferences, PostMessage, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectDispatchSettingsPatch, PushDevice, ReadMessagesFilter,
+    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
+    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
+    SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread,
+    UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -28,8 +29,8 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, dispatch, items, locks, messages, notifications, projects, releases,
-    reviews, schema, search, threads, tokens,
+    approvals, attachments, dispatch, items, locks, messages, milestones, notifications, projects,
+    releases, reviews, runs, schema, search, threads, tokens,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -170,6 +171,36 @@ impl SqliteStore {
         let _ = self.events.send(event);
     }
 
+    /// Broadcasts stored run events as SSE `run_event`s scoped to the run's project/scope.
+    fn emit_run_events(&self, run: &DispatchRun, events: Vec<RunEvent>) {
+        for event in events {
+            self.emit(HubEvent::RunEvent {
+                project_slug: run.project_slug.clone(),
+                scope_key: run.scope_key.clone(),
+                agent_id: run.agent_id.clone(),
+                event,
+            });
+        }
+    }
+
+    /// Re-broadcasts the rollups of the given milestones (deduplicated, missing ids skipped) so
+    /// Roadmap progress bars stay live when scheduled items change.
+    async fn emit_milestone_rollups(&self, ids: [Option<String>; 2]) {
+        let mut seen: Vec<String> = Vec::new();
+        for id in ids.into_iter().flatten() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id.clone());
+            let lookup = self
+                .with_conn(move |conn| milestones::get_milestone(conn, &id))
+                .await;
+            if let Ok(Some(milestone)) = lookup {
+                self.emit(HubEvent::MilestoneUpdated(milestone));
+            }
+        }
+    }
+
     /// Broadcasts `[Unblocked]` wakeup messages committed alongside an item resolution.
     fn emit_wakeups(&self, wakeups: Vec<messages::PostedMessageOutcome>) {
         for outcome in wakeups {
@@ -232,17 +263,76 @@ impl BridgeStore for SqliteStore {
             .with_conn(move |conn| items::create_item(conn, input))
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
+        self.emit_milestone_rollups([item.milestone_id.clone(), None])
+            .await;
         Ok(item)
     }
 
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem> {
         let item_id = item_id.to_string();
-        let (item, wakeups) = self
-            .with_conn(move |conn| items::update_item(conn, &item_id, patch))
+        let (item, previous_milestone, wakeups) = self
+            .with_conn(move |conn| {
+                let previous = items::get_item(conn, &item_id)?.and_then(|i| i.milestone_id);
+                let (item, wakeups) = items::update_item(conn, &item_id, patch)?;
+                Ok((item, previous, wakeups))
+            })
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
         self.emit_wakeups(wakeups);
+        self.emit_milestone_rollups([item.milestone_id.clone(), previous_milestone])
+            .await;
         Ok(item)
+    }
+
+    async fn list_milestones(&self, project_slug: &str) -> BridgeResult<Vec<Milestone>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| milestones::list_milestones(conn, &project_slug))
+            .await
+    }
+
+    async fn list_all_milestones(&self) -> BridgeResult<Vec<Milestone>> {
+        self.with_conn(|conn| milestones::list_all_milestones(conn))
+            .await
+    }
+
+    async fn get_milestone(&self, milestone_id: &str) -> BridgeResult<Option<Milestone>> {
+        let milestone_id = milestone_id.to_string();
+        self.with_conn(move |conn| milestones::get_milestone(conn, &milestone_id))
+            .await
+    }
+
+    async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
+        let milestone = self
+            .with_conn(move |conn| milestones::create_milestone(conn, &input))
+            .await?;
+        self.emit(HubEvent::MilestoneUpdated(milestone.clone()));
+        Ok(milestone)
+    }
+
+    async fn update_milestone(
+        &self,
+        milestone_id: &str,
+        patch: UpdateMilestone,
+    ) -> BridgeResult<Milestone> {
+        let milestone_id = milestone_id.to_string();
+        let milestone = self
+            .with_conn(move |conn| milestones::update_milestone(conn, &milestone_id, patch))
+            .await?;
+        self.emit(HubEvent::MilestoneUpdated(milestone.clone()));
+        Ok(milestone)
+    }
+
+    async fn delete_milestone(&self, milestone_id: &str) -> BridgeResult<usize> {
+        let id = milestone_id.trim().to_string();
+        let id_for_delete = id.clone();
+        let (project_slug, unscheduled) = self
+            .with_conn(move |conn| milestones::delete_milestone(conn, &id_for_delete))
+            .await?;
+        self.emit(HubEvent::MilestoneDeleted {
+            project_slug,
+            milestone_id: id,
+        });
+        Ok(unscheduled)
     }
 
     async fn get_item(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {
@@ -271,6 +361,8 @@ impl BridgeStore for SqliteStore {
             .with_conn(move |conn| items::claim_item(conn, input))
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
+        self.emit_milestone_rollups([item.milestone_id.clone(), None])
+            .await;
         Ok(item)
     }
 
@@ -280,6 +372,8 @@ impl BridgeStore for SqliteStore {
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
         self.emit_wakeups(wakeups);
+        self.emit_milestone_rollups([item.milestone_id.clone(), None])
+            .await;
         Ok(item)
     }
 
@@ -363,6 +457,13 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::MessagePosted(outcome.message.clone()));
             if let Some(updated_thread) = outcome.updated_thread {
                 self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+            if outcome.message.source != MessageSource::System {
+                match self.link_run_reply(&outcome.message).await {
+                    Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
+                    Ok(None) => {}
+                    Err(err) => debug!(error = %err, "failed to link run reply"),
+                }
             }
         }
         Ok(outcome.message)
@@ -676,11 +777,115 @@ impl BridgeStore for SqliteStore {
         &self,
         input: CompleteDispatchRun,
     ) -> BridgeResult<(DispatchRun, SessionRoute)> {
-        let (run, route) = self
+        let (run, route, events) = self
             .with_conn(move |conn| dispatch::complete_dispatch_run(conn, &input))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        self.emit_run_events(&run, events);
+        self.emit(HubEvent::RunUpdated(run.clone()));
+        if let Err(err) = self.with_conn(|conn| runs::prune_run_events(conn)).await {
+            debug!(error = %err, "failed to prune old run events");
+        }
         Ok((run, route))
+    }
+
+    async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
+        let id = run_id.to_string();
+        self.with_conn(move |conn| dispatch::fetch_run_by_id(conn, &id))
+            .await
+    }
+
+    async fn query_dispatch_runs(
+        &self,
+        filter: DispatchRunFilter,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        self.with_conn(move |conn| runs::query_dispatch_runs(conn, &filter))
+            .await
+    }
+
+    async fn append_run_events(
+        &self,
+        run_id: &str,
+        events: Vec<RunEventInput>,
+        expected_agent_id: Option<&str>,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let id = run_id.to_string();
+        let expected = expected_agent_id.map(ToString::to_string);
+        let before = self.get_dispatch_run(run_id).await?;
+        let (run, stored) = self
+            .with_conn(move |conn| runs::append_run_events(conn, &id, events, expected.as_deref()))
+            .await?;
+        self.emit_run_events(&run, stored.clone());
+        let run_changed = before.as_ref().is_none_or(|b| {
+            b.state != run.state
+                || b.input_tokens != run.input_tokens
+                || b.output_tokens != run.output_tokens
+                || b.cost_usd != run.cost_usd
+        });
+        if run_changed {
+            self.emit(HubEvent::RunUpdated(run.clone()));
+        }
+        Ok((run, stored))
+    }
+
+    async fn list_run_events(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let id = run_id.to_string();
+        self.with_conn(move |conn| runs::list_run_events(conn, &id, after_seq, limit))
+            .await
+    }
+
+    async fn request_run_cancel(
+        &self,
+        run_id: &str,
+        requested_by: &str,
+    ) -> BridgeResult<DispatchRun> {
+        let id = run_id.to_string();
+        let actor = requested_by.to_string();
+        let run = self
+            .with_conn(move |conn| runs::request_run_cancel(conn, &id, &actor))
+            .await?;
+        self.emit(HubEvent::RunUpdated(run.clone()));
+        Ok(run)
+    }
+
+    async fn record_run_steer(
+        &self,
+        run_id: &str,
+        author_id: &str,
+        text: &str,
+        mode: SteerMode,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        let id = run_id.to_string();
+        let author = author_id.to_string();
+        let body = text.to_string();
+        let (run, events) = self
+            .with_conn(move |conn| runs::record_run_steer(conn, &id, &author, &body, mode))
+            .await?;
+        self.emit_run_events(&run, events.clone());
+        Ok((run, events))
+    }
+
+    async fn link_run_reply(&self, message: &Message) -> BridgeResult<Option<DispatchRun>> {
+        let msg = message.clone();
+        self.with_conn(move |conn| runs::link_run_reply(conn, &msg))
+            .await
+    }
+
+    async fn agent_run_stats(
+        &self,
+        agent_id: &str,
+        since_iso: &str,
+        days: u32,
+    ) -> BridgeResult<AgentRunStats> {
+        let agent = agent_id.to_string();
+        let since = since_iso.to_string();
+        self.with_conn(move |conn| runs::agent_run_stats(conn, &agent, &since, days))
+            .await
     }
 
     async fn list_dispatch_runs(
@@ -739,6 +944,25 @@ impl BridgeStore for SqliteStore {
         let actor = updated_by.to_string();
         self.with_conn(move |conn| dispatch::upsert_agent_dispatch_settings(conn, settings, &actor))
             .await
+    }
+
+    async fn list_project_dispatch_settings(&self) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+        self.with_conn(|conn| dispatch::list_project_dispatch_settings(conn))
+            .await
+    }
+
+    async fn patch_project_dispatch_settings(
+        &self,
+        project_slug: &str,
+        patch: ProjectDispatchSettingsPatch,
+        updated_by: &str,
+    ) -> BridgeResult<ProjectDispatchSettings> {
+        let actor = updated_by.to_string();
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| {
+            dispatch::patch_project_dispatch_settings(conn, &slug, patch, &actor)
+        })
+        .await
     }
 
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {

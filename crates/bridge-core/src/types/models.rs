@@ -55,6 +55,65 @@ pub struct AgentDispatchSettings {
     pub updated_by: Option<String>,
 }
 
+/// Runtime-tunable per-project auto-routing overrides stored in SQLite and editable from
+/// Settings → Projects.
+///
+/// Every field is optional; `None` means "inherit the local `dispatch.toml` project block".
+/// The dispatcher only ever *narrows* with these: `enabled` and `allow_agent_worktree_edit`
+/// are AND-ed with the toml values, `max_permission_profile` can only lower the effective
+/// profile, and `allowed_agents` is intersected with the toml allow-list. A live override
+/// can therefore never grant an agent more than the operator's local config does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDispatchSettings {
+    /// Target project slug.
+    pub project_slug: String,
+    /// Optional override to pause (`false`) auto-routing for this project.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional override for "autonomous mode" (agent-authored triggers may escalate to
+    /// `worktree_edit`). Only effective when `dispatch.toml` also allows it.
+    #[serde(default)]
+    pub allow_agent_worktree_edit: Option<bool>,
+    /// Optional cap on the per-turn permission profile for this project.
+    #[serde(default)]
+    pub max_permission_profile: Option<PermissionProfile>,
+    /// Optional allow-list of agent handles that may be dispatched on this project.
+    #[serde(default)]
+    pub allowed_agents: Option<Vec<String>>,
+    /// Optional triage lead for `@all`-only messages (must be dispatchable on the project).
+    #[serde(default)]
+    pub lead_agent: Option<String>,
+    /// Admin opt-in letting `bridge_pr_merge` merge **without** an approval card when the PR
+    /// passes the hub's auto-merge policy (cross-model approval at the exact head, no open
+    /// `changes_requested`, open non-draft PR at that head). `None`/`false` = human card required.
+    /// Only settable through the admin-only REST settings endpoint, never by agents over MCP.
+    #[serde(default)]
+    pub auto_merge: Option<bool>,
+    /// RFC 3339 UTC timestamp of the last update.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// Admin handle who last modified these settings.
+    #[serde(default)]
+    pub updated_by: Option<String>,
+    /// Read-only `dispatch.toml` baseline for this project as loaded by the running hub's
+    /// embedded dispatcher (`None` when the hub dispatches nothing for it). Filled in by the
+    /// server on read; never stored and never accepted as input.
+    #[serde(default)]
+    pub local: Option<LocalProjectDispatch>,
+}
+
+/// The local `dispatch.toml` values a project's live settings narrow (display only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProjectDispatch {
+    /// `[projects.<slug>] enabled`.
+    pub enabled: bool,
+    /// `[projects.<slug>] allow_agent_worktree_edit`.
+    pub allow_agent_worktree_edit: bool,
+    /// `[projects.<slug>] lead_agent`.
+    #[serde(default)]
+    pub lead_agent: Option<String>,
+}
+
 /// Registered agent presence and capability metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPresence {
@@ -288,10 +347,107 @@ pub struct WorkItem {
     /// and rejects edits through Bridge REST/MCP endpoints.
     #[serde(default)]
     pub external_readonly: bool,
+    /// Optional roadmap milestone (same project) this item is scheduled under.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
     /// RFC 3339 UTC last-modified timestamp.
     pub updated_at: String,
+}
+
+/// Lifecycle status of a roadmap [`Milestone`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MilestoneStatus {
+    /// Scheduled but not started.
+    #[default]
+    Planned,
+    /// Currently being worked on.
+    Active,
+    /// All planned work shipped.
+    Completed,
+    /// Hidden from the default roadmap view.
+    Archived,
+}
+
+impl MilestoneStatus {
+    /// Stable lowercase storage/wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Active => "active",
+            Self::Completed => "completed",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+impl std::str::FromStr for MilestoneStatus {
+    type Err = crate::BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "planned" => Ok(Self::Planned),
+            "active" => Ok(Self::Active),
+            "completed" => Ok(Self::Completed),
+            "archived" => Ok(Self::Archived),
+            other => Err(crate::BridgeError::InvalidInput(format!(
+                "invalid milestone status '{other}' (expected planned, active, completed, or archived)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for MilestoneStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Server-computed rollup of the work items scheduled under a [`Milestone`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneCounts {
+    /// All items in the milestone.
+    pub total: u32,
+    /// Items that are `merged` or `closed`.
+    pub done: u32,
+    /// Items that are `in_progress` or `changes_requested`.
+    pub in_progress: u32,
+    /// Items that are `in_review` or `approved`.
+    pub in_review: u32,
+    /// Items with `blocked` status or at least one unresolved `blocked_by` dependency.
+    pub blocked: u32,
+}
+
+/// Roadmap milestone grouping work items within one project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Milestone {
+    /// Unique identifier.
+    pub id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Short title (e.g. `"v0.6 Roadmap"`).
+    pub title: String,
+    /// Markdown description.
+    #[serde(default)]
+    pub description: String,
+    /// Lifecycle status.
+    pub status: MilestoneStatus,
+    /// Optional target calendar date (`YYYY-MM-DD`, no time zone).
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// Ascending display order within the project.
+    pub sort_order: i64,
+    /// Handle that created the milestone.
+    pub created_by: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC last-modified timestamp.
+    pub updated_at: String,
+    /// Server-computed item rollup.
+    pub counts: MilestoneCounts,
 }
 
 /// Structured issue reported inside a [`ReviewRecord`].
@@ -485,6 +641,28 @@ pub enum HubEvent {
     SessionUpdated(SessionRoute),
     /// A first-class approval/decision card was created, decided, cancelled, or expired.
     ApprovalUpdated(ApprovalRequest),
+    /// A dispatch run changed state, usage, reply link, or cancel request.
+    RunUpdated(DispatchRun),
+    /// A new event was recorded for an in-flight or finishing run.
+    RunEvent {
+        /// Owning project slug.
+        project_slug: String,
+        /// Routing scope key of the run.
+        scope_key: String,
+        /// Agent handle of the run.
+        agent_id: String,
+        /// The stored event.
+        event: crate::runs::RunEvent,
+    },
+    /// A roadmap milestone was created, edited, or its item rollup changed.
+    MilestoneUpdated(Milestone),
+    /// A roadmap milestone was deleted (its items were unscheduled).
+    MilestoneDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted milestone ID.
+        milestone_id: String,
+    },
 }
 
 impl HubEvent {
@@ -502,6 +680,10 @@ impl HubEvent {
             Self::TypingUpdated { .. } => "typing_updated",
             Self::SessionUpdated(_) => "session_updated",
             Self::ApprovalUpdated(_) => "approval_updated",
+            Self::RunUpdated(_) => "run_updated",
+            Self::RunEvent { .. } => "run_event",
+            Self::MilestoneUpdated(_) => "milestone_updated",
+            Self::MilestoneDeleted { .. } => "milestone_deleted",
         }
     }
 
@@ -512,11 +694,14 @@ impl HubEvent {
             Self::MessagePosted(msg) | Self::MessageUpdated(msg) => Some(msg.project_slug.as_str()),
             Self::ItemUpdated(item) => Some(item.project_slug.as_str()),
             Self::ThreadUpdated(thread) => Some(thread.project_slug.as_str()),
-            Self::LockChanged { project_slug, .. } | Self::TypingUpdated { project_slug, .. } => {
-                Some(project_slug.as_str())
-            }
+            Self::LockChanged { project_slug, .. }
+            | Self::TypingUpdated { project_slug, .. }
+            | Self::RunEvent { project_slug, .. }
+            | Self::MilestoneDeleted { project_slug, .. } => Some(project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
+            Self::RunUpdated(run) => Some(run.project_slug.as_str()),
+            Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
         }
     }
@@ -613,6 +798,19 @@ pub struct DriverCapabilities {
     pub supports_stdin_prompt: bool,
     /// Highest permission profile this driver honestly supports enforcing.
     pub max_supported_profile: PermissionProfile,
+    /// Whether the driver streams live run events (tool calls, text, usage) while running.
+    #[serde(default)]
+    pub streams_events: bool,
+    /// Whether the driver reports token/cost usage.
+    #[serde(default)]
+    pub reports_usage: bool,
+    /// Whether an in-flight turn can be stopped on an operator cancel request.
+    #[serde(default)]
+    pub supports_cancel: bool,
+    /// Whether new input can be injected into a turn that is already running. No current CLI
+    /// supports this; "interrupt" steers cancel and resume the session instead.
+    #[serde(default)]
+    pub supports_mid_turn_steer: bool,
 }
 
 /// Persistent session binding for one `(agent_id, project_slug, scope_key)` route.
@@ -696,6 +894,45 @@ pub struct DispatchRun {
     /// RFC 3339 UTC completion timestamp, when finished.
     #[serde(default)]
     pub finished_at: Option<String>,
+    /// Channel the run replies in.
+    #[serde(default)]
+    pub reply_channel: String,
+    /// Enforced permission profile for this turn.
+    #[serde(default)]
+    pub permission_profile: PermissionProfile,
+    /// Backing CLI runtime (`"claude"`, `"agy"`, …).
+    #[serde(default)]
+    pub runtime: String,
+    /// `true` when the driver streams live events; `false` means events arrive on completion.
+    #[serde(default)]
+    pub streams_events: bool,
+    /// `seq` of the first message this run's agent posted in `reply_channel`.
+    #[serde(default)]
+    pub reply_message_seq: Option<i64>,
+    /// Input tokens (`None` when the driver did not report usage).
+    #[serde(default)]
+    pub input_tokens: Option<i64>,
+    /// Output tokens.
+    #[serde(default)]
+    pub output_tokens: Option<i64>,
+    /// Prompt-cache read tokens.
+    #[serde(default)]
+    pub cache_read_tokens: Option<i64>,
+    /// Total cost in US dollars.
+    #[serde(default)]
+    pub cost_usd: Option<crate::runs::UsdCost>,
+    /// Wall-clock duration once finished.
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    /// Number of stored events.
+    #[serde(default)]
+    pub event_count: i64,
+    /// When an operator asked to cancel the run.
+    #[serde(default)]
+    pub cancel_requested_at: Option<String>,
+    /// Who asked to cancel the run.
+    #[serde(default)]
+    pub cancel_requested_by: Option<String>,
 }
 
 /// Global persistent pause/resume switch for the auto-routing dispatcher.

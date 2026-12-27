@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
-use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore};
+use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore, LocalProjectDispatch};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_store::SqliteStore;
 use tokio::net::TcpListener;
@@ -28,7 +28,7 @@ use crate::hooks::{
 };
 use crate::http::build_router;
 use crate::push::{PushService, run_push_worker};
-use crate::state::AppState;
+use crate::state::{AppState, DispatchBaseline};
 
 /// Resolves effective [`BridgeConfig`] by loading `--config` (if given), merging CLI overrides,
 /// and enforcing fail-closed startup security invariants.
@@ -154,6 +154,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         .parent()
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let push_service = Arc::new(PushService::from_env(&data_dir));
+    let dispatch_baseline = DispatchBaseline::default();
     let state = AppState::new(
         Arc::clone(&store_dyn),
         hooks,
@@ -162,7 +163,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         hub_public_url,
     )
     .with_push(Arc::clone(&push_service))
-    .with_shutdown(shutdown_rx.clone());
+    .with_shutdown(shutdown_rx.clone())
+    .with_dispatch_baseline(dispatch_baseline.clone());
     let router = build_router(state);
 
     let listener = TcpListener::bind(&bind_addr)
@@ -216,6 +218,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         &args,
         local_addr,
         Arc::clone(&store_dyn),
+        &dispatch_baseline,
         shutdown_rx.clone(),
     ) {
         bridge_handles.push(dispatch_handle);
@@ -495,10 +498,33 @@ async fn seed_dispatch_agent_settings(
     }
 }
 
+/// Per-project `dispatch.toml` values the app shows next to live overrides (display only).
+fn local_project_baseline(cfg: &DispatchConfig) -> BTreeMap<String, LocalProjectDispatch> {
+    cfg.projects
+        .iter()
+        .map(|(slug, p)| {
+            (
+                slug.trim().to_ascii_lowercase(),
+                LocalProjectDispatch {
+                    enabled: p.enabled,
+                    allow_agent_worktree_edit: p.allow_agent_worktree_edit,
+                    lead_agent: p
+                        .lead_agent
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_ascii_lowercase),
+                },
+            )
+        })
+        .collect()
+}
+
 fn maybe_spawn_embedded_dispatcher(
     args: &ServeArgs,
     local_addr: SocketAddr,
     store: Arc<dyn BridgeStore>,
+    baseline: &DispatchBaseline,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if args.no_dispatch {
@@ -553,6 +579,7 @@ fn maybe_spawn_embedded_dispatcher(
         return None;
     }
 
+    baseline.set(local_project_baseline(&dispatch_cfg));
     let seed_agents = dispatch_cfg.agents.clone();
     let runner = match DispatcherRunner::from_config(dispatch_cfg, false, &BTreeMap::new()) {
         Ok(r) => r,

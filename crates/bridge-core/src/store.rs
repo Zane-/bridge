@@ -609,7 +609,7 @@ pub struct DecideApproval {
     #[serde(default)]
     pub selected_options: Vec<String>,
     /// Decision cards: free-form "Other" answer (requires `allow_other`).
-    #[serde(default)]
+    #[serde(default, alias = "decision_text")]
     pub other_text: Option<String>,
     /// Optional operator note.
     #[serde(default)]

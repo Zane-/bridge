@@ -1611,6 +1611,19 @@ mod tests {
     }
 
     #[test]
+    fn decide_input_accepts_decision_text_alias_for_other_text() {
+        let parsed: DecideApproval = serde_json::from_value(serde_json::json!({
+            "approval_id": "apr-x",
+            "selected_options": ["A"],
+            "decision_text": "something else",
+            "decided_by": "zane",
+        }))
+        .unwrap();
+        assert_eq!(parsed.other_text.as_deref(), Some("something else"));
+        assert_eq!(parsed.decision, "");
+    }
+
+    #[test]
     fn approval_cards_keep_single_choice_semantics() {
         let mut conn = db();
         let mut gate = decision_input(Vec::new());

@@ -144,8 +144,9 @@ pub struct DecideApprovalBody {
     /// Decision cards: every picked option label.
     #[serde(default)]
     pub selected_options: Vec<String>,
-    /// Decision cards with `allow_other`: free-form answer.
-    #[serde(default)]
+    /// Decision cards with `allow_other`: free-form answer. `decision_text` (the response field
+    /// name) is accepted as an alias so clients can echo the stored shape.
+    #[serde(default, alias = "decision_text")]
     pub other_text: Option<String>,
     #[serde(default)]
     pub note: Option<String>,

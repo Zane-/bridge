@@ -189,6 +189,9 @@ struct Parser {
     bytes_used: usize,
     current: Option<DiffFile>,
     lines_in_file: usize,
+    /// Stop storing hunks/lines for the current file (line/byte budget hit).
+    /// Distinct from `DiffFile::truncated`, which also flags clipped long lines.
+    file_stopped: bool,
     old_no: u32,
     new_no: u32,
 }
@@ -228,6 +231,7 @@ impl Parser {
             file.old_path = old;
         }
         self.lines_in_file = 0;
+        self.file_stopped = false;
     }
 
     /// Whether hunk lines for the current file may still be stored.
@@ -264,11 +268,12 @@ impl Parser {
             DiffLineKind::Del => file.deletions = file.deletions.saturating_add(1),
             DiffLineKind::Context => {}
         }
-        if file.truncated {
+        if self.file_stopped {
             return;
         }
         if !can_store || self.lines_in_file >= self.limits.max_lines_per_file {
             file.truncated = true;
+            self.file_stopped = true;
             return;
         }
         let Some(hunk) = file.hunks.last_mut() else {
@@ -300,8 +305,9 @@ impl Parser {
         let Some(file) = self.current.as_mut() else {
             return;
         };
-        if file.truncated || !can_store {
+        if self.file_stopped || !can_store {
             file.truncated = true;
+            self.file_stopped = true;
             return;
         }
         let header = redact_secrets(line);
@@ -362,6 +368,7 @@ pub fn parse_unified_diff(input: &str, limits: DiffLimits) -> ParsedDiff {
         bytes_used: 0,
         current: None,
         lines_in_file: 0,
+        file_stopped: false,
         old_no: 0,
         new_no: 0,
     };
@@ -664,7 +671,7 @@ index 9999999..aaaaaaa 100644
         assert!(clipped.files.iter().all(|f| f.truncated));
 
         let long_line = format!(
-            "diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -0,0 +1 @@\n+{}\n",
+            "diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -0,0 +1,2 @@\n+{}\n+after\n@@ -10 +11 @@\n-old\n+new\n",
             "z".repeat(50)
         );
         let short = DiffLimits {
@@ -672,8 +679,14 @@ index 9999999..aaaaaaa 100644
             ..DiffLimits::default()
         };
         let parsed = parse_unified_diff(&long_line, short);
-        assert_eq!(parsed.files[0].hunks[0].lines[0].text.chars().count(), 11);
-        assert!(parsed.files[0].truncated);
+        let file = &parsed.files[0];
+        assert_eq!(file.hunks[0].lines[0].text.chars().count(), 11);
+        assert!(file.truncated);
+        // A clipped long line must not drop the rest of the file (review deedf422).
+        assert_eq!(file.hunks.len(), 2);
+        assert_eq!(file.hunks[0].lines[1].text, "after");
+        assert_eq!(file.hunks[1].lines.len(), 2);
+        assert_eq!(file.hunks[1].lines[1].new_line, Some(11));
     }
 
     #[test]

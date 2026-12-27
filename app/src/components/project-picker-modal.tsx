@@ -5,6 +5,7 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
 import { Icon } from './icon';
+import { ProjectIcon } from './project-icon';
 
 export function ProjectPickerModal({
   visible,
@@ -97,9 +98,10 @@ export function ProjectPickerModal({
                       borderWidth: 1,
                       borderColor: selected ? colors.accentBorder : colors.borderSubtle,
                       opacity: pressed ? 0.78 : 1,
-                      gap: spacing.md,
+                      gap: spacing.sm + 2,
                     })}
                   >
+                    <ProjectIcon slug={proj.slug} name={proj.name} size={34} />
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                       <Text
                         numberOfLines={1}

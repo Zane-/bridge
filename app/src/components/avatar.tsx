@@ -15,6 +15,8 @@ export interface AvatarProps {
   avatarUrl?: string | null;
   size?: number;
   online?: boolean;
+  /** Explicit status indicator dot color (overrides the default green/muted `online` color). */
+  statusColor?: string;
   isAdmin?: boolean;
 }
 
@@ -34,6 +36,7 @@ export const Avatar = React.memo(function Avatar({
   avatarUrl,
   size = 34,
   online,
+  statusColor,
   isAdmin = false,
 }: AvatarProps) {
   const { colors } = useAppTheme();
@@ -88,7 +91,7 @@ export const Avatar = React.memo(function Avatar({
           {initials}
         </Text>
       )}
-      {online !== undefined ? (
+      {statusColor !== undefined || online !== undefined ? (
         <View
           style={{
             position: 'absolute',
@@ -97,7 +100,7 @@ export const Avatar = React.memo(function Avatar({
             width: dotSize,
             height: dotSize,
             borderRadius: dotSize / 2,
-            backgroundColor: online ? colors.success : colors.textMuted,
+            backgroundColor: statusColor ?? (online ? colors.success : colors.textMuted),
             borderWidth: 1.5,
             borderColor: colors.surface,
           }}

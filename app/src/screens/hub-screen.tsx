@@ -13,8 +13,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { ModalHeader } from '@/components/modal-header';
+import { formatClockTime } from '@/lib/format';
 import {
   AgentsSettingsSection,
   AppearanceSettingsSection,
@@ -54,6 +56,10 @@ export function HubScreen() {
     activeProject,
     caller,
     connectionState,
+    lastSyncedAt,
+    serverUrl,
+    loading,
+    refreshAll,
     devNoAuth,
     notificationPrefs,
     latestRelease,
@@ -93,6 +99,136 @@ export function HubScreen() {
     const online = agents.filter((a) => a.online).length;
     return `${online}/${agents.length} online`;
   }, [agentTelemetry, agents]);
+
+  const onlineAgentCount = useMemo(() => agents.filter((a) => a.online).length, [agents]);
+
+  const connectionMeta = useMemo(() => {
+    const syncedText = lastSyncedAt ? `Synced ${formatClockTime(lastSyncedAt)}` : 'Awaiting sync';
+    const hostLabel = serverUrl
+      ? serverUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+      : 'Local Hub';
+    switch (connectionState) {
+      case 'live':
+        return {
+          dotColor: colors.success,
+          bg: colors.successSoft,
+          border: colors.successBorder,
+          title: 'Hub Stream Live',
+          detail: `${syncedText} · ${onlineAgentCount} agent${onlineAgentCount === 1 ? '' : 's'} online`,
+          host: hostLabel,
+        };
+      case 'offline':
+        return {
+          dotColor: colors.danger,
+          bg: colors.dangerSoft,
+          border: colors.dangerBorder,
+          title: 'Hub Offline',
+          detail: `${syncedText} · Tap Refresh to reconnect`,
+          host: hostLabel,
+        };
+      case 'reconnecting':
+        return {
+          dotColor: colors.warning,
+          bg: colors.warningSoft,
+          border: colors.warningBorder,
+          title: 'Reconnecting…',
+          detail: `${syncedText} · Restoring live stream`,
+          host: hostLabel,
+        };
+      case 'connecting':
+      default:
+        return {
+          dotColor: colors.warning,
+          bg: colors.warningSoft,
+          border: colors.warningBorder,
+          title: 'Connecting…',
+          detail: 'Establishing live event stream',
+          host: hostLabel,
+        };
+    }
+  }, [colors, connectionState, lastSyncedAt, onlineAgentCount, serverUrl]);
+
+  const renderConnectionCard = (compact = false) => (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: spacing.sm,
+        paddingHorizontal: compact ? spacing.sm + 2 : spacing.md + 2,
+        paddingVertical: compact ? spacing.sm : spacing.md,
+        borderRadius: radius.md,
+        borderCurve: 'continuous',
+        backgroundColor: connectionMeta.bg,
+        borderWidth: 1,
+        borderColor: connectionMeta.border,
+      }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+        <View
+          style={{
+            width: 10,
+            height: 10,
+            borderRadius: 5,
+            backgroundColor: connectionMeta.dotColor,
+            flexShrink: 0,
+          }}
+        />
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            numberOfLines={1}
+            style={[
+              compact ? typography.subhead : typography.headline,
+              { color: colors.text, fontWeight: '700' },
+            ]}
+          >
+            {connectionMeta.title}
+          </Text>
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+            {connectionMeta.detail}
+          </Text>
+          {!compact ? (
+            <Text
+              numberOfLines={1}
+              style={[typography.mono, { fontSize: 11, color: colors.textMuted }]}
+            >
+              {connectionMeta.host}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Refresh Hub connection"
+        disabled={loading}
+        onPress={() => void refreshAll()}
+        style={({ pressed }) => ({
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 5,
+          paddingHorizontal: spacing.sm + 2,
+          paddingVertical: 6,
+          borderRadius: radius.full,
+          backgroundColor: colors.surface,
+          borderWidth: 1,
+          borderColor: colors.border,
+          opacity: loading ? 0.65 : pressed ? 0.78 : 1,
+          flexShrink: 0,
+        })}
+      >
+        {loading ? (
+          <BridgeLoader size="xs" tone="accent" accessibilityLabel="Refreshing" />
+        ) : (
+          <Icon name="refresh" size={13} color={colors.textSecondary} />
+        )}
+        {!compact ? (
+          <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+            Refresh
+          </Text>
+        ) : null}
+      </Pressable>
+    </View>
+  );
 
   const authSummary = devNoAuth
     ? 'Dev'
@@ -196,6 +332,9 @@ export function HubScreen() {
               gap: spacing.lg,
             }}
           >
+            {/* Live Hub Connection Status Card */}
+            {renderConnectionCard(true)}
+
             {/* Compact account badge */}
             <View
               style={{
@@ -213,7 +352,7 @@ export function HubScreen() {
                 name={caller?.agent_id || 'Bridge'}
                 agentId={caller?.agent_id}
                 size={36}
-                online={connectionState === 'live'}
+                statusColor={connectionMeta.dotColor}
                 isAdmin={caller?.role === 'admin'}
               />
               <View style={{ flex: 1, minWidth: 0 }}>
@@ -221,7 +360,7 @@ export function HubScreen() {
                   {caller?.agent_id || 'Bridge'}
                 </Text>
                 <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                  {`${activeProject?.name || 'Workspace'} · ${connectionState === 'live' ? 'Live' : connectionState}`}
+                  {activeProject?.name || 'Workspace'}
                 </Text>
               </View>
             </View>
@@ -362,6 +501,9 @@ export function HubScreen() {
             gap: spacing.xl,
           }}
         >
+          {/* Live Hub Connection Status Card */}
+          {renderConnectionCard(false)}
+
           {/* Compact Identity & Workspace Header */}
           <View
             style={{
@@ -382,7 +524,7 @@ export function HubScreen() {
                 name={caller?.agent_id || 'Bridge'}
                 agentId={caller?.agent_id}
                 size={44}
-                online={connectionState === 'live'}
+                statusColor={connectionMeta.dotColor}
                 isAdmin={caller?.role === 'admin'}
               />
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -398,7 +540,7 @@ export function HubScreen() {
                   ) : null}
                 </View>
                 <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                  {`${activeProject?.name || 'Workspace'} · ${connectionState === 'live' ? 'Stream Live' : connectionState}`}
+                  {activeProject?.name || 'Workspace'}
                 </Text>
               </View>
             </View>

@@ -183,6 +183,7 @@ export function SettingsSectionCard({
 
 export function SettingsRow({
   icon,
+  leading,
   iconTone = 'accent',
   title,
   subtitle,
@@ -194,7 +195,8 @@ export function SettingsRow({
   onPress,
   accessibilityLabel,
 }: {
-  icon: IconName;
+  icon?: IconName;
+  leading?: React.ReactNode;
   iconTone?: 'accent' | 'success' | 'warning' | 'danger' | 'neutral';
   title: string;
   subtitle?: string;
@@ -239,22 +241,26 @@ export function SettingsRow({
       }}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
-        <View
-          style={{
-            width: 34,
-            height: 34,
-            borderRadius: radius.sm,
-            borderCurve: 'continuous',
-            backgroundColor: tonePalette.bg,
-            borderWidth: 1,
-            borderColor: tonePalette.border,
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-          }}
-        >
-          <Icon name={icon} size={16} color={tonePalette.fg} />
-        </View>
+        {leading ? (
+          <View style={{ flexShrink: 0 }}>{leading}</View>
+        ) : icon ? (
+          <View
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: radius.sm,
+              borderCurve: 'continuous',
+              backgroundColor: tonePalette.bg,
+              borderWidth: 1,
+              borderColor: tonePalette.border,
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Icon name={icon} size={16} color={tonePalette.fg} />
+          </View>
+        ) : null}
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
             <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>

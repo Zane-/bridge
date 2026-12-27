@@ -744,6 +744,7 @@ export interface DispatchBootstrapSnapshot {
   agent_settings?: AgentDispatchSettings[];
   project_settings?: ProjectDispatchSettings[];
   active_runs?: DispatchRun[];
+  recent_runs?: DispatchRun[];
 }
 
 export type DerivedAgentState =

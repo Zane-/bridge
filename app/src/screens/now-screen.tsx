@@ -25,6 +25,10 @@ import {
   PRIORITY_ORDER,
   shortSha,
 } from '@/lib/format';
+import {
+  isRecentlyCompletedRun,
+  summarizeRecentRunOutcomes,
+} from '@/lib/run-lifecycle';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -168,8 +172,16 @@ export function NowScreen() {
     [projectRuns],
   );
   const recentCompletedRuns = useMemo(
-    () => projectRuns.filter((r) => !isRunActive(r.state)).slice(0, 6),
+    () => projectRuns.filter((r) => !isRunActive(r.state)).slice(0, 8),
     [projectRuns],
+  );
+  const justFinishedRuns = useMemo(() => {
+    const nowMs = Date.now();
+    return recentCompletedRuns.filter((r) => isRecentlyCompletedRun(r, nowMs)).slice(0, 2);
+  }, [recentCompletedRuns]);
+  const recentOutcomes = useMemo(
+    () => summarizeRecentRunOutcomes(recentCompletedRuns),
+    [recentCompletedRuns],
   );
 
   // Refresh server-derived telemetry every 30s so silent agents decay visibly even with zero new SSE traffic.
@@ -544,16 +556,26 @@ export function NowScreen() {
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
               gap: spacing.sm,
             }}
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
               <Icon name="terminal" size={14} color={colors.accent} />
               <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
                 {liveActiveRuns.length > 0 ? 'Live Agent Runs' : 'Recent Agent Runs'}
               </Text>
               {liveActiveRuns.length > 0 ? (
                 <Badge label={`${liveActiveRuns.length} active`} tone="accent" />
+              ) : null}
+              {recentOutcomes.succeeded > 0 ? (
+                <Badge label={`${recentOutcomes.succeeded} done`} tone="success" />
+              ) : null}
+              {recentOutcomes.failed + recentOutcomes.timedOut > 0 ? (
+                <Badge
+                  label={`${recentOutcomes.failed + recentOutcomes.timedOut} failed`}
+                  tone="danger"
+                />
               ) : null}
             </View>
 
@@ -566,7 +588,7 @@ export function NowScreen() {
                 <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
                   {showRecentRuns
                     ? 'Hide recent'
-                    : `Show ${recentCompletedRuns.length} recent`}
+                    : `Show all ${recentCompletedRuns.length} recent`}
                 </Text>
               </Pressable>
             ) : null}
@@ -578,11 +600,40 @@ export function NowScreen() {
             {liveActiveRuns.map((run) => (
               <LiveRunCard key={run.id} run={run} />
             ))}
-            {(liveActiveRuns.length === 0 || showRecentRuns)
-              ? recentCompletedRuns.slice(0, liveActiveRuns.length === 0 ? 3 : 6).map((run) => (
+            {liveActiveRuns.length > 0 && !showRecentRuns && justFinishedRuns.length > 0 ? (
+              <View style={{ gap: spacing.xs }}>
+                <Text
+                  style={[
+                    typography.caption,
+                    { color: colors.textMuted, fontWeight: '700', marginTop: 2 },
+                  ]}
+                >
+                  Just finished
+                </Text>
+                {justFinishedRuns.map((run) => (
                   <LiveRunCard key={run.id} run={run} compact />
-                ))
-              : null}
+                ))}
+              </View>
+            ) : null}
+            {liveActiveRuns.length === 0 || showRecentRuns ? (
+              <View style={{ gap: spacing.xs }}>
+                {liveActiveRuns.length > 0 ? (
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: colors.textMuted, fontWeight: '700', marginTop: 2 },
+                    ]}
+                  >
+                    Recent runs
+                  </Text>
+                ) : null}
+                {recentCompletedRuns
+                  .slice(0, liveActiveRuns.length === 0 ? 4 : 8)
+                  .map((run) => (
+                    <LiveRunCard key={run.id} run={run} compact />
+                  ))}
+              </View>
+            ) : null}
           </View>
         </View>
       ) : null}

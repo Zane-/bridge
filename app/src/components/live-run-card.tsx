@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
-import { Icon } from '@/components/icon';
+import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
+import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
 import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { DispatchRun, DispatchRunState, RunEvent } from '@/types/bridge';
@@ -13,9 +14,13 @@ export function isRunActive(state: DispatchRunState): boolean {
   return state === 'queued' || state === 'claimed' || state === 'running';
 }
 
-export function runStateBadge(run: DispatchRun): { label: string; tone: BadgeTone } {
+export function runStateBadge(run: DispatchRun): {
+  label: string;
+  tone: BadgeTone;
+  icon?: IconName;
+} {
   if (isRunActive(run.state) && run.cancel_requested_at) {
-    return { label: 'Cancelling…', tone: 'warning' };
+    return { label: 'Cancelling…', tone: 'warning', icon: 'clock' };
   }
   switch (run.state) {
     case 'running':
@@ -23,19 +28,35 @@ export function runStateBadge(run: DispatchRun): { label: string; tone: BadgeTon
     case 'claimed':
       return { label: 'Starting', tone: 'accent' };
     case 'queued':
-      return { label: 'Queued', tone: 'neutral' };
+      return { label: 'Queued', tone: 'neutral', icon: 'clock' };
     case 'succeeded':
-      return { label: 'Succeeded', tone: 'success' };
+      return { label: 'Succeeded', tone: 'success', icon: 'check' };
     case 'failed':
-      return { label: 'Failed', tone: 'danger' };
+      return { label: 'Failed', tone: 'danger', icon: 'alert' };
     case 'timed_out':
-      return { label: 'Timed out', tone: 'warning' };
+      return { label: 'Timed out', tone: 'warning', icon: 'alert' };
     case 'cancelled':
       return { label: 'Cancelled', tone: 'muted' };
     case 'retired':
     default:
       return { label: 'Retired', tone: 'muted' };
   }
+}
+
+function useLiveElapsedMs(startedAt: string, active: boolean): number | null {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!active) return undefined;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active, startedAt]);
+
+  if (!active) return null;
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start)) return null;
+  return Math.max(0, nowMs - start);
 }
 
 export function formatRunDuration(ms?: number | null): string {
@@ -107,6 +128,8 @@ export function LiveRunCard({
   const {
     agents,
     caller,
+    threads,
+    items,
     openRunInspector,
     cancelRun,
     showToast,
@@ -122,6 +145,12 @@ export function LiveRunCard({
   const active = isRunActive(run.state);
   const badge = runStateBadge(run);
   const latestPreview = useMemo(() => summarizeLatestEvent(events), [events]);
+  const liveElapsedMs = useLiveElapsedMs(run.started_at, active);
+  const displayedDurationMs = active ? liveElapsedMs : run.duration_ms;
+  const scopeLabel = useMemo(
+    () => resolveRunScopeLabel(run.scope_key, threads, items),
+    [items, run.scope_key, threads],
+  );
 
   const canCancel =
     active &&
@@ -200,7 +229,7 @@ export function LiveRunCard({
               <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
                 {displayName}
               </Text>
-              <Badge label={badge.label} tone={badge.tone} />
+              <Badge label={badge.label} tone={badge.tone} icon={badge.icon} />
               {active && !run.cancel_requested_at ? (
                 <ActivityIndicator size="small" color={colors.accent} />
               ) : null}
@@ -213,8 +242,11 @@ export function LiveRunCard({
                 flexWrap: 'wrap',
               }}
             >
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {formatRunScope(run.scope_key)}
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textSecondary, fontWeight: '600', flexShrink: 1 }]}
+              >
+                {scopeLabel}
               </Text>
               <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
@@ -304,13 +336,13 @@ export function LiveRunCard({
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' }}>
           <RelativeTime
-            iso={run.started_at}
-            prefix="Started "
+            iso={!active && run.finished_at ? run.finished_at : run.started_at}
+            prefix={!active && run.finished_at ? 'Finished ' : 'Started '}
             style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
           />
-          {run.duration_ms != null ? (
+          {displayedDurationMs != null ? (
             <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
-              {`· ${formatRunDuration(run.duration_ms)}`}
+              {`· ${formatRunDuration(displayedDurationMs)}`}
             </Text>
           ) : null}
           {totalTokens != null ? (
@@ -326,7 +358,9 @@ export function LiveRunCard({
         </View>
 
         <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontWeight: '600' }]}>
-          {run.event_count > 0 ? `${run.event_count} events · Inspect` : 'Inspect timeline'}
+          {run.event_count > 0
+            ? `${run.event_count} ${run.event_count === 1 ? 'event' : 'events'} · Inspect`
+            : 'Inspect timeline'}
         </Text>
       </View>
     </Pressable>

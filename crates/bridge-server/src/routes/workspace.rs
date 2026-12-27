@@ -195,6 +195,15 @@ pub async fn get_bootstrap(
             ..Default::default()
         })
         .await?;
+    let recent_runs = state
+        .store
+        .query_dispatch_runs(bridge_core::DispatchRunFilter {
+            project_slug: active_project.clone(),
+            active_only: false,
+            limit: Some(24),
+            ..Default::default()
+        })
+        .await?;
     let dispatch = json!({
         "control": control,
         "routes": routes,
@@ -202,6 +211,7 @@ pub async fn get_bootstrap(
         "agent_settings": agent_settings,
         "project_settings": project_settings,
         "active_runs": active_runs,
+        "recent_runs": recent_runs,
     });
 
     let messages = state

@@ -29,6 +29,7 @@ import {
   type PushPermissionState,
 } from '@/lib/notifications';
 import { readPref, writePref } from '@/lib/prefs-storage';
+import { reconcileAuthoritativeRuns } from '@/lib/run-lifecycle';
 import { startWebSseStream } from '@/lib/sse';
 import type {
   AcceptanceCriterion,
@@ -979,8 +980,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             reconcileByJson(prev, data.dispatch!.project_settings ?? []),
           );
         }
-        if (data.dispatch.active_runs) {
-          setActiveRuns((prev) => mergeRunList(prev, data.dispatch!.active_runs ?? []));
+        if (data.dispatch.active_runs || data.dispatch.recent_runs) {
+          const authActive = data.dispatch.active_runs ?? [];
+          const authRecent = data.dispatch.recent_runs ?? [];
+          setActiveRuns((prev) =>
+            reconcileByJson(
+              prev,
+              reconcileAuthoritativeRuns(
+                prev,
+                authActive,
+                authRecent,
+                resolvedProject || null,
+                MAX_CACHED_RUNS,
+              ),
+            ),
+          );
         }
       }
       if (data.agent_telemetry) {
@@ -1423,27 +1437,54 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           applyBootstrap(boot, { preserveOlder: true });
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
         } else {
-          const [newMsgs, newReads, activeTyping] = await Promise.all([
+          const proj = activeProjectRef.current || undefined;
+          const hasLiveRuns = activeRunsRef.current.some((r) => isRunActiveState(r.state));
+          const shouldPollRuns = hasLiveRuns || tickCount % 2 === 0;
+          const [newMsgs, newReads, activeTyping, liveRunsRes, recentRunsRes] = await Promise.all([
             api.listMessages({
-              project: activeProjectRef.current || undefined,
+              project: proj,
               since_seq: latestSeqRef.current,
               limit: 100,
             }),
             api.listMessageReads({
-              project: activeProjectRef.current || undefined,
+              project: proj,
               since: latestReadAtRef.current || undefined,
               limit: 200,
             }),
             api
               .listTyping({
-                project: activeProjectRef.current || undefined,
+                project: proj,
               })
               .catch(() => null),
+            shouldPollRuns
+              ? api.listRuns({ project: proj, active: true, limit: 50 }).catch(() => null)
+              : Promise.resolve(null),
+            shouldPollRuns
+              ? api.listRuns({ project: proj, limit: 20 }).catch(() => null)
+              : Promise.resolve(null),
           ]);
           if (cancelled) return;
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
           if (activeTyping !== null) {
             setTypingIndicators((prev) => pruneAndReconcileTyping(prev, activeTyping));
+          }
+          if (liveRunsRes !== null || recentRunsRes !== null) {
+            const authActive =
+              liveRunsRes?.runs ??
+              (recentRunsRes?.runs ?? []).filter((r) => isRunActiveState(r.state));
+            const authRecent = recentRunsRes?.runs ?? [];
+            setActiveRuns((prev) =>
+              reconcileByJson(
+                prev,
+                reconcileAuthoritativeRuns(
+                  prev,
+                  authActive,
+                  authRecent,
+                  proj ?? null,
+                  MAX_CACHED_RUNS,
+                ),
+              ),
+            );
           }
           if (newReads.length > 0) {
             for (const r of newReads) {
@@ -2329,7 +2370,36 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }) => {
       const res = await api.listRuns(params);
       const runs = res.runs ?? [];
-      if (runs.length > 0) {
+      const isUnscopedActiveQuery =
+        Boolean(params?.active) && !params?.scope_key && !params?.agent_id && !params?.state;
+      const isUnscopedAllQuery =
+        !params?.active && !params?.scope_key && !params?.agent_id && !params?.state;
+      if (isUnscopedActiveQuery) {
+        setActiveRuns((prev) =>
+          reconcileByJson(
+            prev,
+            reconcileAuthoritativeRuns(prev, runs, [], params?.project ?? null, MAX_CACHED_RUNS),
+          ),
+        );
+      } else if (isUnscopedAllQuery) {
+        const limit = params?.limit ?? 50;
+        if (runs.length < limit) {
+          setActiveRuns((prev) =>
+            reconcileByJson(
+              prev,
+              reconcileAuthoritativeRuns(
+                prev,
+                runs.filter((r) => isRunActiveState(r.state)),
+                runs,
+                params?.project ?? null,
+                MAX_CACHED_RUNS,
+              ),
+            ),
+          );
+        } else if (runs.length > 0) {
+          setActiveRuns((prev) => mergeRunList(prev, runs));
+        }
+      } else if (runs.length > 0) {
         setActiveRuns((prev) => mergeRunList(prev, runs));
       }
       return runs;

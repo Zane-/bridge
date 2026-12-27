@@ -604,6 +604,63 @@ pub struct CreateApproval {
     pub source: MessageSource,
 }
 
+/// Deserializes a field so that "absent" (`None`) and explicit `null` (`Some(None)`) differ.
+// `Option<Option<T>>` is the standard serde idiom for JSON merge-patch tri-state fields.
+#[allow(clippy::option_option)]
+fn tri_state<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
+
+/// Merge-patch input for [`BridgeStore::patch_project_dispatch_settings`]: an omitted field is
+/// left unchanged, an explicit `null` clears the override (inherit `dispatch.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::option_option)]
+pub struct ProjectDispatchSettingsPatch {
+    /// Auto-dispatch on/off override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub enabled: Option<Option<bool>>,
+    /// Autonomous-mode override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub allow_agent_worktree_edit: Option<Option<bool>>,
+    /// Per-turn permission cap override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub max_permission_profile: Option<Option<PermissionProfile>>,
+    /// Agent allow-list override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub allowed_agents: Option<Option<Vec<String>>>,
+    /// Triage lead override.
+    #[serde(default, deserialize_with = "tri_state")]
+    pub lead_agent: Option<Option<String>>,
+}
+
+impl ProjectDispatchSettingsPatch {
+    /// Applies the patch on top of `current`.
+    #[must_use]
+    pub fn apply(self, mut current: ProjectDispatchSettings) -> ProjectDispatchSettings {
+        if let Some(v) = self.enabled {
+            current.enabled = v;
+        }
+        if let Some(v) = self.allow_agent_worktree_edit {
+            current.allow_agent_worktree_edit = v;
+        }
+        if let Some(v) = self.max_permission_profile {
+            current.max_permission_profile = v;
+        }
+        if let Some(v) = self.allowed_agents {
+            current.allowed_agents = v;
+        }
+        if let Some(v) = self.lead_agent {
+            current.lead_agent = v;
+        }
+        current
+    }
+}
+
 /// Input for [`BridgeStore::decide_approval`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideApproval {
@@ -1177,16 +1234,17 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Replaces (full-row write, not a merge) the per-project auto-routing overrides for
-    /// `settings.project_slug`. Callers apply PATCH semantics before calling this.
-    async fn put_project_dispatch_settings(
+    /// Atomically applies a merge-patch to the per-project auto-routing overrides for
+    /// `project_slug` (read + merge + write in one transaction).
+    async fn patch_project_dispatch_settings(
         &self,
-        settings: ProjectDispatchSettings,
+        project_slug: &str,
+        patch: ProjectDispatchSettingsPatch,
         updated_by: &str,
     ) -> BridgeResult<ProjectDispatchSettings> {
-        let _ = (settings, updated_by);
+        let _ = (project_slug, patch, updated_by);
         Err(crate::BridgeError::Storage(
-            "put_project_dispatch_settings is not implemented for this store".to_string(),
+            "patch_project_dispatch_settings is not implemented for this store".to_string(),
         ))
     }
 

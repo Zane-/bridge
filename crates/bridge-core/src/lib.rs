@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod github_repo;
 pub mod handoff;
 pub mod store;
 pub mod time;
@@ -15,6 +16,10 @@ pub use auth::{
 };
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use error::{BridgeError, BridgeResult};
+pub use github_repo::{
+    CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,
+    is_valid_project_slug, slug_from_repo_name,
+};
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
     build_handoff_packet,
@@ -28,10 +33,11 @@ pub use store::{
     DispatchRouteFilter, ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES,
     MAX_DECISION_OPTIONS, MAX_DECISION_OTHER_CHARS, MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage,
-    ReadMessagesFilter, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReviewQueueFilter, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview, THREAD_OP_EXTERNAL_REF_PREFIX,
-    ThreadFilter, UpdateItem, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref,
+    ProjectDispatchSettingsPatch, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
+    ReleaseItem, ReleaseLock, ReviewQueueFilter, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview,
+    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateItem, UpdateNotificationPreferences,
+    UpdateThread, UpsertProject, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel,
+    thread_op_external_ref,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,

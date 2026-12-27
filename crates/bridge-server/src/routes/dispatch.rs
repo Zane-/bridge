@@ -6,8 +6,8 @@ use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings, SessionRoute,
-    SessionState,
+    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, SessionRoute, SessionState,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -79,64 +79,14 @@ pub async fn list_project_settings(
     Ok(Json(state.store.list_project_dispatch_settings().await?))
 }
 
-/// Deserializes a field so that "absent" (`None`) and explicit `null` (`Some(None)`) differ.
-// `Option<Option<T>>` is the standard serde idiom for JSON merge-patch tri-state fields.
-#[allow(clippy::option_option)]
-fn tri_state<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(de).map(Some)
-}
-
-/// PATCH body for `/api/dispatch/projects/{slug}`: an omitted field is left unchanged, an
-/// explicit `null` clears the override (inherit `dispatch.toml`).
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(clippy::option_option)]
-pub struct UpdateProjectDispatchSettingsRequest {
-    #[serde(default, deserialize_with = "tri_state")]
-    pub enabled: Option<Option<bool>>,
-    #[serde(default, deserialize_with = "tri_state")]
-    pub allow_agent_worktree_edit: Option<Option<bool>>,
-    #[serde(default, deserialize_with = "tri_state")]
-    pub max_permission_profile: Option<Option<PermissionProfile>>,
-    #[serde(default, deserialize_with = "tri_state")]
-    pub allowed_agents: Option<Option<Vec<String>>>,
-    #[serde(default, deserialize_with = "tri_state")]
-    pub lead_agent: Option<Option<String>>,
-}
-
-impl UpdateProjectDispatchSettingsRequest {
-    /// Applies PATCH semantics on top of the currently stored row.
-    #[must_use]
-    pub fn apply(self, mut current: ProjectDispatchSettings) -> ProjectDispatchSettings {
-        if let Some(v) = self.enabled {
-            current.enabled = v;
-        }
-        if let Some(v) = self.allow_agent_worktree_edit {
-            current.allow_agent_worktree_edit = v;
-        }
-        if let Some(v) = self.max_permission_profile {
-            current.max_permission_profile = v;
-        }
-        if let Some(v) = self.allowed_agents {
-            current.allowed_agents = v;
-        }
-        if let Some(v) = self.lead_agent {
-            current.lead_agent = v;
-        }
-        current
-    }
-}
-
-/// `PATCH /api/dispatch/projects/{slug}` (admin only)
+/// `PATCH /api/dispatch/projects/{slug}` (admin only). Merge-patch: an omitted field is left
+/// unchanged, an explicit `null` clears the override (inherit `dispatch.toml`). The store
+/// applies it atomically.
 pub async fn update_project_settings(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(slug): Path<String>,
-    Json(body): Json<UpdateProjectDispatchSettingsRequest>,
+    Json(body): Json<ProjectDispatchSettingsPatch>,
 ) -> ApiResult<Json<ProjectDispatchSettings>> {
     let caller = extract_caller(caller_ext)?;
     require_admin(&caller)?;
@@ -144,19 +94,9 @@ pub async fn update_project_settings(
     if state.store.get_project(&slug).await?.is_none() {
         return Err(BridgeError::NotFound(format!("project '{slug}' not found")).into());
     }
-    let current = state
-        .store
-        .list_project_dispatch_settings()
-        .await?
-        .into_iter()
-        .find(|s| s.project_slug == slug)
-        .unwrap_or_else(|| ProjectDispatchSettings {
-            project_slug: slug.clone(),
-            ..Default::default()
-        });
     let updated = state
         .store
-        .put_project_dispatch_settings(body.apply(current), &caller.agent_id)
+        .patch_project_dispatch_settings(&slug, body, &caller.agent_id)
         .await?;
     Ok(Json(updated))
 }

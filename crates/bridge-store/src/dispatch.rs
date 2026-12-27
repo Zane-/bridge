@@ -4,8 +4,8 @@
 use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings, SessionRoute,
-    SessionState, now_rfc3339,
+    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, SessionRoute, SessionState, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -606,13 +606,36 @@ fn normalize_project_dispatch_settings(
     Ok(settings)
 }
 
-pub(crate) fn put_project_dispatch_settings(
+/// Applies a merge-patch to one project's settings row in a single `IMMEDIATE` transaction, so
+/// concurrent admin patch requests touching different fields never clobber each other.
+pub(crate) fn patch_project_dispatch_settings(
     conn: &mut Connection,
-    settings: ProjectDispatchSettings,
+    project_slug: &str,
+    patch: ProjectDispatchSettingsPatch,
     updated_by: &str,
 ) -> BridgeResult<ProjectDispatchSettings> {
     let actor = require_non_empty("updated_by", updated_by)?.to_string();
-    let mut row = normalize_project_dispatch_settings(settings)?;
+    let slug = require_non_empty("project_slug", project_slug)?.to_ascii_lowercase();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin patch_project_dispatch_settings tx", &err))?;
+    let current = tx
+        .query_row(
+            &format!(
+                "SELECT {PROJECT_SETTINGS_COLUMNS} FROM dispatch_project_settings
+                 WHERE project_slug = ?1"
+            ),
+            params![&slug],
+            |row| Ok(row_to_project_settings(row)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query dispatch_project_settings", &err))?
+        .transpose()?
+        .unwrap_or_else(|| ProjectDispatchSettings {
+            project_slug: slug.clone(),
+            ..Default::default()
+        });
+    let mut row = normalize_project_dispatch_settings(patch.apply(current))?;
     row.updated_at = Some(now_rfc3339());
     row.updated_by = Some(actor);
     let agents_json = row
@@ -620,7 +643,7 @@ pub(crate) fn put_project_dispatch_settings(
         .as_ref()
         .map(|list| encode_json("dispatch_project_settings.allowed_agents_json", list))
         .transpose()?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO dispatch_project_settings (
             project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
             allowed_agents_json, lead_agent, updated_at, updated_by
@@ -645,6 +668,8 @@ pub(crate) fn put_project_dispatch_settings(
         ],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit patch_project_dispatch_settings tx", &err))?;
     Ok(row)
 }
 

@@ -1,0 +1,333 @@
+import type {
+  DiffFile,
+  DiffLine,
+  FindingSeverity,
+  ReviewFinding,
+  ReviewRecord,
+  ReviewVerdict,
+} from '@/types/bridge';
+
+export interface ParsedFileLineRef {
+  path: string;
+  startLine: number | null;
+  endLine: number | null;
+}
+
+export interface AnchoredFinding {
+  id: string;
+  reviewId: string;
+  reviewerId: string;
+  reviewerModel?: string | null;
+  verdict: ReviewVerdict;
+  reviewHeadSha: string;
+  createdAt: string;
+  isOldHead: boolean;
+  finding: ReviewFinding;
+  matchedPath: string | null;
+  anchorLine: number | null;
+}
+
+export interface FileAnchors {
+  /** Findings keyed by `"${hunkIndex}:${lineIndex}"` so inline cards render right under the matched diff line. */
+  byLineKey: Record<string, AnchoredFinding[]>;
+  /** Findings matched to this file whose line wasn't inside a visible hunk (or had no line number). */
+  fileLevel: AnchoredFinding[];
+  totalCount: number;
+  currentHeadCount: number;
+  highestSeverity: FindingSeverity | null;
+}
+
+export interface DiffAnchorIndex {
+  byFilePath: Record<string, FileAnchors>;
+  unmatched: AnchoredFinding[];
+  totalAnchored: number;
+  currentHeadAnchored: number;
+  oldHeadCount: number;
+}
+
+const SEVERITY_RANK: Record<FindingSeverity, number> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+export function severityRank(sev: FindingSeverity): number {
+  return SEVERITY_RANK[sev] ?? 0;
+}
+
+export function normalizeDiffPath(raw: string): string {
+  let s = raw.trim().replace(/^['"`]+|['"`]+$/g, '');
+  s = s.replace(/\\/g, '/');
+  while (s.startsWith('./')) s = s.slice(2);
+  while (s.startsWith('/')) s = s.slice(1);
+  if (s.startsWith('a/') || s.startsWith('b/')) {
+    s = s.slice(2);
+  }
+  return s;
+}
+
+/**
+ * Parses Bridge review `file_line` strings into one or more `(path, startLine, endLine)` refs.
+ * Supports real-world review formats such as:
+ * - `crates/bridge-core/src/autopilot.rs:413-434`
+ * - `app/src/components/autopilots-view.tsx:324-356,584`
+ * - `crates/foo.rs:10 + crates/bar.rs:20-30`
+ * - `crates/bridge-store/src/autopilots.rs:last_autopilot_fired_at_for_scope`
+ * - `crates/bridge-core/src/autopilot.rs (UpdateAutopilotRule.target_agent)`
+ */
+export function parseFileLineReferences(fileLine: string): ParsedFileLineRef[] {
+  const raw = fileLine.trim();
+  if (!raw) return [];
+
+  const refs: ParsedFileLineRef[] = [];
+  const segments = raw.split(/\s+\+\s+/);
+
+  for (const segment of segments) {
+    const cleaned = segment
+      .trim()
+      .replace(/^['"`]+|['"`]+$/g, '')
+      .replace(/\s*\([^)]*\)\s*/g, ' ')
+      .trim();
+    if (!cleaned) continue;
+
+    // Match path with an extension (or slash-separated repo path), plus optional :line(-end)(,extra)
+    const match = cleaned.match(
+      /([A-Za-z0-9_.\-/]+(?:\/[A-Za-z0-9_.\-]+|\.[A-Za-z0-9_]+))(?::(\d+)(?:-(\d+))?(?:,\d+(?:-\d+)?)*)?/,
+    );
+    if (!match) continue;
+
+    const path = normalizeDiffPath(match[1]);
+    if (!path) continue;
+    const startLine = match[2] ? Number.parseInt(match[2], 10) : null;
+    const endLine = match[3] ? Number.parseInt(match[3], 10) : startLine;
+
+    refs.push({
+      path,
+      startLine: Number.isFinite(startLine) ? startLine : null,
+      endLine: Number.isFinite(endLine) ? endLine : null,
+    });
+  }
+
+  return refs;
+}
+
+function findMatchingDiffFile(
+  refPath: string,
+  files: DiffFile[],
+  normPathToFile: Map<string, DiffFile>,
+): DiffFile | null {
+  const norm = normalizeDiffPath(refPath);
+  const direct = normPathToFile.get(norm);
+  if (direct) return direct;
+
+  // Fallback: match unique suffix (e.g. `autopilots-view.tsx` -> `app/src/components/autopilots-view.tsx`).
+  const suffixMatches = files.filter((f) => {
+    const np = normalizeDiffPath(f.path);
+    const op = f.old_path ? normalizeDiffPath(f.old_path) : null;
+    return (
+      np === norm ||
+      np.endsWith(`/${norm}`) ||
+      (op !== null && (op === norm || op.endsWith(`/${norm}`)))
+    );
+  });
+  return suffixMatches.length === 1 ? suffixMatches[0] : null;
+}
+
+function findBestLineKeyInFile(
+  file: DiffFile,
+  startLine: number,
+  endLine: number | null,
+): { lineKey: string; anchorLine: number } | null {
+  const rangeEnd = endLine !== null && endLine >= startLine ? endLine : startLine;
+
+  // Pass 1: exact match on `new_line === startLine`
+  for (let hIdx = 0; hIdx < file.hunks.length; hIdx += 1) {
+    const hunk = file.hunks[hIdx];
+    for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+      const line: DiffLine = hunk.lines[lIdx];
+      if (line.new_line === startLine) {
+        return { lineKey: `${hIdx}:${lIdx}`, anchorLine: startLine };
+      }
+    }
+  }
+
+  // Pass 2: any `new_line` within `[startLine, rangeEnd]`
+  for (let hIdx = 0; hIdx < file.hunks.length; hIdx += 1) {
+    const hunk = file.hunks[hIdx];
+    for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+      const line: DiffLine = hunk.lines[lIdx];
+      if (
+        typeof line.new_line === 'number' &&
+        line.new_line >= startLine &&
+        line.new_line <= rangeEnd
+      ) {
+        return { lineKey: `${hIdx}:${lIdx}`, anchorLine: line.new_line };
+      }
+    }
+  }
+
+  // Pass 3: deleted/old line within `[startLine, rangeEnd]`
+  for (let hIdx = 0; hIdx < file.hunks.length; hIdx += 1) {
+    const hunk = file.hunks[hIdx];
+    for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+      const line: DiffLine = hunk.lines[lIdx];
+      if (
+        typeof line.old_line === 'number' &&
+        line.old_line >= startLine &&
+        line.old_line <= rangeEnd
+      ) {
+        return { lineKey: `${hIdx}:${lIdx}`, anchorLine: line.old_line };
+      }
+    }
+  }
+
+  return null;
+}
+
+function sortFindings(list: AnchoredFinding[]): void {
+  list.sort((a, b) => {
+    if (a.isOldHead !== b.isOldHead) return a.isOldHead ? 1 : -1;
+    const sevDiff = severityRank(b.finding.severity) - severityRank(a.finding.severity);
+    if (sevDiff !== 0) return sevDiff;
+    return b.createdAt.localeCompare(a.createdAt);
+  });
+}
+
+/**
+ * Indexes all findings from `reviews` onto `files` (pinning against `diffHeadSha`).
+ * When `includeOldHead` is false, findings from older heads are counted in `oldHeadCount`
+ * but omitted from inline overlays until toggled on.
+ */
+export function indexReviewFindingsOnDiff(
+  files: DiffFile[],
+  reviews: ReviewRecord[],
+  diffHeadSha: string,
+  includeOldHead: boolean,
+): DiffAnchorIndex {
+  const normHead = diffHeadSha.trim().toLowerCase();
+  const byFilePath: Record<string, FileAnchors> = {};
+  const normPathToFile = new Map<string, DiffFile>();
+
+  for (const file of files) {
+    byFilePath[file.path] = {
+      byLineKey: {},
+      fileLevel: [],
+      totalCount: 0,
+      currentHeadCount: 0,
+      highestSeverity: null,
+    };
+    normPathToFile.set(normalizeDiffPath(file.path), file);
+    if (file.old_path) {
+      const normOld = normalizeDiffPath(file.old_path);
+      if (!normPathToFile.has(normOld)) {
+        normPathToFile.set(normOld, file);
+      }
+    }
+  }
+
+  const unmatched: AnchoredFinding[] = [];
+  let totalAnchored = 0;
+  let currentHeadAnchored = 0;
+  let oldHeadCount = 0;
+
+  for (const review of reviews) {
+    const revSha = (review.head_sha || '').trim().toLowerCase();
+    const isOldHead = Boolean(normHead && revSha && revSha !== normHead);
+
+    for (let fIdx = 0; fIdx < review.findings.length; fIdx += 1) {
+      const finding = review.findings[fIdx];
+      if (isOldHead) {
+        oldHeadCount += 1;
+        if (!includeOldHead) continue;
+      }
+
+      const refs = parseFileLineReferences(finding.file_line);
+      let matchedAnyFile = false;
+
+      for (let rIdx = 0; rIdx < refs.length; rIdx += 1) {
+        const ref = refs[rIdx];
+        const targetFile = findMatchingDiffFile(ref.path, files, normPathToFile);
+        if (!targetFile) continue;
+
+        const bucket = byFilePath[targetFile.path];
+        const lineMatch =
+          ref.startLine !== null
+            ? findBestLineKeyInFile(targetFile, ref.startLine, ref.endLine)
+            : null;
+
+        const anchored: AnchoredFinding = {
+          id: `${review.id}:${fIdx}:${rIdx}`,
+          reviewId: review.id,
+          reviewerId: review.reviewer_id,
+          reviewerModel: review.reviewer_model,
+          verdict: review.verdict,
+          reviewHeadSha: review.head_sha,
+          createdAt: review.created_at,
+          isOldHead,
+          finding,
+          matchedPath: targetFile.path,
+          anchorLine: lineMatch ? lineMatch.anchorLine : ref.startLine,
+        };
+
+        if (lineMatch) {
+          if (!bucket.byLineKey[lineMatch.lineKey]) {
+            bucket.byLineKey[lineMatch.lineKey] = [];
+          }
+          bucket.byLineKey[lineMatch.lineKey].push(anchored);
+        } else {
+          bucket.fileLevel.push(anchored);
+        }
+
+        bucket.totalCount += 1;
+        if (!isOldHead) {
+          bucket.currentHeadCount += 1;
+        }
+        if (
+          bucket.highestSeverity === null ||
+          severityRank(finding.severity) > severityRank(bucket.highestSeverity)
+        ) {
+          bucket.highestSeverity = finding.severity;
+        }
+
+        if (!matchedAnyFile) {
+          matchedAnyFile = true;
+          totalAnchored += 1;
+          if (!isOldHead) currentHeadAnchored += 1;
+        }
+      }
+
+      if (!matchedAnyFile) {
+        unmatched.push({
+          id: `${review.id}:${fIdx}:unmatched`,
+          reviewId: review.id,
+          reviewerId: review.reviewer_id,
+          reviewerModel: review.reviewer_model,
+          verdict: review.verdict,
+          reviewHeadSha: review.head_sha,
+          createdAt: review.created_at,
+          isOldHead,
+          finding,
+          matchedPath: null,
+          anchorLine: null,
+        });
+      }
+    }
+  }
+
+  for (const bucket of Object.values(byFilePath)) {
+    sortFindings(bucket.fileLevel);
+    for (const list of Object.values(bucket.byLineKey)) {
+      sortFindings(list);
+    }
+  }
+  sortFindings(unmatched);
+
+  return {
+    byFilePath,
+    unmatched,
+    totalAnchored,
+    currentHeadAnchored,
+    oldHeadCount,
+  };
+}

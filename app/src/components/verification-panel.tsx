@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
 
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -358,7 +358,14 @@ export function VerificationPanel({
 
   const sha8 = shortSha(validSha, 8);
   const canTrigger = caller?.role !== 'read_only' && configuredSuites.length > 0;
+  const allVerified = summary.status === 'verified';
   const hasAnyRun = summary.rows.some((r) => r.latestRun !== null);
+  const mainForce = allVerified;
+  const mainLabel = allVerified
+    ? 'Re-run all'
+    : hasAnyRun
+      ? 'Verify remaining'
+      : 'Verify head';
 
   const handleRun = async (opts?: { suites?: string[]; force?: boolean }) => {
     if (!canTrigger || triggering) return;
@@ -439,7 +446,7 @@ export function VerificationPanel({
             <Pressable
               accessibilityRole="button"
               disabled={triggering}
-              onPress={() => void handleRun({ force: hasAnyRun })}
+              onPress={() => void handleRun({ force: mainForce })}
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -447,8 +454,8 @@ export function VerificationPanel({
                 minHeight: 32,
                 paddingHorizontal: spacing.md,
                 borderRadius: radius.full,
-                backgroundColor: hasAnyRun ? colors.surfaceRaised : colors.accent,
-                borderWidth: hasAnyRun ? 1 : 0,
+                backgroundColor: allVerified ? colors.surfaceRaised : colors.accent,
+                borderWidth: allVerified ? 1 : 0,
                 borderColor: colors.border,
                 opacity: triggering ? 0.55 : pressed ? 0.8 : 1,
               })}
@@ -456,25 +463,25 @@ export function VerificationPanel({
               {triggering ? (
                 <ActivityIndicator
                   size="small"
-                  color={hasAnyRun ? colors.accent : colors.onAccent}
+                  color={allVerified ? colors.accent : colors.onAccent}
                 />
               ) : (
                 <Icon
                   name="refresh"
                   size={12}
-                  color={hasAnyRun ? colors.accent : colors.onAccent}
+                  color={allVerified ? colors.accent : colors.onAccent}
                 />
               )}
               <Text
                 style={[
                   typography.caption,
                   {
-                    color: hasAnyRun ? colors.text : colors.onAccent,
+                    color: allVerified ? colors.text : colors.onAccent,
                     fontWeight: '700',
                   },
                 ]}
               >
-                {hasAnyRun ? 'Re-run all' : 'Verify head'}
+                {mainLabel}
               </Text>
             </Pressable>
           </View>
@@ -645,63 +652,99 @@ export function VerificationPanel({
                 </View>
 
                 {isExpanded && hasLogs && displayRun ? (
-                  <View
-                    style={{
-                      backgroundColor: colors.codeBg,
-                      borderRadius: radius.sm,
-                      borderWidth: 1,
-                      borderColor: colors.borderSubtle,
-                      padding: spacing.sm,
-                      gap: spacing.xs,
-                    }}
-                  >
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                      }}
-                    >
-                      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                        {isStale ? 'Previous suite output tail (command changed)' : 'Sanitized hub output tail'}
-                      </Text>
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() => void copyText(displayRun.log_tail, `Copied ${row.suite} log`)}
-                        style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-                      >
-                        <Icon name="copy" size={12} color={colors.accent} />
-                        <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                          Copy
-                        </Text>
-                      </Pressable>
-                    </View>
-                    <ScrollView
-                      horizontal
-                      style={{ maxHeight: 220 }}
-                      nestedScrollEnabled
-                    >
-                      <Text
-                        selectable
-                        style={[
-                          typography.mono,
-                          {
-                            color: colors.textSecondary,
-                            fontSize: 11.5,
-                            lineHeight: 16,
-                          },
-                        ]}
-                      >
-                        {displayRun.log_tail}
-                      </Text>
-                    </ScrollView>
-                  </View>
+                  <VerificationLogDrawer
+                    suite={row.suite}
+                    isStale={isStale}
+                    logTail={displayRun.log_tail}
+                    onCopy={() => void copyText(displayRun.log_tail, `Copied ${row.suite} log`)}
+                  />
                 ) : null}
               </View>
             );
           })}
         </View>
       )}
+    </View>
+  );
+}
+
+function VerificationLogDrawer({
+  suite,
+  isStale,
+  logTail,
+  onCopy,
+}: {
+  suite: string;
+  isStale: boolean;
+  logTail: string;
+  onCopy: () => void;
+}) {
+  const { colors } = useAppTheme();
+  const verticalScrollRef = useRef<ScrollView>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      verticalScrollRef.current?.scrollToEnd({ animated: false });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [logTail]);
+
+  return (
+    <View
+      style={{
+        backgroundColor: colors.codeBg,
+        borderRadius: radius.sm,
+        borderWidth: 1,
+        borderColor: colors.borderSubtle,
+        padding: spacing.sm,
+        gap: spacing.xs,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+        }}
+      >
+        <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+          {isStale
+            ? `Previous ${suite} output tail (command changed)`
+            : 'Sanitized hub output tail'}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={onCopy}
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+        >
+          <Icon name="copy" size={12} color={colors.accent} />
+          <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+            Copy
+          </Text>
+        </Pressable>
+      </View>
+      <ScrollView
+        ref={verticalScrollRef}
+        style={{ maxHeight: 240 }}
+        nestedScrollEnabled
+        onContentSizeChange={() => verticalScrollRef.current?.scrollToEnd({ animated: false })}
+      >
+        <ScrollView horizontal nestedScrollEnabled>
+          <Text
+            selectable
+            style={[
+              typography.mono,
+              {
+                color: colors.textSecondary,
+                fontSize: 11.5,
+                lineHeight: 16,
+              },
+            ]}
+          >
+            {logTail}
+          </Text>
+        </ScrollView>
+      </ScrollView>
     </View>
   );
 }

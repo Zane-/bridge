@@ -1034,4 +1034,53 @@ export type HubEvent =
       };
     };
 
+export type DiffSource = 'local_git' | 'github';
+
+export type DiffFileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'binary';
+
+export type DiffLineKind = 'context' | 'add' | 'del';
+
+export interface DiffLine {
+  kind: DiffLineKind;
+  old_line?: number | null;
+  new_line?: number | null;
+  text: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  lines: DiffLine[];
+}
+
+export interface DiffFile {
+  path: string;
+  old_path?: string | null;
+  status: DiffFileStatus;
+  binary: boolean;
+  additions: number;
+  deletions: number;
+  truncated: boolean;
+  hunks: DiffHunk[];
+}
+
+export interface ItemDiffResponse {
+  item_id: string;
+  pr_number?: number | null;
+  base_ref: string;
+  base_sha?: string | null;
+  head_sha: string;
+  source: DiffSource;
+  stale: boolean;
+  current_head_sha?: string | null;
+  truncated: boolean;
+  total_files: number;
+  total_additions: number;
+  total_deletions: number;
+  files: DiffFile[];
+}
+
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

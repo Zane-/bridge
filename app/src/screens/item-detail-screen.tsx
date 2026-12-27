@@ -22,6 +22,7 @@ import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { InlineApprovalAuditChip } from '@/components/message-row';
+import { PrDiffViewer } from '@/components/pr-diff-viewer';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
 import { VerificationPanel } from '@/components/verification-panel';
@@ -395,6 +396,21 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
       }
     },
     [item, postMessage, sendingComment, showToast],
+  );
+
+  const handleCommentOnDiffLine = useCallback(
+    (filePath: string, lineNumber: number | null) => {
+      const ref = lineNumber !== null ? `${filePath}:${lineNumber}` : filePath;
+      const tag = `\`${ref}\` `;
+      setCommentText((prev) => {
+        if (!prev.trim()) return tag;
+        if (prev.includes(ref)) return prev;
+        return `${prev.trimEnd()}\n${tag}`;
+      });
+      composerRef.current?.focus();
+      showToast(`Drafting comment on ${ref}`, 'info');
+    },
+    [showToast],
   );
 
   const acList = item?.acceptance_criteria ?? [];
@@ -1400,6 +1416,15 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             {/* Hub-Executed Verified Runs Panel */}
             {item.head_sha ? (
               <VerificationPanel projectSlug={item.project_slug} sha={item.head_sha} />
+            ) : null}
+
+            {/* In-App PR Diff & Anchored Review Findings Viewer */}
+            {item.kind === 'pr' ? (
+              <PrDiffViewer
+                item={item}
+                reviews={reviews}
+                onCommentOnLine={handleCommentOnDiffLine}
+              />
             ) : null}
 
             {/* Lease / Ownership Bar */}

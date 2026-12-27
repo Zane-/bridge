@@ -2,7 +2,7 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, ItemStatus, ReviewFinding, ReviewQueueFilter, ReviewRecord,
-    ReviewVerdict, SubmitReview, WorkItem, now_rfc3339,
+    ReviewVerdict, SubmitReview, WorkItem, known_model_family, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, TransactionBehavior, params, params_from_iter};
@@ -284,12 +284,41 @@ pub(crate) fn review_queue(
     Ok(items)
 }
 
-/// Case-insensitive bidirectional substring check for matching author vs reviewer model families.
+/// Whether author and reviewer models belong to the same family, using the same vendor
+/// classification as the auto-merge cross-model gate (`bridge_core::model_family`).
+///
+/// When neither model is a known vendor, falls back to a case-insensitive bidirectional
+/// substring check so e.g. `llama` and `llama-4` still count as the same family.
 fn models_match(author_model: &str, reviewer_model: &str) -> bool {
     let author = author_model.trim().to_ascii_lowercase();
     let reviewer = reviewer_model.trim().to_ascii_lowercase();
     if author.is_empty() || reviewer.is_empty() {
         return false;
     }
-    author.contains(&reviewer) || reviewer.contains(&author)
+    match (known_model_family(&author), known_model_family(&reviewer)) {
+        (Some(a), Some(r)) => a == r,
+        (None, None) => author.contains(&reviewer) || reviewer.contains(&author),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::models_match;
+
+    #[test]
+    fn models_match_uses_vendor_families() {
+        // Same vendor, different model names: same family (previously missed by substring).
+        assert!(models_match("claude-opus-5-5", "claude-sonnet-5-5"));
+        assert!(models_match("tuppence", "claude-opus-5-5"));
+        assert!(models_match("antigravity", "gemini-neon-high"));
+        // Cross-vendor.
+        assert!(!models_match("claude-opus-5-5", "gemini-neon-high"));
+        assert!(!models_match("gpt-5", "claude-opus-5-5"));
+        // Unknown vendors fall back to substring matching.
+        assert!(models_match("llama", "Llama-4"));
+        assert!(!models_match("llama-4", "mistral-large"));
+        assert!(!models_match("llama-4", "claude-opus-5-5"));
+        assert!(!models_match("", "claude-opus-5-5"));
+    }
 }

@@ -184,8 +184,14 @@ function AuthenticatedFileModal({
           setTruncated(false);
         }
       } catch (err) {
-        if (isAbortError(err)) return;
-        setError(err instanceof Error ? err.message : 'Could not load file');
+        if (signal?.aborted) return;
+        setError(
+          isAbortError(err)
+            ? 'Request timed out'
+            : err instanceof Error
+              ? err.message
+              : 'Could not load file',
+        );
       } finally {
         if (!signal?.aborted) setLoading(false);
       }
@@ -717,8 +723,12 @@ export function FilesViewModal({
           setItems(res.files);
         }
       } catch (err) {
-        if (seq !== requestSeqRef.current || isAbortError(err)) return;
-        const message = err instanceof Error ? err.message : 'Failed to load files';
+        if (seq !== requestSeqRef.current || controller?.signal.aborted) return;
+        const message = isAbortError(err)
+          ? 'Request timed out'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to load files';
         if (append) {
           setLoadMoreError(message);
         } else {

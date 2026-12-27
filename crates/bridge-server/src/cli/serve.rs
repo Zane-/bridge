@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
-use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore, LocalProjectDispatch};
+use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_store::SqliteStore;
 use tokio::net::TcpListener;
@@ -472,7 +472,8 @@ fn dispatch_hub_matches_port(hub_url: &str, bound_port: u16) -> bool {
     port == bound_port
 }
 
-async fn seed_dispatch_agent_settings(
+/// Seeds missing per-agent settings and keeps read-only `permission_profile` aligned with `dispatch.toml`.
+pub(crate) async fn seed_dispatch_agent_settings(
     store: &Arc<dyn BridgeStore>,
     seed_agents: &[bridge_dispatch::AgentDispatchConfig],
 ) {
@@ -519,48 +520,6 @@ async fn seed_dispatch_agent_settings(
     }
 }
 
-/// Per-project `dispatch.toml` values the app shows next to live overrides (display only).
-fn local_project_baseline(cfg: &DispatchConfig) -> BTreeMap<String, LocalProjectDispatch> {
-    cfg.projects
-        .iter()
-        .map(|(slug, p)| {
-            (
-                slug.trim().to_ascii_lowercase(),
-                LocalProjectDispatch {
-                    enabled: p.enabled,
-                    allow_agent_worktree_edit: p.allow_agent_worktree_edit,
-                    lead_agent: p
-                        .lead_agent
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .map(str::to_ascii_lowercase),
-                },
-            )
-        })
-        .collect()
-}
-
-fn populate_dispatch_baseline(baseline: &DispatchBaseline, dispatch_cfg: &DispatchConfig) {
-    baseline.set(local_project_baseline(dispatch_cfg));
-    baseline.set_repo_paths(
-        dispatch_cfg
-            .projects
-            .iter()
-            .map(|(slug, p)| (slug.trim().to_ascii_lowercase(), p.cwd.clone()))
-            .collect(),
-    );
-    baseline.set_model_catalog(bridge_dispatch::curated_model_catalog_for_config(
-        dispatch_cfg,
-    ));
-    let baseline_refresh = baseline.clone();
-    let cfg_for_discovery = dispatch_cfg.clone();
-    tokio::task::spawn_blocking(move || {
-        let discovered = bridge_dispatch::discover_model_catalog(&cfg_for_discovery);
-        baseline_refresh.set_model_catalog(discovered);
-    });
-}
-
 fn maybe_spawn_embedded_dispatcher(
     args: &ServeArgs,
     local_addr: SocketAddr,
@@ -568,16 +527,18 @@ fn maybe_spawn_embedded_dispatcher(
     baseline: &DispatchBaseline,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if args.no_dispatch {
-        info!("Embedded auto-routing session dispatcher disabled (--no-dispatch)");
-        return None;
-    }
-
     let explicit = args.dispatch_config.is_some();
     let config_path = args
         .dispatch_config
         .clone()
         .unwrap_or_else(default_dispatch_config_path);
+    baseline.set_config_path(config_path.clone());
+
+    if args.no_dispatch {
+        info!("Embedded auto-routing session dispatcher disabled (--no-dispatch)");
+        return None;
+    }
+
     if !config_path.exists() {
         if explicit {
             warn!(
@@ -604,6 +565,7 @@ fn maybe_spawn_embedded_dispatcher(
             return None;
         }
     };
+    baseline.apply_dispatch_config(&dispatch_cfg);
     if !dispatch_cfg.enabled {
         info!(
             path = %config_path.display(),
@@ -620,7 +582,6 @@ fn maybe_spawn_embedded_dispatcher(
         return None;
     }
 
-    populate_dispatch_baseline(baseline, &dispatch_cfg);
     let seed_agents = dispatch_cfg.agents.clone();
     let runner = match DispatcherRunner::from_config(dispatch_cfg, false, &BTreeMap::new()) {
         Ok(r) => r,
@@ -633,6 +594,7 @@ fn maybe_spawn_embedded_dispatcher(
             return None;
         }
     };
+    baseline.set_reloader(runner.reloader());
 
     info!(
         path = %config_path.display(),

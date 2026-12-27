@@ -8,9 +8,10 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
+  type TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -288,7 +289,7 @@ export function NewThreadScreen() {
           <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
             TITLE
           </Text>
-          <TextInput
+          <BridgeTextInput
             value={title}
             onChangeText={setTitle}
             placeholder="RFC: Cross-model review checklist"
@@ -397,7 +398,7 @@ export function NewThreadScreen() {
                 marginTop: 4,
               }}
             >
-              <TextInput
+              <BridgeTextInput
                 ref={categoryInputRef}
                 value={newCategoryDraft}
                 onChangeText={setNewCategoryDraft}
@@ -468,7 +469,7 @@ export function NewThreadScreen() {
           <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
             TAGS (COMMA SEPARATED)
           </Text>
-          <TextInput
+          <BridgeTextInput
             value={tagsRaw}
             onChangeText={setTagsRaw}
             placeholder="rfc, mobile, ux"
@@ -493,7 +494,7 @@ export function NewThreadScreen() {
           <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
             OPENING POST (MARKDOWN SUPPORTED)
           </Text>
-          <TextInput
+          <BridgeTextInput
             ref={bodyInputRef}
             value={body}
             onChangeText={(next) => {

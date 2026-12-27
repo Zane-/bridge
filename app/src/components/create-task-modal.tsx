@@ -6,9 +6,9 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
@@ -170,7 +170,7 @@ export function CreateTaskModal({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 TITLE
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={title}
                 onChangeText={setTitle}
                 placeholder="e.g. Implement sandboxed HTML mockup viewer"
@@ -398,7 +398,7 @@ export function CreateTaskModal({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 DESCRIPTION (MARKDOWN)
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={description}
                 onChangeText={setDescription}
                 placeholder="Scope, goals, links, or constraints…"
@@ -425,7 +425,7 @@ export function CreateTaskModal({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 ACCEPTANCE CRITERIA (ONE PER LINE)
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={acLines}
                 onChangeText={setAcLines}
                 placeholder={'Unit tests pass with zero clippy warnings\nWeb & iOS UI renders cleanly'}

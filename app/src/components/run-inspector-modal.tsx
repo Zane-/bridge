@@ -7,9 +7,9 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
@@ -1363,7 +1363,7 @@ export function RunInspectorModal() {
                 </View>
 
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                  <TextInput
+                  <BridgeTextInput
                     value={steerText}
                     onChangeText={setSteerText}
                     placeholder={

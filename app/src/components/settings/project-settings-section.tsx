@@ -61,7 +61,11 @@ function buildProjectSubtitle(
   return parts.join(' · ');
 }
 
-export function ProjectSettingsSection() {
+export function ProjectSettingsSection({
+  onOpenDispatchConfig,
+}: {
+  onOpenDispatchConfig?: () => void;
+} = {}) {
   const { colors } = useAppTheme();
   const { projects, activeProjectSlug, projectDispatchSettings } = useBridgeStore();
   const [subView, setSubView] = useState<ProjectsSubView>({ kind: 'list' });
@@ -162,6 +166,7 @@ export function ProjectSettingsSection() {
           onOpenModelRouting={() =>
             setSubView({ kind: 'model_routing', slug: selectedProject.slug })
           }
+          onOpenDispatchConfig={onOpenDispatchConfig}
         />
       );
     }

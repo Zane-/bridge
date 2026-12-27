@@ -6,9 +6,9 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
@@ -190,7 +190,7 @@ export function MilestoneEditorModal({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 TITLE
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={title}
                 onChangeText={setTitle}
                 placeholder="e.g. v0.6 Roadmap & Autopilots"
@@ -269,7 +269,7 @@ export function MilestoneEditorModal({
                   </Pressable>
                 ) : null}
               </View>
-              <TextInput
+              <BridgeTextInput
                 value={targetDate}
                 onChangeText={setTargetDate}
                 placeholder="2027-01-15"
@@ -301,7 +301,7 @@ export function MilestoneEditorModal({
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                 DESCRIPTION (OPTIONAL)
               </Text>
-              <TextInput
+              <BridgeTextInput
                 value={description}
                 onChangeText={setDescription}
                 placeholder="Goals, deliverables, or exit criteria for this milestone…"

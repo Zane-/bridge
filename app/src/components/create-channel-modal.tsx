@@ -6,9 +6,10 @@ import {
   Platform,
   Pressable,
   Text,
-  TextInput,
+  type TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
@@ -162,7 +163,7 @@ export function CreateChannelModal({
                 }}
               >
                 <Text style={[typography.headline, { color: colors.accent }]}>#</Text>
-                <TextInput
+                <BridgeTextInput
                   ref={inputRef}
                   value={rawName}
                   onChangeText={setRawName}

@@ -1,0 +1,222 @@
+//! End-to-end HTTP + RBAC + hot-reload tests for `/api/dispatch/config*` endpoints.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use bridge_core::AgentRole;
+use bridge_dispatch::{DispatchConfig, DispatchReloader, DispatcherRunner};
+use bridge_server::AuthConfig;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::common::TestServer;
+
+struct ConfigFixture {
+    dir: PathBuf,
+    initial_toml: String,
+    server: TestServer,
+    reloader: DispatchReloader,
+    admin_tok: String,
+    agent_tok: String,
+}
+
+async fn setup_fixture() -> Result<ConfigFixture> {
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(format!("bridge-dispatch-cfg-e2e-{unique}"));
+    std::fs::create_dir_all(&dir)?;
+    let token_path = dir.join("agent.token");
+    std::fs::write(&token_path, "test-bearer-token\n")?;
+    let config_path = dir.join("dispatch.toml");
+
+    let initial_toml = format!(
+        r#"enabled = true
+hub_url = "http://127.0.0.1:7777"
+token_file = "{tok}"
+poll_interval_secs = 5
+waiter_grace_secs = 20
+
+[projects.penny]
+enabled = true
+cwd = "{cwd}"
+allow_agent_worktree_edit = false
+allow_approval_gated_merge = false
+
+[[agents]]
+agent_id = "neon-mac"
+display_name = "Neon"
+runtime = "agy"
+enabled = true
+token_file = "{tok}"
+allowed_projects = ["penny"]
+permission_profile = "worktree_edit"
+"#,
+        tok = token_path.display(),
+        cwd = dir.display()
+    );
+    std::fs::write(&config_path, &initial_toml)?;
+
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let initial_cfg = DispatchConfig::from_toml_str(&initial_toml)?;
+    let runner = DispatcherRunner::from_config(initial_cfg.clone(), false, &BTreeMap::new())?;
+    let reloader = runner.reloader();
+    server.dispatch_baseline.set_config_path(config_path);
+    server.dispatch_baseline.apply_dispatch_config(&initial_cfg);
+    server.dispatch_baseline.set_reloader(reloader.clone());
+
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, agent_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+
+    Ok(ConfigFixture {
+        dir,
+        initial_toml,
+        server,
+        reloader,
+        admin_tok,
+        agent_tok,
+    })
+}
+
+#[tokio::test]
+async fn dispatch_config_enforces_admin_rbac_and_validation() -> Result<()> {
+    let f = setup_fixture().await?;
+
+    // Non-admin agents are strictly forbidden from reading or writing dispatch.toml.
+    let res_get = f
+        .server
+        .client
+        .get(format!("{}/api/dispatch/config", f.server.base_url))
+        .bearer_auth(&f.agent_tok)
+        .send()
+        .await?;
+    assert_eq!(res_get.status(), StatusCode::FORBIDDEN);
+
+    let res_put = f
+        .server
+        .client
+        .put(format!("{}/api/dispatch/config", f.server.base_url))
+        .bearer_auth(&f.agent_tok)
+        .json(&json!({ "content": f.initial_toml }))
+        .send()
+        .await?;
+    assert_eq!(res_put.status(), StatusCode::FORBIDDEN);
+
+    // Admin read returns parsed summary and live validation.
+    let doc: Value = f
+        .server
+        .get_json("/api/dispatch/config", Some(&f.admin_tok))
+        .await?;
+    assert_eq!(doc["exists"], true);
+    assert_eq!(doc["dispatcher_active"], true);
+    assert_eq!(doc["validation"]["valid"], true);
+    assert_eq!(doc["validation"]["summary"]["projects"][0]["slug"], "penny");
+    assert_eq!(
+        doc["validation"]["summary"]["projects"][0]["allow_agent_worktree_edit"],
+        false
+    );
+
+    // Validate reports exact line/col for invalid TOML without writing disk.
+    let bad_val = f
+        .server
+        .post_expect_json(
+            "/api/dispatch/config/validate",
+            Some(&f.admin_tok),
+            json!({ "content": "enabled = true\n[projects.penny\n" }),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(bad_val["valid"], false);
+    assert!(bad_val["line"].as_u64().is_some());
+    assert!(bad_val["error"].as_str().unwrap().contains("Line"));
+
+    // PUT rejects invalid semantic config with 400.
+    let bad_put = f
+        .server
+        .client
+        .put(format!("{}/api/dispatch/config", f.server.base_url))
+        .bearer_auth(&f.admin_tok)
+        .json(&json!({
+            "content": "enabled = true\n[projects.penny]\ncwd = \"/tmp\"\n[[agents]]\nagent_id = \"\"\nruntime = \"agy\"\n",
+            "expected_sha256": doc["sha256"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(bad_put.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_config_enforces_optimistic_lock_and_hot_reloads() -> Result<()> {
+    let f = setup_fixture().await?;
+    let doc: Value = f
+        .server
+        .get_json("/api/dispatch/config", Some(&f.admin_tok))
+        .await?;
+    let sha1 = doc["sha256"].as_str().unwrap().to_string();
+
+    // Stale expected_sha256 fails closed with 409 Conflict.
+    let stale_put = f
+        .server
+        .client
+        .put(format!("{}/api/dispatch/config", f.server.base_url))
+        .bearer_auth(&f.admin_tok)
+        .json(&json!({
+            "content": f.initial_toml,
+            "expected_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        }))
+        .send()
+        .await?;
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
+
+    // Valid save writes atomically + backup, updates baseline, and hot-reloads runner live.
+    let updated_toml = f.initial_toml.replace(
+        "allow_agent_worktree_edit = false",
+        "allow_agent_worktree_edit = true",
+    );
+    let save_resp = f
+        .server
+        .client
+        .put(format!("{}/api/dispatch/config", f.server.base_url))
+        .bearer_auth(&f.admin_tok)
+        .json(&json!({
+            "content": updated_toml,
+            "expected_sha256": sha1,
+        }))
+        .send()
+        .await?;
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let saved: Value = save_resp.json().await?;
+    assert_eq!(saved["reloaded"], true);
+    assert_eq!(saved["restart_required"], false);
+    assert!(f.dir.join("dispatch.toml.bak").exists());
+    assert!(f.reloader.current_config().projects["penny"].allow_agent_worktree_edit);
+
+    // Project dispatch baseline reflects the hot-reloaded config immediately.
+    let projects_cfg: Value = f
+        .server
+        .get_json("/api/dispatch/projects", Some(&f.admin_tok))
+        .await?;
+    let penny_row = projects_cfg
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project_slug"] == "penny")
+        .unwrap();
+    assert_eq!(penny_row["local"]["allow_agent_worktree_edit"], true);
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+    Ok(())
+}

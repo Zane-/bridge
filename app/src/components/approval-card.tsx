@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Pressable, Text, TextInput, View } from 'react-native';
+import { Pressable, Text,View } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -586,7 +587,7 @@ export const ApprovalCard = React.memo(function ApprovalCard({
                   </Pressable>
                   {otherSelected ? (
                     <View style={{ paddingHorizontal: spacing.md, paddingBottom: spacing.sm }}>
-                      <TextInput
+                      <BridgeTextInput
                         value={otherText}
                         onChangeText={setOtherText}
                         placeholder="Describe your preferred option…"
@@ -611,7 +612,7 @@ export const ApprovalCard = React.memo(function ApprovalCard({
               ) : null}
 
               {/* Optional note + Confirm button */}
-              <TextInput
+              <BridgeTextInput
                 value={note}
                 onChangeText={setNote}
                 placeholder="Optional note…"
@@ -671,7 +672,7 @@ export const ApprovalCard = React.memo(function ApprovalCard({
             </View>
           ) : (
             <>
-              <TextInput
+              <BridgeTextInput
                 value={note}
                 onChangeText={setNote}
                 placeholder="Optional note…"

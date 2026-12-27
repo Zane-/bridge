@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -483,7 +483,7 @@ export function TokensSettingsCard() {
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               TOKEN LABEL
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={name}
               onChangeText={setName}
               placeholder="e.g. neon-mac-worktree"
@@ -509,7 +509,7 @@ export function TokensSettingsCard() {
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               AGENT / USER ID
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={agentId}
               onChangeText={setAgentId}
               placeholder="e.g. neon-mac or opus-mac"
@@ -576,7 +576,7 @@ export function TokensSettingsCard() {
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               BOUND MODEL (OPTIONAL)
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={model}
               onChangeText={setModel}
               placeholder="e.g. claude-opus-5-6 or gemini-4-neon-high"

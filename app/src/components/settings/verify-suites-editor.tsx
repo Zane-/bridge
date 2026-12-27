@@ -5,9 +5,9 @@ import {
   Pressable,
   Switch,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -406,7 +406,7 @@ export function VerifySuitesEditor({
               <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
                 <View style={{ flex: 1, minWidth: 130, gap: 4 }}>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>Name</Text>
-                  <TextInput
+                  <BridgeTextInput
                     value={name}
                     onChangeText={setName}
                     placeholder="e.g. rust or app"
@@ -418,7 +418,7 @@ export function VerifySuitesEditor({
                 </View>
                 <View style={{ width: 120, gap: 4 }}>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>Timeout (sec)</Text>
-                  <TextInput
+                  <BridgeTextInput
                     value={timeoutText}
                     onChangeText={setTimeoutText}
                     placeholder="900"
@@ -433,7 +433,7 @@ export function VerifySuitesEditor({
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
                   Command argv (executed directly, no shell)
                 </Text>
-                <TextInput
+                <BridgeTextInput
                   value={commandText}
                   onChangeText={setCommandText}
                   placeholder="cargo test --workspace"
@@ -448,7 +448,7 @@ export function VerifySuitesEditor({
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
                   Symlinked paths from base checkout (optional, comma-separated)
                 </Text>
-                <TextInput
+                <BridgeTextInput
                   value={linkPathsText}
                   onChangeText={setLinkPathsText}
                   placeholder="e.g. app/node_modules"

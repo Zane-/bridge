@@ -159,9 +159,11 @@ fn same_handle(a: &str, b: &str) -> bool {
 /// auto-merge policy, returning the qualifying cross-model approval.
 ///
 /// Rules: the item is not draft/blocked/closed/merged and (when recorded) sits at `head_sha`;
-/// among reviews at exactly `head_sha`, each reviewer's **latest** verdict counts; none may be
-/// `changes_requested`; and at least one `approved` must come from a reviewer who is neither the
-/// author nor the caller, on a known model whose family (vendor) differs from the author's.
+/// **any** non-GitHub-synced `changes_requested` review at exact `head_sha` blocks card-less
+/// auto-merge (even if a parallel session sharing the same `reviewer_id` later posted `approved`
+/// on that unchanged SHA — push a new commit or use an explicit human approval card); and at least
+/// one `approved` at exact `head_sha` must come from a reviewer who is neither the author nor the
+/// caller, on a known model whose family (vendor) differs from the author's.
 pub(crate) fn check_auto_merge_policy(
     item: &WorkItem,
     reviews: &[ReviewRecord],
@@ -207,24 +209,32 @@ pub(crate) fn check_auto_merge_policy(
         )));
     };
 
-    // Latest verdict per reviewer at exactly this head (reviews arrive chronologically).
-    let mut latest: BTreeMap<String, &ReviewRecord> = BTreeMap::new();
     // GitHub-synced reviews carry a GitHub login, not a token-bound Bridge identity, so they
     // never count toward (or against) the card-less policy.
-    for review in reviews
+    let head_reviews: Vec<&ReviewRecord> = reviews
         .iter()
         .filter(|r| !r.from_github_sync && r.head_sha.trim().eq_ignore_ascii_case(head_sha))
-    {
-        latest.insert(review.reviewer_id.trim().to_ascii_lowercase(), review);
-    }
-    if let Some(blocking) = latest
-        .values()
+        .collect();
+
+    // Fail closed on conflicting reviews at the exact same `head_sha`: two parallel sessions of
+    // the same reviewer handle can otherwise race (`changes_requested` then `approved` on the same
+    // unchanged commit) and merge known defects. A new commit starts a fresh review slate; an
+    // unchanged commit with any `changes_requested` requires a human `merge_pr` approval card.
+    if let Some(blocking) = head_reviews
+        .iter()
+        .rev()
         .find(|r| r.verdict == ReviewVerdict::ChangesRequested)
     {
         return Err(BridgeError::Conflict(format!(
-            "auto-merge: {} requested changes at this head (review {})",
+            "auto-merge: {} requested changes at this head (review {}); push a new commit for re-review or raise a merge_pr approval card",
             blocking.reviewer_id, blocking.id
         )));
+    }
+
+    // Latest verdict per reviewer at exactly this head (reviews arrive chronologically).
+    let mut latest: BTreeMap<String, &ReviewRecord> = BTreeMap::new();
+    for review in head_reviews {
+        latest.insert(review.reviewer_id.trim().to_ascii_lowercase(), review);
     }
     latest
         .values()
@@ -793,8 +803,10 @@ mod tests {
         );
         let got = policy(&pr_item(), &[ok], "neon-mac").expect("policy passes");
         assert_eq!(got.id, "r1");
-        // A later re-approval after changes_requested by the same reviewer clears the block.
-        let reviews = [
+
+        // Conflicting changes_requested + approved on the EXACT SAME head_sha MUST fail closed
+        // so parallel review sessions under the same agent handle cannot auto-merge known defects.
+        let conflicting_same_head = [
             review(
                 "r0",
                 "opus-mac",
@@ -808,7 +820,25 @@ mod tests {
                 ReviewVerdict::Approved,
             ),
         ];
-        assert!(policy(&pr_item(), &reviews, "neon-mac").is_ok());
+        let conflict_err = policy(&pr_item(), &conflicting_same_head, "neon-mac").unwrap_err();
+        assert!(conflict_err.to_string().contains("requested changes"));
+
+        // A changes_requested on an OLDER head_sha does NOT block approval on a new head_sha.
+        let mut prior_head_changes = review(
+            "r0",
+            "opus-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::ChangesRequested,
+        );
+        prior_head_changes.head_sha = "1111111111111111111111111111111111111111".to_string();
+        let new_head_ok = review(
+            "r1",
+            "opus-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::Approved,
+        );
+        assert!(policy(&pr_item(), &[prior_head_changes, new_head_ok], "neon-mac").is_ok());
+
         let mut passing = pr_item();
         passing.checks_status = Some("passing".to_string());
         let ok = review(

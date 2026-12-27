@@ -3,9 +3,9 @@ import {
   Pressable,
   Switch,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -463,7 +463,7 @@ export function PrReviewComposer({
                 <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
                   {editingId ? 'Edit Draft Finding' : 'Add Finding'}
                 </Text>
-                <TextInput
+                <BridgeTextInput
                   value={draftFileLine}
                   onChangeText={setDraftFileLine}
                   placeholder="File & line (e.g. src/auth.rs:42 or general)"
@@ -534,7 +534,7 @@ export function PrReviewComposer({
                     );
                   })}
                 </View>
-                <TextInput
+                <BridgeTextInput
                   value={draftSummary}
                   onChangeText={setDraftSummary}
                   placeholder="Describe the issue or feedback…"
@@ -554,7 +554,7 @@ export function PrReviewComposer({
                     },
                   ]}
                 />
-                <TextInput
+                <BridgeTextInput
                   value={draftFix}
                   onChangeText={setDraftFix}
                   placeholder="Optional suggested fix…"
@@ -682,7 +682,7 @@ export function PrReviewComposer({
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
               REVIEW SUMMARY
             </Text>
-            <TextInput
+            <BridgeTextInput
               value={summary}
               onChangeText={setSummary}
               placeholder={`Overall review summary for ${shortSha(headSha, 7)}…`}

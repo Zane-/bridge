@@ -6,6 +6,7 @@ mod attachments;
 mod autopilots;
 mod board;
 mod dispatch;
+mod dispatch_config;
 mod events;
 mod handoff;
 mod item_diff;
@@ -177,6 +178,14 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
         // Auto-routing session dispatcher control, waiters, routes, and record-first claims
         .route("/api/dispatch/status", get(dispatch::get_dispatch_status))
         .route("/api/dispatch/models", get(dispatch::list_model_catalog))
+        .route(
+            "/api/dispatch/config",
+            get(dispatch_config::get_dispatch_config).put(dispatch_config::save_dispatch_config),
+        )
+        .route(
+            "/api/dispatch/config/validate",
+            post(dispatch_config::validate_dispatch_config),
+        )
         .route("/api/dispatch/agents", get(dispatch::list_agent_settings))
         .route(
             "/api/dispatch/agents/{agent_id}",

@@ -12,6 +12,7 @@ export type SettingsModuleId =
   | 'notifications'
   | 'appearance'
   | 'mcp'
+  | 'dispatch-config'
   | 'session'
   | 'changelog';
 
@@ -79,6 +80,14 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     subtitle: 'Ready-to-paste client configs for Claude Code, Antigravity, and Codex',
     icon: 'terminal',
     iconTone: 'warning',
+  },
+  {
+    id: 'dispatch-config',
+    category: 'developer',
+    title: 'Dispatch Config (TOML)',
+    subtitle: 'Full dispatch.toml editor with live schema validation and hot-reload',
+    icon: 'settings',
+    iconTone: 'accent',
   },
   {
     id: 'session',

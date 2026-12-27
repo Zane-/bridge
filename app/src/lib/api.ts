@@ -20,6 +20,8 @@ import type {
   CreateTokenInput,
   DecideApprovalInput,
   DispatchBootstrapSnapshot,
+  DispatchConfigDocumentResponse,
+  DispatchConfigValidation,
   DispatchControl,
   DispatchModelCatalogResponse,
   DispatchRun,
@@ -49,6 +51,7 @@ import type {
   ReviewRecord,
   ReviewVerdict,
   RunDetailResponse,
+  SaveDispatchConfigResponse,
   SearchScope,
   SessionResponse,
   SessionRoute,
@@ -98,7 +101,7 @@ function buildQuery(params?: Record<string, string | number | boolean | undefine
 
 export function createBridgeApi(config: ApiClientConfig) {
   async function request<T>(
-    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,
     body?: unknown,
     opts?: {
@@ -483,6 +486,18 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getDispatchModels: () =>
       request<DispatchModelCatalogResponse>('GET', '/api/dispatch/models'),
+
+    getDispatchConfig: () =>
+      request<DispatchConfigDocumentResponse>('GET', '/api/dispatch/config'),
+
+    validateDispatchConfig: (content: string) =>
+      request<DispatchConfigValidation>('POST', '/api/dispatch/config/validate', { content }),
+
+    saveDispatchConfig: (payload: {
+      content: string;
+      expected_sha256?: string;
+      force?: boolean;
+    }) => request<SaveDispatchConfigResponse>('PUT', '/api/dispatch/config', payload),
 
     setDispatchPaused: (paused: boolean) =>
       request<DispatchControl>('POST', '/api/dispatch/pause', { paused }),

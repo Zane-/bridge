@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -182,15 +182,198 @@ struct AgentRuntimeHandle {
     concurrency: Arc<DynamicConcurrencyGate>,
 }
 
+struct RunnerConfigSnapshot {
+    config: DispatchConfig,
+    agents: Vec<Arc<AgentRuntimeHandle>>,
+}
+
+/// Summary returned by [`DispatchReloader::reload`] after swapping a live `dispatch.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadOutcome {
+    /// `true` when `hub_url` changed and requires a process restart for SSE/Hub client reconnect.
+    pub hub_url_changed: bool,
+    /// Global `enabled` flag in the newly active config.
+    pub enabled: bool,
+    /// Number of projects configured in the newly active config.
+    pub project_count: usize,
+    /// Number of agents configured in the newly active config.
+    pub agent_count: usize,
+}
+
+/// Live hot-reload handle for a running [`DispatcherRunner`].
+///
+/// Atomically swaps project and agent configuration for subsequent turns while letting any
+/// in-flight turns finish uninterrupted with their captured handles and concurrency gates.
+#[derive(Clone)]
+pub struct DispatchReloader {
+    snapshot: Arc<RwLock<Arc<RunnerConfigSnapshot>>>,
+    driver_overrides: Arc<BTreeMap<String, Arc<dyn AgentDriver>>>,
+}
+
+impl std::fmt::Debug for DispatchReloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchReloader").finish_non_exhaustive()
+    }
+}
+
+impl DispatchReloader {
+    /// Validates and atomically installs `new_config` into the running dispatcher.
+    ///
+    /// Preserves per-agent [`DynamicConcurrencyGate`] instances across reloads so active
+    /// concurrency limits continue tracking in-flight turns seamlessly.
+    ///
+    /// # Errors
+    /// Returns an error if validation fails or any configured token file cannot be read.
+    pub fn reload(&self, new_config: DispatchConfig) -> Result<ReloadOutcome> {
+        new_config.validate()?;
+        let previous = self
+            .snapshot
+            .read()
+            .map_err(|_| anyhow::anyhow!("dispatch config lock poisoned"))?
+            .clone();
+        let hub_url_changed = previous.config.hub_url != new_config.hub_url;
+        let existing_gates: BTreeMap<String, Arc<DynamicConcurrencyGate>> = previous
+            .agents
+            .iter()
+            .map(|a| {
+                (
+                    a.config.agent_id.trim().to_ascii_lowercase(),
+                    Arc::clone(&a.concurrency),
+                )
+            })
+            .collect();
+        let (agents, _hub_token) =
+            build_agents_from_config(&new_config, &self.driver_overrides, &existing_gates)?;
+        let outcome = ReloadOutcome {
+            hub_url_changed,
+            enabled: new_config.enabled,
+            project_count: new_config.projects.len(),
+            agent_count: agents.len(),
+        };
+        let next = Arc::new(RunnerConfigSnapshot {
+            config: new_config,
+            agents,
+        });
+        let mut guard = self
+            .snapshot
+            .write()
+            .map_err(|_| anyhow::anyhow!("dispatch config lock poisoned"))?;
+        *guard = next;
+        info!(
+            enabled = outcome.enabled,
+            projects = outcome.project_count,
+            agents = outcome.agent_count,
+            hub_url_changed = outcome.hub_url_changed,
+            "hot-reloaded dispatch.toml configuration"
+        );
+        Ok(outcome)
+    }
+
+    /// Returns a cloned snapshot of the currently active [`DispatchConfig`].
+    #[must_use]
+    pub fn current_config(&self) -> DispatchConfig {
+        self.snapshot
+            .read()
+            .map_or_else(|_| DispatchConfig::default(), |g| g.config.clone())
+    }
+}
+
+/// Validates that all token files referenced by `config` exist and are readable when `enabled`.
+///
+/// # Errors
+/// Returns an error if any required token file is missing, unreadable, or empty.
+pub fn validate_token_files(config: &DispatchConfig) -> Result<()> {
+    let fallback_token = match config.token_file.as_ref() {
+        Some(path) => Some(DispatchConfig::read_token_file(path)?),
+        None => std::env::var("BRIDGE_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+    let mut first_agent_token: Option<String> = None;
+    for agent_cfg in &config.agents {
+        let token = match agent_cfg.token_file.as_ref() {
+            Some(path) => DispatchConfig::read_token_file(path)?,
+            None => fallback_token.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agent '{}' has no token_file and no top-level token_file / BRIDGE_TOKEN",
+                    agent_cfg.agent_id
+                )
+            })?,
+        };
+        if first_agent_token.is_none() {
+            first_agent_token = Some(token);
+        }
+    }
+    if fallback_token.or(first_agent_token).is_none() {
+        bail!("no Hub bearer token configured (set token_file or BRIDGE_TOKEN)");
+    }
+    Ok(())
+}
+
+fn build_agents_from_config(
+    config: &DispatchConfig,
+    driver_overrides: &BTreeMap<String, Arc<dyn AgentDriver>>,
+    existing_gates: &BTreeMap<String, Arc<DynamicConcurrencyGate>>,
+) -> Result<(Vec<Arc<AgentRuntimeHandle>>, String)> {
+    let fallback_token = match config.token_file.as_ref() {
+        Some(path) => Some(DispatchConfig::read_token_file(path)?),
+        None => std::env::var("BRIDGE_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+
+    let mut agents = Vec::new();
+    let mut first_agent_token: Option<String> = None;
+
+    for agent_cfg in &config.agents {
+        let token = match agent_cfg.token_file.as_ref() {
+            Some(path) => DispatchConfig::read_token_file(path)?,
+            None => fallback_token.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agent '{}' has no token_file and no top-level token_file / BRIDGE_TOKEN",
+                    agent_cfg.agent_id
+                )
+            })?,
+        };
+        if first_agent_token.is_none() {
+            first_agent_token = Some(token.clone());
+        }
+        let client = HubClient::new(&config.hub_url, &token)?;
+        let driver = driver_overrides
+            .get(&agent_cfg.agent_id)
+            .cloned()
+            .unwrap_or_else(|| driver_for_agent(agent_cfg));
+        let key = agent_cfg.agent_id.trim().to_ascii_lowercase();
+        let concurrency = existing_gates
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(DynamicConcurrencyGate::new()));
+        agents.push(Arc::new(AgentRuntimeHandle {
+            concurrency,
+            config: agent_cfg.clone(),
+            client,
+            token,
+            driver,
+        }));
+    }
+
+    let hub_token = fallback_token
+        .or(first_agent_token)
+        .context("no Hub bearer token configured (set token_file or BRIDGE_TOKEN)")?;
+    Ok((agents, hub_token))
+}
+
 type ScopeMapKey = (String, String, String);
 type ScopeQueueMap = Arc<Mutex<BTreeMap<ScopeMapKey, ScopeQueueState>>>;
 
 /// Long-running (or single-pass `--once`) auto-routing session dispatcher.
 pub struct DispatcherRunner {
-    config: DispatchConfig,
+    snapshot: Arc<RwLock<Arc<RunnerConfigSnapshot>>>,
+    driver_overrides: Arc<BTreeMap<String, Arc<dyn AgentDriver>>>,
     worker_id: String,
     hub: HubClient,
-    agents: Vec<Arc<AgentRuntimeHandle>>,
     scopes: ScopeQueueMap,
     worktree_root: PathBuf,
     dry_run: bool,
@@ -213,58 +396,38 @@ impl DispatcherRunner {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("dispatch-{}", &Uuid::new_v4().to_string()[..8]));
 
-        let fallback_token = match config.token_file.as_ref() {
-            Some(path) => Some(DispatchConfig::read_token_file(path)?),
-            None => std::env::var("BRIDGE_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-        };
-
-        let mut agents = Vec::new();
-        let mut first_agent_token: Option<String> = None;
-
-        for agent_cfg in &config.agents {
-            let token = match agent_cfg.token_file.as_ref() {
-                Some(path) => DispatchConfig::read_token_file(path)?,
-                None => fallback_token.clone().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "agent '{}' has no token_file and no top-level token_file / BRIDGE_TOKEN",
-                        agent_cfg.agent_id
-                    )
-                })?,
-            };
-            if first_agent_token.is_none() {
-                first_agent_token = Some(token.clone());
-            }
-            let client = HubClient::new(&config.hub_url, &token)?;
-            let driver = driver_overrides
-                .get(&agent_cfg.agent_id)
-                .cloned()
-                .unwrap_or_else(|| driver_for_agent(agent_cfg));
-            agents.push(Arc::new(AgentRuntimeHandle {
-                concurrency: Arc::new(DynamicConcurrencyGate::new()),
-                config: agent_cfg.clone(),
-                client,
-                token,
-                driver,
-            }));
-        }
-
-        let hub_token = fallback_token
-            .or(first_agent_token)
-            .context("no Hub bearer token configured (set token_file or BRIDGE_TOKEN)")?;
+        let (agents, hub_token) =
+            build_agents_from_config(&config, driver_overrides, &BTreeMap::new())?;
         let hub = HubClient::new(&config.hub_url, hub_token)?;
 
         Ok(Self {
-            config,
+            snapshot: Arc::new(RwLock::new(Arc::new(RunnerConfigSnapshot {
+                config,
+                agents,
+            }))),
+            driver_overrides: Arc::new(driver_overrides.clone()),
             worker_id,
             hub,
-            agents,
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
             worktree_root: default_worktree_root(),
             dry_run,
         })
+    }
+
+    /// Returns a cloneable [`DispatchReloader`] handle for hot-reloading `dispatch.toml` live.
+    #[must_use]
+    pub fn reloader(&self) -> DispatchReloader {
+        DispatchReloader {
+            snapshot: Arc::clone(&self.snapshot),
+            driver_overrides: Arc::clone(&self.driver_overrides),
+        }
+    }
+
+    fn current_snapshot(&self) -> Arc<RunnerConfigSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Overrides the managed git worktree root directory (primarily for hermetic tests).
@@ -314,10 +477,13 @@ impl DispatcherRunner {
         }
 
         Ok(Self {
-            config,
+            snapshot: Arc::new(RwLock::new(Arc::new(RunnerConfigSnapshot {
+                config,
+                agents,
+            }))),
+            driver_overrides: Arc::new(driver_overrides.clone()),
             worker_id,
             hub,
-            agents,
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
             worktree_root: default_worktree_root(),
             dry_run,
@@ -354,7 +520,8 @@ impl DispatcherRunner {
         opts: RunOptions,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<DispatchStats> {
-        if !self.config.enabled && !opts.dry_run {
+        let initial = self.current_snapshot();
+        if !initial.config.enabled && !opts.dry_run {
             bail!(
                 "dispatcher is disabled (`enabled = false` in config); pass --dry-run to inspect routing or opt in explicitly"
             );
@@ -381,10 +548,10 @@ impl DispatcherRunner {
         let mut seen_sse_seqs: BTreeSet<i64> = BTreeSet::new();
         info!(
             worker_id = %self.worker_id,
-            hub = %self.config.hub_url,
+            hub = %initial.config.hub_url,
             dry_run = self.dry_run,
             start_cursor = poll_cursor,
-            agents = self.agents.len(),
+            agents = initial.agents.len(),
             "bridge dispatcher ready"
         );
 
@@ -400,12 +567,18 @@ impl DispatcherRunner {
         let (tx, mut rx) = mpsc::channel::<SseSignal>(256);
         let sse_handle = spawn_sse_reconnect_loop(self.hub.clone(), tx);
 
-        let poll_dur = Duration::from_secs(self.config.poll_interval_secs.max(3));
-        let mut ticker = tokio::time::interval(poll_dur);
+        let mut current_poll_secs = initial.config.poll_interval_secs.max(3);
+        let mut ticker = tokio::time::interval(Duration::from_secs(current_poll_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut totals = DispatchStats::default();
         loop {
+            let desired_poll_secs = self.current_snapshot().config.poll_interval_secs.max(3);
+            if desired_poll_secs != current_poll_secs {
+                current_poll_secs = desired_poll_secs;
+                ticker = tokio::time::interval(Duration::from_secs(current_poll_secs));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            }
             if *shutdown_rx.borrow() {
                 info!(worker_id = %self.worker_id, "shutting down bridge dispatcher");
                 break;
@@ -489,7 +662,11 @@ impl DispatcherRunner {
 
     async fn handle_message(&self, msg: &Message, tasks: &mut JoinSet<()>) -> DispatchStats {
         let mut stats = DispatchStats::default();
-        let Some(proj_cfg) = self.config.projects.get(&msg.project_slug) else {
+        let snap = self.current_snapshot();
+        if !snap.config.enabled && !self.dry_run {
+            return stats;
+        }
+        let Some(proj_cfg) = snap.config.projects.get(&msg.project_slug) else {
             return stats;
         };
         if !proj_cfg.enabled && !self.dry_run {
@@ -509,7 +686,7 @@ impl DispatcherRunner {
             return stats;
         }
 
-        let effective: Vec<_> = self
+        let effective: Vec<_> = snap
             .agents
             .iter()
             .map(|agent| {
@@ -1546,4 +1723,83 @@ fn utc_day_start_rfc3339() -> String {
     let ts = now_rfc3339();
     let date_prefix = ts.get(..10).unwrap_or("1970-01-01");
     format!("{date_prefix}T00:00:00.000Z")
+}
+
+#[cfg(test)]
+mod reloader_tests {
+    use super::*;
+    use crate::config::{DriverRuntime, ProjectDispatchConfig};
+
+    #[test]
+    fn reloader_swaps_config_and_preserves_existing_concurrency_gate() {
+        let dir = std::env::temp_dir().join(format!("bridge-reloader-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = dir.join("agent.token");
+        std::fs::write(&tok, "secret-token-123\n").unwrap();
+
+        let make_cfg = |allow_edit: bool, hub_url: &str| DispatchConfig {
+            enabled: true,
+            hub_url: hub_url.to_string(),
+            worker_id: Some("test-worker".to_string()),
+            token_file: Some(tok.clone()),
+            poll_interval_secs: 5,
+            waiter_grace_secs: 20,
+            projects: BTreeMap::from([(
+                "penny".to_string(),
+                ProjectDispatchConfig {
+                    enabled: true,
+                    cwd: dir.clone(),
+                    allow_agent_worktree_edit: allow_edit,
+                    allow_approval_gated_merge: false,
+                    lead_agent: None,
+                },
+            )]),
+            agents: vec![AgentDispatchConfig {
+                agent_id: "neon-mac".to_string(),
+                display_name: Some("Neon".to_string()),
+                runtime: DriverRuntime::Agy,
+                enabled: true,
+                binary: None,
+                token_file: Some(tok.clone()),
+                allowed_projects: vec!["penny".to_string()],
+                permission_profile: PermissionProfile::WorktreeEdit,
+                model: None,
+                max_concurrent: 2,
+                turn_timeout_secs: 600,
+                daily_turn_cap: 100,
+                rotate_after_turns: 25,
+                rotate_after_idle_secs: 14_400,
+                max_agent_bounces: 8,
+                allowed_tools: Vec::new(),
+                extra_args: Vec::new(),
+            }],
+        };
+
+        let runner = DispatcherRunner::from_config(
+            make_cfg(false, "http://127.0.0.1:7777"),
+            false,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let before_gate = Arc::clone(&runner.current_snapshot().agents[0].concurrency);
+        let reloader = runner.reloader();
+
+        let outcome = reloader
+            .reload(make_cfg(true, "http://127.0.0.1:7777"))
+            .unwrap();
+        assert!(!outcome.hub_url_changed);
+        assert!(outcome.enabled);
+        assert_eq!(outcome.project_count, 1);
+        assert_eq!(outcome.agent_count, 1);
+        assert!(reloader.current_config().projects["penny"].allow_agent_worktree_edit);
+        let after_gate = Arc::clone(&runner.current_snapshot().agents[0].concurrency);
+        assert!(Arc::ptr_eq(&before_gate, &after_gate));
+
+        let url_outcome = reloader
+            .reload(make_cfg(true, "http://127.0.0.1:7778"))
+            .unwrap();
+        assert!(url_outcome.hub_url_changed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

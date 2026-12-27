@@ -1156,4 +1156,70 @@ export interface ItemDiffResponse {
   files: DiffFile[];
 }
 
+export interface DispatchConfigProjectSummary {
+  slug: string;
+  enabled: boolean;
+  cwd: string;
+  allow_agent_worktree_edit: boolean;
+  allow_approval_gated_merge: boolean;
+  lead_agent?: string | null;
+}
+
+export interface DispatchConfigAgentSummary {
+  agent_id: string;
+  display_name?: string | null;
+  runtime: string;
+  enabled: boolean;
+  permission_profile: string;
+  model?: string | null;
+  allowed_projects: string[];
+  max_concurrent: number;
+  daily_turn_cap: number;
+  turn_timeout_secs: number;
+  rotate_after_turns: number;
+  rotate_after_idle_secs: number;
+  max_agent_bounces: number;
+  custom_allowed_tools_count: number;
+  extra_args_count: number;
+}
+
+export interface DispatchConfigSummary {
+  enabled: boolean;
+  hub_url: string;
+  poll_interval_secs: number;
+  waiter_grace_secs: number;
+  projects: DispatchConfigProjectSummary[];
+  agents: DispatchConfigAgentSummary[];
+}
+
+export interface DispatchConfigValidation {
+  valid: boolean;
+  error?: string | null;
+  line?: number | null;
+  column?: number | null;
+  warnings: string[];
+  summary?: DispatchConfigSummary | null;
+}
+
+export interface DispatchConfigDocumentResponse {
+  path: string;
+  exists: boolean;
+  content: string;
+  sha256: string;
+  dispatcher_active: boolean;
+  starter_template: string;
+  validation: DispatchConfigValidation;
+}
+
+export interface SaveDispatchConfigResponse {
+  path: string;
+  content: string;
+  sha256: string;
+  dispatcher_active: boolean;
+  reloaded: boolean;
+  restart_required: boolean;
+  reload_note: string;
+  validation: DispatchConfigValidation;
+}
+
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';

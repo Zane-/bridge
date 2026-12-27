@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use bridge_core::{
     BridgeStore, DispatchModelCatalogResponse, LocalProjectDispatch, ProjectDispatchSettings,
 };
+use bridge_dispatch::{DispatchConfig, DispatchReloader};
 use bridge_mcp::{BridgeHooks, McpState};
 use tokio::sync::watch;
 
@@ -40,9 +41,12 @@ struct DispatchBaselineInner {
     projects: BTreeMap<String, LocalProjectDispatch>,
     repo_paths: BTreeMap<String, PathBuf>,
     model_catalog: Option<DispatchModelCatalogResponse>,
+    config_path: Option<PathBuf>,
+    reloader: Option<DispatchReloader>,
 }
 
-/// Shared, read-mostly map of project slug → local `dispatch.toml` values and repo paths.
+/// Shared, read-mostly map of project slug → local `dispatch.toml` values, repo paths,
+/// config file location, and live hot-reload handle.
 #[derive(Debug, Clone, Default)]
 pub struct DispatchBaseline(Arc<RwLock<DispatchBaselineInner>>);
 
@@ -65,6 +69,74 @@ impl DispatchBaseline {
     pub fn set_model_catalog(&self, catalog: DispatchModelCatalogResponse) {
         if let Ok(mut guard) = self.0.write() {
             guard.model_catalog = Some(catalog);
+        }
+    }
+
+    /// Records the active `dispatch.toml` path managed by the admin config editor.
+    pub fn set_config_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.0.write() {
+            guard.config_path = Some(path);
+        }
+    }
+
+    /// Returns the configured `dispatch.toml` file path, if attached.
+    #[must_use]
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.0.read().ok().and_then(|g| g.config_path.clone())
+    }
+
+    /// Attaches the embedded dispatcher's live hot-reload handle.
+    pub fn set_reloader(&self, reloader: DispatchReloader) {
+        if let Ok(mut guard) = self.0.write() {
+            guard.reloader = Some(reloader);
+        }
+    }
+
+    /// Returns the embedded dispatcher's live hot-reload handle, if active.
+    #[must_use]
+    pub fn reloader(&self) -> Option<DispatchReloader> {
+        self.0.read().ok().and_then(|g| g.reloader.clone())
+    }
+
+    /// Refreshes project baselines, local repo paths, and model catalogs from a parsed `dispatch.toml`.
+    pub fn apply_dispatch_config(&self, dispatch_cfg: &DispatchConfig) {
+        let projects: BTreeMap<String, LocalProjectDispatch> = dispatch_cfg
+            .projects
+            .iter()
+            .map(|(slug, p)| {
+                (
+                    slug.trim().to_ascii_lowercase(),
+                    LocalProjectDispatch {
+                        enabled: p.enabled,
+                        allow_agent_worktree_edit: p.allow_agent_worktree_edit,
+                        lead_agent: p
+                            .lead_agent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_ascii_lowercase),
+                    },
+                )
+            })
+            .collect();
+        self.set(projects);
+        self.set_repo_paths(
+            dispatch_cfg
+                .projects
+                .iter()
+                .map(|(slug, p)| (slug.trim().to_ascii_lowercase(), p.cwd.clone()))
+                .collect(),
+        );
+        self.set_model_catalog(bridge_dispatch::curated_model_catalog_for_config(
+            dispatch_cfg,
+        ));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let baseline_refresh = self.clone();
+            let cfg_for_discovery = dispatch_cfg.clone();
+            tokio::task::spawn_blocking(move || {
+                let discovered = bridge_dispatch::discover_model_catalog(&cfg_for_discovery);
+                baseline_refresh.set_model_catalog(discovered);
+            });
         }
     }
 

@@ -6,9 +6,10 @@ import {
   Pressable,
   ScrollView,
   Text,
-  TextInput,
+  type TextInput,
   View,
 } from 'react-native';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
@@ -245,7 +246,7 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
               }}
             >
               <Icon name="search" size={15} color={colors.accent} />
-              <TextInput
+              <BridgeTextInput
                 ref={searchInputRef}
                 value={searchQuery}
                 onChangeText={setSearchQuery}

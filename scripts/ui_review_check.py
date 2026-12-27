@@ -107,11 +107,51 @@ def check_badge_and_container_wrapping(errors: list[str]) -> None:
                     )
 
 
+def check_text_input_vertical_centering(errors: list[str]) -> None:
+    primitive = APP_SRC / "components" / "bridge-text-input.tsx"
+    helper = APP_SRC / "lib" / "text-input-style.ts"
+    if not primitive.exists():
+        errors.append("Missing shared TextInput primitive: app/src/components/bridge-text-input.tsx")
+    else:
+        text = primitive.read_text()
+        if "justifyContent: 'center'" not in text and 'justifyContent: "center"' not in text:
+            errors.append("bridge-text-input.tsx: single-line wrapper must set justifyContent: 'center'")
+        if "paddingVertical: 0" not in text:
+            errors.append("bridge-text-input.tsx: inner single-line RNTextInput must reset paddingVertical: 0")
+        if "textAlignVertical: 'center'" not in text and 'textAlignVertical: "center"' not in text:
+            errors.append("bridge-text-input.tsx: inner single-line RNTextInput must set textAlignVertical: 'center'")
+
+    if not helper.exists():
+        errors.append("Missing TextInput style splitter: app/src/lib/text-input-style.ts")
+    else:
+        helper_text = helper.read_text()
+        if "'lineHeight'" not in helper_text and '"lineHeight"' not in helper_text:
+            errors.append("text-input-style.ts: must strip 'lineHeight' on single-line inputs to avoid iOS placeholder drop")
+
+    # Enforce <BridgeTextInput> across app/src so raw <TextInput> cannot regress iOS placeholder centering.
+    allowed_raw = {
+        "bridge-text-input.tsx",
+        "mention-composer.tsx",
+        "select-text-modal.tsx",
+    }
+    for path in sorted(APP_SRC.rglob("*.tsx")):
+        if path.name in allowed_raw:
+            continue
+        lines = path.read_text().splitlines()
+        for idx, line in enumerate(lines, start=1):
+            if re.search(r"<TextInput\b", line):
+                rel = path.relative_to(ROOT)
+                errors.append(
+                    f"{rel}:{idx}: use <BridgeTextInput> instead of raw <TextInput> so single-line placeholders stay vertically centered on iOS/Android/Web"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     check_modal_header_primitive(errors)
     check_modal_screens(errors)
     check_badge_and_container_wrapping(errors)
+    check_text_input_vertical_centering(errors)
 
     if errors:
         print("UI alignment & layout check FAILED:")
@@ -120,7 +160,7 @@ def main() -> int:
         return 1
 
     print(
-        "UI alignment & layout check passed (ModalHeader centering, modal insets, and container badge-wrap guards verified)."
+        "UI alignment & layout check passed (ModalHeader centering, modal insets, container badge-wrap, and TextInput centering guards verified)."
     )
     return 0
 

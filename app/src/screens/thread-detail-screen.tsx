@@ -14,7 +14,6 @@ import {
   AppState,
   FlatList,
   Keyboard,
-  KeyboardAvoidingView,
   type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -30,6 +29,7 @@ import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
+import { KeyboardSpacer } from '@/components/keyboard-spacer';
 import {
   MentionComposer,
   type MentionComposerHandle,
@@ -159,7 +159,6 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [isJumpingBottom, setIsJumpingBottom] = useState(false);
@@ -202,17 +201,6 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
       stopJumpingToBottom();
     };
   }, [stopJumpingToBottom]);
-
-  useEffect(() => {
-    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const subShow = Keyboard.addListener(showEv, () => setKeyboardVisible(true));
-    const subHide = Keyboard.addListener(hideEv, () => setKeyboardVisible(false));
-    return () => {
-      subShow.remove();
-      subHide.remove();
-    };
-  }, []);
 
   const loadDetail = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -918,10 +906,7 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   ]);
 
   return (
-    <KeyboardAvoidingView
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      style={{ flex: 1, backgroundColor: colors.canvas }}
-    >
+    <View style={{ flex: 1, backgroundColor: colors.canvas }}>
       {/* Streamlined Header: Back + Expandable Fuzzy Search + 3-Dot Actions Menu */}
       <ThreadHeaderBar
         topInset={insets.top}
@@ -1065,15 +1050,21 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
 
           {/* Reply Composer — state isolated so keystrokes never re-render thread replies */}
           {!thread.locked ? (
-            <IsolatedThreadComposer
-              ref={composerRef}
-              threadId={thread.id}
-              bottomInset={keyboardVisible ? 4 : Math.max(insets.bottom, spacing.sm)}
-              onPosted={handleReplyPosted}
-            />
+            <>
+              <IsolatedThreadComposer
+                ref={composerRef}
+                threadId={thread.id}
+                bottomInset={0}
+                onPosted={handleReplyPosted}
+              />
+              <KeyboardSpacer
+                closedHeight={Platform.OS === 'web' ? 0 : Math.max(insets.bottom, spacing.sm)}
+                backgroundColor={colors.surface}
+              />
+            </>
           ) : null}
         </>
       ) : null}
-    </KeyboardAvoidingView>
+    </View>
   );
 }

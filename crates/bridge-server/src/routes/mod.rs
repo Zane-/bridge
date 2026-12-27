@@ -117,6 +117,15 @@ pub fn api_router() -> Router<AppState> {
             post(approvals::set_thread_follow),
         )
         .merge(approval_and_dispatch_routes())
+        .merge(channels_search_and_notifications_routes())
+        // Budgeted portable handoff packets
+        .route("/api/handoff", get(handoff::get_handoff))
+        // Live Server-Sent Events stream
+        .route("/api/events", get(events::stream_events))
+}
+
+fn channels_search_and_notifications_routes() -> Router<AppState> {
+    Router::new()
         // Custom project chat channels
         .route(
             "/api/channels",
@@ -135,10 +144,6 @@ pub fn api_router() -> Router<AppState> {
             post(notifications::register_push_device).delete(notifications::unregister_push_device),
         )
         .route("/api/push/test", post(notifications::send_test_push))
-        // Budgeted portable handoff packets
-        .route("/api/handoff", get(handoff::get_handoff))
-        // Live Server-Sent Events stream
-        .route("/api/events", get(events::stream_events))
 }
 
 fn approval_and_dispatch_routes() -> Router<AppState> {

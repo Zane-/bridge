@@ -1645,6 +1645,17 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Lists the files shared in a project, or in one of its channels, threads or items.
+    async fn list_project_files(
+        &self,
+        query: crate::ProjectFilesQuery,
+    ) -> BridgeResult<crate::ProjectFilesResponse> {
+        let _ = query;
+        Err(crate::BridgeError::Storage(
+            "list_project_files is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- Forum threads ---
 
     /// Creates a new project forum thread and broadcasts [`HubEvent::ThreadUpdated`].

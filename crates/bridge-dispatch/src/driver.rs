@@ -31,11 +31,23 @@ pub const CLAUDE_WORKTREE_EDIT_TOOLS: &str =
 pub const CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS: &[&str] = &[
     "WebFetch",
     "Bash(gh pr merge:*)",
+    "Bash(bash:*)",
+    "Bash(sh:*)",
+    "Bash(cat:*)",
     "Bash(git push * main*)",
     "Bash(git push * master*)",
+    "Bash(git push * :main*)",
+    "Bash(git push * :master*)",
+    "Bash(git push * HEAD:main*)",
+    "Bash(git push * HEAD:master*)",
+    "Bash(git push * +*)",
     "Bash(git push --force*)",
+    "Bash(git push * --force*)",
     "Bash(git push -f*)",
+    "Bash(git push * -f*)",
     "Bash(git push --no-verify*)",
+    "Bash(git push * --delete*)",
+    "Bash(git push * -d *)",
     "Bash(launchctl:*)",
     "Bash(docker compose * up*)",
     "Bash(rm -rf /*)",
@@ -148,6 +160,9 @@ pub struct DriverTurnRequest {
     pub cwd: PathBuf,
     /// Enforced permission profile.
     pub permission_profile: PermissionProfile,
+    /// Reserved flag for Hub-side approval-gated PR merge execution. Raw CLI `gh pr merge`
+    /// remains hard-denied in all drivers regardless of this flag.
+    pub allow_approval_gated_merge: bool,
     /// Bridge Hub base URL (for isolated Bridge-only MCP config).
     pub hub_url: String,
     /// Agent-scoped Bridge bearer token (never logged; written only to `0600` temp file).
@@ -384,79 +399,102 @@ impl ClaudeDriver {
 }
 
 /// Builds an ephemeral, strict read-only `agy --settings` JSON payload for `ReadReviewReply`
-/// turns. Denies all file writes, `.env` secret reads, `git log --output`, `git diff --no-index`,
-/// and web/browser tools while allowing workspace reads, Bridge MCP tools, and read-only git commands.
+/// turns, optionally granting read-only access to a linked worktree's `.git` common dir so
+/// `git status`/`git diff`/`git log` work inside linked worktrees while keeping parent `.env` denied.
 #[must_use]
-pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
+pub fn build_agy_read_only_settings_json_with_git_dir(
+    cwd: &Path,
+    git_common_dir: Option<&Path>,
+) -> String {
     let cwd_str = cwd.to_string_lossy();
     let env_path = cwd.join(".env");
     let env_local_path = cwd.join(".env.local");
     let env_prod_path = cwd.join(".env.production");
+    let mut allow = vec![
+        format!("read_file({cwd_str})"),
+        "mcp(bridge-dispatched/*)".to_string(),
+        "command(git status)".to_string(),
+        "command(git show)".to_string(),
+        "command(git log)".to_string(),
+        "command(git diff)".to_string(),
+        "command(git rev-parse)".to_string(),
+        "command(git merge-base)".to_string(),
+        "command(git branch -a)".to_string(),
+        "command(git branch -r)".to_string(),
+        "command(git branch -l)".to_string(),
+        "command(git branch --list)".to_string(),
+        "command(git branch --show-current)".to_string(),
+        "command(git grep)".to_string(),
+        "command(git ls-files)".to_string(),
+        "command(git describe)".to_string(),
+        "command(gh pr view)".to_string(),
+        "command(gh pr diff)".to_string(),
+        "command(gh pr checks)".to_string(),
+        "command(gh pr list)".to_string(),
+        "command(ls)".to_string(),
+        "command(rg)".to_string(),
+        "command(wc)".to_string(),
+        "command(head)".to_string(),
+        "command(tail)".to_string(),
+        "command(stat)".to_string(),
+    ];
+    let mut deny = vec![
+        "write_file(*)".to_string(),
+        "mcp(bridge/*)".to_string(),
+        "mcp(bridge-dispatched-edit/*)".to_string(),
+        format!("read_file({})", env_path.to_string_lossy()),
+        format!("read_file({})", env_local_path.to_string_lossy()),
+        format!("read_file({})", env_prod_path.to_string_lossy()),
+        "read_file(*.token)".to_string(),
+        "read_file(**/*.token)".to_string(),
+        "read_file(*.local.toml)".to_string(),
+        "read_file(**/*.local.toml)".to_string(),
+        "command(git log --output)".to_string(),
+        "command(git diff --no-index)".to_string(),
+        "read_url(*)".to_string(),
+        "execute_url(*)".to_string(),
+        "download_url(*)".to_string(),
+    ];
+    if let Some(git_dir) = git_common_dir {
+        allow.push(format!("read_file({})", git_dir.to_string_lossy()));
+        if let Some(repo_parent) = git_dir.parent() {
+            deny.push(format!(
+                "read_file({})",
+                repo_parent.join(".env").to_string_lossy()
+            ));
+        }
+    }
     json!({
         "agentMode": "",
         "toolPermission": "request-review",
         "allowNonWorkspaceAccess": false,
         "enableTerminalSandbox": true,
         "permissions": {
-            "allow": [
-                format!("read_file({cwd_str})"),
-                "mcp(bridge-dispatched/*)",
-                "command(git status)",
-                "command(git show)",
-                "command(git log)",
-                "command(git diff)",
-                "command(git rev-parse)",
-                "command(git merge-base)",
-                "command(git branch -a)",
-                "command(git branch -r)",
-                "command(git branch -l)",
-                "command(git branch --list)",
-                "command(git branch --show-current)",
-                "command(git grep)",
-                "command(git ls-files)",
-                "command(git describe)",
-                "command(gh pr view)",
-                "command(gh pr diff)",
-                "command(gh pr checks)",
-                "command(gh pr list)",
-                "command(ls)",
-                "command(rg)",
-                "command(wc)",
-                "command(head)",
-                "command(tail)",
-                "command(stat)"
-            ],
-            "deny": [
-                "write_file(*)",
-                "mcp(bridge/*)",
-                "mcp(bridge-dispatched-edit/*)",
-                format!("read_file({})", env_path.to_string_lossy()),
-                format!("read_file({})", env_local_path.to_string_lossy()),
-                format!("read_file({})", env_prod_path.to_string_lossy()),
-                "read_file(*.token)",
-                "read_file(**/*.token)",
-                "read_file(*.local.toml)",
-                "read_file(**/*.local.toml)",
-                "command(git log --output)",
-                "command(git diff --no-index)",
-                "read_url(*)",
-                "execute_url(*)",
-                "download_url(*)"
-            ]
+            "allow": allow,
+            "deny": deny
         }
     })
     .to_string()
 }
 
+/// Builds an ephemeral, strict read-only `agy --settings` JSON payload for `ReadReviewReply`
+/// turns without an extra linked `.git` common dir.
+#[must_use]
+pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
+    build_agy_read_only_settings_json_with_git_dir(cwd, None)
+}
+
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns.
 /// Confines file reads/writes strictly to the isolated git worktree `cwd` (plus its linked
 /// `.git` common dir when provided so `git add`/`commit`/`push` succeed), enables the
-/// `bridge-dispatched-edit` MCP server, allows local build/test/branch-PR commands, and hard-denies
-/// secrets, main-branch pushes, `gh pr merge`, `launchctl`, and web fetches.
+/// `bridge-dispatched-edit` MCP server, allows local build/test and `bridge/*` branch push
+/// commands, and hard-denies raw shells (`bash`/`sh`), `cat`, `gh pr merge`, secrets,
+/// main-branch pushes, force-pushes, `launchctl`, and web fetches.
 #[must_use]
-pub fn build_agy_worktree_edit_settings_json_with_git_dir(
+pub fn build_agy_worktree_edit_settings_json_with_options(
     cwd: &Path,
     git_common_dir: Option<&Path>,
+    _allow_approval_gated_merge: bool,
 ) -> String {
     let cwd_str = cwd.to_string_lossy();
     let env_path = cwd.join(".env");
@@ -497,12 +535,8 @@ pub fn build_agy_worktree_edit_settings_json_with_git_dir(
         "command(scripts/presubmit.py)".to_string(),
         "command(scripts/tasks.py)".to_string(),
         "command(scripts/cross_review.py)".to_string(),
-        "command(cd)".to_string(),
-        "command(bash)".to_string(),
-        "command(sh)".to_string(),
         "command(ls)".to_string(),
         "command(rg)".to_string(),
-        "command(cat)".to_string(),
         "command(wc)".to_string(),
         "command(head)".to_string(),
         "command(tail)".to_string(),
@@ -510,7 +544,6 @@ pub fn build_agy_worktree_edit_settings_json_with_git_dir(
         "command(mkdir)".to_string(),
         "command(cp)".to_string(),
         "command(mv)".to_string(),
-        "command(rm)".to_string(),
         "command(touch)".to_string(),
     ];
     let mut deny = vec![
@@ -530,12 +563,21 @@ pub fn build_agy_worktree_edit_settings_json_with_git_dir(
         "read_file(**/*.local.toml)".to_string(),
         "write_file(*.local.toml)".to_string(),
         "write_file(**/*.local.toml)".to_string(),
+        "command(bash)".to_string(),
+        "command(sh)".to_string(),
+        "command(cat)".to_string(),
         "command(gh pr merge)".to_string(),
         "command(git push origin main)".to_string(),
         "command(git push origin master)".to_string(),
+        "command(git push -u origin main)".to_string(),
+        "command(git push -u origin master)".to_string(),
+        "command(git push origin HEAD:main)".to_string(),
+        "command(git push origin HEAD:master)".to_string(),
         "command(git push --force)".to_string(),
+        "command(git push --force-with-lease)".to_string(),
         "command(git push -f)".to_string(),
         "command(git push --no-verify)".to_string(),
+        "command(git push --delete)".to_string(),
         "command(launchctl)".to_string(),
         "command(rm -rf)".to_string(),
         "read_url(*)".to_string(),
@@ -568,6 +610,16 @@ pub fn build_agy_worktree_edit_settings_json_with_git_dir(
         }
     })
     .to_string()
+}
+
+/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
+/// with `allow_approval_gated_merge = false`.
+#[must_use]
+pub fn build_agy_worktree_edit_settings_json_with_git_dir(
+    cwd: &Path,
+    git_common_dir: Option<&Path>,
+) -> String {
+    build_agy_worktree_edit_settings_json_with_options(cwd, git_common_dir, false)
 }
 
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
@@ -658,9 +710,7 @@ impl AgyDriver {
         }
         args.push("--add-dir".to_string());
         args.push(req.cwd.to_string_lossy().to_string());
-        if req.permission_profile == PermissionProfile::WorktreeEdit
-            && let Some(git_dir) = crate::worktree::resolve_git_common_dir(&req.cwd)
-        {
+        if let Some(git_dir) = crate::worktree::resolve_git_common_dir(&req.cwd) {
             args.push("--add-dir".to_string());
             args.push(git_dir.to_string_lossy().to_string());
         }
@@ -711,14 +761,15 @@ impl AgentDriver for AgyDriver {
     }
 
     async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
-        let git_common_dir = (req.permission_profile == PermissionProfile::WorktreeEdit)
-            .then(|| crate::worktree::resolve_git_common_dir(&req.cwd))
-            .flatten();
+        let git_common_dir = crate::worktree::resolve_git_common_dir(&req.cwd);
         let settings_json = match req.permission_profile {
-            PermissionProfile::ReadReviewReply => build_agy_read_only_settings_json(&req.cwd),
-            PermissionProfile::WorktreeEdit => build_agy_worktree_edit_settings_json_with_git_dir(
+            PermissionProfile::ReadReviewReply => {
+                build_agy_read_only_settings_json_with_git_dir(&req.cwd, git_common_dir.as_deref())
+            }
+            PermissionProfile::WorktreeEdit => build_agy_worktree_edit_settings_json_with_options(
                 &req.cwd,
                 git_common_dir.as_deref(),
+                req.allow_approval_gated_merge,
             ),
         };
         let mcp_server_name = match req.permission_profile {

@@ -96,6 +96,26 @@ fn extract_mentions_handles_punctuation_edge_cases_and_unicode() {
 }
 
 #[test]
+fn extract_mentions_ignores_inline_code_and_fenced_code_blocks() {
+    let text = "Hey @zane, ignore `@opus-mac` and ``use `@neon-mac` here``!\n\
+                ```rust\n\
+                // @all @ignored-in-fence\n\
+                #[allow(unused)]\n\
+                ```\n\
+                ~~~\n\
+                @tilde-ignored\n\
+                ~~~\n\
+                Still ping @neon-mac even after a stray ` backtick.";
+    assert_eq!(extract_mentions(text), vec!["neon-mac", "zane"]);
+
+    // Unclosed fenced block ignores trailing handles inside it.
+    assert_eq!(
+        extract_mentions("Before @zane\n```python\n@dataclass\ndef f(): pass"),
+        vec!["zane"]
+    );
+}
+
+#[test]
 fn config_defaults_toml_parsing_and_safety_validation() {
     let cfg = BridgeConfig::default();
     assert_eq!(cfg.host, "127.0.0.1");

@@ -22,7 +22,8 @@ use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
 use crate::router::{
     ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown, evaluate_route_policy,
-    evaluate_trigger, evaluate_waiter_standdown, resolve_turn_permission_profile,
+    evaluate_trigger, evaluate_waiter_standdown, message_requests_read_only_mode,
+    resolve_turn_permission_profile_for_project,
 };
 use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
 
@@ -56,6 +57,7 @@ struct PendingTrigger {
     scope: ResolvedScope,
     human_triggered: bool,
     escalate_worktree: bool,
+    allow_approval_gated_merge: bool,
 }
 
 #[derive(Debug, Default)]
@@ -519,6 +521,7 @@ impl DispatcherRunner {
                         msg,
                         scope,
                         human_triggered,
+                        proj_cfg,
                         &cwd,
                         tasks,
                         &mut stats,
@@ -538,18 +541,23 @@ impl DispatcherRunner {
         msg: &Message,
         scope: ResolvedScope,
         human_triggered: bool,
+        proj_cfg: &crate::config::ProjectDispatchConfig,
         cwd: &Path,
         tasks: &mut JoinSet<()>,
         stats: &mut DispatchStats,
     ) {
         let caps = agent.driver.capabilities();
-        let escalate_worktree = resolve_turn_permission_profile(
-            agent.config.permission_profile,
-            caps.max_supported_profile,
-            human_triggered,
-            msg.source,
-            msg.author_role,
-        ) == PermissionProfile::WorktreeEdit;
+        let explicit_read_only = message_requests_read_only_mode(&msg.body);
+        let escalate_worktree = !explicit_read_only
+            && resolve_turn_permission_profile_for_project(
+                agent.config.permission_profile,
+                caps.max_supported_profile,
+                human_triggered,
+                msg.source,
+                msg.author_role,
+                proj_cfg.allow_agent_worktree_edit,
+            ) == PermissionProfile::WorktreeEdit;
+        let allow_approval_gated_merge = escalate_worktree && proj_cfg.allow_approval_gated_merge;
 
         if self.dry_run {
             info!(
@@ -561,6 +569,7 @@ impl DispatcherRunner {
                 seq = msg.seq,
                 human_triggered,
                 escalate_worktree,
+                allow_approval_gated_merge,
                 cwd = %cwd.display(),
                 "[dry-run] would dispatch turn"
             );
@@ -578,6 +587,7 @@ impl DispatcherRunner {
             scope,
             human_triggered,
             escalate_worktree,
+            allow_approval_gated_merge,
         };
 
         let spawn_trigger = {
@@ -587,8 +597,13 @@ impl DispatcherRunner {
                 // Preserve verified human priority & escalation when coalescing behind an in-flight turn.
                 let prev_human = entry.pending.as_ref().is_some_and(|p| p.human_triggered);
                 let prev_escalate = entry.pending.as_ref().is_some_and(|p| p.escalate_worktree);
+                let prev_merge = entry
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.allow_approval_gated_merge);
                 trigger.human_triggered |= prev_human;
                 trigger.escalate_worktree |= prev_escalate;
+                trigger.allow_approval_gated_merge |= prev_merge;
                 entry.pending = Some(trigger);
                 None
             } else {
@@ -969,6 +984,8 @@ async fn execute_single_trigger(
         .unwrap_or(trigger.message.seq);
 
     let resume_existing = !needs_fresh_session && !route.session_id.trim().is_empty();
+    let allow_approval_gated_merge =
+        turn_profile == PermissionProfile::WorktreeEdit && trigger.allow_approval_gated_merge;
     let prompt = build_turn_prompt(&TurnPromptInput {
         agent_id,
         project: project_meta.as_ref(),
@@ -979,6 +996,7 @@ async fn execute_single_trigger(
         permission_profile: turn_profile,
         cwd: Some(effective_cwd.as_path()),
         worktree_branch: worktree_branch.as_deref(),
+        allow_approval_gated_merge,
         resumed: resume_existing,
         prior_context: &prior_context,
         new_messages: &new_messages,
@@ -1034,6 +1052,7 @@ async fn execute_single_trigger(
         reply_channel: scope.reply_channel.clone(),
         cwd: effective_cwd,
         permission_profile: turn_profile,
+        allow_approval_gated_merge,
         hub_url: agent.client.base_url().to_string(),
         bridge_token: agent.token.clone(),
         session_id: route.session_id.clone(),

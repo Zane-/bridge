@@ -29,6 +29,8 @@ fn make_test_config(hub_url: &str, max_bounces: i64) -> DispatchConfig {
         ProjectDispatchConfig {
             enabled: true,
             cwd: PathBuf::from("/tmp/penny"),
+            allow_agent_worktree_edit: false,
+            allow_approval_gated_merge: false,
         },
     );
     DispatchConfig {

@@ -38,6 +38,9 @@ pub struct TurnPromptInput<'a> {
     pub cwd: Option<&'a Path>,
     /// Active isolated git worktree branch when running in `worktree_edit` mode (if any).
     pub worktree_branch: Option<&'a str>,
+    /// Reserved flag for Hub-side approval-gated PR merge execution. Raw CLI `gh pr merge`
+    /// remains hard-denied in all drivers.
+    pub allow_approval_gated_merge: bool,
     /// `true` when resuming an existing underlying CLI conversation.
     pub resumed: bool,
     /// Messages at or before the route's previous `last_dispatched_seq` (recent context only).
@@ -128,8 +131,7 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
             );
             let _ = writeln!(
                 out,
-                "5. The dispatcher started you. You post as '{0}', but you are not {0}'s main session and don't have its context; Bridge marks your posts as dispatched. Never post a review verdict (`CROSS-REVIEW: ...`), claim that you ran tests or checks, approve or decide anything, or promise work or a time in {0}'s name. For any of these, say that {0}'s main session will follow up.",
-                input.agent_id
+                "5. This turn is running in read-only mode (e.g. Discuss/Plan mode or a read-only route). Do not claim that you ran tests or modified files, and do not post formal review verdicts (`CROSS-REVIEW: ...`) from a read-only turn; ask the operator to trigger a `worktree_edit` turn when edits or merges are needed."
             );
         }
         PermissionProfile::WorktreeEdit => {
@@ -138,11 +140,12 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
                 .unwrap_or("your isolated worktree branch");
             let _ = writeln!(
                 out,
-                "1. You are running in 'worktree_edit' mode inside an isolated git worktree on branch '{branch_note}' (triggered directly by a verified Admin). You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', push '{branch_note}', open draft PRs, upload mockups/attachments, and submit structured reviews."
+                "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', push any `bridge/{agent}/*` branch you own, open/update PRs, upload mockups/attachments, and submit structured reviews.",
+                agent = input.agent_id
             );
             let _ = writeln!(
                 out,
-                "2. Hard boundaries: NEVER merge to main/master, NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. For merges, deploys, or ambiguous direction, raise a Bridge Approval card (`bridge_approval_request`) and stop for human sign-off."
+                "2. Hard boundaries: NEVER merge to main/master via CLI (`gh pr merge` is hard-denied), NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. To merge a PR: once cross-model review is green at the exact head, raise an approval card (`bridge_approval_request` with kind='approval', action_kind='merge_pr', target='<owner/repo> PR #<n> @ <head sha>'); after a human approves it, call `bridge_pr_merge` with that approval_id, PR number and full head SHA (the hub verifies the card and merges pinned to that SHA). For deploys or ambiguous direction, raise a Bridge Approval card and stop for human sign-off."
             );
             let _ = writeln!(
                 out,

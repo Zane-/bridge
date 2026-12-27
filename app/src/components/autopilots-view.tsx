@@ -188,8 +188,9 @@ export function AutopilotsView() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [addingCustom, setAddingCustom] = useState(false);
 
-  // Audit history drawer state
+  // Audit history drawer & delete confirmation state
   const [expandedRuleId, setExpandedRuleId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [runsByRule, setRunsByRule] = useState<Record<string, AutopilotRun[]>>({});
   const [loadingRunsId, setLoadingRunsId] = useState<string | null>(null);
 
@@ -262,6 +263,28 @@ export function AutopilotsView() {
     void fetchRunsForRule(ruleId);
   };
 
+  // Auto-refresh an open Audit History drawer whenever SSE `autopilot_updated` advances the rule.
+  const expandedRuleUpdatedAt = useMemo(
+    () =>
+      expandedRuleId
+        ? (projectRules.find((r) => r.id === expandedRuleId)?.updated_at ?? null)
+        : null,
+    [expandedRuleId, projectRules],
+  );
+  useEffect(() => {
+    if (!expandedRuleId || !expandedRuleUpdatedAt) return undefined;
+    const timer = setTimeout(() => {
+      void fetchRunsForRule(expandedRuleId);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [expandedRuleId, expandedRuleUpdatedAt, fetchRunsForRule]);
+
+  useEffect(() => {
+    if (!confirmDeleteId) return undefined;
+    const timer = setTimeout(() => setConfirmDeleteId(null), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmDeleteId]);
+
   const handleAddRecipe = async (recipe: AutopilotRecipe) => {
     if (!isAdmin || busyId) return;
     setBusyId(recipe.key);
@@ -303,6 +326,11 @@ export function AutopilotsView() {
 
   const handleDelete = async (rule: AutopilotRule) => {
     if (!isAdmin || busyId) return;
+    if (confirmDeleteId !== rule.id) {
+      setConfirmDeleteId(rule.id);
+      return;
+    }
+    setConfirmDeleteId(null);
     setBusyId(rule.id);
     try {
       await deleteAutopilot(rule.id);
@@ -322,7 +350,7 @@ export function AutopilotsView() {
       return;
     }
     const resolvedAction: AutopilotAction =
-      trigger === 'schedule' ? 'post_wakeup' : action;
+      trigger === 'pr_head_updated' ? action : 'post_wakeup';
     let parsedSchedule: number | null = null;
     if (trigger === 'schedule') {
       const m = Number(scheduleMins.trim());
@@ -337,6 +365,7 @@ export function AutopilotsView() {
       setFormError('Cooldown must be 30..=86400 seconds.');
       return;
     }
+    const cleanTarget = targetAgent.trim().replace(/^@+/, '').toLowerCase();
     setFormError(null);
     setSavingCustom(true);
     try {
@@ -348,10 +377,8 @@ export function AutopilotsView() {
         schedule_interval_mins: parsedSchedule,
         action: resolvedAction,
         target_agent:
-          resolvedAction === 'post_wakeup' && targetAgent.trim()
-            ? targetAgent.trim()
-            : null,
-        channel: channel.trim() || 'reviews',
+          resolvedAction === 'post_wakeup' && cleanTarget ? cleanTarget : null,
+        channel: channel.trim().replace(/^#+/, '').toLowerCase() || 'reviews',
         prompt_template: promptTemplate.trim(),
         cooldown_secs: cd,
       });
@@ -547,7 +574,7 @@ export function AutopilotsView() {
                     key={opt.value}
                     onPress={() => {
                       setTrigger(opt.value);
-                      if (opt.value === 'schedule') setAction('post_wakeup');
+                      if (opt.value !== 'pr_head_updated') setAction('post_wakeup');
                     }}
                     style={{
                       paddingHorizontal: spacing.sm + 2,
@@ -575,7 +602,7 @@ export function AutopilotsView() {
             </View>
           </View>
 
-          {trigger !== 'schedule' ? (
+          {trigger === 'pr_head_updated' ? (
             <View style={{ gap: 6 }}>
               <Text style={[typography.caption, { color: colors.textMuted }]}>Action</Text>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
@@ -615,7 +642,7 @@ export function AutopilotsView() {
                 })}
               </View>
             </View>
-          ) : (
+          ) : trigger === 'schedule' ? (
             <View style={{ gap: 4 }}>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
                 Schedule Interval (minutes, 5–10080)
@@ -629,9 +656,9 @@ export function AutopilotsView() {
                 style={[typography.mono, inputStyle]}
               />
             </View>
-          )}
+          ) : null}
 
-          {(trigger === 'schedule' || action === 'post_wakeup') ? (
+          {(trigger !== 'pr_head_updated' || action === 'post_wakeup') ? (
             <>
               <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
                 <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
@@ -1000,15 +1027,39 @@ export function AutopilotsView() {
                     {isAdmin ? (
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={`Delete autopilot ${rule.name}`}
+                        accessibilityLabel={
+                          confirmDeleteId === rule.id
+                            ? `Confirm delete autopilot ${rule.name}`
+                            : `Delete autopilot ${rule.name}`
+                        }
                         disabled={Boolean(busyId)}
                         onPress={() => void handleDelete(rule)}
                         style={({ pressed }) => ({
-                          padding: 5,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          paddingHorizontal: confirmDeleteId === rule.id ? spacing.sm : 5,
+                          paddingVertical: 5,
+                          borderRadius: radius.sm,
+                          backgroundColor:
+                            confirmDeleteId === rule.id ? colors.dangerSoft : 'transparent',
+                          borderWidth: confirmDeleteId === rule.id ? 1 : 0,
+                          borderColor:
+                            confirmDeleteId === rule.id ? colors.dangerBorder : 'transparent',
                           opacity: busy ? 0.45 : pressed ? 0.7 : 1,
                         })}
                       >
                         <Icon name="close" size={14} color={colors.danger} />
+                        {confirmDeleteId === rule.id ? (
+                          <Text
+                            style={[
+                              typography.caption,
+                              { color: colors.danger, fontWeight: '700' },
+                            ]}
+                          >
+                            Confirm?
+                          </Text>
+                        ) : null}
                       </Pressable>
                     ) : null}
                   </View>

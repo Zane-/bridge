@@ -217,7 +217,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     });
     const [highlightIndex, setHighlightIndex] = useState(0);
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-    const [mentionChips, setMentionChips] = useState<string[]>([]);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [showFormatBar, setShowFormatBar] = useState(false);
 
@@ -295,16 +294,24 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       return map;
     }, [mentionOptions]);
 
-    const addMentionChip = useCallback(
+    const insertInlineMention = useCallback(
       (rawHandle: string) => {
         const normalized = rawHandle.trim().replace(/^@/, '').toLowerCase();
         if (!normalized) return;
         const resolved = optionByHandle.get(normalized)?.handle ?? normalized;
-        setMentionChips((prev) =>
-          prev.some((h) => h.toLowerCase() === resolved.toLowerCase()) ? prev : [...prev, resolved],
-        );
+        const tag = `@${resolved}`;
+        const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(^|[\\s([{\\u2014-])${escaped}(?=$|[\\s.,!?;:)])`, 'i').test(value)) {
+          return;
+        }
+        const nextText = value.trim().length === 0 ? `${tag} ` : `${tag} ${value}`;
+        onChangeText(nextText);
+        pulseTyping(true);
+        setSelection({ start: nextText.length, end: nextText.length });
+        setHighlightIndex(0);
+        setDismissedAt(null);
       },
-      [optionByHandle],
+      [onChangeText, optionByHandle, pulseTyping, value],
     );
 
     useImperativeHandle(
@@ -314,10 +321,10 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           inputRef.current?.focus();
         },
         addMention: (handle: string) => {
-          addMentionChip(handle);
+          insertInlineMention(handle);
         },
       }),
-      [addMentionChip],
+      [insertInlineMention],
     );
 
     const activeMention = useMemo(
@@ -343,28 +350,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const safeHighlight =
       filteredOptions.length > 0 ? Math.min(highlightIndex, filteredOptions.length - 1) : 0;
 
-    // Auto-convert completed valid @mentions (followed by whitespace) into validated mention chips!
+    // Keep @mentions inline where typed instead of extracting them into a top chip tray.
     const handleChangeText = useCallback(
       (next: string) => {
-        const completed = /(^|[\s([{\u2014-])@([A-Za-z0-9_.-]+)(\s)$/.exec(next);
-        if (completed) {
-          const typedHandle = completed[2].toLowerCase();
-          const matched = optionByHandle.get(typedHandle);
-          if (matched) {
-            const stripped = next.slice(0, next.length - completed[2].length - 2);
-            const cleanNext = stripped.endsWith(' ') || stripped === '' ? stripped : `${stripped} `;
-            addMentionChip(matched.handle);
-            onChangeText(cleanNext);
-            setSelection({ start: cleanNext.length, end: cleanNext.length });
-            setHighlightIndex(0);
-            setDismissedAt(null);
-            if (Platform.OS === 'ios') {
-              void Haptics.selectionAsync();
-            }
-            return;
-          }
-        }
-
         const delta = next.length - value.length;
         onChangeText(next);
         pulseTyping(Boolean(next.trim()));
@@ -378,7 +366,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         setHighlightIndex(0);
         setDismissedAt(null);
       },
-      [addMentionChip, onChangeText, optionByHandle, pulseTyping, value.length],
+      [onChangeText, pulseTyping, value.length],
     );
 
     const selectMentionOption = useCallback(
@@ -386,11 +374,13 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         if (!activeMention) return;
         const prefix = value.slice(0, activeMention.start);
         const suffix = value.slice(activeMention.end);
-        // Replace the @query text cleanly with a validated Mention Chip above the input!
-        const nextText = `${prefix}${suffix.replace(/^\s+/, '')}`.replace(/^\s+/, '');
-        const nextCursor = Math.min(prefix.length, nextText.length);
-        addMentionChip(option.handle);
+        const needsLeadingSpace = prefix.length > 0 && !/[\s([{\u2014-]$/.test(prefix);
+        const hasTrailingSpace = /^\s/.test(suffix);
+        const inserted = `${needsLeadingSpace ? ' ' : ''}@${option.handle}${hasTrailingSpace ? '' : ' '}`;
+        const nextText = `${prefix}${inserted}${suffix}`;
+        const nextCursor = prefix.length + inserted.length;
         onChangeText(nextText);
+        pulseTyping(true);
         setSelection({ start: nextCursor, end: nextCursor });
         setHighlightIndex(0);
         setDismissedAt(null);
@@ -401,7 +391,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           inputRef.current?.focus();
         });
       },
-      [activeMention, addMentionChip, onChangeText, value],
+      [activeMention, onChangeText, pulseTyping, value],
     );
 
     const queueAndUpload = useCallback(
@@ -669,15 +659,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       if (!canSend) return;
       const parts: string[] = [];
 
-      // Prefix validated mention chips (deduplicated against mentions already typed in body)
-      const bodyLower = value.toLowerCase();
-      const missingMentions = mentionChips.filter(
-        (h) => !bodyLower.includes(`@${h.toLowerCase()}`),
-      );
-      const mentionPrefix =
-        missingMentions.length > 0 ? `${missingMentions.map((h) => `@${h}`).join(' ')} ` : '';
-
-      const textPart = `${mentionPrefix}${value.trim()}`.trim();
+      const textPart = value.trim();
       if (textPart) parts.push(textPart);
 
       for (const att of readyAttachments) {
@@ -695,9 +677,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
       clearTypingState(false);
       await onSend(finalBody);
-      setMentionChips([]);
       setAttachments([]);
-    }, [canSend, clearTypingState, mentionChips, onSend, readyAttachments, value]);
+    }, [canSend, clearTypingState, onSend, readyAttachments, value]);
 
     const handleKeyPress = useCallback(
       (e: { nativeEvent: unknown; preventDefault?: () => void }) => {
@@ -1193,69 +1174,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               gap: 6,
             }}
           >
-            {/* Validated Mention & PR Smart Chips */}
-            {mentionChips.length > 0 || prChips.length > 0 ? (
+            {/* PR Quick-Preview Chips */}
+            {prChips.length > 0 ? (
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingTop: 2 }}>
-                {mentionChips.map((handle) => {
-                  const opt = optionByHandle.get(handle.toLowerCase());
-                  const label =
-                    opt?.kind === 'all'
-                      ? '@all'
-                      : opt
-                        ? `${opt.displayName} · @${opt.handle}`
-                        : `@${handle}`;
-                  return (
-                    <View
-                      key={handle}
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 5,
-                        paddingLeft: 6,
-                        paddingRight: 6,
-                        paddingVertical: 3,
-                        borderRadius: radius.full,
-                        backgroundColor: colors.accentSoft,
-                        borderWidth: 1,
-                        borderColor: colors.accentBorder,
-                      }}
-                    >
-                      {opt?.kind === 'all' ? (
-                        <Icon name="sparkles" size={12} color={colors.accent} />
-                      ) : opt ? (
-                        <Avatar
-                          name={opt.displayName}
-                          agentId={opt.handle}
-                          avatarUrl={opt.avatarUrl}
-                          size={16}
-                          online={opt.online}
-                          isAdmin={opt.kind === 'human'}
-                        />
-                      ) : (
-                        <Icon name="check" size={11} color={colors.accent} />
-                      )}
-                      <Text
-                        style={[
-                          typography.caption,
-                          { color: colors.accent, fontWeight: '700', fontSize: 12 },
-                        ]}
-                      >
-                        {label}
-                      </Text>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`Remove mention @${handle}`}
-                        hitSlop={8}
-                        onPress={() => {
-                          if (Platform.OS === 'ios') void Haptics.selectionAsync();
-                          setMentionChips((prev) => prev.filter((h) => h !== handle));
-                        }}
-                      >
-                        <Icon name="close" size={11} color={colors.accent} />
-                      </Pressable>
-                    </View>
-                  );
-                })}
                 {prChips.map((num) => (
                   <Pressable
                     key={`pr-${num}`}
@@ -1305,9 +1226,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                   setSelection({ start: sel.start, end: sel.end });
                 }
               }}
-              placeholder={
-                mentionChips.length > 0 ? 'Add your message…' : placeholder
-              }
+              placeholder={placeholder}
               placeholderTextColor={colors.textMuted}
               multiline
               maxLength={4000}

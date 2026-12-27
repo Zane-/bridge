@@ -8,6 +8,7 @@ mod merge;
 mod messaging;
 mod review_lock;
 mod schemas;
+mod verify;
 mod work;
 
 use bridge_core::{BridgeError, PermissionProfile};
@@ -20,9 +21,10 @@ use crate::state::{McpCaller, McpState};
 
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
+pub use verify::{VerifyRequest, start_verifications};
 
-/// All supported MCP tool names in deterministic order (36 tools).
-pub const TOOL_NAMES: [&str; 36] = [
+/// All supported MCP tool names in deterministic order (38 tools).
+pub const TOOL_NAMES: [&str; 38] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -59,6 +61,8 @@ pub const TOOL_NAMES: [&str; 36] = [
     "bridge_milestone_upsert",
     "bridge_git_push",
     "bridge_pr_create",
+    "bridge_verify",
+    "bridge_verification_list",
 ];
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
@@ -89,6 +93,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_milestone_upsert"
             | "bridge_git_push"
             | "bridge_pr_create"
+            | "bridge_verify"
     )
 }
 
@@ -128,6 +133,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_milestone_upsert"
                 | "bridge_git_push"
                 | "bridge_pr_create"
+                | "bridge_verify"
         ),
     }
 }
@@ -246,6 +252,8 @@ pub(crate) async fn dispatch_tool(
         "bridge_milestone_upsert" => work::handle_milestone_upsert(state, caller, raw_args).await,
         "bridge_git_push" => git_ops::handle_git_push(state, caller, raw_args).await,
         "bridge_pr_create" => git_ops::handle_pr_create(state, caller, raw_args).await,
+        "bridge_verify" => verify::handle_verify(state, caller, raw_args).await,
+        "bridge_verification_list" => verify::handle_verification_list(state, raw_args).await,
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     };
 

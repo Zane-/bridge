@@ -766,6 +766,9 @@ pub struct ProjectDispatchSettingsPatch {
     /// Auto-merge policy opt-in (`null` clears it back to off).
     #[serde(default, deserialize_with = "tri_state")]
     pub auto_merge: Option<Option<bool>>,
+    /// Hub verification suites (`null` clears them).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub verify_suites: Option<Option<Vec<crate::verify::VerifySuite>>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -789,6 +792,9 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.auto_merge {
             current.auto_merge = v;
+        }
+        if let Some(v) = self.verify_suites {
+            current.verify_suites = v;
         }
         current
     }
@@ -1392,6 +1398,54 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "delete_milestone is not implemented for this store".to_string(),
         ))
+    }
+
+    /// Records a new queued hub verification run.
+    async fn create_verification_run(
+        &self,
+        input: crate::verify::CreateVerificationRun,
+    ) -> BridgeResult<crate::verify::VerificationRun> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_verification_run is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Applies a state transition to a verification run.
+    async fn update_verification_run(
+        &self,
+        run_id: &str,
+        update: crate::verify::UpdateVerificationRun,
+    ) -> BridgeResult<crate::verify::VerificationRun> {
+        let _ = (run_id, update);
+        Err(crate::BridgeError::Storage(
+            "update_verification_run is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Fetches one verification run by id.
+    async fn get_verification_run(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Option<crate::verify::VerificationRun>> {
+        let _ = run_id;
+        Ok(None)
+    }
+
+    /// Lists verification runs matching `filter`, newest first.
+    async fn list_verification_runs(
+        &self,
+        filter: crate::verify::VerificationFilter,
+    ) -> BridgeResult<Vec<crate::verify::VerificationRun>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Marks queued/running verification runs as errored (hub restart recovery).
+    /// Returns the number of runs updated.
+    async fn fail_stale_verification_runs(&self, reason: &str) -> BridgeResult<usize> {
+        let _ = reason;
+        Ok(0)
     }
 
     /// Fetches one dispatch run by id.

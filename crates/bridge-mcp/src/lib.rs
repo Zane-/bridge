@@ -18,4 +18,7 @@ pub use protocol::{
 pub use server::mcp_router;
 pub use state::{McpCaller, McpState};
 pub use stdio::{run_stdio_bridge, run_stdio_bridge_with_io};
-pub use tools::{WAIT_PRESENCE_HEARTBEAT_INTERVAL, is_mutating_tool, tool_definitions};
+pub use tools::{
+    VerifyRequest, WAIT_PRESENCE_HEARTBEAT_INTERVAL, is_mutating_tool, start_verifications,
+    tool_definitions,
+};

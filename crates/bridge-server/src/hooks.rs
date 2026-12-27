@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bridge_connectors::{GitHubBridge, PrMergeState};
 use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
-    ReviewRecord, WorkItem, now_rfc3339,
+    ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
 };
 use bridge_mcp::{
     BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest, PullRequestState,
@@ -182,6 +182,8 @@ pub struct GitHubBridgeHooks {
     default_repo: Option<String>,
     status: BridgeRuntimeStatus,
     dispatch_baseline: DispatchBaseline,
+    /// Serializes hub verification jobs (one at a time across all projects).
+    verify_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for GitHubBridgeHooks {
@@ -211,6 +213,7 @@ impl GitHubBridgeHooks {
             default_repo: cleaned_repo,
             status,
             dispatch_baseline: DispatchBaseline::default(),
+            verify_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -440,6 +443,23 @@ impl BridgeHooks for GitHubBridgeHooks {
             is_draft: pr.is_draft,
             created: pr.created,
         })
+    }
+
+    async fn start_verification(
+        &self,
+        project: &str,
+        sha: &str,
+        runs: Vec<(VerificationRun, VerifySuite)>,
+    ) -> BridgeResult<()> {
+        let repo_dir = self.resolve_project_repo_dir(project).await?;
+        let job = crate::verify::VerifyJob {
+            store: Arc::clone(&self.store),
+            repo_dir,
+            sha: sha.to_string(),
+            runs,
+        };
+        tokio::spawn(crate::verify::run_job(Arc::clone(&self.verify_gate), job));
+        Ok(())
     }
 }
 

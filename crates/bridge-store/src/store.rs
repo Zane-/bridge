@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, dispatch, items, locks, messages, milestones, notifications, projects,
-    releases, reviews, runs, schema, search, threads, tokens,
+    releases, reviews, runs, schema, search, threads, tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -333,6 +333,53 @@ impl BridgeStore for SqliteStore {
             milestone_id: id,
         });
         Ok(unscheduled)
+    }
+
+    async fn create_verification_run(
+        &self,
+        input: bridge_core::CreateVerificationRun,
+    ) -> BridgeResult<bridge_core::VerificationRun> {
+        let run = self
+            .with_conn(move |conn| verifications::create_verification_run(conn, &input))
+            .await?;
+        self.emit(HubEvent::VerificationUpdated(run.clone()));
+        Ok(run)
+    }
+
+    async fn update_verification_run(
+        &self,
+        run_id: &str,
+        update: bridge_core::UpdateVerificationRun,
+    ) -> BridgeResult<bridge_core::VerificationRun> {
+        let run_id = run_id.to_string();
+        let run = self
+            .with_conn(move |conn| verifications::update_verification_run(conn, &run_id, &update))
+            .await?;
+        self.emit(HubEvent::VerificationUpdated(run.clone()));
+        Ok(run)
+    }
+
+    async fn get_verification_run(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Option<bridge_core::VerificationRun>> {
+        let run_id = run_id.to_string();
+        self.with_conn(move |conn| verifications::get_verification_run(conn, &run_id))
+            .await
+    }
+
+    async fn list_verification_runs(
+        &self,
+        filter: bridge_core::VerificationFilter,
+    ) -> BridgeResult<Vec<bridge_core::VerificationRun>> {
+        self.with_conn(move |conn| verifications::list_verification_runs(conn, &filter))
+            .await
+    }
+
+    async fn fail_stale_verification_runs(&self, reason: &str) -> BridgeResult<usize> {
+        let reason = reason.to_string();
+        self.with_conn(move |conn| verifications::fail_stale_verification_runs(conn, &reason))
+            .await
     }
 
     async fn get_item(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {

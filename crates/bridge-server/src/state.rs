@@ -1,6 +1,7 @@
 //! Shared Axum application state for `bridge-server`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bridge_core::{BridgeStore, LocalProjectDispatch, ProjectDispatchSettings};
@@ -32,20 +33,43 @@ pub struct AppState {
     pub dispatch_baseline: DispatchBaseline,
 }
 
-/// Shared, read-mostly map of project slug → local `dispatch.toml` values.
+#[derive(Debug, Default)]
+struct DispatchBaselineInner {
+    projects: BTreeMap<String, LocalProjectDispatch>,
+    repo_paths: BTreeMap<String, PathBuf>,
+}
+
+/// Shared, read-mostly map of project slug → local `dispatch.toml` values and repo paths.
 #[derive(Debug, Clone, Default)]
-pub struct DispatchBaseline(Arc<RwLock<BTreeMap<String, LocalProjectDispatch>>>);
+pub struct DispatchBaseline(Arc<RwLock<DispatchBaselineInner>>);
 
 impl DispatchBaseline {
     /// Replaces the whole baseline (called once the embedded dispatcher's config is loaded).
     pub fn set(&self, projects: BTreeMap<String, LocalProjectDispatch>) {
         if let Ok(mut guard) = self.0.write() {
-            *guard = projects;
+            guard.projects = projects;
         }
     }
 
+    /// Replaces the project slug → local repo root map loaded from `dispatch.toml`.
+    pub fn set_repo_paths(&self, repo_paths: BTreeMap<String, PathBuf>) {
+        if let Ok(mut guard) = self.0.write() {
+            guard.repo_paths = repo_paths;
+        }
+    }
+
+    /// Returns the configured local repo root for `project_slug`, if present in `dispatch.toml`.
+    #[must_use]
+    pub fn repo_path_for(&self, project_slug: &str) -> Option<PathBuf> {
+        let key = project_slug.trim().to_ascii_lowercase();
+        self.0
+            .read()
+            .ok()
+            .and_then(|g| g.repo_paths.get(&key).cloned())
+    }
+
     fn snapshot(&self) -> BTreeMap<String, LocalProjectDispatch> {
-        self.0.read().map_or_default(|g| g.clone())
+        self.0.read().map_or_default(|g| g.projects.clone())
     }
 
     /// Attaches `local` to every stored row and adds an override-free row for every baseline

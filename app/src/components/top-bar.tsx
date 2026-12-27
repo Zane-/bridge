@@ -10,6 +10,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 
 import { Avatar } from './avatar';
 import { ChatSearchInlineBar, ChatSearchTriggerButton } from './chat-search-bar';
+import { FilesViewModal } from './files-view-modal';
 import { Icon } from './icon';
 import { NotificationBellButton } from './notification-bell';
 import { ProjectPickerModal } from './project-picker-modal';
@@ -36,6 +37,7 @@ export function TopBar({
   const router = useRouter();
   const pathname = usePathname();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
 
   const chatSearchEnabled =
@@ -109,7 +111,8 @@ export function TopBar({
                   borderWidth: 1,
                   borderColor: colors.border,
                   opacity: pressed ? 0.75 : 1,
-                  maxWidth: chatSearchEnabled ? 150 : 190,
+                  flexShrink: 1,
+                  maxWidth: chatSearchEnabled ? 132 : 168,
                 })}
               >
                 <Text
@@ -122,6 +125,33 @@ export function TopBar({
                   <Icon name="chevron-down" size={14} color={colors.textMuted} />
                 ) : null}
               </Pressable>
+
+              {/* Project-level searchable Files index (right of project switcher) */}
+              {activeProject?.slug ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Project files"
+                  onPress={() => setFilesOpen(true)}
+                  style={({ pressed }) => ({
+                    width: 36,
+                    height: 36,
+                    flexShrink: 0,
+                    borderRadius: radius.full,
+                    backgroundColor:
+                      filesOpen || pressed ? colors.accentSoft : colors.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: filesOpen || pressed ? colors.accentBorder : colors.border,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  })}
+                >
+                  <Icon
+                    name="file"
+                    size={16}
+                    color={filesOpen ? colors.accent : colors.textSecondary}
+                  />
+                </Pressable>
+              ) : null}
 
               {/* Honest freshness status */}
               <View
@@ -209,6 +239,15 @@ export function TopBar({
       </View>
 
       <ProjectPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
+      {activeProject?.slug ? (
+        <FilesViewModal
+          visible={filesOpen}
+          onClose={() => setFilesOpen(false)}
+          projectSlug={activeProject.slug}
+          title={`${activeProject.name || activeProject.slug} Files`}
+          subtitle="Searchable index of mockups, plans, media, and artifacts"
+        />
+      ) : null}
     </>
   );
 }

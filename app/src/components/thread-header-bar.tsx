@@ -14,6 +14,7 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
+import { FilesViewModal } from '@/components/files-view-modal';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import {
@@ -156,6 +157,7 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
   const { colors } = useAppTheme();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [filesOpen, setFilesOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
 
@@ -348,6 +350,33 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
                   })}
                 >
                   <Icon name="search" size={17} color={colors.textSecondary} />
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Thread files"
+                  onPress={() => {
+                    if (Platform.OS === 'ios') void Haptics.selectionAsync();
+                    setFilesOpen(true);
+                  }}
+                  style={({ pressed }) => ({
+                    width: 38,
+                    height: 38,
+                    borderRadius: radius.sm,
+                    borderCurve: 'continuous',
+                    backgroundColor:
+                      filesOpen || pressed ? colors.accentSoft : colors.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: filesOpen || pressed ? colors.accentBorder : colors.border,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  })}
+                >
+                  <Icon
+                    name="file"
+                    size={17}
+                    color={filesOpen ? colors.accent : colors.textSecondary}
+                  />
                 </Pressable>
 
                 <Pressable
@@ -632,6 +661,17 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
             </Pressable>
           </Pressable>
         </Modal>
+      ) : null}
+
+      {thread ? (
+        <FilesViewModal
+          visible={filesOpen}
+          onClose={() => setFilesOpen(false)}
+          projectSlug={thread.project_slug}
+          channel={`thread:${thread.id}`}
+          title="Thread Files"
+          subtitle={thread.title}
+        />
       ) : null}
     </View>
   );

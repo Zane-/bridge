@@ -1192,7 +1192,7 @@ pub struct PushDevice {
     pub platform: String,
     /// Native push token (e.g. hex APNs device token).
     pub device_token: String,
-    /// App bundle identifier used as APNs `apns-topic` (e.g. `"com.zanebilous.bridge"`).
+    /// App bundle identifier used as APNs `apns-topic` (e.g. `"com.zgb.bridge"`).
     pub bundle_id: String,
     /// Whether this token targets the APNs sandbox (`api.sandbox.push.apple.com`).
     pub sandbox: bool,

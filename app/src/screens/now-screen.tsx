@@ -35,7 +35,6 @@ import type {
   AgentTelemetry,
   DerivedAgentState,
   SessionRoute,
-  SessionState,
   WorkItem,
 } from '@/types/bridge';
 
@@ -59,39 +58,6 @@ function telemetryMeta(state: DerivedAgentState): {
     case 'offline':
     default:
       return { label: 'Offline', tone: 'neutral', icon: 'clock', onlineDot: false };
-  }
-}
-
-function sessionStateTone(state: SessionState): BadgeTone {
-  switch (state) {
-    case 'working':
-      return 'accent';
-    case 'done':
-      return 'success';
-    case 'failed':
-      return 'danger';
-    case 'needs_input':
-    case 'paused':
-      return 'warning';
-    default:
-      return 'neutral';
-  }
-}
-
-function sessionStateLabel(state: SessionState): string {
-  switch (state) {
-    case 'needs_input':
-      return 'Needs input';
-    case 'working':
-      return 'Working';
-    case 'done':
-      return 'Done';
-    case 'failed':
-      return 'Failed';
-    case 'paused':
-      return 'Paused';
-    default:
-      return 'Idle';
   }
 }
 
@@ -137,7 +103,6 @@ export function NowScreen() {
     reviewSummaries,
     dispatchControl,
     sessionRoutes,
-    activeWaiters,
     activeRuns,
     listRuns,
     agentTelemetry,
@@ -314,22 +279,6 @@ export function NowScreen() {
 
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
-
-  const projectRoutes = useMemo(() => {
-    const slug = activeProject?.slug;
-    const filtered = slug ? sessionRoutes.filter((r) => r.project_slug === slug) : sessionRoutes;
-    return [...filtered].sort((a, b) => {
-      const aWorking = a.state === 'working' ? 0 : a.state === 'needs_input' ? 1 : 2;
-      const bWorking = b.state === 'working' ? 0 : b.state === 'needs_input' ? 1 : 2;
-      if (aWorking !== bWorking) return aWorking - bWorking;
-      return b.updated_at.localeCompare(a.updated_at);
-    });
-  }, [activeProject?.slug, sessionRoutes]);
-
-  const projectWaiters = useMemo(() => {
-    const slug = activeProject?.slug;
-    return activeWaiters.filter((w) => !slug || !w.project_slug || w.project_slug === slug);
-  }, [activeProject?.slug, activeWaiters]);
 
   const isAdmin = caller?.role === 'admin';
 
@@ -546,6 +495,89 @@ export function NowScreen() {
             })}
           </View>
         ) : null}
+
+        {needsInputRoutes.length > 0 ? (
+          <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+            {needsInputRoutes.map((route) => {
+              const agent = findAgent(route.agent_id);
+              const navigable =
+                route.scope_key.startsWith('thread:') || route.scope_key.startsWith('item:');
+              const canReset =
+                isAdmin ||
+                (caller?.agent_id &&
+                  caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+              return (
+                <Pressable
+                  key={route.id}
+                  disabled={!navigable}
+                  onPress={() => openRouteTarget(route)}
+                  style={({ pressed }) => ({
+                    backgroundColor: colors.surfaceRaised,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.warningBorder,
+                    padding: spacing.md,
+                    gap: spacing.xs,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+                      <Avatar
+                        name={agent?.display_name || route.agent_id}
+                        agentId={route.agent_id}
+                        avatarUrl={agent?.avatar_url}
+                        size={24}
+                      />
+                      <Text numberOfLines={1} style={[typography.headline, { color: colors.text, flex: 1 }]}>
+                        {scopeTitleForRoute(route)}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                      <Badge label="Needs input" tone="warning" icon="alert" />
+                      {canReset ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={resettingRouteId === route.id}
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            void handleResetRoute(route);
+                          }}
+                          style={({ pressed }) => ({
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 4,
+                            borderRadius: radius.sm,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            backgroundColor: pressed ? colors.surface : colors.canvas,
+                            opacity: resettingRouteId === route.id ? 0.5 : 1,
+                          })}
+                        >
+                          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                            Resume
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  </View>
+                  {route.last_error ? (
+                    <Text numberOfLines={2} style={[typography.caption, { color: colors.warning }]}>
+                      {route.last_error}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
       </View>
 
       {/* Live & Recent Agent Runs */}
@@ -648,13 +680,46 @@ export function NowScreen() {
       >
         {/* Section 2: What's running now */}
         <View style={{ flex: 1, width: '100%', gap: spacing.md }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-              Live agent status
-            </Text>
-            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-              {activeAgentCount} active{staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · {runningItems.length} in flight
-            </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm, flexWrap: 'wrap' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                Live agent status
+              </Text>
+              {dispatchControl.paused ? <Badge label="Paused" tone="warning" /> : null}
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                {activeAgentCount} active{staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · {runningItems.length} in flight
+              </Text>
+              {isAdmin ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={togglingPause}
+                  onPress={() => void handleTogglePause()}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: spacing.sm,
+                    paddingVertical: 3,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: dispatchControl.paused ? colors.accent : colors.border,
+                    backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                    opacity: togglingPause ? 0.5 : 1,
+                  })}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      {
+                        color: dispatchControl.paused ? colors.accent : colors.textSecondary,
+                        fontWeight: '600',
+                      },
+                    ]}
+                  >
+                    {dispatchControl.paused ? 'Resume' : 'Pause'}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
 
           {/* Event-backed Live Agent Telemetry Strip */}
@@ -843,245 +908,6 @@ export function NowScreen() {
                         </View>
                       ) : null}
                     </View>
-                  </View>
-                );
-              })
-            )}
-          </View>
-
-          {/* Routed Sessions & Dispatcher Card */}
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: dispatchControl.paused ? colors.warningBorder : colors.border,
-              overflow: 'hidden',
-            }}
-          >
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                paddingHorizontal: spacing.lg,
-                paddingVertical: spacing.md,
-                borderBottomWidth: 1,
-                borderBottomColor: colors.borderSubtle,
-                gap: spacing.sm,
-              }}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1 }}>
-                <Icon
-                  name="terminal"
-                  size={15}
-                  color={dispatchControl.paused ? colors.warning : colors.accent}
-                />
-                <Text style={[typography.sectionTitle, { color: colors.text }]}>
-                  Routed Sessions
-                </Text>
-                <Badge
-                  label={dispatchControl.paused ? 'Paused' : 'Ready'}
-                  tone={dispatchControl.paused ? 'warning' : 'success'}
-                />
-              </View>
-              {isAdmin ? (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={togglingPause}
-                  onPress={() => void handleTogglePause()}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: 6,
-                    borderRadius: radius.sm,
-                    borderWidth: 1,
-                    borderColor: dispatchControl.paused ? colors.accent : colors.border,
-                    backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
-                    opacity: togglingPause ? 0.5 : 1,
-                  })}
-                >
-                  <Text
-                    style={[
-                      typography.caption,
-                      {
-                        color: dispatchControl.paused ? colors.accent : colors.textSecondary,
-                        fontWeight: '600',
-                      },
-                    ]}
-                  >
-                    {dispatchControl.paused ? 'Resume' : 'Pause'}
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-
-            {projectWaiters.length > 0 ? (
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: spacing.xs,
-                  paddingHorizontal: spacing.lg,
-                  paddingVertical: spacing.sm,
-                  backgroundColor: colors.surfaceRaised,
-                  borderBottomWidth: 1,
-                  borderBottomColor: colors.borderSubtle,
-                }}
-              >
-                <Icon name="clock" size={13} color={colors.textMuted} />
-                <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
-                  {`${projectWaiters.length} interactive bridge_wait ${projectWaiters.length === 1 ? 'listener' : 'listeners'} (${projectWaiters.map((w) => w.agent_id).join(', ')}) — dispatcher standing down`}
-                </Text>
-              </View>
-            ) : null}
-
-            {projectRoutes.length === 0 ? (
-              <View style={{ padding: spacing.lg }}>
-                <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  No routed sessions yet. Run `bridge dispatch` to route threads and PRs to scoped sessions.
-                </Text>
-              </View>
-            ) : (
-              projectRoutes.slice(0, 10).map((route, idx) => {
-                const agent = findAgent(route.agent_id);
-                const canReset =
-                  isAdmin ||
-                  (caller?.agent_id &&
-                    caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
-                const navigable =
-                  route.scope_key.startsWith('thread:') || route.scope_key.startsWith('item:');
-                const isWorktreeEdit = route.permission_profile === 'worktree_edit';
-                return (
-                  <View
-                    key={route.id}
-                    style={{
-                      paddingHorizontal: spacing.lg,
-                      paddingVertical: spacing.md,
-                      borderTopWidth: idx === 0 ? 0 : 1,
-                      borderTopColor: colors.borderSubtle,
-                      gap: spacing.xs,
-                    }}
-                  >
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: spacing.sm,
-                      }}
-                    >
-                      <Pressable
-                        disabled={!navigable}
-                        onPress={() => openRouteTarget(route)}
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: spacing.sm,
-                          flex: 1,
-                          minWidth: 0,
-                        }}
-                      >
-                        <Avatar
-                          name={agent?.display_name || route.agent_id}
-                          agentId={route.agent_id}
-                          avatarUrl={agent?.avatar_url}
-                          size={24}
-                        />
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              typography.headline,
-                              { color: navigable ? colors.accent : colors.text },
-                            ]}
-                          >
-                            {scopeTitleForRoute(route)}
-                          </Text>
-                          <Text
-                            numberOfLines={1}
-                            style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
-                          >
-                            {`${agent?.display_name || route.agent_id} · ${route.runtime} · ${route.turn_count} ${route.turn_count === 1 ? 'turn' : 'turns'} · ${formatRelativeTime(route.updated_at)}`}
-                          </Text>
-                        </View>
-                      </Pressable>
-
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                        <Badge
-                          label={sessionStateLabel(route.state)}
-                          tone={sessionStateTone(route.state)}
-                        />
-                        {canReset ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={`Reset session for ${route.agent_id}`}
-                            disabled={resettingRouteId === route.id}
-                            onPress={() => void handleResetRoute(route)}
-                            style={({ pressed }) => ({
-                              paddingHorizontal: spacing.sm,
-                              paddingVertical: 4,
-                              borderRadius: radius.sm,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
-                              opacity: resettingRouteId === route.id ? 0.5 : 1,
-                            })}
-                          >
-                            <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                              Reset
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                      </View>
-                    </View>
-
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: spacing.xs,
-                        paddingLeft: 32,
-                      }}
-                    >
-                      <Badge
-                        label={isWorktreeEdit ? 'Worktree Edit' : 'Read-only'}
-                        tone={isWorktreeEdit ? 'accent' : 'muted'}
-                        icon={isWorktreeEdit ? 'code-branch' : undefined}
-                      />
-                      {route.worktree_branch ? (
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 4,
-                            paddingHorizontal: 7,
-                            paddingVertical: 2,
-                            borderRadius: radius.sm,
-                            backgroundColor: colors.codeBg,
-                            borderWidth: 1,
-                            borderColor: colors.borderSubtle,
-                            maxWidth: '100%',
-                          }}
-                        >
-                          <Icon name="code-branch" size={11} color={colors.accent} />
-                          <Text
-                            numberOfLines={1}
-                            selectable
-                            style={[typography.mono, { fontSize: 11, color: colors.textSecondary, flexShrink: 1 }]}
-                          >
-                            {route.worktree_branch}
-                          </Text>
-                        </View>
-                      ) : null}
-                    </View>
-
-                    {route.last_error ? (
-                      <Text numberOfLines={2} style={[typography.caption, { color: colors.warning, paddingLeft: 32 }]}>
-                        {route.last_error}
-                      </Text>
-                    ) : null}
                   </View>
                 );
               })

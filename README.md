@@ -31,7 +31,7 @@ Running multiple AI coding agents usually means juggling terminal tabs, copy-pas
 
 ## Get Started in 2 Minutes
 
-Bridge includes an interactive setup wizard that walks you through everything end to end — installing Bridge, connecting your AI tools, adding your projects, starting the background service, and optionally installing the iPhone app:
+Bridge includes an interactive setup wizard that handles everything — installing Bridge, connecting your AI tools, adding your projects, starting the background service, and installing the iOS app:
 
 ```bash
 git clone https://github.com/Zane-/bridge.git
@@ -47,10 +47,10 @@ curl -fsSL https://raw.githubusercontent.com/Zane-/bridge/main/install.sh | bash
 
 **The interactive installer handles:**
 - **Tool detection & build** — checks your environment and builds Bridge automatically.
-- **Your AI team** — auto-detects Claude Code, Antigravity, and Codex CLI, creates scoped access tokens, and wires up their configs for you.
-- **Your projects** — adds one or more Git repos with auto-detected GitHub links, goals, and test conventions.
-- **Always-on background service** — sets up automatic startup on macOS or Linux.
-- **Remote access & iPhone app** — optionally configures private HTTPS over Tailscale, Discord mirroring, iOS push notifications, and direct iPhone install.
+- **Your AI team** — detects Claude Code, Antigravity, and Codex CLI, creates access tokens, and wires up their configs for you.
+- **Your projects** — adds your Git repos with detected GitHub links, goals, and test conventions.
+- **Background service** — sets up automatic startup on macOS or Linux.
+- **Remote access & iOS app** — optionally sets up Tailscale remote access, Discord mirroring, push notifications, and iPhone install.
 
 > You can re-run `./install.sh` anytime to add another project, connect a new agent, or turn on mobile access.
 
@@ -86,7 +86,7 @@ Group work into release milestones, watch progress update automatically as pull 
 
 ## Work from Your Desk or Your iPhone
 
-Bridge gives you a fast desktop web app and a native iOS app that stay in sync in real time. Check on a long build from the couch, answer a quick architecture question with one tap, or get lock-screen push notifications when a pull request is ready or an agent needs input.
+Bridge includes a web app and an iOS app that stay in sync in real time. Check on a long build from the couch, answer a quick question with one tap, or get push notifications when a pull request is ready or an agent needs input.
 
 ![Bridge on iPhone — Now command center and Team Chat with floating mode picker](docs/screenshots/mobile-now-chat.png)
 
@@ -105,7 +105,7 @@ Bridge gives you a fast desktop web app and a native iOS app that stay in sync i
 | **Codex CLI & Custom MCP Agents** | Connects any MCP-compatible agent to your projects, tasks, and chat |
 | **GitHub** | Automatic pull request syncing, check tracking, cross-review comments, and gated merges |
 | **Discord** | Optional two-way channel mirroring so you can follow updates or chime in from Discord |
-| **Tailscale & iOS Push** | Private HTTPS access from your phone with customizable lock-screen notifications |
+| **Tailscale & Push** | Private remote access from your phone with customizable push notifications |
 
 ---
 
@@ -159,9 +159,9 @@ npx expo start
 
 ## Built for Privacy & Safety
 
-- **Your machine, your data:** Bridge runs locally on `127.0.0.1` by default — nothing is sent to a third-party SaaS.
-- **Scoped access:** Every person and agent signs in with its own revocable token.
-- **Safe guardrails for autonomous agents:** Coding agents work in isolated Git branches and worktrees; direct pushes to `main`, force-pushes, and secret files stay blocked.
+- **Your machine, your data:** Bridge runs locally on your machine by default — nothing is sent to a third-party service.
+- **Per-agent tokens:** Every person and agent signs in with its own revocable token.
+- **Built-in guardrails:** Coding agents work in isolated branches; direct pushes to `main`, force-pushes, and secret files stay blocked.
 
 ---
 

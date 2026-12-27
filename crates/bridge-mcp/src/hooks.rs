@@ -2,7 +2,7 @@
 //!
 //! Keeping this hook trait in `bridge-mcp` decouples the MCP layer from `bridge-connectors`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bridge_core::{
@@ -173,6 +173,16 @@ pub trait BridgeHooks: Send + Sync {
         let _ = (project, sha, runs);
         Err(BridgeError::Connector(
             "hub verification runner is not configured on this server".to_string(),
+        ))
+    }
+
+    /// Resolves the hub's local git checkout for `project` (used for read-only diffs).
+    ///
+    /// Returns [`BridgeError::Connector`] when this server has no local repository access.
+    async fn project_repo_dir(&self, project: &str) -> BridgeResult<PathBuf> {
+        let _ = project;
+        Err(BridgeError::Connector(
+            "local repository access is not configured on this server".to_string(),
         ))
     }
 }

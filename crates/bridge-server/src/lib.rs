@@ -9,6 +9,7 @@ pub mod cli;
 pub mod error;
 pub mod hooks;
 pub mod http;
+pub mod item_diff;
 pub mod push;
 pub mod releases;
 pub mod review_summary;

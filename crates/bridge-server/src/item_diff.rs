@@ -1,0 +1,261 @@
+//! Hub-side `git diff` for `GET /api/items/{id}/diff`.
+//!
+//! The diff is computed read-only in the project's local checkout:
+//! 1. make sure the exact head commit exists (`git fetch origin <sha>` if missing);
+//! 2. resolve the base as `merge-base(origin/<default_branch>, head)` so the diff matches the
+//!    PR view on GitHub (falls back to the local `<default_branch>`);
+//! 3. run `git diff` with external diff drivers and textconv disabled, explicit `a/`/`b/`
+//!    prefixes and rename detection, reading at most [`MAX_RAW_DIFF_BYTES`] of output;
+//! 4. parse it with [`bridge_core::parse_unified_diff`] (bounded and secret-redacted).
+//!
+//! Every SHA is validated as 40 hex characters and the branch name is validated before
+//! reaching git, so no request value can become a git option.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use bridge_core::{DiffLimits, ParsedDiff, is_full_commit_sha, parse_unified_diff};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+/// Upper bound on raw `git diff` output read from the child process.
+pub const MAX_RAW_DIFF_BYTES: usize = 8 * 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A computed local diff.
+#[derive(Debug)]
+pub struct LocalDiff {
+    /// Merge-base commit.
+    pub base_sha: String,
+    /// Parsed, bounded diff.
+    pub parsed: ParsedDiff,
+}
+
+/// Why a local diff could not be produced.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiffError {
+    /// The request itself is invalid (bad SHA or branch name).
+    Invalid(String),
+    /// The hub can't compute this diff locally (missing commit, no base, git failure).
+    Unavailable(String),
+}
+
+/// Returns `true` for branch names that are safe to pass to git as a revision.
+#[must_use]
+pub fn is_safe_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('-')
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && !name.contains("//")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+fn git_cmd(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["-c", "core.quotePath=false"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = git_cmd(repo);
+    cmd.args(args);
+    let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("git {} timed out", args.join(" ")))?
+        .map_err(|err| format!("failed to run git: {err}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+async fn commit_exists(repo: &Path, sha: &str) -> bool {
+    let spec = format!("{sha}^{{commit}}");
+    git_stdout(repo, &["cat-file", "-e", &spec]).await.is_ok()
+}
+
+async fn ensure_commit(repo: &Path, sha: &str) -> Result<(), DiffError> {
+    if commit_exists(repo, sha).await {
+        return Ok(());
+    }
+    git_stdout(repo, &["fetch", "--no-tags", "--quiet", "origin", sha])
+        .await
+        .map_err(|err| {
+            DiffError::Unavailable(format!(
+                "commit {sha} is not available locally and fetch failed: {err}"
+            ))
+        })?;
+    if commit_exists(repo, sha).await {
+        Ok(())
+    } else {
+        Err(DiffError::Unavailable(format!(
+            "commit {sha} not found after fetch"
+        )))
+    }
+}
+
+async fn merge_base(repo: &Path, base_ref: &str, head: &str) -> Result<String, DiffError> {
+    let remote = format!("refs/remotes/origin/{base_ref}");
+    let local = format!("refs/heads/{base_ref}");
+    for candidate in [remote, local] {
+        if let Ok(sha) = git_stdout(repo, &["merge-base", &candidate, head]).await
+            && is_full_commit_sha(&sha)
+        {
+            return Ok(sha.to_ascii_lowercase());
+        }
+    }
+    Err(DiffError::Unavailable(format!(
+        "no merge-base between '{base_ref}' and {head} in the hub checkout"
+    )))
+}
+
+/// Reads up to `limit` bytes of `git diff` stdout, returning `(text, clipped)`.
+async fn read_diff(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    limit: usize,
+) -> Result<(String, bool), DiffError> {
+    let mut cmd = git_cmd(repo);
+    cmd.args([
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--find-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        base,
+        head,
+        "--",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| DiffError::Unavailable(format!("failed to run git diff: {err}")))?;
+    let Some(mut stdout) = child.stdout.take() else {
+        return Err(DiffError::Unavailable(
+            "git diff produced no stdout".to_string(),
+        ));
+    };
+    let read = async {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut chunk = vec![0_u8; 64 * 1024];
+        let mut clipped = false;
+        loop {
+            let n = stdout.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let room = limit.saturating_sub(buf.len());
+            if n > room {
+                buf.extend_from_slice(&chunk[..room]);
+                clipped = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok::<_, std::io::Error>((buf, clipped))
+    };
+    let (buf, clipped) = tokio::time::timeout(GIT_TIMEOUT, read)
+        .await
+        .map_err(|_| DiffError::Unavailable("git diff timed out".to_string()))?
+        .map_err(|err| DiffError::Unavailable(format!("failed to read git diff: {err}")))?;
+    if clipped {
+        let _ = child.start_kill();
+    } else {
+        let status = tokio::time::timeout(GIT_TIMEOUT, child.wait())
+            .await
+            .map_err(|_| DiffError::Unavailable("git diff timed out".to_string()))?
+            .map_err(|err| DiffError::Unavailable(format!("git diff failed: {err}")))?;
+        if !status.success() {
+            return Err(DiffError::Unavailable(format!(
+                "git diff exited with {status}"
+            )));
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if clipped && let Some(idx) = text.rfind('\n') {
+        // Drop the partial last line so it isn't parsed as a complete diff line.
+        text.truncate(idx + 1);
+    }
+    Ok((text, clipped))
+}
+
+/// Computes the bounded diff of `head` against its merge-base with `base_ref`.
+///
+/// # Errors
+/// [`DiffError::Invalid`] for malformed input, [`DiffError::Unavailable`] when the hub can't
+/// produce the diff locally.
+pub async fn compute_local_diff(
+    repo: &Path,
+    base_ref: &str,
+    head: &str,
+    limits: DiffLimits,
+) -> Result<LocalDiff, DiffError> {
+    if !is_full_commit_sha(head) {
+        return Err(DiffError::Invalid(format!(
+            "head_sha '{head}' is not a full 40-character commit SHA"
+        )));
+    }
+    if !is_safe_branch_name(base_ref) {
+        return Err(DiffError::Invalid(format!(
+            "invalid base branch name '{base_ref}'"
+        )));
+    }
+    let head = head.to_ascii_lowercase();
+    ensure_commit(repo, &head).await?;
+    let base_sha = merge_base(repo, base_ref, &head).await?;
+    let (text, clipped) = read_diff(repo, &base_sha, &head, MAX_RAW_DIFF_BYTES).await?;
+    let mut parsed = parse_unified_diff(&text, limits);
+    if clipped {
+        parsed.truncated = true;
+        if let Some(last) = parsed.files.last_mut() {
+            last.truncated = true;
+        }
+    }
+    Ok(LocalDiff { base_sha, parsed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_names_are_validated() {
+        for ok in ["main", "release/v1.2", "feature_x-1"] {
+            assert!(is_safe_branch_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-main",
+            "--upload-pack=x",
+            "a..b",
+            "/main",
+            "main/",
+            "a//b",
+            "ma in",
+            "a;b",
+        ] {
+            assert!(!is_safe_branch_name(bad), "{bad}");
+        }
+    }
+}

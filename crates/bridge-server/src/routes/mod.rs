@@ -8,6 +8,7 @@ mod board;
 mod dispatch;
 mod events;
 mod handoff;
+mod item_diff;
 mod items;
 mod milestones;
 mod notifications;
@@ -79,6 +80,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/items/{id}/reviews",
             get(items::list_reviews).post(items::submit_review),
         )
+        .route("/api/items/{id}/diff", get(item_diff::get_item_diff))
         .route("/api/review-queue", get(items::get_review_queue))
         // Locks, messages, and forum threads
         .route(

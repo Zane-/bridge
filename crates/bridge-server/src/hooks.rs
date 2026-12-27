@@ -461,6 +461,10 @@ impl BridgeHooks for GitHubBridgeHooks {
         tokio::spawn(crate::verify::run_job(Arc::clone(&self.verify_gate), job));
         Ok(())
     }
+
+    async fn project_repo_dir(&self, project: &str) -> BridgeResult<PathBuf> {
+        self.resolve_project_repo_dir(project).await
+    }
 }
 
 fn to_hook_state(state: PrMergeState) -> PullRequestState {

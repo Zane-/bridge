@@ -153,6 +153,8 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
       return <path d="M9.5 6l6 6-6 6" />;
     case 'chevron-down':
       return <path d="M6 9.5l6 6 6-6" />;
+    case 'chevron-up':
+      return <path d="M6 14.5l6-6 6 6" />;
     case 'chevron-left':
       return <path d="M14.5 6l-6 6 6 6" />;
     case 'close':

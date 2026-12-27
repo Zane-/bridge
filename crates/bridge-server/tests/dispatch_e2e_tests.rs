@@ -228,3 +228,86 @@ async fn new_forum_thread_with_mention_emits_thread_op_message_without_counting_
 
     Ok(())
 }
+
+#[tokio::test]
+async fn per_agent_dispatch_settings_rbac_merge_and_bootstrap() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, agent_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    // Non-admin cannot modify per-agent dispatch limits.
+    let status = server
+        .patch_status(
+            "/api/dispatch/agents/neon-mac",
+            Some(&agent_tok),
+            json!({ "max_concurrent": 4 }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Admin persists overrides including `0` (unlimited) for daily cap and bounce cap.
+    let saved_resp = server
+        .patch_json(
+            "/api/dispatch/agents/neon-mac",
+            Some(&admin_tok),
+            json!({
+                "enabled": true,
+                "max_concurrent": 4,
+                "daily_turn_cap": 0,
+                "turn_timeout_secs": 600,
+                "max_agent_bounces": 0,
+                "rotate_after_turns": 40,
+                "allowed_projects": ["Bridge", "penny", "bridge"]
+            }),
+        )
+        .await?;
+    assert_eq!(saved_resp.status(), StatusCode::OK);
+    let saved: serde_json::Value = saved_resp.json().await?;
+    assert_eq!(saved["agent_id"], "neon-mac");
+    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["max_concurrent"], 4);
+    assert_eq!(saved["daily_turn_cap"], 0);
+    assert_eq!(saved["turn_timeout_secs"], 600);
+    assert_eq!(saved["max_agent_bounces"], 0);
+    assert_eq!(saved["rotate_after_turns"], 40);
+    assert_eq!(saved["allowed_projects"], json!(["bridge", "penny"]));
+
+    // Partial PATCH preserves previously stored knobs.
+    let partial_resp = server
+        .patch_json(
+            "/api/dispatch/agents/neon-mac",
+            Some(&admin_tok),
+            json!({ "enabled": false }),
+        )
+        .await?;
+    assert_eq!(partial_resp.status(), StatusCode::OK);
+    let partial: serde_json::Value = partial_resp.json().await?;
+    assert_eq!(partial["enabled"], false);
+    assert_eq!(partial["max_concurrent"], 4);
+    assert_eq!(partial["daily_turn_cap"], 0);
+    assert_eq!(partial["allowed_projects"], json!(["bridge", "penny"]));
+
+    // Out-of-range validation fails closed with 400.
+    let bad_status = server
+        .patch_status(
+            "/api/dispatch/agents/neon-mac",
+            Some(&admin_tok),
+            json!({ "max_concurrent": 99 }),
+        )
+        .await?;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+    // Both `/api/dispatch/status` and `/api/bootstrap` surface `agent_settings`.
+    let status = server
+        .get_json("/api/dispatch/status", Some(&admin_tok))
+        .await?;
+    assert_eq!(status["agent_settings"].as_array().unwrap().len(), 1);
+    let boot = server.get_json("/api/bootstrap", Some(&admin_tok)).await?;
+    assert_eq!(
+        boot["dispatch"]["agent_settings"][0]["agent_id"],
+        "neon-mac"
+    );
+    assert_eq!(boot["dispatch"]["agent_settings"][0]["enabled"], false);
+
+    Ok(())
+}

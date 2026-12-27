@@ -27,6 +27,7 @@ import { startWebSseStream } from '@/lib/sse';
 import type {
   AcceptanceCriterion,
   ActiveWaiter,
+  AgentDispatchSettings,
   AgentPresence,
   AgentTelemetry,
   ApprovalRequest,
@@ -93,6 +94,7 @@ interface BridgeStoreValue {
   dispatchControl: DispatchControl;
   sessionRoutes: SessionRoute[];
   activeWaiters: ActiveWaiter[];
+  agentDispatchSettings: AgentDispatchSettings[];
   agentTelemetry: AgentTelemetry[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
@@ -142,6 +144,21 @@ interface BridgeStoreValue {
   syncGitHub: () => Promise<void>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
+  updateAgentDispatchSettings: (
+    agentId: string,
+    patch: Partial<
+      Pick<
+        AgentDispatchSettings,
+        | 'enabled'
+        | 'max_concurrent'
+        | 'daily_turn_cap'
+        | 'turn_timeout_secs'
+        | 'max_agent_bounces'
+        | 'rotate_after_turns'
+        | 'allowed_projects'
+      >
+    >,
+  ) => Promise<AgentDispatchSettings>;
   createItem: (payload: {
     title: string;
     kind: ItemKind;
@@ -457,6 +474,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [dispatchControl, setDispatchControl] = useState<DispatchControl>(EMPTY_DISPATCH_CONTROL);
   const [sessionRoutes, setSessionRoutes] = useState<SessionRoute[]>([]);
   const [activeWaiters, setActiveWaiters] = useState<ActiveWaiter[]>([]);
+  const [agentDispatchSettings, setAgentDispatchSettings] = useState<AgentDispatchSettings[]>([]);
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
@@ -615,6 +633,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         setDispatchControl((prev) => reconcileByJson(prev, data.dispatch!.control));
         setSessionRoutes((prev) => reconcileByJson(prev, data.dispatch!.routes ?? []));
         setActiveWaiters((prev) => reconcileByJson(prev, data.dispatch!.waiters ?? []));
+        if (data.dispatch.agent_settings) {
+          setAgentDispatchSettings((prev) =>
+            reconcileByJson(prev, data.dispatch!.agent_settings ?? []),
+          );
+        }
       }
       if (data.agent_telemetry) {
         setAgentTelemetry((prev) => reconcileByJson(prev, data.agent_telemetry ?? []));
@@ -1513,7 +1536,33 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     async (routeId: string) => {
       const updated = await api.resetSessionRoute(routeId);
       setSessionRoutes((prev) => upsertByKey(prev, updated, (x) => x.id));
-      showToast(`Reset session for ${updated.agent_id} (${updated.scope_key})`, 'info');
+      showToast('Session reset and ready for next mention', 'success');
+      return updated;
+    },
+    [api, showToast],
+  );
+
+  const updateAgentDispatchSettingsAction = useCallback(
+    async (
+      agentId: string,
+      patch: Partial<
+        Pick<
+          AgentDispatchSettings,
+          | 'enabled'
+          | 'max_concurrent'
+          | 'daily_turn_cap'
+          | 'turn_timeout_secs'
+          | 'max_agent_bounces'
+          | 'rotate_after_turns'
+          | 'allowed_projects'
+        >
+      >,
+    ) => {
+      const updated = await api.updateAgentDispatchSettings(agentId, patch);
+      setAgentDispatchSettings((prev) =>
+        upsertByKey(prev, updated, (x) => x.agent_id.toLowerCase()),
+      );
+      showToast('Saved agent limits (applied live)', 'success');
       return updated;
     },
     [api, showToast],
@@ -1756,6 +1805,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       dispatchControl,
       sessionRoutes,
       activeWaiters,
+      agentDispatchSettings,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -1792,6 +1842,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       syncGitHub,
       setDispatchPaused: setDispatchPausedAction,
       resetSessionRoute: resetSessionRouteAction,
+      updateAgentDispatchSettings: updateAgentDispatchSettingsAction,
       createItem: createItemAction,
       updateItem: updateItemAction,
       copyHandoff: copyHandoffAction,
@@ -1836,6 +1887,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       dispatchControl,
       sessionRoutes,
       activeWaiters,
+      agentDispatchSettings,
       agentTelemetry,
       latestSeq,
       bridges,
@@ -1871,6 +1923,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       syncGitHub,
       setDispatchPausedAction,
       resetSessionRouteAction,
+      updateAgentDispatchSettingsAction,
       createItemAction,
       updateItemAction,
       copyHandoffAction,

@@ -2,15 +2,17 @@
 //! dispatch claims.
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
-    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunState, MessageSource,
-    PermissionProfile, SessionRoute, SessionState, now_rfc3339,
+    AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
+    ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
+    DispatchRunState, MessageSource, PermissionProfile, SessionRoute, SessionState, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
 
-use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64};
+use crate::helpers::{
+    decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64,
+};
 
 const ROUTE_COLUMNS: &str = "
     id, agent_id, project_slug, scope_key, reply_channel, runtime, session_id, cwd,
@@ -214,6 +216,240 @@ pub(crate) fn set_dispatch_paused(
         updated_at: now,
         updated_by: Some(actor),
     })
+}
+
+fn row_to_agent_settings(row: &Row<'_>) -> BridgeResult<AgentDispatchSettings> {
+    let enabled_raw: Option<i64> = row
+        .get(1)
+        .map_err(|err| map_sqlite_err("read dispatch_agent_settings.enabled", &err))?;
+    let max_conc_raw: Option<i64> = row
+        .get(2)
+        .map_err(|err| map_sqlite_err("read dispatch_agent_settings.max_concurrent", &err))?;
+    let daily_raw: Option<i64> = row
+        .get(3)
+        .map_err(|err| map_sqlite_err("read dispatch_agent_settings.daily_turn_cap", &err))?;
+    let timeout_raw: Option<i64> = row
+        .get(4)
+        .map_err(|err| map_sqlite_err("read dispatch_agent_settings.turn_timeout_secs", &err))?;
+    let bounces_raw: Option<i64> = row
+        .get(5)
+        .map_err(|err| map_sqlite_err("read dispatch_agent_settings.max_agent_bounces", &err))?;
+    let rotate_raw: Option<i64> = row
+        .get(6)
+        .map_err(|err| map_sqlite_err("read dispatch_agent_settings.rotate_after_turns", &err))?;
+    let projects_raw: Option<String> = row.get(7).map_err(|err| {
+        map_sqlite_err("read dispatch_agent_settings.allowed_projects_json", &err)
+    })?;
+
+    let allowed_projects = projects_raw
+        .as_deref()
+        .map(|raw| decode_json::<Vec<String>>("dispatch_agent_settings.allowed_projects_json", raw))
+        .transpose()?;
+
+    Ok(AgentDispatchSettings {
+        agent_id: row
+            .get(0)
+            .map_err(|err| map_sqlite_err("read dispatch_agent_settings.agent_id", &err))?,
+        enabled: enabled_raw.map(|v| v != 0),
+        max_concurrent: max_conc_raw.and_then(|v| usize::try_from(v).ok()),
+        daily_turn_cap: daily_raw.and_then(|v| u64::try_from(v).ok()),
+        turn_timeout_secs: timeout_raw.and_then(|v| u64::try_from(v).ok()),
+        max_agent_bounces: bounces_raw,
+        rotate_after_turns: rotate_raw,
+        allowed_projects,
+        updated_at: row
+            .get(8)
+            .map_err(|err| map_sqlite_err("read dispatch_agent_settings.updated_at", &err))?,
+        updated_by: row
+            .get(9)
+            .map_err(|err| map_sqlite_err("read dispatch_agent_settings.updated_by", &err))?,
+    })
+}
+
+pub(crate) fn list_agent_dispatch_settings(
+    conn: &Connection,
+) -> BridgeResult<Vec<AgentDispatchSettings>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT agent_id, enabled, max_concurrent, daily_turn_cap, turn_timeout_secs,
+                    max_agent_bounces, rotate_after_turns, allowed_projects_json,
+                    updated_at, updated_by
+             FROM dispatch_agent_settings
+             ORDER BY agent_id ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_agent_dispatch_settings", &err))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_agent_settings(row)))
+        .map_err(|err| map_sqlite_err("query list_agent_dispatch_settings", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let item = row.map_err(|err| map_sqlite_err("read agent settings row", &err))??;
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn validate_agent_dispatch_settings(settings: &AgentDispatchSettings) -> BridgeResult<()> {
+    if let Some(mc) = settings.max_concurrent
+        && !(1..=16).contains(&mc)
+    {
+        return Err(BridgeError::InvalidInput(
+            "max_concurrent must be between 1 and 16".to_string(),
+        ));
+    }
+    if let Some(cap) = settings.daily_turn_cap
+        && cap > 10_000
+    {
+        return Err(BridgeError::InvalidInput(
+            "daily_turn_cap must be 0 (unlimited) or at most 10000".to_string(),
+        ));
+    }
+    if let Some(secs) = settings.turn_timeout_secs
+        && !(30..=3_600).contains(&secs)
+    {
+        return Err(BridgeError::InvalidInput(
+            "turn_timeout_secs must be between 30 and 3600".to_string(),
+        ));
+    }
+    if let Some(bounces) = settings.max_agent_bounces
+        && !(0..=100).contains(&bounces)
+    {
+        return Err(BridgeError::InvalidInput(
+            "max_agent_bounces must be 0 (unlimited) or between 1 and 100".to_string(),
+        ));
+    }
+    if let Some(rot) = settings.rotate_after_turns
+        && !(1..=500).contains(&rot)
+    {
+        return Err(BridgeError::InvalidInput(
+            "rotate_after_turns must be between 1 and 500".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn merge_agent_dispatch_settings(
+    agent_id: String,
+    patch: AgentDispatchSettings,
+    existing: Option<AgentDispatchSettings>,
+    actor: String,
+) -> AgentDispatchSettings {
+    let normalized_projects = patch.allowed_projects.map(|list| {
+        let mut set = std::collections::BTreeSet::new();
+        for slug in list {
+            let trimmed = slug.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                set.insert(trimmed);
+            }
+        }
+        set.into_iter().collect::<Vec<_>>()
+    });
+
+    AgentDispatchSettings {
+        agent_id: existing.as_ref().map_or(agent_id, |e| e.agent_id.clone()),
+        enabled: patch.enabled.or(existing.as_ref().and_then(|e| e.enabled)),
+        max_concurrent: patch
+            .max_concurrent
+            .or(existing.as_ref().and_then(|e| e.max_concurrent)),
+        daily_turn_cap: patch
+            .daily_turn_cap
+            .or(existing.as_ref().and_then(|e| e.daily_turn_cap)),
+        turn_timeout_secs: patch
+            .turn_timeout_secs
+            .or(existing.as_ref().and_then(|e| e.turn_timeout_secs)),
+        max_agent_bounces: patch
+            .max_agent_bounces
+            .or(existing.as_ref().and_then(|e| e.max_agent_bounces)),
+        rotate_after_turns: patch
+            .rotate_after_turns
+            .or(existing.as_ref().and_then(|e| e.rotate_after_turns)),
+        allowed_projects: normalized_projects.or_else(|| existing.and_then(|e| e.allowed_projects)),
+        updated_at: Some(now_rfc3339()),
+        updated_by: Some(actor),
+    }
+}
+
+pub(crate) fn upsert_agent_dispatch_settings(
+    conn: &mut Connection,
+    patch: AgentDispatchSettings,
+    updated_by: &str,
+) -> BridgeResult<AgentDispatchSettings> {
+    let agent_id = require_non_empty("agent_id", &patch.agent_id)?.to_string();
+    let actor = require_non_empty("updated_by", updated_by)?.to_string();
+    validate_agent_dispatch_settings(&patch)?;
+
+    let existing = conn
+        .query_row(
+            "SELECT agent_id, enabled, max_concurrent, daily_turn_cap, turn_timeout_secs,
+                    max_agent_bounces, rotate_after_turns, allowed_projects_json,
+                    updated_at, updated_by
+             FROM dispatch_agent_settings
+             WHERE LOWER(agent_id) = LOWER(?1)",
+            params![&agent_id],
+            |row| Ok(row_to_agent_settings(row)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query existing dispatch_agent_settings", &err))?
+        .transpose()?;
+
+    let merged = merge_agent_dispatch_settings(agent_id, patch, existing, actor);
+
+    let projects_json = merged
+        .allowed_projects
+        .as_ref()
+        .map(|list| encode_json("dispatch_agent_settings.allowed_projects_json", list))
+        .transpose()?;
+    let max_conc_i64 = merged
+        .max_concurrent
+        .map(|v| usize_to_i64("max_concurrent", v))
+        .transpose()?;
+    let daily_i64 = merged
+        .daily_turn_cap
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| BridgeError::InvalidInput("daily_turn_cap overflow".to_string()))
+        })
+        .transpose()?;
+    let timeout_i64 = merged
+        .turn_timeout_secs
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| BridgeError::InvalidInput("turn_timeout_secs overflow".to_string()))
+        })
+        .transpose()?;
+
+    conn.execute(
+        "INSERT INTO dispatch_agent_settings (
+            agent_id, enabled, max_concurrent, daily_turn_cap, turn_timeout_secs,
+            max_agent_bounces, rotate_after_turns, allowed_projects_json,
+            updated_at, updated_by
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(agent_id) DO UPDATE SET
+            enabled = excluded.enabled,
+            max_concurrent = excluded.max_concurrent,
+            daily_turn_cap = excluded.daily_turn_cap,
+            turn_timeout_secs = excluded.turn_timeout_secs,
+            max_agent_bounces = excluded.max_agent_bounces,
+            rotate_after_turns = excluded.rotate_after_turns,
+            allowed_projects_json = excluded.allowed_projects_json,
+            updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by",
+        params![
+            merged.agent_id,
+            merged.enabled.map(i64::from),
+            max_conc_i64,
+            daily_i64,
+            timeout_i64,
+            merged.max_agent_bounces,
+            merged.rotate_after_turns,
+            projects_json,
+            merged.updated_at.as_deref().unwrap_or(""),
+            merged.updated_by.as_deref(),
+        ],
+    )
+    .map_err(|err| map_sqlite_err("upsert dispatch_agent_settings", &err))?;
+
+    Ok(merged)
 }
 
 pub(crate) fn list_session_routes(

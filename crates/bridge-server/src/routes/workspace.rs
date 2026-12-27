@@ -180,10 +180,12 @@ pub async fn get_bootstrap(
                 .is_none_or(|p| r.project_slug == p)
         })
         .collect();
+    let agent_settings = state.store.list_agent_dispatch_settings().await?;
     let dispatch = json!({
         "control": control,
         "routes": routes,
         "waiters": waiters,
+        "agent_settings": agent_settings,
     });
 
     let messages = state

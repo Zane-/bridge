@@ -36,12 +36,12 @@ pub use time::{
     rfc3339_after_secs_from,
 };
 pub use types::{
-    AcceptanceCriterion, ActiveWaiter, AgentPresence, AgentRole, ApprovalOption,
-    ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome,
-    DEFAULT_THREAD_CATEGORY, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
-    DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
-    ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource, PermissionProfile,
-    Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
-    WorkItem,
+    AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
+    ApprovalOption, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
+    ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY, DISPATCHED_SESSION_HEADER, DispatchControl,
+    DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket,
+    HubEvent, ItemKind, ItemStatus, Message, MessageRead, MessageReadEvent, MessageSource,
+    PermissionProfile, Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord,
+    TypingIndicator, WorkItem,
 };

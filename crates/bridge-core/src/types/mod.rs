@@ -8,10 +8,10 @@ pub use enums::{
     ItemKind, ItemStatus, MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
 pub use models::{
-    AcceptanceCriterion, ActiveWaiter, AgentPresence, ApprovalOption, ApprovalOptionInput,
-    ApprovalRequest, AttachmentMeta, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
-    DispatchControl, DispatchRun, DriverCapabilities, ForumThread, HandoffPacket, HubEvent,
-    Message, MessageRead, MessageReadEvent, Project, ReleaseSeen, ResourceLock, ReviewFinding,
-    ReviewRecord, SessionRoute, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
-    WorkItem,
+    AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalOption,
+    ApprovalOptionInput, ApprovalRequest, AttachmentMeta, ClaimDispatchOutcome,
+    DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DriverCapabilities, ForumThread,
+    HandoffPacket, HubEvent, Message, MessageRead, MessageReadEvent, Project, ReleaseSeen,
+    ResourceLock, ReviewFinding, ReviewRecord, SessionRoute, StoredAttachment, ThreadFollow,
+    TokenRecord, TypingIndicator, WorkItem,
 };

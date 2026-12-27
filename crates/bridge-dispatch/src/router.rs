@@ -297,7 +297,10 @@ pub fn evaluate_route_policy(
         };
     };
 
-    if !human_triggered && route.consecutive_agent_turns >= agent.max_agent_bounces {
+    if !human_triggered
+        && agent.max_agent_bounces > 0
+        && route.consecutive_agent_turns >= agent.max_agent_bounces
+    {
         return RoutePolicyDecision::BounceCapReached;
     }
 

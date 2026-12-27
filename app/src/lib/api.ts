@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 
 import type {
   AcceptanceCriterion,
+  AgentDispatchSettings,
   AgentTelemetryResponse,
   ApprovalRequest,
   ApprovalState,
@@ -338,6 +339,30 @@ export function createBridgeApi(config: ApiClientConfig) {
         state,
         note,
       }),
+
+    listAgentDispatchSettings: () =>
+      request<AgentDispatchSettings[]>('GET', '/api/dispatch/agents'),
+
+    updateAgentDispatchSettings: (
+      agentId: string,
+      patch: Partial<
+        Pick<
+          AgentDispatchSettings,
+          | 'enabled'
+          | 'max_concurrent'
+          | 'daily_turn_cap'
+          | 'turn_timeout_secs'
+          | 'max_agent_bounces'
+          | 'rotate_after_turns'
+          | 'allowed_projects'
+        >
+      >,
+    ) =>
+      request<AgentDispatchSettings>(
+        'PATCH',
+        `/api/dispatch/agents/${encodeURIComponent(agentId)}`,
+        patch,
+      ),
 
     getConfigSnippets: (project?: string) =>
       request<ConfigSnippetsResponse>('GET', `/api/config-snippets${buildQuery({ project })}`),

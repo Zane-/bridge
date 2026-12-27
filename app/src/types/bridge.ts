@@ -286,6 +286,19 @@ export interface DispatchControl {
   updated_by?: string | null;
 }
 
+export interface AgentDispatchSettings {
+  agent_id: string;
+  enabled?: boolean | null;
+  max_concurrent?: number | null;
+  daily_turn_cap?: number | null;
+  turn_timeout_secs?: number | null;
+  max_agent_bounces?: number | null;
+  rotate_after_turns?: number | null;
+  allowed_projects?: string[] | null;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
 export interface SessionRoute {
   id: string;
   agent_id: string;
@@ -355,6 +368,7 @@ export interface DispatchBootstrapSnapshot {
   control: DispatchControl;
   routes: SessionRoute[];
   waiters: ActiveWaiter[];
+  agent_settings?: AgentDispatchSettings[];
 }
 
 export type DerivedAgentState =

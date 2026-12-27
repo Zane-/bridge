@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
-use bridge_core::{BridgeConfig, BridgeStore};
+use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_store::SqliteStore;
 use tokio::net::TcpListener;
@@ -205,9 +205,12 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         info!("Periodic background GitHub PR sync disabled (--github-sync-secs 0)");
     }
 
-    if let Some(dispatch_handle) =
-        maybe_spawn_embedded_dispatcher(&args, local_addr, shutdown_rx.clone())
-    {
+    if let Some(dispatch_handle) = maybe_spawn_embedded_dispatcher(
+        &args,
+        local_addr,
+        Arc::clone(&store_dyn),
+        shutdown_rx.clone(),
+    ) {
         bridge_handles.push(dispatch_handle);
     }
 
@@ -429,9 +432,43 @@ fn dispatch_hub_matches_port(hub_url: &str, bound_port: u16) -> bool {
     port == bound_port
 }
 
+async fn seed_dispatch_agent_settings(
+    store: &Arc<dyn BridgeStore>,
+    seed_agents: &[bridge_dispatch::AgentDispatchConfig],
+) {
+    let Ok(existing) = store.list_agent_dispatch_settings().await else {
+        return;
+    };
+    for agent in seed_agents {
+        let already = existing
+            .iter()
+            .any(|s| s.agent_id.eq_ignore_ascii_case(&agent.agent_id));
+        if !already {
+            let _ = store
+                .upsert_agent_dispatch_settings(
+                    AgentDispatchSettings {
+                        agent_id: agent.agent_id.clone(),
+                        enabled: Some(agent.enabled),
+                        max_concurrent: Some(agent.max_concurrent),
+                        daily_turn_cap: Some(agent.daily_turn_cap),
+                        turn_timeout_secs: Some(agent.turn_timeout_secs),
+                        max_agent_bounces: Some(agent.max_agent_bounces),
+                        rotate_after_turns: Some(agent.rotate_after_turns),
+                        allowed_projects: Some(agent.allowed_projects.clone()),
+                        updated_at: None,
+                        updated_by: None,
+                    },
+                    "dispatch.toml",
+                )
+                .await;
+        }
+    }
+}
+
 fn maybe_spawn_embedded_dispatcher(
     args: &ServeArgs,
     local_addr: SocketAddr,
+    store: Arc<dyn BridgeStore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if args.no_dispatch {
@@ -486,6 +523,7 @@ fn maybe_spawn_embedded_dispatcher(
         return None;
     }
 
+    let seed_agents = dispatch_cfg.agents.clone();
     let runner = match DispatcherRunner::from_config(dispatch_cfg, false, &BTreeMap::new()) {
         Ok(r) => r,
         Err(err) => {
@@ -503,6 +541,10 @@ fn maybe_spawn_embedded_dispatcher(
         "Embedded auto-routing session dispatcher enabled"
     );
     Some(tokio::spawn(async move {
+        // Seed initial per-agent settings from `dispatch.toml` into SQLite only when an agent
+        // has no saved override yet, so the Bridge app immediately shows real active values.
+        seed_dispatch_agent_settings(&store, &seed_agents).await;
+
         // Brief yield so `axum::serve` begins accepting connections on `local_addr` before
         // the dispatcher performs its initial startup recovery + cursor fetch.
         tokio::select! {

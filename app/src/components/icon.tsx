@@ -29,6 +29,7 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   moon: '☾',
   'chevron-right': '›',
   'chevron-down': '⌄',
+  'chevron-up': '⌃',
   'chevron-left': '‹',
   close: '✕',
   shield: '✓',

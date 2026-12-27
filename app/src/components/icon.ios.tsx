@@ -25,6 +25,7 @@ export type IconName =
   | 'moon'
   | 'chevron-right'
   | 'chevron-down'
+  | 'chevron-up'
   | 'chevron-left'
   | 'close'
   | 'shield'
@@ -72,6 +73,7 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   moon: { default: 'moon.fill' },
   'chevron-right': { default: 'chevron.right' },
   'chevron-down': { default: 'chevron.down' },
+  'chevron-up': { default: 'chevron.up' },
   'chevron-left': { default: 'chevron.left' },
   close: { default: 'xmark' },
   shield: { default: 'checkmark.seal.fill' },

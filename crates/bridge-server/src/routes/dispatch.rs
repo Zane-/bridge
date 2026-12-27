@@ -4,9 +4,9 @@
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
-    ActiveWaiter, AgentRole, BridgeError, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
-    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunState, MessageSource,
-    PermissionProfile, SessionRoute, SessionState,
+    ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
+    ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
+    DispatchRunState, MessageSource, PermissionProfile, SessionRoute, SessionState,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -56,13 +56,73 @@ pub async fn get_dispatch_status(
             query.limit.unwrap_or(40),
         )
         .await?;
+    let agent_settings = state.store.list_agent_dispatch_settings().await?;
 
     Ok(Json(json!({
         "control": control,
         "waiters": waiters,
         "routes": routes,
         "recent_runs": recent_runs,
+        "agent_settings": agent_settings,
     })))
+}
+
+/// `GET /api/dispatch/agents`
+pub async fn list_agent_settings(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<Vec<AgentDispatchSettings>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let settings = state.store.list_agent_dispatch_settings().await?;
+    Ok(Json(settings))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateAgentDispatchSettingsRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    #[serde(default)]
+    pub daily_turn_cap: Option<u64>,
+    #[serde(default)]
+    pub turn_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_agent_bounces: Option<i64>,
+    #[serde(default)]
+    pub rotate_after_turns: Option<i64>,
+    #[serde(default)]
+    pub allowed_projects: Option<Vec<String>>,
+}
+
+/// `PATCH /api/dispatch/agents/{agent_id}` (admin only)
+pub async fn update_agent_settings(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(agent_id): Path<String>,
+    Json(body): Json<UpdateAgentDispatchSettingsRequest>,
+) -> ApiResult<Json<AgentDispatchSettings>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let updated = state
+        .store
+        .upsert_agent_dispatch_settings(
+            AgentDispatchSettings {
+                agent_id: agent_id.trim().to_string(),
+                enabled: body.enabled,
+                max_concurrent: body.max_concurrent,
+                daily_turn_cap: body.daily_turn_cap,
+                turn_timeout_secs: body.turn_timeout_secs,
+                max_agent_bounces: body.max_agent_bounces,
+                rotate_after_turns: body.rotate_after_turns,
+                allowed_projects: body.allowed_projects,
+                updated_at: None,
+                updated_by: None,
+            },
+            &caller.agent_id,
+        )
+        .await?;
+    Ok(Json(updated))
 }
 
 #[derive(Debug, Deserialize)]

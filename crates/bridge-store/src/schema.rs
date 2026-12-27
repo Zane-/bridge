@@ -260,6 +260,19 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_runs_started_at
 CREATE INDEX IF NOT EXISTS idx_dispatch_runs_agent_started
     ON dispatch_runs (agent_id, started_at DESC);
 
+CREATE TABLE IF NOT EXISTS dispatch_agent_settings (
+    agent_id TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER,
+    max_concurrent INTEGER,
+    daily_turn_cap INTEGER,
+    turn_timeout_secs INTEGER,
+    max_agent_bounces INTEGER,
+    rotate_after_turns INTEGER,
+    allowed_projects_json TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT
+);
+
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

@@ -16,17 +16,21 @@ export function NotificationBellButton() {
   const insets = useSafeAreaInsets();
   const {
     activeProject,
+    agents,
     approvals,
     caller,
     followedThreadIds,
     items,
     messages,
+    resetSessionRoute,
     reviewSummaries,
     sessionRoutes,
     setActiveChannel,
+    showToast,
     threads,
   } = useBridgeStore();
   const [open, setOpen] = useState(false);
+  const [resumingRouteId, setResumingRouteId] = useState<string | null>(null);
 
   const projectSlug = activeProject?.slug;
 
@@ -94,6 +98,9 @@ export function NotificationBellButton() {
       router.push(`/thread/${encodeURIComponent(channel.slice(7))}`);
     } else if (channel.startsWith('item:')) {
       router.push(`/item/${encodeURIComponent(channel.slice(5))}`);
+    } else if (channel.startsWith('channel:')) {
+      setActiveChannel(channel.slice(8));
+      router.replace('/chat');
     } else {
       setActiveChannel(channel);
       router.replace('/chat');
@@ -104,9 +111,37 @@ export function NotificationBellButton() {
     if (channel.startsWith('thread:')) {
       const tid = channel.slice(7);
       const found = threads.find((t) => t.id === tid);
-      return found ? `Thread: ${found.title}` : `Thread ${tid.slice(0, 8)}`;
+      return found ? `"${found.title}"` : `Thread ${tid.slice(0, 8)}`;
+    }
+    if (channel.startsWith('item:')) {
+      const iid = channel.slice(5);
+      const found = items.find((it) => it.id === iid);
+      return found ? (found.pr_number ? `PR #${found.pr_number}` : `"${found.title}"`) : `Item ${iid.slice(0, 8)}`;
+    }
+    if (channel.startsWith('pr:')) {
+      return `PR #${channel.slice(3)}`;
+    }
+    if (channel.startsWith('channel:')) {
+      return `#${channel.slice(8)}`;
     }
     return `#${channel}`;
+  };
+
+  const agentDisplayName = (agentId: string): string => {
+    const found = agents.find((a) => a.agent_id.toLowerCase() === agentId.toLowerCase());
+    return found?.display_name || agentId;
+  };
+
+  const handleResumeRoute = async (routeId: string) => {
+    if (resumingRouteId) return;
+    setResumingRouteId(routeId);
+    try {
+      await resetSessionRoute(routeId);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to resume session', 'danger');
+    } finally {
+      setResumingRouteId(null);
+    }
   };
 
   return (
@@ -267,32 +302,70 @@ export function NotificationBellButton() {
                       />
                     ))}
 
-                    {needsInputRoutes.map((route) => (
-                      <Pressable
-                        key={route.id}
-                        onPress={() => jumpToChannelOrThread(route.reply_channel)}
-                        style={{
-                          backgroundColor: colors.surfaceRaised,
-                          borderRadius: radius.md,
-                          borderWidth: 1,
-                          borderColor: colors.warningBorder,
-                          padding: spacing.md,
-                          gap: 4,
-                        }}
-                      >
-                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
-                          <Text style={[typography.headline, { color: colors.text, flex: 1 }]}>
-                            {`${route.agent_id} paused on ${route.scope_key}`}
-                          </Text>
-                          <Badge label="Needs input" tone="warning" />
-                        </View>
-                        {route.last_error ? (
-                          <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary }]}>
-                            {route.last_error}
-                          </Text>
-                        ) : null}
-                      </Pressable>
-                    ))}
+                    {needsInputRoutes.map((route) => {
+                      const agentLabel = agentDisplayName(route.agent_id);
+                      const scopeLabel = labelForChannel(route.scope_key);
+                      const canResume =
+                        caller?.role === 'admin' ||
+                        (caller?.agent_id &&
+                          caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+                      const busy = resumingRouteId === route.id;
+                      return (
+                        <Pressable
+                          key={route.id}
+                          onPress={() => jumpToChannelOrThread(route.reply_channel)}
+                          style={{
+                            backgroundColor: colors.surfaceRaised,
+                            borderRadius: radius.md,
+                            borderWidth: 1,
+                            borderColor: colors.warningBorder,
+                            padding: spacing.md,
+                            gap: spacing.xs,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
+                            <Text numberOfLines={2} style={[typography.headline, { color: colors.text, flex: 1 }]}>
+                              {`${agentLabel} paused on ${scopeLabel}`}
+                            </Text>
+                            <Badge label="Needs input" tone="warning" />
+                          </View>
+                          {route.last_error ? (
+                            <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary }]}>
+                              {route.last_error}
+                            </Text>
+                          ) : null}
+                          {canResume ? (
+                            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 }}>
+                              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                                Tap card to open thread
+                              </Text>
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={`Resume ${agentLabel}`}
+                                disabled={busy}
+                                onPress={(e) => {
+                                  e.stopPropagation?.();
+                                  void handleResumeRoute(route.id);
+                                }}
+                                style={({ pressed }) => ({
+                                  paddingHorizontal: spacing.md,
+                                  paddingVertical: 6,
+                                  borderRadius: radius.sm,
+                                  backgroundColor: pressed ? colors.accent : colors.accentSoft,
+                                  borderWidth: 1,
+                                  borderColor: colors.accentBorder,
+                                  opacity: busy ? 0.55 : 1,
+                                })}
+                              >
+                                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                                  {busy ? 'Resuming…' : 'Resume'}
+                                </Text>
+                              </Pressable>
+                            </View>
+                          ) : null}
+                        </Pressable>
+                      );
+                    })}
 
                     {needsYouItems.map((item) => (
                       <Pressable

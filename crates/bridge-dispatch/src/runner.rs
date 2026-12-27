@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bridge_core::{
-    ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message, Project, SessionRoute,
-    SessionState, now_rfc3339, now_utc,
+    AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DispatchRunState, HubEvent, Message,
+    Project, SessionRoute, SessionState, now_rfc3339, now_utc,
 };
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -62,12 +62,109 @@ struct ScopeQueueState {
     pending: Option<PendingTrigger>,
 }
 
+struct DynamicConcurrencyGate {
+    active: std::sync::Mutex<usize>,
+    notify: Notify,
+}
+
+impl DynamicConcurrencyGate {
+    const fn new() -> Self {
+        Self {
+            active: std::sync::Mutex::new(0),
+            notify: Notify::const_new(),
+        }
+    }
+
+    async fn acquire(self: &Arc<Self>, max_concurrent: usize) -> DynamicPermit {
+        let limit = max_concurrent.max(1);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *guard < limit {
+                    *guard += 1;
+                    return DynamicPermit {
+                        gate: Arc::clone(self),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct DynamicPermit {
+    gate: Arc<DynamicConcurrencyGate>,
+}
+
+impl Drop for DynamicPermit {
+    fn drop(&mut self) {
+        let mut guard = self
+            .gate
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = guard.saturating_sub(1);
+        drop(guard);
+        self.gate.notify.notify_waiters();
+    }
+}
+
+fn effective_agent_config(
+    base: &AgentDispatchConfig,
+    overrides: &[AgentDispatchSettings],
+) -> AgentDispatchConfig {
+    let mut merged = base.clone();
+    if let Some(ov) = overrides
+        .iter()
+        .find(|s| s.agent_id.eq_ignore_ascii_case(&base.agent_id))
+    {
+        if let Some(enabled) = ov.enabled {
+            merged.enabled = enabled;
+        }
+        if let Some(mc) = ov.max_concurrent
+            && (1..=16).contains(&mc)
+        {
+            merged.max_concurrent = mc;
+        }
+        if let Some(cap) = ov.daily_turn_cap
+            && cap <= 10_000
+        {
+            merged.daily_turn_cap = cap;
+        }
+        if let Some(secs) = ov.turn_timeout_secs
+            && (30..=3_600).contains(&secs)
+        {
+            merged.turn_timeout_secs = secs;
+        }
+        if let Some(bounces) = ov.max_agent_bounces
+            && (0..=100).contains(&bounces)
+        {
+            merged.max_agent_bounces = bounces;
+        }
+        if let Some(rot) = ov.rotate_after_turns
+            && (1..=500).contains(&rot)
+        {
+            merged.rotate_after_turns = rot;
+        }
+        if let Some(ref projects) = ov.allowed_projects {
+            merged.allowed_projects.clone_from(projects);
+        }
+    }
+    merged
+}
+
 struct AgentRuntimeHandle {
     config: AgentDispatchConfig,
     client: HubClient,
     token: String,
     driver: Arc<dyn AgentDriver>,
-    semaphore: Arc<Semaphore>,
+    concurrency: Arc<DynamicConcurrencyGate>,
 }
 
 type ScopeMapKey = (String, String, String);
@@ -130,7 +227,7 @@ impl DispatcherRunner {
                 .cloned()
                 .unwrap_or_else(|| driver_for_agent(agent_cfg));
             agents.push(Arc::new(AgentRuntimeHandle {
-                semaphore: Arc::new(Semaphore::new(agent_cfg.max_concurrent)),
+                concurrency: Arc::new(DynamicConcurrencyGate::new()),
                 config: agent_cfg.clone(),
                 client,
                 token,
@@ -184,7 +281,7 @@ impl DispatcherRunner {
                 .cloned()
                 .unwrap_or_else(|| driver_for_agent(agent_cfg));
             agents.push(Arc::new(AgentRuntimeHandle {
-                semaphore: Arc::new(Semaphore::new(agent_cfg.max_concurrent)),
+                concurrency: Arc::new(DynamicConcurrencyGate::new()),
                 config: agent_cfg.clone(),
                 client,
                 token,
@@ -375,11 +472,18 @@ impl DispatcherRunner {
         }
         let cwd = DispatchConfig::expand_tilde(&proj_cfg.cwd);
 
+        let live_overrides = self
+            .hub
+            .get_dispatch_status(None)
+            .await
+            .map_or_else(|_| Vec::new(), |s| s.agent_settings);
+
         for agent in &self.agents {
-            if !agent.config.enabled && !self.dry_run {
+            let effective_cfg = effective_agent_config(&agent.config, &live_overrides);
+            if !effective_cfg.enabled && !self.dry_run {
                 continue;
             }
-            match evaluate_trigger(msg, &agent.config) {
+            match evaluate_trigger(msg, &effective_cfg) {
                 TriggerDecision::Skip(reason) => {
                     debug!(
                         agent = %agent.config.agent_id,
@@ -569,24 +673,35 @@ async fn execute_single_trigger(
     let Some((snapshot, _permit)) = acquire_permit_after_waiters(agent, trigger).await else {
         return;
     };
+    let effective = effective_agent_config(&agent.config, &snapshot.agent_settings);
+    if !effective.enabled || !effective.allows_project(project_slug) {
+        info!(
+            agent = %agent_id,
+            project = %project_slug,
+            "agent disabled or project removed in live dispatch settings; skipping"
+        );
+        return;
+    }
     let now = now_utc();
 
-    // 2. Check daily turn cap (UTC day boundary).
-    let day_start = utc_day_start_rfc3339();
-    match agent.client.count_daily_runs(agent_id, &day_start).await {
-        Ok(used) if used >= agent.config.daily_turn_cap => {
-            warn!(
-                agent = %agent_id,
-                used,
-                cap = agent.config.daily_turn_cap,
-                "daily turn cap reached; skipping dispatch"
-            );
-            return;
-        }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(agent = %agent_id, error = %err, "daily turn count check failed; refusing to dispatch");
-            return;
+    // 2. Check daily turn cap (UTC day boundary; `0` = unlimited).
+    if effective.daily_turn_cap > 0 {
+        let day_start = utc_day_start_rfc3339();
+        match agent.client.count_daily_runs(agent_id, &day_start).await {
+            Ok(used) if used >= effective.daily_turn_cap => {
+                warn!(
+                    agent = %agent_id,
+                    used,
+                    cap = effective.daily_turn_cap,
+                    "daily turn cap reached; skipping dispatch"
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(agent = %agent_id, error = %err, "daily turn count check failed; refusing to dispatch");
+                return;
+            }
         }
     }
 
@@ -597,12 +712,12 @@ async fn execute_single_trigger(
             && r.scope_key == scope.scope_key
     });
     let force_rotate =
-        match evaluate_route_policy(existing_route, trigger.human_triggered, &agent.config, now) {
+        match evaluate_route_policy(existing_route, trigger.human_triggered, &effective, now) {
             RoutePolicyDecision::BounceCapReached => {
                 warn!(
                     agent = %agent_id,
                     scope = %scope.scope_key,
-                    cap = agent.config.max_agent_bounces,
+                    cap = effective.max_agent_bounces,
                     "agent-to-agent bounce cap reached; pausing route in needs_input"
                 );
                 if let Some(route) = existing_route {
@@ -713,16 +828,23 @@ async fn execute_single_trigger(
         new_messages: &new_messages,
     });
 
-    // 7. Keep a live typing indicator refreshed while the turn runs.
-    let typing_client = agent.client.clone();
+    // 7. Show an honest pre-ack "starting session" status until the agent acknowledges the
+    //    message itself, so we never claim "working..." before ack or overwrite the agent's
+    //    own `bridge_typing` status.
+    let typing_agent = Arc::clone(agent);
+    let typing_trigger = trigger.clone();
     let typing_proj = project_slug.clone();
     let typing_ch = scope.reply_channel.clone();
     let typing_task = tokio::spawn(async move {
         loop {
-            typing_client
-                .set_typing(&typing_proj, &typing_ch, true, Some("working..."))
+            typing_agent
+                .client
+                .set_typing(&typing_proj, &typing_ch, true, Some("starting session"))
                 .await;
-            tokio::time::sleep(Duration::from_secs(15)).await;
+            tokio::time::sleep(Duration::from_secs(18)).await;
+            if message_already_handled_by_agent(&typing_agent, &typing_trigger).await {
+                break;
+            }
         }
     });
 
@@ -733,16 +855,16 @@ async fn execute_single_trigger(
         scope_key: scope.scope_key.clone(),
         reply_channel: scope.reply_channel.clone(),
         cwd: cwd.to_path_buf(),
-        permission_profile: agent.config.permission_profile,
+        permission_profile: effective.permission_profile,
         hub_url: agent.client.base_url().to_string(),
         bridge_token: agent.token.clone(),
         session_id: route.session_id.clone(),
         resume_existing,
         prompt,
-        timeout_secs: agent.config.turn_timeout_secs,
-        model: agent.config.model.clone(),
-        allowed_tools: agent.config.effective_allowed_tools(),
-        extra_args: agent.config.extra_args.clone(),
+        timeout_secs: effective.turn_timeout_secs,
+        model: effective.model.clone(),
+        allowed_tools: effective.effective_allowed_tools(),
+        extra_args: effective.extra_args.clone(),
     };
     let driver_res = agent.driver.run_turn(turn_req).await;
 
@@ -820,10 +942,7 @@ const MAX_GRACE_WINDOW_RETRIES: usize = 6;
 async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
-) -> Option<(
-    crate::hub_client::DispatchSnapshot,
-    tokio::sync::OwnedSemaphorePermit,
-)> {
+) -> Option<(crate::hub_client::DispatchSnapshot, DynamicPermit)> {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let channel = &trigger.message.channel;
@@ -866,7 +985,8 @@ async fn acquire_permit_after_waiters(
             WaiterStandDown::None => {}
         }
 
-        let permit = agent.semaphore.clone().acquire_owned().await.ok()?;
+        let live_cfg = effective_agent_config(&agent.config, &snapshot.agent_settings);
+        let permit = agent.concurrency.acquire(live_cfg.max_concurrent).await;
 
         // Re-check waiters & pause right after acquiring the concurrency permit.
         let fresh = match agent.client.get_dispatch_status(Some(agent_id)).await {

@@ -1,16 +1,37 @@
-import React from 'react';
-import { Text, View } from 'react-native';
+import * as Haptics from 'expo-haptics';
+import React, { useState } from 'react';
+import { Platform, Pressable, Switch, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
-import type { IconName } from '@/components/icon';
+import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { classifyModel, formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
-import { spacing, typography, useAppTheme } from '@/theme';
-import type { DerivedAgentState } from '@/types/bridge';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
+import type { AgentDispatchSettings, DerivedAgentState } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
+
+const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8];
+const DAILY_CAP_OPTIONS: { label: string; value: number }[] = [
+  { label: '30/day', value: 30 },
+  { label: '60/day', value: 60 },
+  { label: '200/day', value: 200 },
+  { label: 'Unlimited', value: 0 },
+];
+const TIMEOUT_OPTIONS: { label: string; value: number }[] = [
+  { label: '3m', value: 180 },
+  { label: '5m', value: 300 },
+  { label: '10m', value: 600 },
+  { label: '20m', value: 1200 },
+];
+const BOUNCE_OPTIONS: { label: string; value: number }[] = [
+  { label: '4', value: 4 },
+  { label: '8', value: 8 },
+  { label: '16', value: 16 },
+  { label: 'Unlimited', value: 0 },
+];
 
 function telemetryBadge(state: DerivedAgentState): {
   label: string;
@@ -35,9 +56,322 @@ function telemetryBadge(state: DerivedAgentState): {
   }
 }
 
+function OptionPill({
+  label,
+  selected,
+  disabled,
+  onPress,
+}: {
+  label: string;
+  selected: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const { colors } = useAppTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        paddingHorizontal: spacing.sm,
+        paddingVertical: 5,
+        borderRadius: radius.sm,
+        borderWidth: 1,
+        borderColor: selected ? colors.accentBorder : colors.border,
+        backgroundColor: selected
+          ? colors.accentSoft
+          : pressed
+            ? colors.surfaceRaised
+            : colors.canvas,
+        opacity: disabled ? 0.5 : 1,
+      })}
+    >
+      <Text
+        style={[
+          typography.caption,
+          typography.tabular,
+          { color: selected ? colors.accent : colors.textSecondary, fontWeight: selected ? '700' : '500' },
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function AgentDispatchControls({
+  agentId,
+  settings,
+  allProjectSlugs,
+  isAdmin,
+  saving,
+  onPatch,
+}: {
+  agentId: string;
+  settings?: AgentDispatchSettings;
+  allProjectSlugs: string[];
+  isAdmin: boolean;
+  saving: boolean;
+  onPatch: (
+    agentId: string,
+    patch: Partial<
+      Pick<
+        AgentDispatchSettings,
+        | 'enabled'
+        | 'max_concurrent'
+        | 'daily_turn_cap'
+        | 'turn_timeout_secs'
+        | 'max_agent_bounces'
+        | 'allowed_projects'
+      >
+    >,
+  ) => void;
+}) {
+  const { colors } = useAppTheme();
+  const [expanded, setExpanded] = useState(false);
+
+  const enabled = settings?.enabled ?? false;
+  const maxConcurrent = settings?.max_concurrent ?? 2;
+  const dailyCap = settings?.daily_turn_cap ?? 60;
+  const timeoutSecs = settings?.turn_timeout_secs ?? 300;
+  const maxBounces = settings?.max_agent_bounces ?? 4;
+  const allowedProjects = settings?.allowed_projects ?? allProjectSlugs;
+
+  const summaryParts = [
+    enabled ? 'Auto-routing on' : 'Auto-routing off',
+    `${maxConcurrent} parallel`,
+    dailyCap === 0 ? 'Unlimited/day' : `${dailyCap}/day`,
+    `${Math.round(timeoutSecs / 60)}m timeout`,
+    maxBounces === 0 ? 'Unlimited bounces' : `${maxBounces} bounces`,
+  ];
+
+  const toggleProject = (slug: string) => {
+    const lower = slug.toLowerCase();
+    const has = allowedProjects.some((p) => p.toLowerCase() === lower);
+    const next = has
+      ? allowedProjects.filter((p) => p.toLowerCase() !== lower)
+      : [...allowedProjects, slug];
+    onPatch(agentId, { allowed_projects: next });
+  };
+
+  return (
+    <View
+      style={{
+        marginLeft: 52,
+        backgroundColor: colors.surfaceRaised,
+        borderRadius: radius.md,
+        borderWidth: 1,
+        borderColor: colors.borderSubtle,
+        overflow: 'hidden',
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => {
+          if (Platform.OS !== 'web') {
+            void Haptics.selectionAsync().catch(() => {});
+          }
+          setExpanded((v) => !v);
+        }}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          paddingHorizontal: spacing.md,
+          paddingVertical: spacing.sm,
+          gap: spacing.sm,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+            Auto-Routing Limits
+          </Text>
+          <Text numberOfLines={1} style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+            {summaryParts.join(' · ')}
+          </Text>
+        </View>
+        <Icon
+          name={expanded ? 'chevron-up' : 'chevron-down'}
+          size={16}
+          color={colors.textMuted}
+        />
+      </Pressable>
+
+      {expanded ? (
+        <View
+          style={{
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+            padding: spacing.md,
+            gap: spacing.md,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <View style={{ gap: 2 }}>
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Auto-routing enabled
+              </Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Mode: Read &amp; Reply (sandboxed)
+              </Text>
+            </View>
+            <Switch
+              value={enabled}
+              disabled={!isAdmin || saving}
+              onValueChange={(next) => onPatch(agentId, { enabled: next })}
+              trackColor={{ false: colors.border, true: colors.accent }}
+            />
+          </View>
+
+          {allProjectSlugs.length > 0 ? (
+            <View style={{ gap: spacing.xs }}>
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                Allowed projects
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                {allProjectSlugs.map((slug) => {
+                  const selected = allowedProjects.some(
+                    (p) => p.toLowerCase() === slug.toLowerCase(),
+                  );
+                  return (
+                    <OptionPill
+                      key={slug}
+                      label={slug}
+                      selected={selected}
+                      disabled={!isAdmin || saving}
+                      onPress={() => toggleProject(slug)}
+                    />
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
+
+          <View style={{ gap: spacing.xs }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Max concurrent sessions
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+              {CONCURRENCY_OPTIONS.map((n) => (
+                <OptionPill
+                  key={n}
+                  label={String(n)}
+                  selected={maxConcurrent === n}
+                  disabled={!isAdmin || saving}
+                  onPress={() => onPatch(agentId, { max_concurrent: n })}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={{ gap: spacing.xs }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Daily turn cap
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+              {DAILY_CAP_OPTIONS.map((opt) => (
+                <OptionPill
+                  key={opt.label}
+                  label={opt.label}
+                  selected={dailyCap === opt.value}
+                  disabled={!isAdmin || saving}
+                  onPress={() => onPatch(agentId, { daily_turn_cap: opt.value })}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={{ gap: spacing.xs }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Turn timeout
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+              {TIMEOUT_OPTIONS.map((opt) => (
+                <OptionPill
+                  key={opt.label}
+                  label={opt.label}
+                  selected={timeoutSecs === opt.value}
+                  disabled={!isAdmin || saving}
+                  onPress={() => onPatch(agentId, { turn_timeout_secs: opt.value })}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={{ gap: spacing.xs }}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              Agent-to-agent bounce cap
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+              {BOUNCE_OPTIONS.map((opt) => (
+                <OptionPill
+                  key={opt.label}
+                  label={opt.label}
+                  selected={maxBounces === opt.value}
+                  disabled={!isAdmin || saving}
+                  onPress={() => onPatch(agentId, { max_agent_bounces: opt.value })}
+                />
+              ))}
+            </View>
+          </View>
+
+          {!isAdmin ? (
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              Sign in with an admin token to edit per-agent limits.
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 export function AgentsSettingsSection() {
   const { colors } = useAppTheme();
-  const { agents, agentTelemetry } = useBridgeStore();
+  const {
+    agents,
+    agentTelemetry,
+    agentDispatchSettings,
+    caller,
+    projects,
+    showToast,
+    updateAgentDispatchSettings,
+  } = useBridgeStore();
+  const [savingAgentId, setSavingAgentId] = useState<string | null>(null);
+
+  const isAdmin = caller?.role === 'admin';
+  const allProjectSlugs = projects.map((p) => p.slug);
+  const findSettings = (agentId: string) =>
+    agentDispatchSettings.find((s) => s.agent_id.toLowerCase() === agentId.toLowerCase());
+
+  const handlePatch = async (
+    agentId: string,
+    patch: Partial<
+      Pick<
+        AgentDispatchSettings,
+        | 'enabled'
+        | 'max_concurrent'
+        | 'daily_turn_cap'
+        | 'turn_timeout_secs'
+        | 'max_agent_bounces'
+        | 'allowed_projects'
+      >
+    >,
+  ) => {
+    if (savingAgentId) return;
+    setSavingAgentId(agentId);
+    try {
+      await updateAgentDispatchSettings(agentId, patch);
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync().catch(() => {});
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save agent settings', 'danger');
+    } finally {
+      setSavingAgentId(null);
+    }
+  };
 
   const hasTelemetry = agentTelemetry.length > 0;
   const sortedAgents = agents.slice().sort((a, b) => {
@@ -155,6 +489,17 @@ export function AgentsSettingsSection() {
                     ))}
                   </View>
                 ) : null}
+
+                {findSettings(agent.agent_id) ? (
+                  <AgentDispatchControls
+                    agentId={agent.agent_id}
+                    settings={findSettings(agent.agent_id)}
+                    allProjectSlugs={allProjectSlugs}
+                    isAdmin={isAdmin}
+                    saving={savingAgentId === agent.agent_id}
+                    onPatch={(id, patch) => void handlePatch(id, patch)}
+                  />
+                ) : null}
               </View>
             );
           })
@@ -171,45 +516,62 @@ export function AgentsSettingsSection() {
               <View
                 key={agent.agent_id}
                 style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
                   paddingHorizontal: spacing.lg,
                   paddingVertical: spacing.md,
                   borderTopWidth: idx === 0 ? 0 : 1,
                   borderTopColor: colors.borderSubtle,
-                  gap: spacing.md,
+                  gap: spacing.sm,
                 }}
               >
                 <View
                   style={{
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'space-between',
                     gap: spacing.md,
-                    flex: 1,
-                    minWidth: 0,
                   }}
                 >
-                  <Avatar
-                    name={agent.display_name || agent.agent_id}
-                    agentId={agent.agent_id}
-                    avatarUrl={agent.avatar_url}
-                    size={40}
-                    online={agent.online}
-                  />
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
-                      {agent.display_name || agent.agent_id}
-                    </Text>
-                    <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                      {`${modelInfo.label}${agent.environment ? ` · ${agent.environment}` : ''} · ${formatRelativeTime(agent.last_seen_at)}`}
-                    </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.md,
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Avatar
+                      name={agent.display_name || agent.agent_id}
+                      agentId={agent.agent_id}
+                      avatarUrl={agent.avatar_url}
+                      size={40}
+                      online={agent.online}
+                    />
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
+                        {agent.display_name || agent.agent_id}
+                      </Text>
+                      <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                        {`${modelInfo.label}${agent.environment ? ` · ${agent.environment}` : ''} · ${formatRelativeTime(agent.last_seen_at)}`}
+                      </Text>
+                    </View>
                   </View>
+                  <Badge
+                    label={agent.online ? 'Online' : 'Offline'}
+                    tone={agent.online ? 'success' : 'muted'}
+                  />
                 </View>
-                <Badge
-                  label={agent.online ? 'Online' : 'Offline'}
-                  tone={agent.online ? 'success' : 'muted'}
-                />
+
+                {findSettings(agent.agent_id) ? (
+                  <AgentDispatchControls
+                    agentId={agent.agent_id}
+                    settings={findSettings(agent.agent_id)}
+                    allProjectSlugs={allProjectSlugs}
+                    isAdmin={isAdmin}
+                    saving={savingAgentId === agent.agent_id}
+                    onPatch={(id, patch) => void handlePatch(id, patch)}
+                  />
+                ) : null}
               </View>
             );
           })
@@ -217,7 +579,7 @@ export function AgentsSettingsSection() {
       </SettingsSectionCard>
 
       <Text style={[typography.caption, { color: colors.textMuted, paddingHorizontal: spacing.xs }]}>
-        Agent states are computed server-side from timestamped runs, waiters, typing, locks, and messages—never self-reported strings.
+        Per-agent limits apply live without restarting Bridge. Security boundaries (sandbox mode, repository paths, and read/reply tool allow-lists) stay pinned in local config.
       </Text>
     </View>
   );

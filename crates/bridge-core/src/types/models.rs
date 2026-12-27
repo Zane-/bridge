@@ -10,6 +10,44 @@ use super::enums::{
 };
 use crate::auth::redact_webhook_url;
 
+/// Runtime-tunable per-agent auto-routing overrides stored in SQLite and editable from Bridge Settings.
+///
+/// Security-sensitive properties (`permission_profile`, `cwd`, `binary`, `token_file`,
+/// `allowed_tools`, `extra_args`) remain pinned exclusively in local `dispatch.toml`.
+/// For `daily_turn_cap` and `max_agent_bounces`, `Some(0)` means unlimited.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDispatchSettings {
+    /// Target agent handle (e.g. `"neon-mac"`, `"opus-mac"`).
+    pub agent_id: String,
+    /// Optional override for per-agent auto-routing enable/disable.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional override for max concurrent turns (`1..=16`).
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    /// Optional override for daily UTC turn cap (`0` = unlimited, `1..=10000`).
+    #[serde(default)]
+    pub daily_turn_cap: Option<u64>,
+    /// Optional override for per-turn wall-clock timeout in seconds (`30..=3600`).
+    #[serde(default)]
+    pub turn_timeout_secs: Option<u64>,
+    /// Optional override for max consecutive agent-to-agent bounces (`0` = unlimited, `1..=100`).
+    #[serde(default)]
+    pub max_agent_bounces: Option<i64>,
+    /// Optional override for turns before session rotation (`1..=500`).
+    #[serde(default)]
+    pub rotate_after_turns: Option<i64>,
+    /// Optional override for allow-listed project slugs (still intersected with `dispatch.toml` projects).
+    #[serde(default)]
+    pub allowed_projects: Option<Vec<String>>,
+    /// RFC 3339 UTC timestamp of the last update.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// Admin handle who last modified these settings.
+    #[serde(default)]
+    pub updated_by: Option<String>,
+}
+
 /// Registered agent presence and capability metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPresence {

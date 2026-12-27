@@ -7,12 +7,12 @@ use tokio::sync::broadcast;
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
 use crate::types::{
-    AcceptanceCriterion, ActiveWaiter, AgentPresence, AgentRole, ApprovalOptionInput,
-    ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome, DispatchControl,
-    DispatchRun, DispatchRunState, ForumThread, HubEvent, ItemKind, ItemStatus, Message,
-    MessageSource, PermissionProfile, Priority, Project, ReleaseSeen, ResourceLock, ReviewFinding,
-    ReviewRecord, ReviewVerdict, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
+    ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta, ClaimDispatchOutcome,
+    DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent, ItemKind, ItemStatus,
+    Message, MessageSource, PermissionProfile, Priority, Project, ReleaseSeen, ResourceLock,
+    ReviewFinding, ReviewRecord, ReviewVerdict, SessionRoute, SessionState, StoredAttachment,
+    ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
@@ -1040,6 +1040,23 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<usize> {
         let _ = (exclude_worker_id, agent_id);
         Ok(0)
+    }
+
+    /// Lists all persisted per-agent auto-routing runtime overrides.
+    async fn list_agent_dispatch_settings(&self) -> BridgeResult<Vec<AgentDispatchSettings>> {
+        Ok(Vec::new())
+    }
+
+    /// Merges and persists per-agent auto-routing runtime overrides for `settings.agent_id`.
+    async fn upsert_agent_dispatch_settings(
+        &self,
+        settings: AgentDispatchSettings,
+        updated_by: &str,
+    ) -> BridgeResult<AgentDispatchSettings> {
+        let _ = (settings, updated_by);
+        Err(crate::BridgeError::Storage(
+            "upsert_agent_dispatch_settings is not implemented for this store".to_string(),
+        ))
     }
 
     // --- Attachments ---

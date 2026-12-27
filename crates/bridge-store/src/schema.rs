@@ -434,6 +434,57 @@ CREATE INDEX IF NOT EXISTS idx_verification_runs_project_sha
 
 CREATE INDEX IF NOT EXISTS idx_verification_runs_project_created
     ON verification_runs (project_slug, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS autopilot_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    trigger_kind TEXT NOT NULL,
+    schedule_interval_mins INTEGER,
+    action_kind TEXT NOT NULL,
+    target_agent TEXT,
+    channel TEXT NOT NULL DEFAULT 'reviews',
+    prompt_template TEXT NOT NULL DEFAULT '',
+    cooldown_secs INTEGER NOT NULL DEFAULT 300,
+    created_by TEXT NOT NULL,
+    last_fired_at TEXT,
+    last_fire_summary TEXT,
+    fire_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_autopilot_rules_project
+    ON autopilot_rules (project_slug, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS autopilot_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    rule_id TEXT NOT NULL REFERENCES autopilot_rules(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    trigger_ref TEXT NOT NULL,
+    scope_key TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_autopilot_runs_rule_created
+    ON autopilot_runs (rule_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_autopilot_runs_dedupe
+    ON autopilot_runs (rule_id, trigger_ref, outcome);
+
+CREATE INDEX IF NOT EXISTS idx_autopilot_runs_scope_fired
+    ON autopilot_runs (rule_id, scope_key, outcome, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS autopilot_fired_refs (
+    rule_id TEXT NOT NULL REFERENCES autopilot_rules(id) ON DELETE CASCADE,
+    trigger_ref TEXT NOT NULL,
+    fired_at TEXT NOT NULL,
+    PRIMARY KEY (rule_id, trigger_ref)
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

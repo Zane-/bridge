@@ -4,6 +4,7 @@
 
 pub mod assets;
 pub mod auth;
+pub mod autopilots;
 pub mod cli;
 pub mod error;
 pub mod hooks;

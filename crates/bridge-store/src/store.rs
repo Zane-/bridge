@@ -29,8 +29,9 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, dispatch, items, locks, messages, milestones, notifications, projects,
-    releases, reviews, runs, schema, search, threads, tokens, verifications,
+    approvals, attachments, autopilots, dispatch, items, locks, messages, milestones,
+    notifications, projects, releases, reviews, runs, schema, search, threads, tokens,
+    verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -379,6 +380,118 @@ impl BridgeStore for SqliteStore {
     async fn fail_stale_verification_runs(&self, reason: &str) -> BridgeResult<usize> {
         let reason = reason.to_string();
         self.with_conn(move |conn| verifications::fail_stale_verification_runs(conn, &reason))
+            .await
+    }
+
+    async fn list_autopilot_rules(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<bridge_core::AutopilotRule>> {
+        let slug = project_slug.map(ToString::to_string);
+        self.with_conn(move |conn| autopilots::list_autopilot_rules(conn, slug.as_deref()))
+            .await
+    }
+
+    async fn get_autopilot_rule(
+        &self,
+        rule_id: &str,
+    ) -> BridgeResult<Option<bridge_core::AutopilotRule>> {
+        let id = rule_id.to_string();
+        self.with_conn(move |conn| autopilots::get_autopilot_rule(conn, &id))
+            .await
+    }
+
+    async fn create_autopilot_rule(
+        &self,
+        input: bridge_core::CreateAutopilotRule,
+    ) -> BridgeResult<bridge_core::AutopilotRule> {
+        let rule = self
+            .with_conn(move |conn| autopilots::create_autopilot_rule(conn, &input))
+            .await?;
+        self.emit(HubEvent::AutopilotUpdated(rule.clone()));
+        Ok(rule)
+    }
+
+    async fn update_autopilot_rule(
+        &self,
+        rule_id: &str,
+        patch: bridge_core::UpdateAutopilotRule,
+    ) -> BridgeResult<bridge_core::AutopilotRule> {
+        let id = rule_id.to_string();
+        let rule = self
+            .with_conn(move |conn| autopilots::update_autopilot_rule(conn, &id, &patch))
+            .await?;
+        self.emit(HubEvent::AutopilotUpdated(rule.clone()));
+        Ok(rule)
+    }
+
+    async fn delete_autopilot_rule(&self, rule_id: &str) -> BridgeResult<String> {
+        let id = rule_id.trim().to_string();
+        let id_for_delete = id.clone();
+        let project_slug = self
+            .with_conn(move |conn| autopilots::delete_autopilot_rule(conn, &id_for_delete))
+            .await?;
+        self.emit(HubEvent::AutopilotDeleted {
+            project_slug: project_slug.clone(),
+            rule_id: id,
+        });
+        Ok(project_slug)
+    }
+
+    async fn record_autopilot_run(
+        &self,
+        input: bridge_core::RecordAutopilotRun,
+    ) -> BridgeResult<(bridge_core::AutopilotRun, bridge_core::AutopilotRule)> {
+        let (run, rule) = self
+            .with_conn(move |conn| autopilots::record_autopilot_run(conn, &input))
+            .await?;
+        self.emit(HubEvent::AutopilotUpdated(rule.clone()));
+        Ok((run, rule))
+    }
+
+    async fn list_autopilot_runs(
+        &self,
+        rule_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::AutopilotRun>> {
+        let id = rule_id.to_string();
+        self.with_conn(move |conn| autopilots::list_autopilot_runs(conn, &id, limit))
+            .await
+    }
+
+    async fn has_fired_autopilot_trigger_ref(
+        &self,
+        rule_id: &str,
+        trigger_ref: &str,
+    ) -> BridgeResult<bool> {
+        let id = rule_id.to_string();
+        let tref = trigger_ref.to_string();
+        self.with_conn(move |conn| autopilots::has_fired_autopilot_trigger_ref(conn, &id, &tref))
+            .await
+    }
+
+    async fn has_recorded_autopilot_outcome(
+        &self,
+        rule_id: &str,
+        trigger_ref: &str,
+        outcome: bridge_core::AutopilotRunOutcome,
+    ) -> BridgeResult<bool> {
+        let id = rule_id.to_string();
+        let tref = trigger_ref.to_string();
+        self.with_conn(move |conn| {
+            autopilots::has_recorded_autopilot_outcome(conn, &id, &tref, outcome)
+        })
+        .await
+    }
+
+    async fn last_autopilot_fired_at_for_scope(
+        &self,
+        rule_id: &str,
+        scope_key: &str,
+    ) -> BridgeResult<Option<String>> {
+        let id = rule_id.to_string();
+        let scope = scope_key.to_string();
+        self.with_conn(move |conn| autopilots::last_autopilot_fired_at_for_scope(conn, &id, &scope))
             .await
     }
 

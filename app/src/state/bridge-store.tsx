@@ -291,7 +291,7 @@ interface BridgeStoreValue {
     thread_id?: string;
     item_id?: string;
     max_chars?: number;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   claimItem: (id: string, note?: string) => Promise<WorkItem>;
   releaseItem: (id: string, nextStatus?: ItemStatus) => Promise<WorkItem>;
   updateItemStatus: (id: string, status: ItemStatus) => Promise<WorkItem>;
@@ -2695,8 +2695,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             ? `Copied handoff (${packet.actual_chars.toLocaleString()} chars · ${packet.included_messages}/${packet.total_messages} msgs)`
             : `Copied handoff (${packet.actual_chars.toLocaleString()} chars)`;
         showToast(summary, 'success');
+        return true;
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to build handoff', 'danger');
+        return false;
       }
     },
     [api, showToast],

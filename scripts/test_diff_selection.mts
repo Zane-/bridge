@@ -5,14 +5,23 @@ import {
   createSingleLineSelection,
   extendSelectionInHunk,
   extractSelectionSnippet,
+  findLineIndexAtY,
   formatSelectionRef,
   indexInlineCommentsForFile,
   isLineInSelection,
   matchLineRangeKeysInFile,
   parseLeadingInlineComment,
   selectionLineCount,
+  setSelectionRangeInHunk,
   stepSelectionEnd,
 } from '../app/src/lib/diff-selection.ts';
+import {
+  countActiveDiffViewOverrides,
+  defaultDiffViewPrefs,
+  diffFontMetrics,
+  isGeneratedOrLockFile,
+  parseDiffViewPrefs,
+} from '../app/src/lib/diff-view-prefs.ts';
 
 const SAMPLE_HUNK = {
   header: '@@ -10,4 +10,6 @@',
@@ -101,4 +110,72 @@ test('parseLeadingInlineComment and indexInlineCommentsForFile highlight full ra
   assert.deepEqual(Object.keys(indexed.highlightedLineKeys).sort(), ['0:2', '0:3', '0:4']);
   assert.equal(indexed.byLineKey['0:4']?.length, 1);
   assert.equal(indexed.byLineKey['0:4']?.[0]?.body, 'Nice cleanup here!');
+});
+
+test('findLineIndexAtY hit-tests exact rows, clamps edges, and bridges gaps over inline cards', () => {
+  const bounds = [
+    { lineIdx: 0, top: 0, bottom: 20 },
+    { lineIdx: 1, top: 20, bottom: 40 },
+    { lineIdx: 2, top: 40, bottom: 76 }, // wrapped multi-line row
+    // gap from 76..160 (e.g. inline comment card)
+    { lineIdx: 3, top: 160, bottom: 180 },
+    { lineIdx: 4, top: 180, bottom: 200 },
+  ];
+
+  assert.equal(findLineIndexAtY([], 50), null);
+  assert.equal(findLineIndexAtY(bounds, -15), 0);
+  assert.equal(findLineIndexAtY(bounds, 0), 0);
+  assert.equal(findLineIndexAtY(bounds, 25), 1);
+  assert.equal(findLineIndexAtY(bounds, 62), 2);
+  // Inside gap closer to line 2 vs line 3
+  assert.equal(findLineIndexAtY(bounds, 90), 2);
+  assert.equal(findLineIndexAtY(bounds, 150), 3);
+  assert.equal(findLineIndexAtY(bounds, 500), 4);
+});
+
+test('setSelectionRangeInHunk handles downward and upward drags cleanly', () => {
+  const down = setSelectionRangeInHunk(SAMPLE_FILE.path, 0, SAMPLE_HUNK, 2, 4);
+  assert.equal(down.startLineIdx, 2);
+  assert.equal(down.endLineIdx, 4);
+  assert.equal(formatSelectionRef(down), 'app/src/screens/item-detail-screen.tsx:11-13');
+
+  const up = setSelectionRangeInHunk(SAMPLE_FILE.path, 0, SAMPLE_HUNK, 4, 2);
+  assert.equal(up.startLineIdx, 2);
+  assert.equal(up.endLineIdx, 4);
+  assert.equal(up.anchorLineIdx, 4);
+  assert.equal(formatSelectionRef(up), 'app/src/screens/item-detail-screen.tsx:11-13');
+});
+
+test('diff view prefs parse safely, count overrides, classify generated files, and scale fonts', () => {
+  const defaults = defaultDiffViewPrefs(true);
+  assert.equal(defaults.wrapLines, true);
+  assert.equal(defaults.showInlineComments, true);
+  assert.equal(countActiveDiffViewOverrides(defaults, defaults), 0);
+
+  const parsed = parseDiffViewPrefs(
+    JSON.stringify({
+      wrapLines: false,
+      showInlineComments: false,
+      changesOnly: true,
+      fontSize: 'lg',
+    }),
+    defaults,
+  );
+  assert.equal(parsed.wrapLines, false);
+  assert.equal(parsed.showInlineComments, false);
+  assert.equal(parsed.changesOnly, true);
+  assert.equal(parsed.showLineNumbers, true);
+  assert.equal(parsed.fontSize, 'lg');
+  assert.equal(countActiveDiffViewOverrides(parsed, defaults), 4);
+
+  // Corrupt JSON safely falls back to defaults
+  assert.deepEqual(parseDiffViewPrefs('{bad json', defaults), defaults);
+
+  assert.equal(isGeneratedOrLockFile('app/dist/_expo/static/js/web/entry-abc.js'), true);
+  assert.equal(isGeneratedOrLockFile('Cargo.lock'), true);
+  assert.equal(isGeneratedOrLockFile('app/package-lock.json'), true);
+  assert.equal(isGeneratedOrLockFile('app/src/components/pr-diff-viewer.tsx'), false);
+
+  assert.ok(diffFontMetrics('sm').codeSize < diffFontMetrics('md').codeSize);
+  assert.ok(diffFontMetrics('md').codeSize < diffFontMetrics('lg').codeSize);
 });

@@ -58,6 +58,68 @@ function resolveRangeNumbers(
   return { startLineNumber: first, endLineNumber: last };
 }
 
+export interface DiffLineBound {
+  lineIdx: number;
+  top: number;
+  bottom: number;
+}
+
+export function findLineIndexAtY(
+  bounds: ReadonlyArray<DiffLineBound>,
+  y: number,
+): number | null {
+  if (bounds.length === 0 || !Number.isFinite(y)) return null;
+  if (y <= bounds[0].top) return bounds[0].lineIdx;
+  const last = bounds[bounds.length - 1];
+  if (y >= last.bottom) return last.lineIdx;
+
+  let nearestLineIdx = bounds[0].lineIdx;
+  let nearestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < bounds.length; i += 1) {
+    const b = bounds[i];
+    if (y >= b.top && y <= b.bottom) {
+      return b.lineIdx;
+    }
+    const mid = (b.top + b.bottom) * 0.5;
+    const dist = Math.abs(y - mid);
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      nearestLineIdx = b.lineIdx;
+    }
+  }
+  return nearestLineIdx;
+}
+
+export function setSelectionRangeInHunk(
+  filePath: string,
+  hunkIdx: number,
+  hunk: DiffHunk,
+  anchorLineIdx: number,
+  targetLineIdx: number,
+  preferOld = false,
+): DiffSelectionRange {
+  const maxIdx = Math.max(0, hunk.lines.length - 1);
+  const clampedAnchor = Math.max(0, Math.min(maxIdx, anchorLineIdx));
+  const clampedTarget = Math.max(0, Math.min(maxIdx, targetLineIdx));
+  const startLineIdx = Math.min(clampedAnchor, clampedTarget);
+  const endLineIdx = Math.max(clampedAnchor, clampedTarget);
+  const { startLineNumber, endLineNumber } = resolveRangeNumbers(
+    hunk,
+    startLineIdx,
+    endLineIdx,
+    preferOld,
+  );
+  return {
+    filePath,
+    hunkIdx,
+    anchorLineIdx: clampedAnchor,
+    startLineIdx,
+    endLineIdx,
+    startLineNumber,
+    endLineNumber,
+  };
+}
+
 export function createSingleLineSelection(
   filePath: string,
   hunkIdx: number,

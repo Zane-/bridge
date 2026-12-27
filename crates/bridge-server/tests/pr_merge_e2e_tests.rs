@@ -331,6 +331,26 @@ async fn auto_merge_is_admin_opt_in_and_requires_cross_model_approval_at_head() 
     )
     .await?;
     assert!(!err, "review submit: {body}");
+
+    // Pausing dispatch is the kill switch: even a qualifying PR is refused while paused.
+    srv.post_expect_json(
+        "/api/dispatch/pause",
+        Some(&admin),
+        json!({ "paused": true }),
+        StatusCode::OK,
+    )
+    .await?;
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(err, "paused dispatch must block auto-merge: {body}");
+    assert!(srv.gh_runner.calls().is_empty(), "paused: no GitHub calls");
+    srv.post_expect_json(
+        "/api/dispatch/pause",
+        Some(&admin),
+        json!({ "paused": false }),
+        StatusCode::OK,
+    )
+    .await?;
+
     let (err, merged) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
     assert!(!err, "auto-merge should succeed: {merged}");
     assert_eq!(merged["merged"], true);

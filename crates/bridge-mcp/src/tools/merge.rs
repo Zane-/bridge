@@ -12,8 +12,9 @@
 //! **Auto-merge.** When `approval_id` is omitted, the merge is allowed only if a human admin
 //! turned on `auto_merge` for the project (admin-only REST; agents cannot set it) and the PR's
 //! work item passes [`check_auto_merge_policy`]: an `approved` review at the exact head from a
-//! different agent on a different model than the author, no reviewer whose latest verdict at that
-//! head is `changes_requested`, and an item that is not blocked or draft. The same live-PR checks
+//! different agent on a different model *family* than the author, no reviewer whose latest
+//! verdict at that head is `changes_requested`, and an item that is not blocked or draft. A
+//! global dispatch pause suspends auto-merge entirely. The same live-PR checks
 //! and SHA-pinned merge apply, and a `[PR Auto-Merged]` audit is posted to `#merges`.
 
 use std::collections::BTreeMap;
@@ -152,10 +153,31 @@ fn same_handle(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
-fn known_model(model: Option<&str>) -> Option<String> {
-    model
+/// Model *family* of a recorded model id, so two models from the same vendor (e.g.
+/// `claude-opus-5-5` and `claude-sonnet-5-5`) never count as a cross-model pair. Mirrors the
+/// opposite-family rule in `bridge-server`'s `review_summary`. Unknown vendors fall back to the
+/// full lowercased id; blank/missing models yield `None`.
+fn model_family(model: Option<&str>) -> Option<String> {
+    let model = model
         .map(|m| m.trim().to_ascii_lowercase())
-        .filter(|m| !m.is_empty())
+        .filter(|m| !m.is_empty())?;
+    let family = if ["claude", "opus", "sonnet", "haiku", "fable"]
+        .iter()
+        .any(|k| model.contains(k))
+    {
+        "anthropic"
+    } else if model.contains("gemini") || model.contains("gemma") {
+        "google"
+    } else if model.contains("gpt")
+        || model.contains("codex")
+        || model.contains("openai")
+        || ["o1", "o3", "o4"].iter().any(|p| model.starts_with(p))
+    {
+        "openai"
+    } else {
+        return Some(model);
+    };
+    Some(family.to_string())
 }
 
 /// Verifies that `item` may be merged at `head_sha` by `caller_id` under the project
@@ -164,7 +186,7 @@ fn known_model(model: Option<&str>) -> Option<String> {
 /// Rules: the item is not draft/blocked/closed/merged and (when recorded) sits at `head_sha`;
 /// among reviews at exactly `head_sha`, each reviewer's **latest** verdict counts; none may be
 /// `changes_requested`; and at least one `approved` must come from a reviewer who is neither the
-/// author nor the caller, on a known model different from the author's known model.
+/// author nor the caller, on a known model whose family (vendor) differs from the author's.
 pub(crate) fn check_auto_merge_policy(
     item: &WorkItem,
     reviews: &[ReviewRecord],
@@ -204,7 +226,7 @@ pub(crate) fn check_auto_merge_policy(
             )));
         }
     }
-    let Some(author_model) = known_model(item.author_model.as_deref()) else {
+    let Some(author_family) = model_family(item.author_model.as_deref()) else {
         return Err(BridgeError::Conflict(format!(
             "auto-merge: PR #{pr} item has no author_model, so cross-model review can't be verified; raise a merge_pr approval card instead"
         )));
@@ -233,7 +255,7 @@ pub(crate) fn check_auto_merge_policy(
             r.verdict == ReviewVerdict::Approved
                 && !same_handle(&r.reviewer_id, &item.author_id)
                 && !same_handle(&r.reviewer_id, caller_id)
-                && known_model(r.reviewer_model.as_deref()).is_some_and(|m| m != author_model)
+                && model_family(r.reviewer_model.as_deref()).is_some_and(|f| f != author_family)
         })
         .map(|r| (*r).clone())
         .ok_or_else(|| {
@@ -399,13 +421,9 @@ async fn merge_with_card(
 /// Channel that receives `[PR Auto-Merged]` audits.
 const AUTO_MERGE_AUDIT_CHANNEL: &str = "merges";
 
-async fn auto_merge(
-    state: &McpState,
-    caller: &McpCaller,
-    args: &PrMergeArgs,
-    head_sha: &str,
-    source: MessageSource,
-) -> BridgeResult<Value> {
+/// Resolves the auto-merge project and verifies the human-controlled gates: the project's
+/// admin-only `auto_merge` opt-in is on and global dispatch is not paused.
+async fn auto_merge_project(state: &McpState, args: &PrMergeArgs) -> BridgeResult<String> {
     let project = args
         .project_slug
         .as_deref()
@@ -430,6 +448,24 @@ async fn auto_merge(
             "auto-merge is off for project '{project}'; raise a merge_pr approval card and pass its approval_id"
         )));
     }
+    // The global dispatch pause is the human's kill switch: it halts autonomous merges too.
+    if state.store.get_dispatch_control().await?.paused {
+        return Err(BridgeError::Conflict(
+            "auto-merge is suspended while dispatch is paused; raise a merge_pr approval card instead"
+                .to_string(),
+        ));
+    }
+    Ok(project)
+}
+
+async fn auto_merge(
+    state: &McpState,
+    caller: &McpCaller,
+    args: &PrMergeArgs,
+    head_sha: &str,
+    source: MessageSource,
+) -> BridgeResult<Value> {
+    let project = auto_merge_project(state, args).await?;
     let item = state
         .store
         .find_item_by_pr(&project, args.pr_number)
@@ -750,7 +786,30 @@ mod tests {
     }
 
     #[test]
-    fn auto_merge_rejects_same_model_self_and_unknown_model_reviews() {
+    fn model_families_group_vendors() {
+        let fam = |m: &str| model_family(Some(m));
+        assert_eq!(fam("claude-opus-5-5"), fam("claude-sonnet-5-5"));
+        assert_eq!(fam("Gemini-3-Pro"), fam("gemini-2.5-flash"));
+        assert_eq!(fam("gpt-5"), fam("o3-mini"));
+        assert_ne!(fam("claude-opus-5-5"), fam("gemini-3-pro"));
+        assert_ne!(fam("gpt-5"), fam("gemini-3-pro"));
+        assert_eq!(fam("acme-1").as_deref(), Some("acme-1"));
+        assert_eq!(model_family(Some("  ")), None);
+        assert_eq!(model_family(None), None);
+    }
+
+    #[test]
+    fn auto_merge_rejects_same_family_self_and_unknown_model_reviews() {
+        let other_gemini = review(
+            "r0",
+            "gem-flash",
+            Some("gemini-2.5-flash"),
+            ReviewVerdict::Approved,
+        );
+        assert!(
+            policy(&pr_item(), &[other_gemini], "neon-mac").is_err(),
+            "same-family (different gemini model) must not qualify"
+        );
         let same_model = review("r1", "gem-2", Some("Gemini-3-Pro"), ReviewVerdict::Approved);
         let by_author = review(
             "r2",

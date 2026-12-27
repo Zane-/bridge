@@ -781,7 +781,64 @@ export type RunEvent =
       ts: string;
       kind: 'error';
       data: { message: string };
+    }
+  | {
+      run_id: string;
+      seq: number;
+      ts: string;
+      kind: 'skills';
+      data: {
+        mode: SkillMode;
+        skills: string[];
+        truncated?: string[];
+        dropped?: number;
+      };
     };
+
+export type SkillMode = 'build' | 'review' | 'plan' | 'health_check';
+
+export type SkillSource = 'repo' | 'admin';
+
+export interface ProjectSkill {
+  id: string;
+  project_slug: string;
+  name: string;
+  description: string;
+  modes: SkillMode[];
+  body: string;
+  enabled: boolean;
+  source: SkillSource;
+  path?: string | null;
+  created_by?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ProjectSkillsResponse {
+  project_slug: string;
+  default_branch: string;
+  repo_ref?: string | null;
+  repo_commit_sha?: string | null;
+  repo_error?: string | null;
+  warnings?: string[];
+  skills: ProjectSkill[];
+}
+
+export interface CreateProjectSkillInput {
+  name: string;
+  description?: string;
+  modes: SkillMode[];
+  body: string;
+  enabled?: boolean;
+}
+
+export interface UpdateProjectSkillInput {
+  name?: string;
+  description?: string;
+  modes?: SkillMode[];
+  body?: string;
+  enabled?: boolean;
+}
 
 export interface RunDetailResponse {
   run: DispatchRun;

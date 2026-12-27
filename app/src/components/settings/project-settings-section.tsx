@@ -10,6 +10,7 @@ import type { Project, ProjectDispatchSettings } from '@/types/bridge';
 import { ProjectCreateForm } from './project-create-form';
 import { ProjectDetailView } from './project-detail-view';
 import { ProjectModelRoutingView } from './project-model-routing-view';
+import { ProjectSkillsView } from './project-skills-view';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 
 type ProjectsSubView =
@@ -17,7 +18,8 @@ type ProjectsSubView =
   | { kind: 'create' }
   | { kind: 'detail'; slug: string }
   | { kind: 'autopilots'; slug: string }
-  | { kind: 'model_routing'; slug: string };
+  | { kind: 'model_routing'; slug: string }
+  | { kind: 'skills'; slug: string };
 
 function buildProjectSubtitle(
   project: Project,
@@ -150,6 +152,20 @@ export function ProjectSettingsSection({
     }
   }
 
+  if (subView.kind === 'skills') {
+    const selectedProject = projects.find(
+      (p) => p.slug.toLowerCase() === subView.slug.toLowerCase(),
+    );
+    if (selectedProject) {
+      return (
+        <ProjectSkillsView
+          project={selectedProject}
+          onBack={() => setSubView({ kind: 'detail', slug: selectedProject.slug })}
+        />
+      );
+    }
+  }
+
   if (subView.kind === 'detail') {
     const selectedProject = projects.find(
       (p) => p.slug.toLowerCase() === subView.slug.toLowerCase(),
@@ -165,6 +181,9 @@ export function ProjectSettingsSection({
           }
           onOpenModelRouting={() =>
             setSubView({ kind: 'model_routing', slug: selectedProject.slug })
+          }
+          onOpenSkills={() =>
+            setSubView({ kind: 'skills', slug: selectedProject.slug })
           }
           onOpenDispatchConfig={onOpenDispatchConfig}
         />

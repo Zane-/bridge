@@ -1,4 +1,4 @@
-import type { DispatchRun, RunEvent, SessionRoute, WorkItem } from '@/types/bridge';
+import type { DispatchRun, RunEvent, SessionRoute, SkillMode, WorkItem } from '@/types/bridge';
 
 import { isRunActiveState } from './run-lifecycle';
 
@@ -20,6 +20,13 @@ export interface ToolResultInfo {
   ts: string;
 }
 
+export interface RunSkillsSummary {
+  mode: SkillMode;
+  skills: string[];
+  truncated: string[];
+  dropped: number;
+}
+
 export interface RunTimelineSummary {
   filesTouched: string[];
   commands: RunCommandSummary[];
@@ -32,6 +39,7 @@ export interface RunTimelineSummary {
   errorCount: number;
   toolResultsByCallId: Map<string, ToolResultInfo>;
   toolDurationsByCallId: Map<string, number>;
+  skillsUsed: RunSkillsSummary | null;
 }
 
 export interface ResolvedRunContext {
@@ -141,10 +149,20 @@ export function summarizeRunTimeline(
   let testPassed = 0;
   let testFailed = 0;
   let testRunning = 0;
+  let skillsUsed: RunSkillsSummary | null = null;
 
   for (const ev of events) {
     if (ev.kind === 'error') {
       errorCount += 1;
+      continue;
+    }
+    if (ev.kind === 'skills') {
+      skillsUsed = {
+        mode: ev.data.mode,
+        skills: ev.data.skills ?? [],
+        truncated: ev.data.truncated ?? [],
+        dropped: ev.data.dropped ?? 0,
+      };
       continue;
     }
     if (ev.kind !== 'tool_call') continue;
@@ -207,6 +225,7 @@ export function summarizeRunTimeline(
     errorCount,
     toolResultsByCallId,
     toolDurationsByCallId,
+    skillsUsed,
   };
 }
 

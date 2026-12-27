@@ -76,6 +76,7 @@ export function ProjectDetailView({
   onBack,
   onOpenAutopilots,
   onOpenModelRouting,
+  onOpenSkills,
   onOpenDispatchConfig,
 }: {
   project: Project;
@@ -83,10 +84,12 @@ export function ProjectDetailView({
   onBack: () => void;
   onOpenAutopilots: () => void;
   onOpenModelRouting: () => void;
+  onOpenSkills: () => void;
   onOpenDispatchConfig?: () => void;
 }) {
   const { colors } = useAppTheme();
   const {
+    api,
     activeProjectSlug,
     agents,
     autopilots,
@@ -102,9 +105,34 @@ export function ProjectDetailView({
     showToast,
   } = useBridgeStore();
 
+  const [skillsSummary, setSkillsSummary] = useState<{
+    active: number;
+    total: number;
+  } | null>(null);
+
   useEffect(() => {
     void loadAutopilots(project.slug);
   }, [loadAutopilots, project.slug]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSkillsSummary(null);
+    void api
+      .listProjectSkills(project.slug)
+      .then((res) => {
+        if (cancelled) return;
+        setSkillsSummary({
+          active: res.skills.filter((s) => s.enabled).length,
+          total: res.skills.length,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setSkillsSummary(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, project.slug]);
 
   const activeAutopilotsCount = useMemo(
     () =>
@@ -864,6 +892,24 @@ export function ProjectDetailView({
           showChevron
           onPress={onOpenModelRouting}
           accessibilityLabel={`Configure Model Routing for ${project.name}`}
+        />
+        <SettingsRow
+          icon="file"
+          iconTone={skillsSummary && skillsSummary.active > 0 ? 'accent' : 'neutral'}
+          title="Skills"
+          subtitle={
+            skillsSummary && skillsSummary.total > 0
+              ? `${skillsSummary.active} active of ${skillsSummary.total} ${skillsSummary.total === 1 ? 'playbook' : 'playbooks'} (admin & default branch)`
+              : 'Trusted SKILL.md playbooks injected into matching turn modes'
+          }
+          badge={
+            skillsSummary && skillsSummary.active > 0
+              ? { label: `${skillsSummary.active} active`, tone: 'accent' }
+              : undefined
+          }
+          showChevron
+          onPress={onOpenSkills}
+          accessibilityLabel={`Configure Skills for ${project.name}`}
         />
         <SettingsRow
           icon="sparkles"

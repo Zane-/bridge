@@ -16,6 +16,7 @@ import type {
   CreateAutopilotRuleInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
+  CreateProjectSkillInput,
   CreatedToken,
   CreateTokenInput,
   DecideApprovalInput,
@@ -44,6 +45,8 @@ import type {
   ProjectChannel,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
+  ProjectSkill,
+  ProjectSkillsResponse,
   RedactedPushDevice,
   ReleasesResponse,
   ReviewFinding,
@@ -58,6 +61,7 @@ import type {
   SessionState,
   SteerMode,
   TestPushReport,
+  UpdateProjectSkillInput,
   ThreadDetailResponse,
   ThreadFollow,
   TokenRecord,
@@ -589,6 +593,32 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<AgentRunStats>(
         'GET',
         `/api/agents/${encodeURIComponent(agentId)}/stats${buildQuery({ days })}`,
+      ),
+
+    listProjectSkills: (slug: string) =>
+      request<ProjectSkillsResponse>(
+        'GET',
+        `/api/projects/${encodeURIComponent(slug)}/skills`,
+      ),
+
+    createProjectSkill: (slug: string, payload: CreateProjectSkillInput) =>
+      request<ProjectSkill>(
+        'POST',
+        `/api/projects/${encodeURIComponent(slug)}/skills`,
+        payload,
+      ),
+
+    updateProjectSkill: (id: string, patch: UpdateProjectSkillInput) =>
+      request<ProjectSkill>(
+        'PATCH',
+        `/api/skills/${encodeURIComponent(id)}`,
+        patch,
+      ),
+
+    deleteProjectSkill: (id: string) =>
+      request<{ deleted: boolean; skill_id: string; project_slug: string }>(
+        'DELETE',
+        `/api/skills/${encodeURIComponent(id)}`,
       ),
 
     listVerifications: (params?: {

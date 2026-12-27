@@ -75,20 +75,69 @@ function formatLineNumber(num?: number | null): string {
   return String(num);
 }
 
+const INITIAL_FILE_LINE_CAP = 200;
+const SHOW_MORE_LINE_STEP = 200;
+
 interface HunkSegment {
   lines: { line: DiffLine; lineIdx: number }[];
   trailingFindings: AnchoredFinding[];
+}
+
+interface VisibleFileSlice {
+  hunks: { hunk: DiffHunk; hIdx: number; visibleLines: number }[];
+  renderedLines: number;
+  totalLines: number;
+  hiddenLines: number;
+  hiddenFindings: number;
+}
+
+function sliceFileHunksByLineLimit(
+  file: DiffFile,
+  anchors: FileAnchors | undefined,
+  lineLimit: number,
+): VisibleFileSlice {
+  const totalLines = file.hunks.reduce((sum, h) => sum + h.lines.length, 0);
+  const hunks: { hunk: DiffHunk; hIdx: number; visibleLines: number }[] = [];
+  let remaining = lineLimit;
+  let renderedLines = 0;
+  let hiddenFindings = 0;
+
+  for (let hIdx = 0; hIdx < file.hunks.length; hIdx += 1) {
+    const hunk = file.hunks[hIdx];
+    const take = Math.min(hunk.lines.length, remaining);
+    if (take > 0) {
+      hunks.push({ hunk, hIdx, visibleLines: take });
+      renderedLines += take;
+      remaining -= take;
+    }
+    if (take < hunk.lines.length && anchors) {
+      for (let lIdx = take; lIdx < hunk.lines.length; lIdx += 1) {
+        const list = anchors.byLineKey[`${hIdx}:${lIdx}`];
+        if (list) hiddenFindings += list.length;
+      }
+    }
+  }
+
+  return {
+    hunks,
+    renderedLines,
+    totalLines,
+    hiddenLines: Math.max(0, totalLines - renderedLines),
+    hiddenFindings,
+  };
 }
 
 function segmentHunkByFindings(
   hunk: DiffHunk,
   hunkIdx: number,
   anchors: FileAnchors | undefined,
+  maxLines = hunk.lines.length,
 ): HunkSegment[] {
   const segments: HunkSegment[] = [];
   let currentLines: { line: DiffLine; lineIdx: number }[] = [];
+  const limit = Math.min(maxLines, hunk.lines.length);
 
-  for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+  for (let lIdx = 0; lIdx < limit; lIdx += 1) {
     const line = hunk.lines[lIdx];
     currentLines.push({ line, lineIdx: lIdx });
 
@@ -224,6 +273,7 @@ export function PrDiffViewer({ item, reviews, onCommentOnLine }: PrDiffViewerPro
   const [onlyFlagged, setOnlyFlagged] = useState(false);
   const [includeOldHead, setIncludeOldHead] = useState(false);
   const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
+  const [fileLineLimits, setFileLineLimits] = useState<Record<string, number>>({});
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
 
   const requestNonceRef = useRef(0);
@@ -313,6 +363,7 @@ export function PrDiffViewer({ item, reviews, onCommentOnLine }: PrDiffViewerPro
       }
     }
     setExpandedFiles(next);
+    setFileLineLimits({});
     setOnlyFlagged(false);
     setFocusedPath(null);
   }, [anchorIndex.byFilePath, diff]);
@@ -860,6 +911,11 @@ export function PrDiffViewer({ item, reviews, onCommentOnLine }: PrDiffViewerPro
                 const meta = statusMeta(file.status, file.binary);
                 const anchors = anchorIndex.byFilePath[file.path];
                 const isFocused = focusedPath === file.path;
+                const fileLineLimit = fileLineLimits[file.path] ?? INITIAL_FILE_LINE_CAP;
+                const visibleSlice =
+                  isExpanded && !file.binary && file.hunks.length > 0
+                    ? sliceFileHunksByLineLimit(file, anchors, fileLineLimit)
+                    : null;
 
                 return (
                   <View
@@ -984,173 +1040,265 @@ export function PrDiffViewer({ item, reviews, onCommentOnLine }: PrDiffViewerPro
                             </Text>
                           </View>
                         ) : (
-                          file.hunks.map((hunk, hIdx) => {
-                            const segments = segmentHunkByFindings(hunk, hIdx, anchors);
-                            return (
-                              <View key={`${file.path}-h-${hIdx}`}>
-                                {/* Hunk header */}
-                                <View
-                                  style={{
-                                    backgroundColor: colors.surfaceMuted,
-                                    paddingHorizontal: spacing.sm,
-                                    paddingVertical: 3,
-                                    borderTopWidth: hIdx === 0 ? 0 : 1,
-                                    borderBottomWidth: 1,
-                                    borderColor: colors.borderSubtle,
-                                  }}
-                                >
-                                  <Text
-                                    numberOfLines={1}
-                                    style={[
-                                      typography.mono,
-                                      { color: colors.textMuted, fontSize: 11 },
-                                    ]}
+                          <>
+                            {(visibleSlice?.hunks ?? []).map(({ hunk, hIdx, visibleLines }) => {
+                              const segments = segmentHunkByFindings(
+                                hunk,
+                                hIdx,
+                                anchors,
+                                visibleLines,
+                              );
+                              return (
+                                <View key={`${file.path}-h-${hIdx}`}>
+                                  {/* Hunk header */}
+                                  <View
+                                    style={{
+                                      backgroundColor: colors.surfaceMuted,
+                                      paddingHorizontal: spacing.sm,
+                                      paddingVertical: 3,
+                                      borderTopWidth: hIdx === 0 ? 0 : 1,
+                                      borderBottomWidth: 1,
+                                      borderColor: colors.borderSubtle,
+                                    }}
                                   >
-                                    {hunk.header}
-                                  </Text>
-                                </View>
-
-                                {/* Hunk code segments interleaved with full-width anchored finding cards */}
-                                {segments.map((seg, sIdx) => (
-                                  <View key={`${file.path}-h-${hIdx}-s-${sIdx}`}>
-                                    <ScrollView
-                                      horizontal
-                                      nestedScrollEnabled
-                                      showsHorizontalScrollIndicator={false}
-                                      contentContainerStyle={{ minWidth: '100%' }}
+                                    <Text
+                                      numberOfLines={1}
+                                      style={[
+                                        typography.mono,
+                                        { color: colors.textMuted, fontSize: 11 },
+                                      ]}
                                     >
-                                      <View style={{ minWidth: '100%' }}>
-                                        {seg.lines.map(({ line, lineIdx }) => {
-                                          const isAdd = line.kind === 'add';
-                                          const isDel = line.kind === 'del';
-                                          const rowBg = isAdd
-                                            ? colors.successSoft
-                                            : isDel
-                                              ? colors.dangerSoft
-                                              : 'transparent';
-                                          const prefix = isAdd ? '+' : isDel ? '-' : ' ';
-                                          const prefixColor = isAdd
-                                            ? colors.success
-                                            : isDel
-                                              ? colors.danger
-                                              : colors.textMuted;
-                                          const commentLineNum =
-                                            line.new_line ?? line.old_line ?? null;
-
-                                          return (
-                                            <View
-                                              key={`${hIdx}:${lineIdx}`}
-                                              style={{
-                                                flexDirection: 'row',
-                                                alignItems: 'flex-start',
-                                                backgroundColor: rowBg,
-                                                paddingRight: spacing.md,
-                                              }}
-                                            >
-                                              <Pressable
-                                                accessibilityRole={onCommentOnLine ? 'button' : 'none'}
-                                                accessibilityLabel={
-                                                  commentLineNum !== null
-                                                    ? `Comment on ${file.path}:${commentLineNum}`
-                                                    : undefined
-                                                }
-                                                disabled={!onCommentOnLine}
-                                                onPress={() =>
-                                                  onCommentOnLine?.(file.path, commentLineNum)
-                                                }
-                                                style={({ pressed }) => ({
-                                                  flexDirection: 'row',
-                                                  alignItems: 'center',
-                                                  paddingHorizontal: 6,
-                                                  paddingVertical: 1,
-                                                  borderRightWidth: 1,
-                                                  borderRightColor: colors.borderSubtle,
-                                                  backgroundColor: pressed
-                                                    ? colors.accentSoft
-                                                    : 'transparent',
-                                                })}
-                                              >
-                                                <Text
-                                                  style={[
-                                                    typography.mono,
-                                                    {
-                                                      width: 34,
-                                                      textAlign: 'right',
-                                                      color: colors.textMuted,
-                                                      fontSize: 11,
-                                                      lineHeight: 18,
-                                                      paddingRight: 5,
-                                                    },
-                                                  ]}
-                                                >
-                                                  {formatLineNumber(line.old_line)}
-                                                </Text>
-                                                <Text
-                                                  style={[
-                                                    typography.mono,
-                                                    {
-                                                      width: 34,
-                                                      textAlign: 'right',
-                                                      color: colors.textMuted,
-                                                      fontSize: 11,
-                                                      lineHeight: 18,
-                                                    },
-                                                  ]}
-                                                >
-                                                  {formatLineNumber(line.new_line)}
-                                                </Text>
-                                              </Pressable>
-
-                                              <Text
-                                                style={[
-                                                  typography.mono,
-                                                  {
-                                                    width: 18,
-                                                    textAlign: 'center',
-                                                    color: prefixColor,
-                                                    fontSize: 12,
-                                                    lineHeight: 18,
-                                                    fontWeight: '700',
-                                                    paddingVertical: 1,
-                                                  },
-                                                ]}
-                                              >
-                                                {prefix}
-                                              </Text>
-
-                                              <Text
-                                                selectable
-                                                style={[
-                                                  typography.mono,
-                                                  {
-                                                    color: colors.text,
-                                                    fontSize: 12,
-                                                    lineHeight: 18,
-                                                    paddingVertical: 1,
-                                                    flexShrink: 0,
-                                                  },
-                                                ]}
-                                              >
-                                                {line.text.length > 0 ? line.text : ' '}
-                                              </Text>
-                                            </View>
-                                          );
-                                        })}
-                                      </View>
-                                    </ScrollView>
-
-                                    {seg.trailingFindings.map((entry) => (
-                                      <AnchoredFindingCard
-                                        key={entry.id}
-                                        entry={entry}
-                                        reviewerName={findAgentName(entry.reviewerId)}
-                                      />
-                                    ))}
+                                      {hunk.header}
+                                    </Text>
                                   </View>
-                                ))}
+
+                                  {/* Hunk code segments interleaved with full-width anchored finding cards */}
+                                  {segments.map((seg, sIdx) => (
+                                    <View key={`${file.path}-h-${hIdx}-s-${sIdx}`}>
+                                      <ScrollView
+                                        horizontal
+                                        nestedScrollEnabled
+                                        showsHorizontalScrollIndicator={false}
+                                        contentContainerStyle={{ minWidth: '100%' }}
+                                      >
+                                        <View style={{ minWidth: '100%' }}>
+                                          {seg.lines.map(({ line, lineIdx }) => {
+                                            const isAdd = line.kind === 'add';
+                                            const isDel = line.kind === 'del';
+                                            const rowBg = isAdd
+                                              ? colors.successSoft
+                                              : isDel
+                                                ? colors.dangerSoft
+                                                : 'transparent';
+                                            const prefix = isAdd ? '+' : isDel ? '-' : ' ';
+                                            const prefixColor = isAdd
+                                              ? colors.success
+                                              : isDel
+                                                ? colors.danger
+                                                : colors.textMuted;
+                                            const commentLineNum =
+                                              line.new_line ?? line.old_line ?? null;
+
+                                            return (
+                                              <View
+                                                key={`${hIdx}:${lineIdx}`}
+                                                style={{
+                                                  flexDirection: 'row',
+                                                  alignItems: 'flex-start',
+                                                  backgroundColor: rowBg,
+                                                  paddingRight: spacing.md,
+                                                }}
+                                              >
+                                                <Pressable
+                                                  accessibilityRole={
+                                                    onCommentOnLine ? 'button' : 'none'
+                                                  }
+                                                  accessibilityLabel={
+                                                    commentLineNum !== null
+                                                      ? `Comment on ${file.path}:${commentLineNum}`
+                                                      : undefined
+                                                  }
+                                                  disabled={!onCommentOnLine}
+                                                  onPress={() =>
+                                                    onCommentOnLine?.(file.path, commentLineNum)
+                                                  }
+                                                  style={({ pressed }) => ({
+                                                    flexDirection: 'row',
+                                                    alignItems: 'center',
+                                                    paddingHorizontal: 6,
+                                                    paddingVertical: 1,
+                                                    borderRightWidth: 1,
+                                                    borderRightColor: colors.borderSubtle,
+                                                    backgroundColor: pressed
+                                                      ? colors.accentSoft
+                                                      : 'transparent',
+                                                  })}
+                                                >
+                                                  <Text
+                                                    style={[
+                                                      typography.mono,
+                                                      {
+                                                        width: 34,
+                                                        textAlign: 'right',
+                                                        color: colors.textMuted,
+                                                        fontSize: 11,
+                                                        lineHeight: 18,
+                                                        paddingRight: 5,
+                                                      },
+                                                    ]}
+                                                  >
+                                                    {formatLineNumber(line.old_line)}
+                                                  </Text>
+                                                  <Text
+                                                    style={[
+                                                      typography.mono,
+                                                      {
+                                                        width: 34,
+                                                        textAlign: 'right',
+                                                        color: colors.textMuted,
+                                                        fontSize: 11,
+                                                        lineHeight: 18,
+                                                      },
+                                                    ]}
+                                                  >
+                                                    {formatLineNumber(line.new_line)}
+                                                  </Text>
+                                                </Pressable>
+
+                                                <Text
+                                                  style={[
+                                                    typography.mono,
+                                                    {
+                                                      width: 18,
+                                                      textAlign: 'center',
+                                                      color: prefixColor,
+                                                      fontSize: 12,
+                                                      lineHeight: 18,
+                                                      fontWeight: '700',
+                                                      paddingVertical: 1,
+                                                    },
+                                                  ]}
+                                                >
+                                                  {prefix}
+                                                </Text>
+
+                                                <Text
+                                                  selectable
+                                                  style={[
+                                                    typography.mono,
+                                                    {
+                                                      color: colors.text,
+                                                      fontSize: 12,
+                                                      lineHeight: 18,
+                                                      paddingVertical: 1,
+                                                      flexShrink: 0,
+                                                    },
+                                                  ]}
+                                                >
+                                                  {line.text.length > 0 ? line.text : ' '}
+                                                </Text>
+                                              </View>
+                                            );
+                                          })}
+                                        </View>
+                                      </ScrollView>
+
+                                      {seg.trailingFindings.map((entry) => (
+                                        <AnchoredFindingCard
+                                          key={entry.id}
+                                          entry={entry}
+                                          reviewerName={findAgentName(entry.reviewerId)}
+                                        />
+                                      ))}
+                                    </View>
+                                  ))}
+                                </View>
+                              );
+                            })}
+
+                            {visibleSlice && visibleSlice.hiddenLines > 0 ? (
+                              <View
+                                style={{
+                                  backgroundColor: colors.surfaceRaised,
+                                  paddingHorizontal: spacing.sm,
+                                  paddingVertical: spacing.xs,
+                                  borderTopWidth: 1,
+                                  borderTopColor: colors.borderSubtle,
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  flexWrap: 'wrap',
+                                  gap: spacing.xs,
+                                }}
+                              >
+                                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                                  {visibleSlice.hiddenFindings > 0
+                                    ? `Showing ${visibleSlice.renderedLines} of ${visibleSlice.totalLines} lines · ${visibleSlice.hiddenFindings} ${visibleSlice.hiddenFindings === 1 ? 'finding' : 'findings'} below`
+                                    : `Showing ${visibleSlice.renderedLines} of ${visibleSlice.totalLines} lines`}
+                                </Text>
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    onPress={() =>
+                                      setFileLineLimits((prev) => ({
+                                        ...prev,
+                                        [file.path]:
+                                          (prev[file.path] ?? INITIAL_FILE_LINE_CAP) +
+                                          SHOW_MORE_LINE_STEP,
+                                      }))
+                                    }
+                                    style={{
+                                      paddingHorizontal: spacing.sm,
+                                      paddingVertical: 4,
+                                      borderRadius: radius.xs,
+                                      backgroundColor: colors.accentSoft,
+                                      borderWidth: 1,
+                                      borderColor: colors.accentBorder,
+                                    }}
+                                  >
+                                    <Text
+                                      style={[
+                                        typography.caption,
+                                        { color: colors.accent, fontWeight: '700' },
+                                      ]}
+                                    >
+                                      {visibleSlice.hiddenLines <= SHOW_MORE_LINE_STEP
+                                        ? `Show remaining ${visibleSlice.hiddenLines} lines`
+                                        : `Show +${SHOW_MORE_LINE_STEP} lines`}
+                                    </Text>
+                                  </Pressable>
+                                  {visibleSlice.hiddenLines > SHOW_MORE_LINE_STEP ? (
+                                    <Pressable
+                                      accessibilityRole="button"
+                                      onPress={() =>
+                                        setFileLineLimits((prev) => ({
+                                          ...prev,
+                                          [file.path]: visibleSlice.totalLines,
+                                        }))
+                                      }
+                                      style={{
+                                        paddingHorizontal: spacing.sm,
+                                        paddingVertical: 4,
+                                        borderRadius: radius.xs,
+                                        backgroundColor: colors.surface,
+                                        borderWidth: 1,
+                                        borderColor: colors.border,
+                                      }}
+                                    >
+                                      <Text
+                                        style={[
+                                          typography.caption,
+                                          { color: colors.textSecondary, fontWeight: '600' },
+                                        ]}
+                                      >
+                                        {`Show all (${visibleSlice.totalLines})`}
+                                      </Text>
+                                    </Pressable>
+                                  ) : null}
+                                </View>
                               </View>
-                            );
-                          })
+                            ) : null}
+                          </>
                         )}
 
                         {file.truncated ? (

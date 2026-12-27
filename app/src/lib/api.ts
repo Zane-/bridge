@@ -16,6 +16,8 @@ import type {
   CreateAutopilotRuleInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
+  CreatedToken,
+  CreateTokenInput,
   DecideApprovalInput,
   DispatchBootstrapSnapshot,
   DispatchControl,
@@ -54,6 +56,7 @@ import type {
   TestPushReport,
   ThreadDetailResponse,
   ThreadFollow,
+  TokenRecord,
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
@@ -221,6 +224,14 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<SessionResponse>('DELETE', '/api/auth/session', undefined, {
         skipAuthCallback: true,
       }),
+
+    listTokens: () => request<TokenRecord[]>('GET', '/api/tokens'),
+
+    createToken: (payload: CreateTokenInput) =>
+      request<CreatedToken>('POST', '/api/tokens', payload),
+
+    revokeToken: (id: string) =>
+      request<TokenRecord>('DELETE', `/api/tokens/${encodeURIComponent(id)}`),
 
     getBootstrap: (
       project?: string,

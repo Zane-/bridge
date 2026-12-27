@@ -7,6 +7,7 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
 import { SettingsSectionCard } from './settings-primitives';
+import { TokensSettingsCard } from './tokens-settings-card';
 
 export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => void }) {
   const { colors } = useAppTheme();
@@ -113,6 +114,8 @@ export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => voi
           </Pressable>
         ) : null}
       </SettingsSectionCard>
+
+      {caller?.role === 'admin' ? <TokensSettingsCard /> : null}
     </View>
   );
 }

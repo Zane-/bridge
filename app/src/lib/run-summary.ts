@@ -95,30 +95,28 @@ export function resolveRunContext(
   }
 
   const routeBranch = route?.worktree_branch?.trim() || null;
-  if (!linkedItem && routeBranch) {
-    const branchMatches = items
-      .filter(
-        (i) =>
-          i.project_slug === run.project_slug &&
-          i.branch &&
-          i.branch.trim() === routeBranch,
-      )
-      .sort((a, b) => {
-        if (a.kind !== b.kind) return a.kind === 'pr' ? -1 : 1;
-        return b.updated_at.localeCompare(a.updated_at);
-      });
-    linkedItem = branchMatches[0] ?? null;
-  }
-
-  const branch = routeBranch || linkedItem?.branch?.trim() || null;
+  const isItemOrPrScope =
+    run.scope_key.startsWith('item:') || run.scope_key.startsWith('pr:');
+  // Only expose the route's mutable `worktree_branch` when the run is still active or
+  // explicitly scoped to an item/PR — historical runs on long-lived thread/channel routes
+  // must not inherit whatever branch the route later moved to (or misattribute to old PRs).
+  const branch =
+    linkedItem?.branch?.trim() ||
+    ((isItemOrPrScope || isRunActiveState(run.state)) ? routeBranch : null);
   return { route, linkedItem, branch };
 }
 
 /**
  * Aggregates files touched, commands run, test/check outcomes, and per-tool durations
  * from a run's chronological `RunEvent[]` stream.
+ *
+ * `runActive` controls whether test calls without a recorded `tool_result` count as
+ * currently running (prevents finished/cancelled runs from showing phantom "running" tests).
  */
-export function summarizeRunTimeline(events: ReadonlyArray<RunEvent>): RunTimelineSummary {
+export function summarizeRunTimeline(
+  events: ReadonlyArray<RunEvent>,
+  runActive = false,
+): RunTimelineSummary {
   const toolResultsByCallId = new Map<string, ToolResultInfo>();
   const toolDurationsByCallId = new Map<string, number>();
 
@@ -189,7 +187,7 @@ export function summarizeRunTimeline(events: ReadonlyArray<RunEvent>): RunTimeli
         if (res) {
           if (res.ok) testPassed += 1;
           else testFailed += 1;
-        } else {
+        } else if (runActive) {
           testRunning += 1;
         }
       }
@@ -212,31 +210,22 @@ export function summarizeRunTimeline(events: ReadonlyArray<RunEvent>): RunTimeli
 }
 
 /**
- * Matches active and recent runs belonging to a specific WorkItem or PR
- * (by `item:<id>`, `pr:<number>`, or matching worktree branch in the same project).
+ * Matches active and recent runs explicitly scoped to a specific WorkItem or PR
+ * (`item:<id>` or `pr:<number>`). Intentionally does not match by mutable route
+ * `worktree_branch` so runs on long-lived thread/channel routes are never misattributed
+ * to an unrelated PR that previously shared that branch.
  */
 export function matchRunsForItem(
   item: WorkItem,
   runs: ReadonlyArray<DispatchRun>,
-  sessionRoutes: ReadonlyArray<SessionRoute>,
 ): DispatchRun[] {
   const itemScope = `item:${item.id}`;
   const prScope = item.pr_number != null ? `pr:${item.pr_number}` : null;
-  const itemBranch = item.branch?.trim() || null;
-
-  const routeBranchById = new Map<string, string>();
-  for (const route of sessionRoutes) {
-    const b = route.worktree_branch?.trim();
-    if (b) routeBranchById.set(route.id, b);
-  }
 
   const matched = runs.filter((run) => {
     if (run.project_slug !== item.project_slug) return false;
     if (run.scope_key === itemScope) return true;
     if (prScope && run.scope_key === prScope) return true;
-    if (itemBranch && run.route_id && routeBranchById.get(run.route_id) === itemBranch) {
-      return true;
-    }
     return false;
   });
 

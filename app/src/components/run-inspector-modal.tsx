@@ -153,7 +153,10 @@ export function RunInspectorModal() {
   }, [fetchRunDetail, inspectedRunId, runIsActive]);
 
   // Summarize files touched, commands run, test results, and per-tool durations
-  const summary = useMemo(() => summarizeRunTimeline(events), [events]);
+  const summary = useMemo(
+    () => summarizeRunTimeline(events, runIsActive),
+    [events, runIsActive],
+  );
   const { toolResultsByCallId, toolDurationsByCallId } = summary;
 
   const runContext = useMemo(
@@ -903,7 +906,9 @@ export function RunInspectorModal() {
                                   ? colors.success
                                   : t.ok === false
                                     ? colors.danger
-                                    : colors.accent
+                                    : active
+                                      ? colors.accent
+                                      : colors.textMuted
                               }
                             />
                             <Text

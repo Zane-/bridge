@@ -140,7 +140,7 @@ export function LiveRunCard({
   const active = isRunActive(run.state);
   const badge = runStateBadge(run);
   const latestPreview = useMemo(() => summarizeLatestEvent(events), [events]);
-  const runSummary = useMemo(() => summarizeRunTimeline(events), [events]);
+  const runSummary = useMemo(() => summarizeRunTimeline(events, active), [active, events]);
   const runContext = useMemo(
     () => resolveRunContext(run, sessionRoutes, items),
     [items, run, sessionRoutes],

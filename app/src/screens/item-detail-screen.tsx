@@ -166,11 +166,23 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     void loadChannelApprovals(`item:${itemId}`, item?.project_slug);
   }, [item?.project_slug, itemId, loadChannelApprovals]);
 
-  // Hydrate recent runs for this project so active & recent item/PR sessions render live.
+  // Hydrate runs specifically scoped to this item (and its PR, if any) so historical runs
+  // stay visible even after newer runs occur elsewhere in the project.
   useEffect(() => {
     if (!item?.project_slug) return;
-    void listRuns({ project: item.project_slug, limit: 25 }).catch(() => {});
-  }, [item?.project_slug, listRuns]);
+    void listRuns({
+      project: item.project_slug,
+      scope_key: `item:${item.id}`,
+      limit: 15,
+    }).catch(() => {});
+    if (item.pr_number != null) {
+      void listRuns({
+        project: item.project_slug,
+        scope_key: `pr:${item.pr_number}`,
+        limit: 15,
+      }).catch(() => {});
+    }
+  }, [item?.id, item?.pr_number, item?.project_slug, listRuns]);
 
   const parentItem = useMemo(
     () => (item?.parent_id ? items.find((i) => i.id === item.parent_id) ?? null : null),
@@ -373,20 +385,14 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     if (!item) return [];
     const itemScope = `item:${item.id}`;
     const prScope = item.pr_number ? `pr:${item.pr_number}` : null;
-    const itemBranch = item.branch?.trim() || null;
     return sessionRoutes.filter(
-      (r) =>
-        r.scope_key === itemScope ||
-        (prScope !== null && r.scope_key === prScope) ||
-        (itemBranch !== null &&
-          r.project_slug === item.project_slug &&
-          r.worktree_branch?.trim() === itemBranch),
+      (r) => r.scope_key === itemScope || (prScope !== null && r.scope_key === prScope),
     );
   }, [item, sessionRoutes]);
 
   const itemRuns = useMemo(
-    () => (item ? matchRunsForItem(item, activeRuns, sessionRoutes).slice(0, 6) : []),
-    [activeRuns, item, sessionRoutes],
+    () => (item ? matchRunsForItem(item, activeRuns).slice(0, 6) : []),
+    [activeRuns, item],
   );
 
   const handleResetItemRoute = async (routeId: string) => {

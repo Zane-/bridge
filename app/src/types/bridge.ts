@@ -423,7 +423,7 @@ export type AutopilotTrigger =
   | 'changes_requested'
   | 'schedule';
 
-export type AutopilotAction = 'run_verify' | 'post_wakeup';
+export type AutopilotAction = 'run_verify' | 'post_wakeup' | 'health_check';
 
 export type AutopilotRunOutcome =
   | 'fired'

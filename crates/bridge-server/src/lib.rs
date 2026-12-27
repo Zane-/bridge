@@ -4,6 +4,7 @@
 
 pub mod assets;
 pub mod auth;
+mod autopilot_health;
 pub mod autopilots;
 pub mod cli;
 pub mod error;

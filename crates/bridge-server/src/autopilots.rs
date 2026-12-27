@@ -11,17 +11,18 @@
 use std::time::Duration;
 
 use bridge_core::{
-    AgentPresence, AgentRole, AutopilotAction, AutopilotRule, AutopilotRun, AutopilotRunOutcome,
-    AutopilotTrigger, BridgeError, BridgeResult, HubEvent, ItemFilter, ItemKind, ItemStatus,
-    MessageSource, PostMessage, RecordAutopilotRun, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
+    AgentRole, AutopilotAction, AutopilotRule, AutopilotRun, AutopilotRunOutcome, AutopilotTrigger,
+    BridgeError, BridgeResult, HubEvent, ItemFilter, ItemKind, ItemStatus, MessageSource,
+    PostMessage, RecordAutopilotRun, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
     VerificationFilter, VerificationRun, VerificationState, VerifySuite, WorkItem,
-    all_required_suites_passed_for_sha, is_full_commit_sha, model_family, now_utc, parse_timestamp,
+    all_required_suites_passed_for_sha, is_full_commit_sha, now_utc, parse_timestamp,
     render_autopilot_prompt,
 };
 use bridge_mcp::{VerifyRequest, start_verifications};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
+use crate::autopilot_health::{execute_health_check, resolve_opposite_reviewer_from_agents};
 use crate::state::AppState;
 
 const SCHEDULE_TICK_INTERVAL: Duration = Duration::from_secs(30);
@@ -398,6 +399,9 @@ async fn evaluate_and_fire(
     let (outcome, summary) = match rule.action {
         AutopilotAction::RunVerify => execute_run_verify(state, rule, ctx).await,
         AutopilotAction::PostWakeup => execute_post_wakeup(state, rule, ctx).await,
+        AutopilotAction::HealthCheck => {
+            execute_health_check(state, rule, &ctx.project_slug, &ctx.trigger_ref, manual).await
+        }
     };
 
     if !manual && outcome != AutopilotRunOutcome::Fired && outcome != AutopilotRunOutcome::Error {
@@ -539,7 +543,7 @@ async fn execute_post_wakeup(
 
 /// Quotes and defangs agent- or PR-authored text before embedding it inside a `bridge` System
 /// wakeup message (collapses whitespace/newlines, defangs `@mentions`, and bounds length).
-fn sanitize_untrusted_snippet(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_untrusted_snippet(raw: &str, max_chars: usize) -> String {
     let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let defanged = single_line.replace('@', "@\u{200B}").replace('"', "'");
     let clipped = if defanged.chars().count() > max_chars {
@@ -625,38 +629,8 @@ async fn resolve_target_agent(
 
 async fn resolve_opposite_reviewer(state: &AppState, item: Option<&WorkItem>) -> Option<String> {
     let item = item?;
-    let author_id = item.author_id.trim().to_ascii_lowercase();
     let agents = state.store.list_agents().await.unwrap_or_default();
-    // Recorded author model first, then the author's registered (possibly token-bound) model.
-    let author_family = model_family(item.author_model.as_deref()).or_else(|| {
-        agents
-            .iter()
-            .find(|a| a.agent_id.trim().eq_ignore_ascii_case(&author_id))
-            .and_then(|a| model_family(Some(&a.model)))
-    });
-
-    let mut candidates: Vec<&AgentPresence> = agents
-        .iter()
-        .filter(|a| {
-            let id_lower = a.agent_id.trim().to_ascii_lowercase();
-            // Exclude the author, the reserved system handle, and humans/identities without a registered LLM model.
-            if id_lower.is_empty()
-                || id_lower == author_id
-                || id_lower == SYSTEM_AUTHOR_ID
-                || a.model.trim().is_empty()
-            {
-                return false;
-            }
-            model_family(Some(&a.model)) != author_family
-        })
-        .collect();
-    // Prefer currently online agents first, then most recently seen.
-    candidates.sort_by(|a, b| {
-        b.online
-            .cmp(&a.online)
-            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
-    });
-    candidates.first().map(|a| a.agent_id.clone())
+    resolve_opposite_reviewer_from_agents(&agents, item)
 }
 
 async fn load_enabled_rules(
@@ -1311,5 +1285,139 @@ mod tests {
             .unwrap();
         assert_eq!(manual_run.outcome, AutopilotRunOutcome::Fired);
         assert_eq!(manual_run.scope_key, format!("item:{}", pr_b.id));
+    }
+
+    async fn create_health_rule(state: &AppState) -> AutopilotRule {
+        state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Daily Stale-PR Health Check".to_string(),
+                description: "Deterministic audit".to_string(),
+                enabled: true,
+                trigger: AutopilotTrigger::Schedule,
+                schedule_interval_mins: Some(1440),
+                action: AutopilotAction::HealthCheck,
+                target_agent: None,
+                channel: Some("general".to_string()),
+                prompt_template: String::new(),
+                cooldown_secs: Some(60),
+                created_by: "zane".to_string(),
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_check_stays_quiet_on_schedule_when_clean_and_confirms_manual_run() {
+        let state = test_state().await;
+        let rule = create_health_rule(&state).await;
+
+        let sched_ctx = FireContext {
+            project_slug: "bridge".to_string(),
+            trigger_ref: "sched:clean".to_string(),
+            scope_key: "project:bridge".to_string(),
+            ..FireContext::default()
+        };
+        let (quiet_run, _) = evaluate_and_fire(&state, &rule, &sched_ctx, false)
+            .await
+            .unwrap();
+        assert_eq!(quiet_run.outcome, AutopilotRunOutcome::Fired);
+        assert!(quiet_run.summary.contains("All clear"));
+        let msgs_after_quiet = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some("general".to_string()),
+                since: None,
+                before: None,
+                limit: Some(20),
+                mention: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs_after_quiet.len(), 0);
+
+        let (manual_clean, _) = trigger_rule_manually(&state, &rule.id, "zane", None)
+            .await
+            .unwrap();
+        assert_eq!(manual_clean.outcome, AutopilotRunOutcome::Fired);
+        assert!(manual_clean.summary.contains("all clear"));
+    }
+
+    #[tokio::test]
+    async fn health_check_audits_prs_blockers_and_mentions_responsible_agents() {
+        let state = test_state().await;
+        let rule = create_health_rule(&state).await;
+
+        let _pr_review = create_test_pr(&state, 71, "Needs review PR", "a".repeat(40)).await;
+        let pr_changes = create_test_pr(&state, 72, "Fix findings PR", "b".repeat(40)).await;
+        state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr_changes.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-4-6".to_string()),
+                head_sha: "b".repeat(40),
+                verdict: ReviewVerdict::ChangesRequested,
+                summary: "Fix edge case".to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .create_item(CreateItem {
+                project_slug: "bridge".to_string(),
+                external_id: Some("BR-99".to_string()),
+                title: "Blocked external setup".to_string(),
+                description: String::new(),
+                kind: ItemKind::Task,
+                status: Some(ItemStatus::Blocked),
+                priority: Priority::P1,
+                author_id: "zane".to_string(),
+                author_model: None,
+                pr_number: None,
+                pr_url: None,
+                is_draft: false,
+                branch: None,
+                head_sha: None,
+                checks_status: None,
+                parent_id: None,
+                blocked_by: vec![],
+                acceptance_criteria: vec![],
+                external_readonly: false,
+                from_github_sync: false,
+                milestone_id: None,
+            })
+            .await
+            .unwrap();
+
+        let (report_run, _) = trigger_rule_manually(&state, &rule.id, "zane", None)
+            .await
+            .unwrap();
+        assert_eq!(report_run.outcome, AutopilotRunOutcome::Fired);
+        assert!(report_run.summary.contains("3 finding(s)"));
+
+        let msgs = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some("general".to_string()),
+                since: None,
+                before: None,
+                limit: Some(20),
+                mention: None,
+            })
+            .await
+            .unwrap();
+        let report = msgs.last().unwrap();
+        assert!(report.body.contains("PR #71"));
+        assert!(report.body.contains("PR #72"));
+        assert!(report.body.contains("BR-99"));
+        assert!(report.mentions.contains(&"opus-mac".to_string()));
+        assert!(report.mentions.contains(&"neon-mac".to_string()));
     }
 }

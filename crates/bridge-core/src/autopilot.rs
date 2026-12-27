@@ -13,6 +13,9 @@
 //! - `run_verify`: queues hub verification suites on the PR's exact `head_sha`.
 //! - `post_wakeup`: posts a transparent `[Autopilot: <name>]` system wakeup message authored by
 //!   `bridge` (`SYSTEM_AUTHOR_ID`) so standard dispatcher read-only & bounce-cap guardrails apply.
+//! - `health_check`: runs a deterministic hub audit over open PRs, review buckets, blocked tasks,
+//!   expired claim leases, and pending approvals, posting a structured report that `@mentions`
+//!   only the responsible authors/reviewers (and staying quiet on scheduled ticks when all clear).
 
 use std::fmt;
 use std::str::FromStr;
@@ -107,6 +110,8 @@ pub enum AutopilotAction {
     RunVerify,
     /// Posts a transparent `[Autopilot: <name>]` system wakeup message authored by `bridge`.
     PostWakeup,
+    /// Runs a deterministic hub audit over open PRs, blockers, expired leases, and pending cards.
+    HealthCheck,
 }
 
 impl AutopilotAction {
@@ -116,6 +121,7 @@ impl AutopilotAction {
         match self {
             Self::RunVerify => "run_verify",
             Self::PostWakeup => "post_wakeup",
+            Self::HealthCheck => "health_check",
         }
     }
 }
@@ -127,6 +133,7 @@ impl FromStr for AutopilotAction {
         match s.trim().to_ascii_lowercase().as_str() {
             "run_verify" => Ok(Self::RunVerify),
             "post_wakeup" => Ok(Self::PostWakeup),
+            "health_check" => Ok(Self::HealthCheck),
             other => Err(BridgeError::InvalidInput(format!(
                 "invalid autopilot action '{other}'"
             ))),
@@ -422,6 +429,11 @@ pub fn validate_autopilot_spec(
                 .to_string(),
         ));
     }
+    if action == AutopilotAction::HealthCheck && trigger != AutopilotTrigger::Schedule {
+        return Err(BridgeError::InvalidInput(
+            "health_check action is only allowed with schedule trigger".to_string(),
+        ));
+    }
 
     let interval = match trigger {
         AutopilotTrigger::Schedule => {
@@ -582,7 +594,11 @@ mod tests {
         ] {
             assert_eq!(t.as_str().parse::<AutopilotTrigger>().unwrap(), t);
         }
-        for a in [AutopilotAction::RunVerify, AutopilotAction::PostWakeup] {
+        for a in [
+            AutopilotAction::RunVerify,
+            AutopilotAction::PostWakeup,
+            AutopilotAction::HealthCheck,
+        ] {
             assert_eq!(a.as_str().parse::<AutopilotAction>().unwrap(), a);
         }
         for o in [

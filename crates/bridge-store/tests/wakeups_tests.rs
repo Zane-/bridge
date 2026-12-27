@@ -1,0 +1,179 @@
+//! Blocker wakeups: resolving the last open blocker pings the dependent item's owner once.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
+
+use bridge_core::{
+    BridgeStore, ClaimItem, CreateItem, HubEvent, ItemKind, ItemStatus, Message, MessageSource,
+    Priority, ReadMessagesFilter, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem, WorkItem,
+};
+use bridge_store::SqliteStore;
+
+fn task(title: &str, author: &str, blocked_by: Vec<String>) -> CreateItem {
+    CreateItem {
+        project_slug: "bridge".to_string(),
+        external_id: None,
+        title: title.to_string(),
+        kind: ItemKind::Task,
+        status: Some(ItemStatus::InProgress),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: author.to_string(),
+        author_model: None,
+        pr_number: None,
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        parent_id: None,
+        blocked_by,
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        from_github_sync: false,
+    }
+}
+
+async fn set_status(store: &SqliteStore, item: &WorkItem, status: ItemStatus) {
+    store
+        .update_item(
+            &item.id,
+            UpdateItem {
+                status: Some(status),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update status");
+}
+
+async fn item_messages(store: &SqliteStore, item: &WorkItem) -> Vec<Message> {
+    store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some(format!("item:{}", item.id)),
+            ..Default::default()
+        })
+        .await
+        .expect("read item messages")
+}
+
+#[tokio::test]
+async fn last_blocker_closing_wakes_claim_holder_exactly_once() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut events = store.subscribe();
+
+    let a = store
+        .create_item(task("Server half", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+    let b = store
+        .create_item(task("Schema RFC", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+    let c = store
+        .create_item(task("App half", "zane", vec![a.id.clone(), b.id.clone()]))
+        .await
+        .unwrap();
+    store
+        .claim_item(ClaimItem {
+            item_id: c.id.clone(),
+            agent_id: "neon-mac".to_string(),
+            lease_secs: None,
+            note: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+
+    // One of two blockers closes: no ping yet.
+    set_status(&store, &a, ItemStatus::Merged).await;
+    assert!(item_messages(&store, &c).await.is_empty());
+
+    // The last blocker closes: exactly one ping to the claim holder.
+    set_status(&store, &b, ItemStatus::Closed).await;
+    let msgs = item_messages(&store, &c).await;
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    let wake = &msgs[0];
+    assert_eq!(wake.author_id, SYSTEM_AUTHOR_ID);
+    assert_eq!(wake.source, MessageSource::System);
+    assert_eq!(wake.mentions, vec!["neon-mac".to_string()]);
+    assert!(wake.body.contains("[Unblocked] App half"), "{}", wake.body);
+    assert!(wake.body.contains("Schema RFC"), "{}", wake.body);
+
+    // The wakeup was broadcast over the event bus.
+    let mut saw_broadcast = false;
+    while let Ok(event) = events.try_recv() {
+        if let HubEvent::MessagePosted(m) = event
+            && m.seq == wake.seq
+        {
+            saw_broadcast = true;
+        }
+    }
+    assert!(saw_broadcast, "wakeup must be broadcast as MessagePosted");
+
+    // Reopening and re-closing the same blocker doesn't ping again.
+    set_status(&store, &b, ItemStatus::InProgress).await;
+    set_status(&store, &b, ItemStatus::Closed).await;
+    assert_eq!(item_messages(&store, &c).await.len(), 1);
+}
+
+#[tokio::test]
+async fn release_with_closed_status_wakes_author_of_unclaimed_dependent() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let blocker = store
+        .create_item(task("Blocker", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+    let done = store
+        .create_item(task("Already done", "zane", vec![blocker.id.clone()]))
+        .await;
+    let done = done.unwrap();
+    set_status(&store, &done, ItemStatus::Closed).await;
+    let open = store
+        .create_item(task("Still open", "neon-mac", vec![blocker.id.clone()]))
+        .await
+        .unwrap();
+    store
+        .claim_item(ClaimItem {
+            item_id: blocker.id.clone(),
+            agent_id: "opus-mac".to_string(),
+            lease_secs: None,
+            note: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+
+    store
+        .release_item(ReleaseItem {
+            item_id: blocker.id.clone(),
+            agent_id: "opus-mac".to_string(),
+            next_status: Some(ItemStatus::Closed),
+            force: false,
+        })
+        .await
+        .unwrap();
+
+    // Unclaimed dependent -> its author is pinged.
+    let msgs = item_messages(&store, &open).await;
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].mentions, vec!["neon-mac".to_string()]);
+    // Dependents that are already resolved are never pinged.
+    assert!(item_messages(&store, &done).await.is_empty());
+}
+
+#[tokio::test]
+async fn non_resolving_updates_never_wake() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let blocker = store
+        .create_item(task("Blocker", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+    let dep = store
+        .create_item(task("Dependent", "neon-mac", vec![blocker.id.clone()]))
+        .await
+        .unwrap();
+    set_status(&store, &blocker, ItemStatus::InReview).await;
+    set_status(&store, &blocker, ItemStatus::Approved).await;
+    assert!(item_messages(&store, &dep).await.is_empty());
+}

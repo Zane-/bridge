@@ -20,6 +20,12 @@ use crate::types::{
 /// duplicating the body in replies or incrementing `reply_count`.
 pub const THREAD_OP_EXTERNAL_REF_PREFIX: &str = "thread_op:";
 
+/// Reserved author handle for messages Bridge itself generates (e.g. blocker wakeups).
+pub const SYSTEM_AUTHOR_ID: &str = "bridge";
+
+/// Prefix for `[Unblocked]` wakeup messages: `wakeup:<dependent_item_id>:<closed_blocker_id>`.
+pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
+
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
 pub fn thread_op_external_ref(thread_id: &str) -> String {

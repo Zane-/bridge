@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    ActiveWaiter, AgentRole, Message, MessageSource, PermissionProfile, SessionRoute, is_expired,
+    ActiveWaiter, AgentRole, Message, MessageSource, PermissionProfile, SYSTEM_AUTHOR_ID,
+    SessionRoute, is_expired,
 };
 use jiff::Timestamp;
 
@@ -72,6 +73,16 @@ pub const fn is_trusted_source(source: MessageSource) -> bool {
     )
 }
 
+/// Returns `true` for hub-generated messages (e.g. `[Unblocked]` wakeups): `source = system`
+/// authored by the reserved [`SYSTEM_AUTHOR_ID`]. These are never admin-authored, so the turn
+/// they start always resolves to `ReadReviewReply`.
+#[must_use]
+pub fn is_bridge_system_message(msg: &Message) -> bool {
+    msg.source == MessageSource::System
+        && msg.author_id.trim().eq_ignore_ascii_case(SYSTEM_AUTHOR_ID)
+        && msg.author_role == Some(AgentRole::Agent)
+}
+
 /// Returns `true` strictly when the author role is a verified `Admin` or `Agent`.
 #[must_use]
 pub const fn is_trusted_role(role: Option<AgentRole>) -> bool {
@@ -130,7 +141,7 @@ pub fn message_targets_agent(msg: &Message, agent: &AgentDispatchConfig) -> bool
 /// Evaluates provenance, self-trigger guard, project allow-list, target matching, and scope resolution.
 #[must_use]
 pub fn evaluate_trigger(msg: &Message, agent: &AgentDispatchConfig) -> TriggerDecision {
-    if !is_trusted_source(msg.source) {
+    if !is_trusted_source(msg.source) && !is_bridge_system_message(msg) {
         return TriggerDecision::Skip(SkipReason::UntrustedSource);
     }
     if !is_trusted_role(msg.author_role) {

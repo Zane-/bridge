@@ -7,6 +7,7 @@ pub mod diff;
 pub mod error;
 pub mod github_repo;
 pub mod handoff;
+pub mod model_catalog;
 pub mod model_family;
 pub mod runs;
 pub mod store;
@@ -42,6 +43,13 @@ pub use github_repo::{
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
     build_handoff_packet,
+};
+pub use model_catalog::{
+    AgentHarnessInfo, AgentPhaseModelOverrides, DispatchModelCatalogResponse, HarnessCatalog,
+    HarnessModelOption, MAX_MODEL_ID_CHARS, MAX_MODEL_OVERRIDE_AGENTS, ModelSelection,
+    PERMITTED_EFFORT_LEVELS, TurnPhase, curated_agy_catalog, curated_claude_catalog,
+    is_valid_model_id, normalize_model_overrides, parse_agy_models_output,
+    validate_model_overrides_against_catalog,
 };
 pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,

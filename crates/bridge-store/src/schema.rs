@@ -297,7 +297,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     updated_at TEXT NOT NULL,
     updated_by TEXT,
     auto_merge INTEGER,
-    verify_suites_json TEXT
+    verify_suites_json TEXT,
+    model_overrides_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -533,6 +534,18 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
         )
         .map_err(|err| {
             map_sqlite_err("migrate dispatch_project_settings.verify_suites_json", &err)
+        })?;
+    }
+    if !columns.contains("model_overrides_json") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN model_overrides_json TEXT",
+            [],
+        )
+        .map_err(|err| {
+            map_sqlite_err(
+                "migrate dispatch_project_settings.model_overrides_json",
+                &err,
+            )
         })?;
     }
     Ok(())

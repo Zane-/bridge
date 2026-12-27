@@ -769,6 +769,10 @@ pub struct ProjectDispatchSettingsPatch {
     /// Hub verification suites (`null` clears them).
     #[serde(default, deserialize_with = "tri_state")]
     pub verify_suites: Option<Option<Vec<crate::verify::VerifySuite>>>,
+    /// Per-agent, per-phase model and effort overrides (`null` clears all overrides).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub model_overrides:
+        Option<Option<std::collections::BTreeMap<String, crate::AgentPhaseModelOverrides>>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -795,6 +799,9 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.verify_suites {
             current.verify_suites = v;
+        }
+        if let Some(v) = self.model_overrides {
+            current.model_overrides = v;
         }
         current
     }

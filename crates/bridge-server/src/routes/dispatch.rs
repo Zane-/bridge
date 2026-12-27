@@ -5,9 +5,10 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
-    ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, RunUsage, SessionRoute, SessionState,
+    ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchModelCatalogResponse,
+    DispatchRouteFilter, DispatchRun, DispatchRunState, MessageSource, PermissionProfile,
+    ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunUsage, SessionRoute, SessionState,
+    normalize_model_overrides, validate_model_overrides_against_catalog,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -72,6 +73,15 @@ pub async fn get_dispatch_status(
     })))
 }
 
+/// `GET /api/dispatch/models`
+pub async fn list_model_catalog(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<DispatchModelCatalogResponse>> {
+    let _caller = extract_caller(caller_ext)?;
+    Ok(Json(state.dispatch_baseline.model_catalog()))
+}
+
 /// `GET /api/dispatch/projects`
 pub async fn list_project_settings(
     State(state): State<AppState>,
@@ -97,6 +107,17 @@ pub async fn update_project_settings(
     let slug = slug.trim().to_ascii_lowercase();
     if state.store.get_project(&slug).await?.is_none() {
         return Err(BridgeError::NotFound(format!("project '{slug}' not found")).into());
+    }
+    let mut body = body;
+    if let Some(Some(raw_overrides)) = body.model_overrides.as_ref() {
+        let normalized = normalize_model_overrides(raw_overrides.clone())?;
+        let catalog = state.dispatch_baseline.model_catalog();
+        validate_model_overrides_against_catalog(&normalized, &catalog)?;
+        body.model_overrides = Some(if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        });
     }
     let updated = state
         .store

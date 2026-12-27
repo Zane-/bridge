@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use bridge_connectors::{CommandOutput, CommandRunner, GitHubBridge};
 use bridge_core::{AgentRole, BridgeError, BridgeResult, BridgeStore, CreateToken};
 use bridge_server::{
-    AppState, AuthConfig, BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks,
-    GitHubBridgeStatus, build_router,
+    AppState, AuthConfig, BridgeRuntimeStatus, DiscordBridgeStatus, DispatchBaseline,
+    GitHubBridgeHooks, GitHubBridgeStatus, build_router,
 };
 use bridge_store::SqliteStore;
 use reqwest::{Client, Response, StatusCode};
@@ -84,6 +84,7 @@ pub struct TestServer {
     pub store: Arc<dyn BridgeStore>,
     pub client: Client,
     pub gh_runner: Arc<FakeCommandRunner>,
+    pub dispatch_baseline: DispatchBaseline,
     handle: JoinHandle<()>,
 }
 
@@ -117,6 +118,7 @@ impl TestServer {
         let base_url = format!("http://{addr}");
 
         let state = AppState::new(Arc::clone(&store), hooks, auth, bridges, base_url.clone());
+        let dispatch_baseline = state.dispatch_baseline.clone();
         let router = build_router(state);
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -129,6 +131,7 @@ impl TestServer {
             store,
             client,
             gh_runner,
+            dispatch_baseline,
             handle,
         })
     }

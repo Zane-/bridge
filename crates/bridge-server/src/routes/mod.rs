@@ -174,6 +174,7 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
         )
         // Auto-routing session dispatcher control, waiters, routes, and record-first claims
         .route("/api/dispatch/status", get(dispatch::get_dispatch_status))
+        .route("/api/dispatch/models", get(dispatch::list_model_catalog))
         .route("/api/dispatch/agents", get(dispatch::list_agent_settings))
         .route(
             "/api/dispatch/agents/{agent_id}",

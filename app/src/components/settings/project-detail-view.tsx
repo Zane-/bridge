@@ -75,11 +75,13 @@ export function ProjectDetailView({
   settings,
   onBack,
   onOpenAutopilots,
+  onOpenModelRouting,
 }: {
   project: Project;
   settings?: ProjectDispatchSettings;
   onBack: () => void;
   onOpenAutopilots: () => void;
+  onOpenModelRouting: () => void;
 }) {
   const { colors } = useAppTheme();
   const {
@@ -114,6 +116,20 @@ export function ProjectDetailView({
       autopilots.filter((r) => r.project_slug.toLowerCase() === project.slug.toLowerCase()).length,
     [autopilots, project.slug],
   );
+
+  const modelOverridesCount = useMemo(() => {
+    const map = settings?.model_overrides;
+    if (!map) return 0;
+    let total = 0;
+    for (const agentMap of Object.values(map)) {
+      if (!agentMap) continue;
+      if (agentMap.plan?.model) total += 1;
+      if (agentMap.implement?.model) total += 1;
+      if (agentMap.review?.model) total += 1;
+      if (agentMap.default?.model) total += 1;
+    }
+    return total;
+  }, [settings?.model_overrides]);
 
   const isActive = project.slug === activeProjectSlug;
   const isAdmin = caller?.role === 'admin';
@@ -796,13 +812,31 @@ export function ProjectDetailView({
         ) : null}
       </SettingsSectionCard>
 
-      {/* Project Autopilots Submenu Entry */}
+      {/* Project Model Routing & Autopilots Submenu Entries */}
       <SettingsGroup
-        title="Automation"
-        footer="Configure event-driven verification, cross-review wakeups, and scheduled health checks for this project."
+        title="Automation & Models"
+        footer="Configure per-phase models & effort levels (plan, build, review) and event-driven automation rules for this project."
       >
         <SettingsRow
           isFirst
+          icon="hub"
+          iconTone={modelOverridesCount > 0 ? 'accent' : 'neutral'}
+          title="Model Routing"
+          subtitle={
+            modelOverridesCount > 0
+              ? `${modelOverridesCount} per-phase ${modelOverridesCount === 1 ? 'override' : 'overrides'} active`
+              : 'Validated models & effort for planning, coding, and reviews'
+          }
+          badge={
+            modelOverridesCount > 0
+              ? { label: `${modelOverridesCount} set`, tone: 'accent' }
+              : undefined
+          }
+          showChevron
+          onPress={onOpenModelRouting}
+          accessibilityLabel={`Configure Model Routing for ${project.name}`}
+        />
+        <SettingsRow
           icon="sparkles"
           iconTone={activeAutopilotsCount > 0 ? 'accent' : 'neutral'}
           title="Autopilots"

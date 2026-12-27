@@ -21,6 +21,7 @@ import type {
   DecideApprovalInput,
   DispatchBootstrapSnapshot,
   DispatchControl,
+  DispatchModelCatalogResponse,
   DispatchRun,
   DispatchRunState,
   ForumThread,
@@ -479,6 +480,9 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getDispatchStatus: (params?: { project?: string; agent_id?: string }) =>
       request<DispatchBootstrapSnapshot>('GET', `/api/dispatch/status${buildQuery(params)}`),
+
+    getDispatchModels: () =>
+      request<DispatchModelCatalogResponse>('GET', '/api/dispatch/models'),
 
     setDispatchPaused: (paused: boolean) =>
       request<DispatchControl>('POST', '/api/dispatch/pause', { paused }),

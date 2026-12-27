@@ -24,8 +24,8 @@ use crate::prompt::{TurnPromptInput, build_turn_prompt};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
-    message_requests_read_only_mode, resolve_lead_routing,
-    resolve_turn_permission_profile_for_project,
+    message_requests_read_only_mode, resolve_lead_routing, resolve_turn_model_selection,
+    resolve_turn_permission_profile_for_project, resolve_turn_phase,
 };
 use crate::run_live::LiveRun;
 use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
@@ -1013,11 +1013,48 @@ async fn execute_single_trigger(
     let (Some(route), Some(run)) = (outcome.route, outcome.run) else {
         return;
     };
+    let thread_meta = match scope.reply_channel.strip_prefix("thread:") {
+        Some(tid) if !tid.trim().is_empty() => agent.client.get_thread(tid).await.ok(),
+        _ => None,
+    };
+    let project_live_settings = snapshot
+        .project_settings
+        .iter()
+        .find(|p| p.project_slug.eq_ignore_ascii_case(project_slug));
+    let turn_phase = resolve_turn_phase(
+        &trigger.message,
+        scope,
+        turn_profile,
+        thread_meta.as_ref().map(|t| t.category.as_str()),
+        trigger.lead_roster.is_some(),
+    );
+    let (turn_model, turn_effort) = resolve_turn_model_selection(
+        agent_id,
+        turn_phase,
+        project_live_settings,
+        effective.model.as_deref(),
+    );
+    let run_reason = match (&turn_model, &turn_effort) {
+        (Some(m), Some(e)) => Some(format!("{turn_phase} · {m} ({e})")),
+        (Some(m), None) => Some(format!("{turn_phase} · {m}")),
+        (None, Some(e)) => Some(format!("{turn_phase} · default ({e})")),
+        (None, None) => None,
+    };
+    debug!(
+        agent = %agent_id,
+        project = %project_slug,
+        scope = %scope.scope_key,
+        phase = %turn_phase,
+        model = ?turn_model,
+        effort = ?turn_effort,
+        "resolved turn phase and model selection"
+    );
+
     let running = [RunEventInput {
         ts: None,
         data: RunEventData::State {
             state: DispatchRunState::Running,
-            reason: None,
+            reason: run_reason,
         },
     }];
     if let Err(err) = agent.client.append_run_events(&run.id, &running).await {
@@ -1031,10 +1068,6 @@ async fn execute_single_trigger(
         .await
         .ok()
         .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
-    let thread_meta = match scope.reply_channel.strip_prefix("thread:") {
-        Some(tid) if !tid.trim().is_empty() => agent.client.get_thread(tid).await.ok(),
-        _ => None,
-    };
     let channel_msgs = agent
         .client
         .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
@@ -1140,7 +1173,8 @@ async fn execute_single_trigger(
         resume_existing,
         prompt,
         timeout_secs: effective.turn_timeout_secs,
-        model: effective.model.clone(),
+        model: turn_model,
+        effort: turn_effort,
         allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
         extra_args: effective.extra_args.clone(),
         hooks,

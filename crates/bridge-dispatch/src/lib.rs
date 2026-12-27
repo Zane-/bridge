@@ -33,11 +33,12 @@ pub use driver::{
 pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
 pub use router::{
-    ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
+    LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown, extract_pr_numbers,
     has_active_waiter, is_bridge_system_message, is_trusted_role, is_trusted_source,
-    message_requests_read_only_mode, message_targets_agent, resolve_scope,
-    resolve_turn_permission_profile, resolve_turn_permission_profile_for_project,
+    message_names_agent, message_requests_read_only_mode, message_targets_agent,
+    resolve_lead_routing, resolve_scope, resolve_turn_permission_profile,
+    resolve_turn_permission_profile_for_project,
 };
 pub use runner::{
     AgentMessageProgress, DispatchStats, DispatcherRunner, RunOptions,

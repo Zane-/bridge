@@ -31,6 +31,7 @@ fn make_test_config(hub_url: &str, max_bounces: i64) -> DispatchConfig {
             cwd: PathBuf::from("/tmp/penny"),
             allow_agent_worktree_edit: false,
             allow_approval_gated_merge: false,
+            lead_agent: None,
         },
     );
     DispatchConfig {
@@ -443,6 +444,81 @@ async fn failed_first_turn_clears_session_id_and_grace_window_rechecks_unhandled
         3,
         "unhandled message during grace window must dispatch once grace closes"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lead_agent_alone_triages_all_only_messages() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+
+    let opus = Arc::new(MockDriver::new(true));
+    let neon = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&opus) as Arc<dyn AgentDriver>,
+    );
+    drivers.insert(
+        "neon-mac".to_string(),
+        Arc::clone(&neon) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+    agent_tokens.insert("neon-mac".to_string(), neon_tok);
+
+    let mut cfg = make_test_config(&server.base_url, 4);
+    let mut neon_cfg = cfg.agents[0].clone();
+    neon_cfg.agent_id = "neon-mac".to_string();
+    neon_cfg.display_name = Some("Neon".to_string());
+    cfg.agents.push(neon_cfg);
+    cfg.projects.get_mut("penny").unwrap().lead_agent = Some("opus-mac".to_string());
+    let runner =
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &agent_tokens, &drivers, false)?;
+
+    let post = |channel: &str, body: &str, mentions: &[&str]| PostMessage {
+        project_slug: "penny".to_string(),
+        channel: channel.to_string(),
+        author_id: "zane".to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Admin),
+        body: body.to_string(),
+        mentions: mentions.iter().map(ToString::to_string).collect(),
+        source: MessageSource::Web,
+        external_ref: None,
+    };
+    let once = RunOptions {
+        dry_run: false,
+        once: true,
+        since_seq: Some(0),
+    };
+
+    // @all only: just the lead runs, with the triage protocol and roster.
+    server
+        .store
+        .post_message(post("general", "@all what's next?", &["all"]))
+        .await?;
+    runner.run(once.clone()).await?;
+    assert_eq!(opus.recorded_calls().len(), 1);
+    assert_eq!(
+        neon.recorded_calls().len(),
+        0,
+        "non-lead must defer @all to the lead"
+    );
+    let prompt = &opus.recorded_calls()[0].prompt;
+    assert!(prompt.contains("[LEAD TRIAGE]"), "{prompt}");
+    assert!(prompt.contains("@neon-mac"), "{prompt}");
+
+    // An explicit mention still reaches that agent directly (no triage section for it).
+    server
+        .store
+        .post_message(post("reviews", "@neon-mac look at the app", &["neon-mac"]))
+        .await?;
+    runner.run(once).await?;
+    assert_eq!(neon.recorded_calls().len(), 1);
+    assert!(!neon.recorded_calls()[0].prompt.contains("[LEAD TRIAGE]"));
     Ok(())
 }
 

@@ -225,6 +225,12 @@ pub struct ProjectDispatchConfig {
     /// hard-denied in every CLI sandbox regardless of this flag.
     #[serde(default)]
     pub allow_approval_gated_merge: bool,
+    /// Optional triage lead for this project. When set to an enabled agent allowed on the
+    /// project, a message whose only targeting is `@all` dispatches just the lead (with a
+    /// triage protocol + roster in its prompt) instead of every agent. Explicit `@handle`
+    /// mentions still route directly, and an `@all` posted by the lead itself fans out normally.
+    #[serde(default)]
+    pub lead_agent: Option<String>,
 }
 
 /// Per-agent dispatch configuration (opt-in via `enabled = true`).
@@ -512,6 +518,8 @@ enabled = false
 cwd = "~/Projects/bridge"
 allow_agent_worktree_edit = true
 allow_approval_gated_merge = false
+# Optional triage lead: an @all-only message wakes just this agent, which answers or hands off.
+# lead_agent = "opus-mac"
 
 [projects.penny]
 enabled = false

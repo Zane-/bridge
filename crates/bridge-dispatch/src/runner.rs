@@ -21,8 +21,9 @@ use crate::driver::{AgentDriver, DriverError, DriverTurnRequest, driver_for_agen
 use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
 use crate::router::{
-    ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown, evaluate_route_policy,
-    evaluate_trigger, evaluate_waiter_standdown, message_requests_read_only_mode,
+    LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
+    evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
+    message_requests_read_only_mode, resolve_lead_routing,
     resolve_turn_permission_profile_for_project,
 };
 use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
@@ -58,6 +59,9 @@ struct PendingTrigger {
     human_triggered: bool,
     escalate_worktree: bool,
     allow_approval_gated_merge: bool,
+    /// `Some(roster)` when this agent is the project's triage lead handling an `@all` message;
+    /// `roster` lists the other agents it can hand off to.
+    lead_roster: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -497,12 +501,32 @@ impl DispatcherRunner {
             .await
             .map_or_else(|_| Vec::new(), |s| s.agent_settings);
 
-        for agent in &self.agents {
-            let effective_cfg = effective_agent_config(&agent.config, &live_overrides);
-            if !effective_cfg.enabled && !self.dry_run {
-                continue;
-            }
-            match evaluate_trigger(msg, &effective_cfg) {
+        let effective: Vec<_> = self
+            .agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent,
+                    effective_agent_config(&agent.config, &live_overrides),
+                )
+            })
+            .filter(|(_, cfg)| cfg.enabled || self.dry_run)
+            .collect();
+        // Agents that could actually take a turn on this project.
+        let roster: Vec<String> = effective
+            .iter()
+            .filter(|(_, cfg)| cfg.allows_project(&msg.project_slug))
+            .map(|(_, cfg)| cfg.agent_id.trim().to_string())
+            .collect();
+        // The lead only applies when it is one of them; otherwise `@all` fans out as before.
+        let lead = proj_cfg
+            .lead_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|lead| roster.iter().any(|a| a.eq_ignore_ascii_case(lead)));
+
+        for (agent, effective_cfg) in &effective {
+            match evaluate_trigger(msg, effective_cfg) {
                 TriggerDecision::Skip(reason) => {
                     debug!(
                         agent = %agent.config.agent_id,
@@ -516,11 +540,32 @@ impl DispatcherRunner {
                     scope,
                     human_triggered,
                 } => {
+                    let lead_roster = match resolve_lead_routing(msg, effective_cfg, lead) {
+                        LeadRouting::DeferToLead => {
+                            debug!(
+                                agent = %agent.config.agent_id,
+                                seq = msg.seq,
+                                lead = ?lead,
+                                "skipping @all message: project lead triages it"
+                            );
+                            stats.skipped += 1;
+                            continue;
+                        }
+                        LeadRouting::LeadTriage => Some(
+                            roster
+                                .iter()
+                                .filter(|a| !a.eq_ignore_ascii_case(&effective_cfg.agent_id))
+                                .cloned()
+                                .collect(),
+                        ),
+                        LeadRouting::NotApplicable => None,
+                    };
                     self.dispatch_or_coalesce_agent(
                         agent,
                         msg,
                         scope,
                         human_triggered,
+                        lead_roster,
                         proj_cfg,
                         &cwd,
                         tasks,
@@ -541,6 +586,7 @@ impl DispatcherRunner {
         msg: &Message,
         scope: ResolvedScope,
         human_triggered: bool,
+        lead_roster: Option<Vec<String>>,
         proj_cfg: &crate::config::ProjectDispatchConfig,
         cwd: &Path,
         tasks: &mut JoinSet<()>,
@@ -570,6 +616,7 @@ impl DispatcherRunner {
                 human_triggered,
                 escalate_worktree,
                 allow_approval_gated_merge,
+                lead_triage = lead_roster.is_some(),
                 cwd = %cwd.display(),
                 "[dry-run] would dispatch turn"
             );
@@ -588,6 +635,7 @@ impl DispatcherRunner {
             human_triggered,
             escalate_worktree,
             allow_approval_gated_merge,
+            lead_roster,
         };
 
         let spawn_trigger = {
@@ -604,6 +652,11 @@ impl DispatcherRunner {
                 trigger.human_triggered |= prev_human;
                 trigger.escalate_worktree |= prev_escalate;
                 trigger.allow_approval_gated_merge |= prev_merge;
+                // Keep triage duty if any coalesced trigger was an @all the lead must triage.
+                if trigger.lead_roster.is_none() {
+                    trigger.lead_roster =
+                        entry.pending.as_ref().and_then(|p| p.lead_roster.clone());
+                }
                 entry.pending = Some(trigger);
                 None
             } else {
@@ -1000,6 +1053,7 @@ async fn execute_single_trigger(
         resumed: resume_existing,
         prior_context: &prior_context,
         new_messages: &new_messages,
+        lead_roster: trigger.lead_roster.as_deref(),
     });
 
     // 7. Keep an honest live typing heartbeat running for the entire turn:

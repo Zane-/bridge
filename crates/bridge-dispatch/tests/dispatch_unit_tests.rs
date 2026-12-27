@@ -11,14 +11,14 @@ use bridge_core::{
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, AgyDriver, ClaudeDriver, DispatchConfig, DriverRuntime,
-    DriverTurnRequest, RoutePolicyDecision, SkipReason, TriggerDecision, TurnPromptInput,
-    build_agy_read_only_settings_json_with_git_dir, build_agy_worktree_edit_settings_json,
-    build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
-    build_bridge_only_mcp_json_for_profile, build_turn_prompt, cleanup_worktree_if_clean,
-    ensure_worktree, evaluate_route_policy, evaluate_trigger, existing_worktree,
-    extract_pr_numbers, has_active_waiter, message_requests_read_only_mode, parse_cli_json_output,
-    resolve_scope, resolve_turn_permission_profile, resolve_turn_permission_profile_for_project,
-    resolve_worktree_location, starter_config_toml,
+    DriverTurnRequest, LeadRouting, RoutePolicyDecision, SkipReason, TriggerDecision,
+    TurnPromptInput, build_agy_read_only_settings_json_with_git_dir,
+    build_agy_worktree_edit_settings_json, build_agy_worktree_edit_settings_json_with_options,
+    build_bridge_only_mcp_json, build_bridge_only_mcp_json_for_profile, build_turn_prompt,
+    cleanup_worktree_if_clean, ensure_worktree, evaluate_route_policy, evaluate_trigger,
+    existing_worktree, extract_pr_numbers, has_active_waiter, message_requests_read_only_mode,
+    parse_cli_json_output, resolve_lead_routing, resolve_scope, resolve_turn_permission_profile,
+    resolve_turn_permission_profile_for_project, resolve_worktree_location, starter_config_toml,
 };
 use jiff::Timestamp;
 
@@ -842,6 +842,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         resumed: true,
         prior_context: &prior,
         new_messages: &new_msgs,
+        lead_roster: None,
     });
     assert!(prompt.contains("[FORUM THREAD CONTEXT]"));
     assert!(prompt.contains("Title: Migrate web to react native?"));
@@ -870,6 +871,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         resumed: false,
         prior_context: &[],
         new_messages: &[],
+        lead_roster: None,
     });
     assert!(wt_prompt.contains("Worktree branch: bridge/neon-mac/thread-t1"));
     assert!(wt_prompt.contains("Working directory: /tmp/wt/bridge/neon-mac/thread-t1"));
@@ -895,9 +897,102 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         resumed: true,
         prior_context: &[],
         new_messages: &[],
+        lead_roster: None,
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
+    assert!(!merge_prompt.contains("[LEAD TRIAGE]"));
+
+    let roster = vec!["neon-mac".to_string()];
+    let lead_prompt = build_turn_prompt(&TurnPromptInput {
+        agent_id: "opus-mac",
+        project: None,
+        thread: None,
+        project_slug: "bridge",
+        scope_key: "thread:t1",
+        reply_channel: "thread:t1",
+        permission_profile: PermissionProfile::WorktreeEdit,
+        cwd: None,
+        worktree_branch: None,
+        allow_approval_gated_merge: false,
+        resumed: true,
+        prior_context: &[],
+        new_messages: &[],
+        lead_roster: Some(&roster),
+    });
+    assert!(lead_prompt.contains("[LEAD TRIAGE]"));
+    assert!(lead_prompt.contains("Other agents on this project: @neon-mac."));
+    assert!(lead_prompt.contains("Never reply with `@all`"));
+}
+
+#[test]
+fn lead_routing_sends_all_only_messages_to_the_lead() {
+    let opus = sample_agent("opus-mac", "Tuppence");
+    let neon = sample_agent("neon-mac", "Neon");
+    let msg = |author: &str, mentions: Vec<&str>| {
+        sample_msg(
+            40,
+            "bridge",
+            "thread:t1",
+            author,
+            Some(AgentRole::Admin),
+            MessageSource::Web,
+            "hey team",
+            mentions,
+        )
+    };
+    let lead = Some("opus-mac");
+
+    // @all only: the lead triages, everyone else defers.
+    let all = msg("zane", vec!["all"]);
+    assert_eq!(
+        resolve_lead_routing(&all, &opus, lead),
+        LeadRouting::LeadTriage
+    );
+    assert_eq!(
+        resolve_lead_routing(&all, &neon, lead),
+        LeadRouting::DeferToLead
+    );
+
+    // No lead configured, or blank: @all fans out as before.
+    assert_eq!(
+        resolve_lead_routing(&all, &neon, None),
+        LeadRouting::NotApplicable
+    );
+    assert_eq!(
+        resolve_lead_routing(&all, &neon, Some("  ")),
+        LeadRouting::NotApplicable
+    );
+
+    // Explicit mentions win, by handle or display name, even alongside @all.
+    let named = msg("zane", vec!["all", "neon-mac"]);
+    assert_eq!(
+        resolve_lead_routing(&named, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+    let by_display = msg("zane", vec!["all", "Neon"]);
+    assert_eq!(
+        resolve_lead_routing(&by_display, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+
+    // An @all broadcast by the lead itself reaches everyone.
+    let from_lead = msg("opus-mac", vec!["all"]);
+    assert_eq!(
+        resolve_lead_routing(&from_lead, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+
+    // Messages without @all are untouched.
+    let direct = msg("zane", vec!["neon-mac"]);
+    assert_eq!(
+        resolve_lead_routing(&direct, &neon, lead),
+        LeadRouting::NotApplicable
+    );
+    assert_eq!(
+        resolve_lead_routing(&direct, &opus, lead),
+        LeadRouting::NotApplicable
+    );
 }
 
 #[test]

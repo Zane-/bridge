@@ -47,6 +47,36 @@ pub struct TurnPromptInput<'a> {
     pub prior_context: &'a [Message],
     /// New messages arriving after the route's previous `last_dispatched_seq`.
     pub new_messages: &'a [Message],
+    /// `Some(roster)` when this agent is the project's triage lead for an `@all` message; the
+    /// roster lists the other agents it may hand off to. `None` for ordinary turns.
+    pub lead_roster: Option<&'a [String]>,
+}
+
+fn write_lead_triage(out: &mut String, roster: &[String]) {
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[LEAD TRIAGE]");
+    let _ = writeln!(
+        out,
+        "You are this project's triage lead. An `@all` message woke only you; the other agents were not dispatched for it."
+    );
+    if roster.is_empty() {
+        let _ = writeln!(out, "Other agents on this project: none.");
+    } else {
+        let handles: Vec<String> = roster.iter().map(|a| format!("@{a}")).collect();
+        let _ = writeln!(out, "Other agents on this project: {}.", handles.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "1. If you can answer or do the work yourself, do it and reply once; do not @-mention the others."
+    );
+    let _ = writeln!(
+        out,
+        "2. If part of it belongs to another agent (their open PR, claimed item, or area of ownership), hand that part off with one explicit @handle mention saying exactly what you need from them."
+    );
+    let _ = writeln!(
+        out,
+        "3. Never reply with `@all`, and do not mention an agent just to keep them informed. Each mention starts a paid turn."
+    );
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -188,6 +218,9 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     }
     let _ = writeln!(out);
     write_execution_contract(&mut out, input);
+    if let Some(roster) = input.lead_roster {
+        write_lead_triage(&mut out, roster);
+    }
 
     if let Some(proj) = input.project {
         let _ = writeln!(out);

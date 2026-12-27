@@ -589,6 +589,7 @@ export function FilesViewModal({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
   const [openHtml, setOpenHtml] = useState<{ url: string; title: string } | null>(null);
   const [openFile, setOpenFile] = useState<{ item: ProjectFile; url: string } | null>(null);
@@ -633,6 +634,7 @@ export function FilesViewModal({
     setTotal(0);
     setServerCounts({});
     setError(null);
+    setLoadMoreError(null);
     setLoading(false);
     setLoadingMore(false);
     setZoomImage(null);
@@ -679,10 +681,12 @@ export function FilesViewModal({
       }
       if (append) {
         setLoadingMore(true);
+        setLoadMoreError(null);
       } else {
         setLoading(true);
+        setError(null);
+        setLoadMoreError(null);
       }
-      setError(null);
 
       try {
         const res = await api.listProjectFiles(projectSlug, {
@@ -714,7 +718,12 @@ export function FilesViewModal({
         }
       } catch (err) {
         if (seq !== requestSeqRef.current || isAbortError(err)) return;
-        setError(err instanceof Error ? err.message : 'Failed to load files');
+        const message = err instanceof Error ? err.message : 'Failed to load files';
+        if (append) {
+          setLoadMoreError(message);
+        } else {
+          setError(message);
+        }
       } finally {
         if (seq === requestSeqRef.current) {
           setLoading(false);
@@ -761,15 +770,17 @@ export function FilesViewModal({
       }
       const blob = await res.blob();
       const blobUrl = URL.createObjectURL(blob);
-      const opened = window.open(blobUrl, '_blank', 'noopener,noreferrer');
-      if (!opened) {
-        const anchor = document.createElement('a');
-        anchor.href = blobUrl;
+      const anchor = document.createElement('a');
+      anchor.href = blobUrl;
+      if (item.content_type.toLowerCase() === 'application/pdf') {
+        anchor.target = '_blank';
+        anchor.rel = 'noopener noreferrer';
+      } else {
         anchor.download = item.filename;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
       }
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not open file', 'warning');
@@ -1371,10 +1382,24 @@ export function FilesViewModal({
 
               {/* Server-backed pagination */}
               {remainingCount > 0 ? (
-                <View style={{ alignItems: 'center', paddingTop: spacing.xs }}>
+                <View style={{ alignItems: 'center', paddingTop: spacing.xs, gap: spacing.xs }}>
+                  {loadMoreError ? (
+                    <Text
+                      style={[
+                        typography.caption,
+                        { color: colors.danger, textAlign: 'center' },
+                      ]}
+                    >
+                      {loadMoreError}
+                    </Text>
+                  ) : null}
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Load more files (${remainingCount} remaining)`}
+                    accessibilityLabel={
+                      loadMoreError
+                        ? `Retry loading more files (${remainingCount} remaining)`
+                        : `Load more files (${remainingCount} remaining)`
+                    }
                     disabled={loading || loadingMore}
                     onPress={() =>
                       void fetchFiles({
@@ -1393,17 +1418,27 @@ export function FilesViewModal({
                       borderRadius: radius.full,
                       backgroundColor: colors.surface,
                       borderWidth: 1,
-                      borderColor: colors.accentBorder,
+                      borderColor: loadMoreError ? colors.dangerBorder : colors.accentBorder,
                       opacity: loading || loadingMore || pressed ? 0.7 : 1,
                     })}
                   >
                     {loadingMore ? (
                       <BridgeLoader size="xs" accessibilityLabel="Loading more files" />
                     ) : null}
-                    <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
+                    <Text
+                      style={[
+                        typography.subhead,
+                        {
+                          color: loadMoreError ? colors.danger : colors.accent,
+                          fontWeight: '600',
+                        },
+                      ]}
+                    >
                       {loadingMore
                         ? 'Loading more…'
-                        : `Load more (${remainingCount} remaining)`}
+                        : loadMoreError
+                          ? `Retry load more (${remainingCount} remaining)`
+                          : `Load more (${remainingCount} remaining)`}
                     </Text>
                   </Pressable>
                 </View>

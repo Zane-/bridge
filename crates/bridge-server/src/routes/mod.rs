@@ -217,6 +217,10 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
             post(dispatch::retire_stale_runs),
         )
         .route(
+            "/api/dispatch/runs/{id}/workspace",
+            patch(dispatch::update_run_workspace),
+        )
+        .route(
             "/api/dispatch/runs/{id}/complete",
             post(dispatch::complete_run),
         )

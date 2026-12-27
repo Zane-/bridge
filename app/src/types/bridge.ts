@@ -700,6 +700,7 @@ export interface DispatchRun {
   started_at: string;
   finished_at?: string | null;
   reply_channel: string;
+  worktree_branch?: string | null;
   permission_profile: PermissionProfile;
   runtime: string;
   streams_events: boolean;

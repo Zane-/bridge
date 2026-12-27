@@ -8,7 +8,8 @@ use bridge_core::{
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchModelCatalogResponse,
     DispatchRouteFilter, DispatchRun, DispatchRunState, MessageSource, PermissionProfile,
     ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunUsage, SessionRoute, SessionState,
-    normalize_model_overrides, validate_model_overrides_against_catalog,
+    UpdateDispatchRunWorkspace, normalize_model_overrides,
+    validate_model_overrides_against_catalog,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -382,7 +383,50 @@ pub struct CompleteRunRequest {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
     pub usage: Option<RunUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateRunWorkspaceRequest {
+    pub cwd: String,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    pub permission_profile: PermissionProfile,
+    #[serde(default)]
+    pub clear_session_id: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// `PATCH /api/dispatch/runs/{id}/workspace`
+pub async fn update_run_workspace(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateRunWorkspaceRequest>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let expected_agent_id = if caller.role == AgentRole::Admin {
+        None
+    } else {
+        Some(caller.agent_id.clone())
+    };
+    let (run, route) = state
+        .store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: id.trim().to_string(),
+            cwd: body.cwd,
+            worktree_branch: body.worktree_branch,
+            permission_profile: body.permission_profile,
+            clear_session_id: body.clear_session_id,
+            session_id: body.session_id,
+            expected_agent_id,
+        })
+        .await?;
+    Ok(Json(json!({ "run": run, "route": route })))
 }
 
 /// `POST /api/dispatch/runs/{id}/complete`
@@ -412,6 +456,7 @@ pub async fn complete_run(
             summary: body.summary,
             error: body.error,
             expected_agent_id,
+            worktree_branch: body.worktree_branch,
             usage: body.usage,
         })
         .await?;

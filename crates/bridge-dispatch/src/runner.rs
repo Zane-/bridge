@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail};
 use bridge_core::{
     AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
     DispatchRunState, HubEvent, Message, PermissionProfile, Project, RunEventData, RunEventInput,
-    SessionRoute, SessionState, TypingIndicator, now_rfc3339, now_utc, select_skills_for_mode,
+    SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc,
+    select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -28,7 +29,9 @@ use crate::router::{
     resolve_turn_permission_profile_for_project, resolve_turn_phase, skill_mode_for_turn_phase,
 };
 use crate::run_live::LiveRun;
-use crate::worktree::{default_worktree_root, ensure_worktree, existing_worktree};
+use crate::worktree::{
+    default_worktree_root, ensure_worktree_for_branch, existing_worktree, resolve_worktree_location,
+};
 
 /// Runtime options controlling [`DispatcherRunner`].
 #[derive(Debug, Clone, Default)]
@@ -964,7 +967,17 @@ async fn run_scope_loop(
     }
 }
 
-async fn resolve_turn_workspace(
+struct ResolvedWorkspace {
+    profile: PermissionProfile,
+    cwd: PathBuf,
+    branch: Option<String>,
+    rotated_from: Option<String>,
+    dirty_warning: Option<String>,
+}
+
+/// Read-only workspace preview computed BEFORE `claim_dispatch` so declined/busy claims never
+/// create worktrees, fetch remotes, or rotate branches while another run may own the worktree.
+async fn preview_turn_workspace(
     agent: &AgentRuntimeHandle,
     trigger: &PendingTrigger,
     base_cwd: &Path,
@@ -987,11 +1000,72 @@ async fn resolve_turn_workspace(
     let agent_id = agent.config.agent_id.clone();
     let scope_key = trigger.scope.scope_key.clone();
     let root = worktree_root.to_path_buf();
+
+    let existing = tokio::task::spawn_blocking(move || {
+        existing_worktree(&root, &project_slug, &agent_id, &scope_key)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(loc) = existing {
+        return (requested, loc.path, Some(loc.branch));
+    }
+
+    if requested == PermissionProfile::WorktreeEdit {
+        let loc = resolve_worktree_location(
+            worktree_root,
+            &trigger.message.project_slug,
+            &agent.config.agent_id,
+            &trigger.scope.scope_key,
+        );
+        return (PermissionProfile::WorktreeEdit, loc.path, Some(loc.branch));
+    }
+
+    (
+        PermissionProfile::ReadReviewReply,
+        base_cwd.to_path_buf(),
+        None,
+    )
+}
+
+async fn resolve_turn_workspace(
+    agent: &AgentRuntimeHandle,
+    trigger: &PendingTrigger,
+    base_cwd: &Path,
+    worktree_root: &Path,
+    default_branch: &str,
+) -> ResolvedWorkspace {
+    let caps = agent.driver.capabilities();
+    let requested = if trigger.escalate_worktree
+        && matches!(
+            agent.config.permission_profile,
+            PermissionProfile::WorktreeEdit
+        )
+        && matches!(caps.max_supported_profile, PermissionProfile::WorktreeEdit)
+    {
+        PermissionProfile::WorktreeEdit
+    } else {
+        PermissionProfile::ReadReviewReply
+    };
+
+    let project_slug = trigger.message.project_slug.clone();
+    let agent_id = agent.config.agent_id.clone();
+    let scope_key = trigger.scope.scope_key.clone();
+    let root = worktree_root.to_path_buf();
     let repo = base_cwd.to_path_buf();
+    let default_br = default_branch.to_string();
 
     if requested == PermissionProfile::WorktreeEdit {
         match tokio::task::spawn_blocking(move || {
-            ensure_worktree(&root, &repo, &project_slug, &agent_id, &scope_key)
+            ensure_worktree_for_branch(
+                &root,
+                &repo,
+                &project_slug,
+                &agent_id,
+                &scope_key,
+                &default_br,
+            )
         })
         .await
         {
@@ -1000,15 +1074,19 @@ async fn resolve_turn_workspace(
                     agent = %agent.config.agent_id,
                     scope = %trigger.scope.scope_key,
                     branch = %info.branch,
+                    rotated_from = ?info.rotated_from,
+                    dirty_warning = ?info.dirty_warning,
                     worktree = %info.path.display(),
                     created = info.created,
                     "resolved isolated git worktree for worktree_edit turn"
                 );
-                return (
-                    PermissionProfile::WorktreeEdit,
-                    info.path,
-                    Some(info.branch),
-                );
+                return ResolvedWorkspace {
+                    profile: PermissionProfile::WorktreeEdit,
+                    cwd: info.path,
+                    branch: Some(info.branch),
+                    rotated_from: info.rotated_from,
+                    dirty_warning: info.dirty_warning,
+                };
             }
             Ok(Err(err)) => {
                 warn!(
@@ -1027,11 +1105,13 @@ async fn resolve_turn_workspace(
                 );
             }
         }
-        return (
-            PermissionProfile::ReadReviewReply,
-            base_cwd.to_path_buf(),
-            None,
-        );
+        return ResolvedWorkspace {
+            profile: PermissionProfile::ReadReviewReply,
+            cwd: base_cwd.to_path_buf(),
+            branch: None,
+            rotated_from: None,
+            dirty_warning: None,
+        };
     }
 
     // Read-only turns reuse an existing isolated worktree (if already created for this scope)
@@ -1041,18 +1121,22 @@ async fn resolve_turn_workspace(
     })
     .await
     {
-        return (
-            PermissionProfile::ReadReviewReply,
-            loc.path,
-            Some(loc.branch),
-        );
+        return ResolvedWorkspace {
+            profile: PermissionProfile::ReadReviewReply,
+            cwd: loc.path,
+            branch: Some(loc.branch),
+            rotated_from: None,
+            dirty_warning: None,
+        };
     }
 
-    (
-        PermissionProfile::ReadReviewReply,
-        base_cwd.to_path_buf(),
-        None,
-    )
+    ResolvedWorkspace {
+        profile: PermissionProfile::ReadReviewReply,
+        cwd: base_cwd.to_path_buf(),
+        branch: None,
+        rotated_from: None,
+        dirty_warning: None,
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1135,16 +1219,16 @@ async fn execute_single_trigger(
             RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
         };
 
-    // 4. Resolve effective permission profile & isolated git worktree (failing closed if git fails).
-    let (turn_profile, effective_cwd, worktree_branch) =
-        resolve_turn_workspace(agent, trigger, cwd, worktree_root).await;
+    // 4. Preview workspace strictly read-only (no git mutations before claim_dispatch).
+    let (preview_profile, preview_cwd, preview_branch) =
+        preview_turn_workspace(agent, trigger, cwd, worktree_root).await;
     let cwd_changed = existing_route
-        .is_some_and(|r| !r.cwd.trim().is_empty() && Path::new(&r.cwd) != effective_cwd.as_path());
+        .is_some_and(|r| !r.cwd.trim().is_empty() && Path::new(&r.cwd) != preview_cwd.as_path());
     let force_rotate = force_rotate || cwd_changed;
 
     // 5. Record-first atomic dispatch claim ("record first, act second").
     let caps = agent.driver.capabilities();
-    let needs_fresh_session =
+    let mut needs_fresh_session =
         force_rotate || existing_route.is_none_or(|r| r.session_id.trim().is_empty());
     let preassigned_session_id = if needs_fresh_session && caps.supports_preassigned_session_id {
         Some(Uuid::new_v4().to_string())
@@ -1158,9 +1242,9 @@ async fn execute_single_trigger(
         scope_key: scope.scope_key.clone(),
         reply_channel: scope.reply_channel.clone(),
         runtime: caps.runtime.clone(),
-        cwd: effective_cwd.to_string_lossy().to_string(),
-        worktree_branch: worktree_branch.clone(),
-        permission_profile: turn_profile,
+        cwd: preview_cwd.to_string_lossy().to_string(),
+        worktree_branch: preview_branch.clone(),
+        permission_profile: preview_profile,
         preassigned_session_id,
         trigger_seq: trigger.message.seq,
         trigger_source: trigger.message.source,
@@ -1187,9 +1271,74 @@ async fn execute_single_trigger(
         );
         return;
     }
-    let (Some(route), Some(run)) = (outcome.route, outcome.run) else {
+    let (Some(mut route), Some(run)) = (outcome.route, outcome.run) else {
         return;
     };
+
+    // 5b. Now that we exclusively own this route, fetch project metadata and provision/rotate
+    //     the isolated git worktree (failing closed to read_review_reply on git errors).
+    let project_meta: Option<Project> = agent
+        .client
+        .list_projects()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
+    let default_branch = project_meta
+        .as_ref()
+        .map(|p| p.default_branch.trim())
+        .filter(|b| !b.is_empty())
+        .unwrap_or("main");
+    let workspace =
+        resolve_turn_workspace(agent, trigger, cwd, worktree_root, default_branch).await;
+    let turn_profile = workspace.profile;
+    let effective_cwd = workspace.cwd;
+    let worktree_branch = workspace.branch;
+    let worktree_rotated_from = workspace.rotated_from;
+    let worktree_dirty_warning = workspace.dirty_warning;
+
+    // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
+    // persist the actual workspace on both the run and route BEFORE starting the driver so live
+    // observers see the true branch and a directory mismatch never attempts `--resume`.
+    let cwd_diverged = effective_cwd != preview_cwd;
+    let branch_diverged = worktree_branch != preview_branch;
+    let profile_diverged = turn_profile != preview_profile;
+    if cwd_diverged || branch_diverged || profile_diverged {
+        let fallback_sid = if cwd_diverged {
+            needs_fresh_session = true;
+            if caps.supports_preassigned_session_id {
+                Some(Uuid::new_v4().to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ws_update = UpdateDispatchRunWorkspace {
+            run_id: run.id.clone(),
+            cwd: effective_cwd.to_string_lossy().to_string(),
+            worktree_branch: worktree_branch.clone(),
+            permission_profile: turn_profile,
+            clear_session_id: cwd_diverged,
+            session_id: fallback_sid.clone(),
+            expected_agent_id: None,
+        };
+        match agent.client.update_dispatch_run_workspace(&ws_update).await {
+            Ok((_updated_run, updated_route)) => {
+                route = updated_route;
+            }
+            Err(err) => {
+                warn!(
+                    agent = %agent_id,
+                    run_id = %run.id,
+                    error = %err,
+                    "failed to sync post-claim workspace update to Hub"
+                );
+                if cwd_diverged {
+                    route.session_id = fallback_sid.unwrap_or_default();
+                }
+            }
+        }
+    }
     let thread_meta = match scope.reply_channel.strip_prefix("thread:") {
         Some(tid) if !tid.trim().is_empty() => agent.client.get_thread(tid).await.ok(),
         _ => None,
@@ -1240,12 +1389,6 @@ async fn execute_single_trigger(
 
     // 6. Gather bounded context, select trusted project skills for this turn's phase, and build
     //    the provenance-tagged stdin prompt.
-    let project_meta: Option<Project> = agent
-        .client
-        .list_projects()
-        .await
-        .ok()
-        .and_then(|list| list.into_iter().find(|p| p.slug == *project_slug));
     let trusted_skills = match agent.client.list_project_skills(project_slug).await {
         Ok(list) => list,
         Err(err) => {
@@ -1288,7 +1431,6 @@ async fn execute_single_trigger(
             debug!(run_id = %run.id, error = %err, "failed to record active skills event");
         }
     }
-
     let channel_msgs = agent
         .client
         .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
@@ -1325,6 +1467,8 @@ async fn execute_single_trigger(
         permission_profile: turn_profile,
         cwd: Some(effective_cwd.as_path()),
         worktree_branch: worktree_branch.as_deref(),
+        worktree_rotated_from: worktree_rotated_from.as_deref(),
+        worktree_dirty_warning: worktree_dirty_warning.as_deref(),
         allow_approval_gated_merge,
         resumed: resume_existing,
         prior_context: &prior_context,
@@ -1433,6 +1577,7 @@ async fn execute_single_trigger(
                 summary: output.summary,
                 error: None,
                 expected_agent_id: None,
+                worktree_branch: worktree_branch.clone(),
                 usage: output.usage,
             }
         }
@@ -1452,6 +1597,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some("cancelled by operator".to_string()),
                 expected_agent_id: None,
+                worktree_branch: worktree_branch.clone(),
                 usage: None,
             }
         }
@@ -1468,6 +1614,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(format!("turn timed out after {timeout_secs}s")),
                 expected_agent_id: None,
+                worktree_branch: worktree_branch.clone(),
                 usage: None,
             }
         }
@@ -1484,6 +1631,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(err.to_string()),
                 expected_agent_id: None,
+                worktree_branch,
                 usage: None,
             }
         }

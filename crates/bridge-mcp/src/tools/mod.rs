@@ -23,8 +23,8 @@ pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 pub use verify::{VerifyRequest, start_verifications};
 
-/// All supported MCP tool names in deterministic order (38 tools).
-pub const TOOL_NAMES: [&str; 38] = [
+/// All supported MCP tool names in deterministic order (39 tools).
+pub const TOOL_NAMES: [&str; 39] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -60,6 +60,7 @@ pub const TOOL_NAMES: [&str; 38] = [
     "bridge_milestone_list",
     "bridge_milestone_upsert",
     "bridge_git_push",
+    "bridge_git_branch",
     "bridge_pr_create",
     "bridge_verify",
     "bridge_verification_list",
@@ -92,6 +93,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_pr_merge"
             | "bridge_milestone_upsert"
             | "bridge_git_push"
+            | "bridge_git_branch"
             | "bridge_pr_create"
             | "bridge_verify"
     )
@@ -132,6 +134,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_pr_merge"
                 | "bridge_milestone_upsert"
                 | "bridge_git_push"
+                | "bridge_git_branch"
                 | "bridge_pr_create"
                 | "bridge_verify"
         ),
@@ -251,6 +254,7 @@ pub(crate) async fn dispatch_tool(
         "bridge_milestone_list" => work::handle_milestone_list(state, raw_args).await,
         "bridge_milestone_upsert" => work::handle_milestone_upsert(state, caller, raw_args).await,
         "bridge_git_push" => git_ops::handle_git_push(state, caller, raw_args).await,
+        "bridge_git_branch" => git_ops::handle_git_branch(state, caller, raw_args).await,
         "bridge_pr_create" => git_ops::handle_pr_create(state, caller, raw_args).await,
         "bridge_verify" => verify::handle_verify(state, caller, raw_args).await,
         "bridge_verification_list" => verify::handle_verification_list(state, raw_args).await,

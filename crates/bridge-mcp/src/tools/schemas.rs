@@ -717,6 +717,20 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         tool(
+            "bridge_git_branch",
+            "Create a fresh local bridge/<agent_id>/<name> branch ref off the project's default branch hub-side (refreshes origin/<base> best-effort, never overwrites existing branches, never force-pushes). Does not check out the branch automatically — run `git checkout <branch>` in your worktree before committing. Non-admin agents may only create branches under their own bridge/<agent_id>/ namespace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Owning project slug (e.g. 'bridge')." },
+                    "branch": { "type": "string", "description": "New branch name under bridge/<agent_id>/<name>." },
+                    "base": { "type": "string", "description": "Optional base branch (defaults to project.default_branch, usually 'main')." }
+                },
+                "required": ["project", "branch"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "bridge_pr_create",
             "Create a GitHub pull request hub-side from a pushed bridge/<agent_id>/<name> branch (or return the existing open PR for that branch idempotently). Works even when the agent's local shell sandbox blocks outbound network. Optionally links the PR onto a Bridge work item and syncs GitHub.",
             json!({
@@ -772,10 +786,10 @@ fn verify_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 38 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 39 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(38);
+    let mut defs = Vec::with_capacity(39);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

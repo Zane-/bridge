@@ -8,8 +8,8 @@ pub mod stdio;
 pub mod tools;
 
 pub use hooks::{
-    BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest, NoopBridgeHooks,
-    PullRequestState,
+    BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
+    NoopBridgeHooks, PullRequestState,
 };
 pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,

@@ -664,9 +664,37 @@ pub struct CompleteDispatchRun {
     /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
     #[serde(default)]
     pub expected_agent_id: Option<String>,
+    /// Optional final worktree branch if rotated after claim (updates both the run and route).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
     /// Final usage totals reported by the driver, if any.
     #[serde(default)]
     pub usage: Option<RunUsage>,
+}
+
+/// Post-claim workspace update for [`BridgeStore::update_dispatch_run_workspace`], invoked when
+/// post-claim worktree provisioning rotates a merged branch or fails closed to read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDispatchRunWorkspace {
+    /// Target [`DispatchRun`] ID.
+    pub run_id: String,
+    /// Actual working directory where the turn executes.
+    pub cwd: String,
+    /// Actual active worktree branch (or `None` when running read-only in the base checkout).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    /// Actual enforced permission profile.
+    pub permission_profile: PermissionProfile,
+    /// When `true`, replaces the route's persisted `session_id` with [`Self::session_id`] (or
+    /// `""`) so the driver never resumes a session created in a different working directory.
+    #[serde(default)]
+    pub clear_session_id: bool,
+    /// Optional replacement preassigned session ID when `clear_session_id` is `true`.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
+    #[serde(default)]
+    pub expected_agent_id: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -1320,6 +1348,18 @@ pub trait BridgeStore: Send + Sync {
         let _ = input;
         Err(crate::BridgeError::Storage(
             "claim_dispatch is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Updates a claimed/running dispatch run and its route with the actual workspace resolved
+    /// after claim (e.g. post-claim merged-branch rotation or fail-closed read-only fallback).
+    async fn update_dispatch_run_workspace(
+        &self,
+        input: UpdateDispatchRunWorkspace,
+    ) -> BridgeResult<(DispatchRun, SessionRoute)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "update_dispatch_run_workspace is not implemented for this store".to_string(),
         ))
     }
 

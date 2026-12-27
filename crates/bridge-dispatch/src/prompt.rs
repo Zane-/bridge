@@ -38,6 +38,10 @@ pub struct TurnPromptInput<'a> {
     pub cwd: Option<&'a Path>,
     /// Active isolated git worktree branch when running in `worktree_edit` mode (if any).
     pub worktree_branch: Option<&'a str>,
+    /// When the worktree rotated off an already-merged branch onto `worktree_branch`.
+    pub worktree_rotated_from: Option<&'a str>,
+    /// Warning when the active branch is merged into default but rotation was skipped (e.g. dirty).
+    pub worktree_dirty_warning: Option<&'a str>,
     /// Reserved flag for Hub-side approval-gated PR merge execution. Raw CLI `gh pr merge`
     /// remains hard-denied in all drivers.
     pub allow_approval_gated_merge: bool,
@@ -172,7 +176,7 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
                 .unwrap_or("your isolated worktree branch");
             let _ = writeln!(
                 out,
-                "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create`), upload mockups/attachments, and submit structured reviews.",
+                "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create`), upload mockups/attachments, and submit structured reviews.",
                 agent = input.agent_id
             );
             let _ = writeln!(
@@ -198,6 +202,7 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
 
 /// Builds the complete, provenance-preserving stdin prompt delivered to the CLI driver.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     let mut out = String::new();
     let mode_label = if input.resumed {
@@ -213,7 +218,17 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     let _ = writeln!(out, "Reply channel: {}", input.reply_channel);
     let _ = writeln!(out, "Permission profile: {}", input.permission_profile);
     if let Some(branch) = input.worktree_branch {
-        let _ = writeln!(out, "Worktree branch: {branch}");
+        if let Some(old_branch) = input.worktree_rotated_from {
+            let _ = writeln!(
+                out,
+                "Worktree branch: {branch} (rotated from merged '{old_branch}')"
+            );
+        } else {
+            let _ = writeln!(out, "Worktree branch: {branch}");
+        }
+    }
+    if let Some(warning) = input.worktree_dirty_warning {
+        let _ = writeln!(out, "Worktree WARNING: {warning}");
     }
     if let Some(cwd) = input.cwd {
         let _ = writeln!(out, "Working directory: {}", cwd.display());

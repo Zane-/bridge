@@ -19,8 +19,9 @@ use bridge_core::{
     RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
     ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
     SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread,
-    UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -931,6 +932,18 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::SessionUpdated(route.clone()));
         }
         Ok(outcome)
+    }
+
+    async fn update_dispatch_run_workspace(
+        &self,
+        input: UpdateDispatchRunWorkspace,
+    ) -> BridgeResult<(DispatchRun, SessionRoute)> {
+        let (run, route) = self
+            .with_conn(move |conn| dispatch::update_dispatch_run_workspace(conn, &input))
+            .await?;
+        self.emit(HubEvent::SessionUpdated(route.clone()));
+        self.emit(HubEvent::RunUpdated(run.clone()));
+        Ok((run, route))
     }
 
     async fn complete_dispatch_run(

@@ -637,6 +637,7 @@ mod tests {
             started_at: format_timestamp(stale_ts),
             finished_at: None,
             reply_channel: "reviews".to_string(),
+            worktree_branch: None,
             permission_profile: bridge_core::PermissionProfile::ReadReviewReply,
             runtime: "claude".to_string(),
             streams_events: false,

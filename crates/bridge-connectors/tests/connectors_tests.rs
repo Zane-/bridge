@@ -1142,3 +1142,77 @@ async fn github_merge_pr_refuses_moved_head_drafts_closed_and_short_shas_without
     assert!(matches!(err, BridgeError::InvalidInput(_)));
     assert_eq!(runner.calls().len(), 0);
 }
+
+#[tokio::test]
+async fn create_branch_from_base_creates_cleanly_and_never_overwrites() {
+    use bridge_connectors::SystemGhRunner;
+    use std::fs;
+    use std::process::Command as StdCommand;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let make_dir = |label: &str| {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-gh-branch-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp");
+        dir
+    };
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@bridge.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@bridge.local")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let origin = make_dir("origin");
+    let repo = make_dir("repo");
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "hi\n").expect("write readme");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    let bridge = GitHubBridge::new(InMemoryStore::new(), Arc::new(SystemGhRunner::new()));
+
+    // Rejects non-bridge/* branches.
+    let bad = bridge.create_branch_from_base(&repo, "main", "main").await;
+    assert!(matches!(bad, Err(BridgeError::InvalidInput(_))));
+
+    // Creates a fresh bridge/<agent>/<name> branch off origin/main.
+    let created = bridge
+        .create_branch_from_base(&repo, "bridge/opus-mac/fresh-branch", "main")
+        .await
+        .expect("create branch");
+    assert_eq!(created.branch, "bridge/opus-mac/fresh-branch");
+    assert_eq!(created.base, "origin/main");
+    assert!(bridge_connectors::is_full_sha(&created.base_sha));
+
+    // Refuses to overwrite or force-reset an existing branch.
+    let dup = bridge
+        .create_branch_from_base(&repo, "bridge/opus-mac/fresh-branch", "main")
+        .await;
+    assert!(matches!(dup, Err(BridgeError::Conflict(_))));
+
+    let _ = fs::remove_dir_all(&origin);
+    let _ = fs::remove_dir_all(&repo);
+}

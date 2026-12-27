@@ -44,6 +44,17 @@ pub struct GitBranchPush {
     pub remote: String,
 }
 
+/// Result returned by [`GitHubBridge::create_branch_from_base`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchCreate {
+    /// Newly created local branch name (always under `bridge/*`).
+    pub branch: String,
+    /// Base branch resolved (`origin/<base>` preferred, else `<base>`).
+    pub base: String,
+    /// Exact 40-char base commit SHA the branch was cut from.
+    pub base_sha: String,
+}
+
 /// Result returned by [`GitHubBridge::create_pr`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedPr {
@@ -614,6 +625,143 @@ impl GitHubBridge {
             branch,
             head_sha,
             remote: "origin".to_string(),
+        })
+    }
+
+    /// Creates a new local `bridge/*` branch in `repo_dir` off `origin/<base>` (falling back to
+    /// local `<base>`) without ever forcing or overwriting an existing branch.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for non-`bridge/*` or malformed branch/base names
+    /// or non-absolute paths, [`BridgeError::NotFound`] if the repository or base branch is
+    /// missing, [`BridgeError::Conflict`] if `branch` already exists, or [`BridgeError::Connector`]
+    /// if `git` fails.
+    pub async fn create_branch_from_base(
+        &self,
+        repo_dir: &std::path::Path,
+        branch: &str,
+        base: &str,
+    ) -> BridgeResult<GitBranchCreate> {
+        let branch = validate_safe_branch_name(branch)?;
+        if !branch.starts_with("bridge/") {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to create '{branch}': only 'bridge/*' branches may be created hub-side"
+            )));
+        }
+        let base = validate_safe_branch_name(base)?;
+        if !repo_dir.is_absolute() {
+            return Err(BridgeError::InvalidInput(
+                "repository directory must be an absolute path".to_string(),
+            ));
+        }
+        if !repo_dir.join(".git").exists() {
+            return Err(BridgeError::NotFound(format!(
+                "git repository at '{}' not found",
+                repo_dir.display()
+            )));
+        }
+
+        let repo_arg = repo_dir.display().to_string();
+        let target_ref = format!("refs/heads/{branch}");
+        let exists_args = vec![
+            "-C".to_string(),
+            repo_arg.clone(),
+            "show-ref".to_string(),
+            "--verify".to_string(),
+            "--quiet".to_string(),
+            target_ref,
+        ];
+        if self
+            .runner
+            .run("git", &exists_args, None)
+            .await
+            .is_ok_and(|out| out.is_success())
+        {
+            return Err(BridgeError::Conflict(format!(
+                "branch '{branch}' already exists (hub never overwrites or force-resets branches)"
+            )));
+        }
+
+        // Best-effort refresh of origin/<base> so fresh branches start at the latest default head.
+        let remote_check = vec![
+            "-C".to_string(),
+            repo_arg.clone(),
+            "remote".to_string(),
+            "get-url".to_string(),
+            "origin".to_string(),
+        ];
+        if self
+            .runner
+            .run("git", &remote_check, None)
+            .await
+            .is_ok_and(|out| out.is_success())
+        {
+            let fetch_args = vec![
+                "-C".to_string(),
+                repo_arg.clone(),
+                "fetch".to_string(),
+                "--no-tags".to_string(),
+                "--quiet".to_string(),
+                "origin".to_string(),
+                format!("+refs/heads/{base}:refs/remotes/origin/{base}"),
+            ];
+            let _ = self.runner.run("git", &fetch_args, None).await;
+        }
+
+        let mut resolved_base = None;
+        for (label, spec) in [
+            (
+                format!("origin/{base}"),
+                format!("refs/remotes/origin/{base}^{{commit}}"),
+            ),
+            (base.clone(), format!("refs/heads/{base}^{{commit}}")),
+        ] {
+            let rev_args = vec![
+                "-C".to_string(),
+                repo_arg.clone(),
+                "rev-parse".to_string(),
+                "--verify".to_string(),
+                "--quiet".to_string(),
+                spec,
+            ];
+            if let Ok(out) = self.runner.run("git", &rev_args, None).await
+                && out.is_success()
+            {
+                let sha = out.stdout.trim().to_ascii_lowercase();
+                if is_full_sha(&sha) {
+                    resolved_base = Some((label, sha));
+                    break;
+                }
+            }
+        }
+        let Some((base_ref, base_sha)) = resolved_base else {
+            return Err(BridgeError::NotFound(format!(
+                "base branch '{base}' not found locally or on origin in '{}'",
+                repo_dir.display()
+            )));
+        };
+
+        let create_args = vec![
+            "-C".to_string(),
+            repo_arg,
+            "branch".to_string(),
+            "--".to_string(),
+            branch.clone(),
+            base_sha.clone(),
+        ];
+        let create_out = self.runner.run("git", &create_args, None).await?;
+        if !create_out.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "git branch failed for '{branch}' (exit {}): {}",
+                create_out.status_code,
+                first_stderr_line(&create_out.stderr)
+            )));
+        }
+
+        Ok(GitBranchCreate {
+            branch,
+            base: base_ref,
+            base_sha,
         })
     }
 

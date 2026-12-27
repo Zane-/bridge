@@ -6,6 +6,7 @@
 use bridge_core::{
     AgentRole, BridgeError, BridgeStore, ClaimDispatch, CompleteDispatchRun, DispatchRouteFilter,
     DispatchRunState, HubEvent, MessageSource, PermissionProfile, SessionState,
+    UpdateDispatchRunWorkspace,
 };
 use bridge_store::SqliteStore;
 
@@ -58,6 +59,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
     assert_eq!(route.turn_count, 0);
     assert_eq!(run.state, DispatchRunState::Claimed);
     assert_eq!(run.trigger_seq, 42);
+    assert_eq!(run.worktree_branch, None);
 
     // Emits SessionUpdated event.
     let ev = rx.try_recv().expect("session updated event");
@@ -94,6 +96,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("hijack".to_string()),
             error: None,
             expected_agent_id: Some("neon-mac".to_string()),
+            worktree_branch: None,
             usage: None,
         })
         .await
@@ -113,6 +116,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("replied".to_string()),
             error: None,
             expected_agent_id: Some("opus-mac".to_string()),
+            worktree_branch: None,
             usage: None,
         })
         .await
@@ -148,6 +152,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: None,
             error: None,
             expected_agent_id: None,
+            worktree_branch: None,
             usage: None,
         })
         .await
@@ -289,4 +294,162 @@ async fn active_waiters_respect_grace_window_and_immediate_release() {
         .await
         .expect("list opus");
     assert_eq!(opus_waiters.len(), 0);
+}
+
+#[tokio::test]
+async fn dispatch_runs_record_immutable_worktree_branch_across_route_rotation() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    let mut claim1 = sample_claim("opus-mac", "thread:rot", 101, "worker-1");
+    claim1.worktree_branch = Some("bridge/opus-mac/thread-rot".to_string());
+    let out1 = store.claim_dispatch(claim1).await.expect("claim 1");
+    let run1 = out1.run.expect("run 1");
+    assert_eq!(
+        run1.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot")
+    );
+    store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run1.id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: Some(101),
+            human_triggered: true,
+            summary: None,
+            error: None,
+            expected_agent_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await
+        .expect("complete run 1");
+
+    // Second turn claims under the old branch, rotates post-claim, and records the final rotated
+    // branch on completion without overwriting run 1's immutable branch.
+    let mut claim2 = sample_claim("opus-mac", "thread:rot", 102, "worker-1");
+    claim2.worktree_branch = Some("bridge/opus-mac/thread-rot".to_string());
+    let out2 = store.claim_dispatch(claim2).await.expect("claim 2");
+    let run2 = out2.run.expect("run 2");
+    let (done_run2, done_route2) = store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run2.id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: Some(102),
+            human_triggered: true,
+            summary: None,
+            error: None,
+            expected_agent_id: None,
+            worktree_branch: Some("bridge/opus-mac/thread-rot-r2".to_string()),
+            usage: None,
+        })
+        .await
+        .expect("complete run 2");
+    assert_eq!(
+        done_run2.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot-r2")
+    );
+    assert_eq!(
+        done_route2.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot-r2")
+    );
+
+    // Reloading run1 still reports run1's original branch, not the route's new branch.
+    let history = store
+        .list_dispatch_runs(Some("bridge"), Some("opus-mac"), 10)
+        .await
+        .expect("list runs");
+    let reloaded_1 = history.iter().find(|r| r.id == run1.id).expect("find run1");
+    let reloaded_2 = history.iter().find(|r| r.id == run2.id).expect("find run2");
+    assert_eq!(
+        reloaded_1.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot")
+    );
+    assert_eq!(
+        reloaded_2.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot-r2")
+    );
+}
+
+#[tokio::test]
+async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_completion() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    // 1. Claim under old merged branch, then rotate mid-turn via update_dispatch_run_workspace.
+    let mut claim1 = sample_claim("opus-mac", "channel:general", 201, "worker-1");
+    claim1.permission_profile = PermissionProfile::WorktreeEdit;
+    claim1.cwd = "/tmp/wt/bridge/opus-mac/ch-general".to_string();
+    claim1.worktree_branch = Some("bridge/opus-mac/ch-general".to_string());
+    claim1.preassigned_session_id = Some("sess-initial".to_string());
+    let out1 = store.claim_dispatch(claim1).await.expect("claim 1");
+    let run1 = out1.run.expect("run 1");
+
+    // Cross-agent workspace update is forbidden.
+    let err = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: run1.id.clone(),
+            cwd: "/tmp/wt/bridge/opus-mac/ch-general".to_string(),
+            worktree_branch: Some("bridge/opus-mac/ch-general-r2".to_string()),
+            permission_profile: PermissionProfile::WorktreeEdit,
+            clear_session_id: false,
+            session_id: None,
+            expected_agent_id: Some("neon-mac".to_string()),
+        })
+        .await
+        .expect_err("other agent must be forbidden");
+    assert!(matches!(err, BridgeError::Forbidden));
+
+    // Owning agent updates rotated branch immediately before driver starts.
+    let (live_run, live_route) = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: run1.id.clone(),
+            cwd: "/tmp/wt/bridge/opus-mac/ch-general".to_string(),
+            worktree_branch: Some("bridge/opus-mac/ch-general-r2".to_string()),
+            permission_profile: PermissionProfile::WorktreeEdit,
+            clear_session_id: false,
+            session_id: None,
+            expected_agent_id: Some("opus-mac".to_string()),
+        })
+        .await
+        .expect("update rotated workspace");
+    assert_eq!(
+        live_run.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/ch-general-r2")
+    );
+    assert_eq!(
+        live_route.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/ch-general-r2")
+    );
+    assert_eq!(live_route.session_id, "sess-initial");
+
+    // 2. Now simulate worktree setup failure falling back to base checkout in ReadReviewReply:
+    //    both run and route reflect base cwd, ReadReviewReply, branch=None, and fresh session_id.
+    let (fb_run, fb_route) = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: run1.id.clone(),
+            cwd: "/tmp/base-repo".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::ReadReviewReply,
+            clear_session_id: true,
+            session_id: Some("sess-fallback-fresh".to_string()),
+            expected_agent_id: Some("opus-mac".to_string()),
+        })
+        .await
+        .expect("update fallback workspace");
+    assert_eq!(
+        fb_run.permission_profile,
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(fb_run.worktree_branch, None);
+    assert_eq!(fb_route.cwd, "/tmp/base-repo");
+    assert_eq!(
+        fb_route.permission_profile,
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(fb_route.worktree_branch, None);
+    assert_eq!(fb_route.session_id, "sess-fallback-fresh");
 }

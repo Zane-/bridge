@@ -970,3 +970,249 @@ async fn runner_streams_run_events_records_usage_and_honours_cancel() -> Result<
     );
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn runner_post_claim_rotation_and_setup_failure_sync_workspace_to_hub() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "bridge-e2e-rotate-sync-{}-{nonce}",
+        std::process::id()
+    ));
+    let origin = base.join("origin.git");
+    let repo = base.join("repo");
+    let merger = base.join("merger");
+    let not_a_repo = base.join("not-a-repo");
+    let wt_root = base.join("worktrees");
+    std::fs::create_dir_all(&origin)?;
+    std::fs::create_dir_all(&repo)?;
+    std::fs::create_dir_all(&merger)?;
+    std::fs::create_dir_all(&not_a_repo)?;
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Bridge E2E")
+            .env("GIT_AUTHOR_EMAIL", "e2e@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Bridge E2E")
+            .env("GIT_COMMITTER_EMAIL", "e2e@example.invalid")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&origin, &["init", "--bare", "-b", "main"]);
+    run_git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "# Rotation E2E\n")?;
+    run_git(&repo, &["add", "README.md"]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+    run_git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    run_git(&repo, &["push", "-u", "origin", "main"]);
+
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    for (slug, name) in [("penny", "Penny"), ("broken", "Broken")] {
+        server
+            .store
+            .upsert_project(UpsertProject {
+                slug: slug.to_string(),
+                name: name.to_string(),
+                repo: None,
+                default_branch: "main".to_string(),
+                goal: None,
+                codepaths: None,
+                conventions: None,
+                discord_channel_id: None,
+                discord_webhook_url: None,
+            })
+            .await?;
+    }
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+
+    let mut cfg = make_test_config(&server.base_url, 6);
+    cfg.projects.get_mut("penny").unwrap().cwd = repo.clone();
+    cfg.projects.insert(
+        "broken".to_string(),
+        ProjectDispatchConfig {
+            enabled: true,
+            cwd: not_a_repo.clone(),
+            allow_agent_worktree_edit: false,
+            allow_approval_gated_merge: false,
+            lead_agent: None,
+        },
+    );
+    cfg.agents[0].permission_profile = PermissionProfile::WorktreeEdit;
+    cfg.agents[0].allowed_projects = vec!["penny".to_string(), "broken".to_string()];
+
+    let runner =
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &agent_tokens, &drivers, false)?
+            .with_worktree_root(wt_root.clone());
+
+    // 1. Turn 1 on `penny` provisions `bridge/opus-mac/ch-general`.
+    let seq1 = post_admin_mention(&server, "@opus-mac start work on ch-general").await?;
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(seq1 - 1),
+        })
+        .await?;
+    let wt_path = wt_root.join("penny/opus-mac/ch-general");
+    assert!(wt_path.exists());
+
+    // Commit on `bridge/opus-mac/ch-general` and merge into `origin/main` via a second clone.
+    std::fs::write(wt_path.join("shipped.txt"), "shipped\n")?;
+    run_git(&wt_path, &["add", "shipped.txt"]);
+    run_git(&wt_path, &["commit", "-m", "shipped feature"]);
+    run_git(&wt_path, &["push", "origin", "bridge/opus-mac/ch-general"]);
+    run_git(&merger, &["clone", origin.to_str().unwrap(), "."]);
+    run_git(&merger, &["fetch", "origin", "bridge/opus-mac/ch-general"]);
+    run_git(
+        &merger,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge shipped",
+            "origin/bridge/opus-mac/ch-general",
+        ],
+    );
+    run_git(&merger, &["push", "origin", "main"]);
+
+    // 2. Turn 2 rotates post-claim onto `bridge/opus-mac/ch-general-r2`, and BOTH route and run
+    //    on the Hub MUST record `-r2` (while Turn 1's run stays immutable on `ch-general`).
+    let seq2 = post_admin_mention(&server, "@opus-mac start next feature").await?;
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(seq2 - 1),
+        })
+        .await?;
+
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1]
+            .prompt
+            .contains("Worktree branch: bridge/opus-mac/ch-general-r2 (rotated from merged 'bridge/opus-mac/ch-general')")
+    );
+
+    let routes = server
+        .store
+        .list_session_routes(DispatchRouteFilter {
+            project_slug: Some("penny".to_string()),
+            agent_id: Some("opus-mac".to_string()),
+            scope_key: Some("channel:general".to_string()),
+        })
+        .await?;
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        routes[0].worktree_branch.as_deref(),
+        Some("bridge/opus-mac/ch-general-r2")
+    );
+
+    let runs = server
+        .store
+        .list_dispatch_runs(Some("penny"), Some("opus-mac"), 10)
+        .await?;
+    let first_run = runs.iter().find(|r| r.trigger_seq == seq1).unwrap();
+    let second_run = runs.iter().find(|r| r.trigger_seq == seq2).unwrap();
+    assert_eq!(
+        first_run.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/ch-general")
+    );
+    assert_eq!(
+        second_run.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/ch-general-r2")
+    );
+
+    // 3. Worktree setup failure on `broken` (non-git dir) falls back to ReadReviewReply in
+    //    `not_a_repo`, syncs the actual cwd/profile/branch=None back to the Hub, and starts a
+    //    fresh session (resume_existing == false).
+    let broken_msg = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "broken".to_string(),
+            channel: "general".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac edit broken project".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(broken_msg.seq - 1),
+        })
+        .await?;
+
+    let all_calls = mock.recorded_calls();
+    assert_eq!(all_calls.len(), 3);
+    assert_eq!(
+        all_calls[2].permission_profile,
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(all_calls[2].cwd, not_a_repo);
+    assert!(!all_calls[2].resume_existing);
+
+    let broken_routes = server
+        .store
+        .list_session_routes(DispatchRouteFilter {
+            project_slug: Some("broken".to_string()),
+            agent_id: Some("opus-mac".to_string()),
+            scope_key: Some("channel:general".to_string()),
+        })
+        .await?;
+    assert_eq!(broken_routes.len(), 1);
+    assert_eq!(
+        broken_routes[0].permission_profile,
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(broken_routes[0].cwd, not_a_repo.to_string_lossy());
+    assert_eq!(broken_routes[0].worktree_branch, None);
+
+    let broken_runs = server
+        .store
+        .list_dispatch_runs(Some("broken"), Some("opus-mac"), 10)
+        .await?;
+    let broken_run = broken_runs
+        .iter()
+        .find(|r| r.trigger_seq == broken_msg.seq)
+        .unwrap();
+    assert_eq!(
+        broken_run.permission_profile,
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(broken_run.worktree_branch, None);
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}

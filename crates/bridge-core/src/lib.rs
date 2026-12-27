@@ -78,9 +78,9 @@ pub use store::{
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage,
     ProjectDispatchSettingsPatch, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
     ReleaseItem, ReleaseLock, ReviewQueueFilter, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview,
-    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, WAKEUP_EXTERNAL_REF_PREFIX,
-    thread_channel, thread_op_external_ref, validate_target_date,
+    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateDispatchRunWorkspace, UpdateItem,
+    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
+    WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref, validate_target_date,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,

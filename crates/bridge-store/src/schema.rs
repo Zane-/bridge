@@ -626,6 +626,10 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
             "cancel_requested_by",
             "ALTER TABLE dispatch_runs ADD COLUMN cancel_requested_by TEXT",
         ),
+        (
+            "worktree_branch",
+            "ALTER TABLE dispatch_runs ADD COLUMN worktree_branch TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {

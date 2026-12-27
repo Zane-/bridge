@@ -198,6 +198,7 @@ pub(crate) async fn handle_git_branch(
         "branch": created.branch,
         "base": created.base,
         "base_sha": created.base_sha,
+        "next_step": format!("git checkout {}", created.branch),
     }))
 }
 

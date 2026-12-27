@@ -95,6 +95,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("hijack".to_string()),
             error: None,
             expected_agent_id: Some("neon-mac".to_string()),
+            worktree_branch: None,
             usage: None,
         })
         .await
@@ -114,6 +115,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("replied".to_string()),
             error: None,
             expected_agent_id: Some("opus-mac".to_string()),
+            worktree_branch: None,
             usage: None,
         })
         .await
@@ -149,6 +151,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: None,
             error: None,
             expected_agent_id: None,
+            worktree_branch: None,
             usage: None,
         })
         .await
@@ -316,18 +319,41 @@ async fn dispatch_runs_record_immutable_worktree_branch_across_route_rotation() 
             summary: None,
             error: None,
             expected_agent_id: None,
+            worktree_branch: None,
             usage: None,
         })
         .await
         .expect("complete run 1");
 
-    // Second turn on the same route rotates to a fresh branch.
+    // Second turn claims under the old branch, rotates post-claim, and records the final rotated
+    // branch on completion without overwriting run 1's immutable branch.
     let mut claim2 = sample_claim("opus-mac", "thread:rot", 102, "worker-1");
-    claim2.worktree_branch = Some("bridge/opus-mac/thread-rot-r2".to_string());
+    claim2.worktree_branch = Some("bridge/opus-mac/thread-rot".to_string());
     let out2 = store.claim_dispatch(claim2).await.expect("claim 2");
     let run2 = out2.run.expect("run 2");
+    let (done_run2, done_route2) = store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run2.id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: Some(102),
+            human_triggered: true,
+            summary: None,
+            error: None,
+            expected_agent_id: None,
+            worktree_branch: Some("bridge/opus-mac/thread-rot-r2".to_string()),
+            usage: None,
+        })
+        .await
+        .expect("complete run 2");
     assert_eq!(
-        run2.worktree_branch.as_deref(),
+        done_run2.worktree_branch.as_deref(),
+        Some("bridge/opus-mac/thread-rot-r2")
+    );
+    assert_eq!(
+        done_route2.worktree_branch.as_deref(),
         Some("bridge/opus-mac/thread-rot-r2")
     );
 

@@ -718,7 +718,7 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_git_branch",
-            "Create a fresh local bridge/<agent_id>/<name> branch off the project's default branch hub-side (refreshes origin/<base> best-effort, never overwrites existing branches, never force-pushes). Non-admin agents may only create branches under their own bridge/<agent_id>/ namespace.",
+            "Create a fresh local bridge/<agent_id>/<name> branch ref off the project's default branch hub-side (refreshes origin/<base> best-effort, never overwrites existing branches, never force-pushes). Does not check out the branch automatically — run `git checkout <branch>` in your worktree before committing. Non-admin agents may only create branches under their own bridge/<agent_id>/ namespace.",
             json!({
                 "type": "object",
                 "properties": {

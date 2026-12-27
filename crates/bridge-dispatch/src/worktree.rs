@@ -6,9 +6,13 @@
 //! the operator's primary checkout.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+/// Maximum time allowed for the best-effort `git fetch origin <default>` before reusing a worktree.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Errors returned while provisioning or cleaning up an isolated git worktree.
 #[derive(Debug, Error)]
@@ -205,6 +209,8 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .output()
         .map_err(|source| WorktreeError::Io {
             context: format!("spawn git {}", args.join(" ")),
@@ -218,6 +224,55 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn run_git_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> Result<(), WorktreeError> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|source| WorktreeError::Io {
+            context: format!("spawn git {}", args.join(" ")),
+            source,
+        })?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(WorktreeError::GitCommand {
+                    args: args.join(" "),
+                    stderr: format!("exited with {status}"),
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WorktreeError::GitCommand {
+                        args: args.join(" "),
+                        stderr: format!("timed out after {}s", timeout.as_secs()),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WorktreeError::Io {
+                    context: format!("wait git {}", args.join(" ")),
+                    source,
+                });
+            }
+        }
+    }
 }
 
 fn resolve_base_ref(repo_root: &Path) -> Result<String, WorktreeError> {
@@ -277,9 +332,10 @@ fn next_fresh_branch_name(
 fn refresh_default_branch_ref(repo_root: &Path, default_branch: &str) {
     if run_git(repo_root, &["remote", "get-url", "origin"]).is_ok() {
         let refspec = format!("+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}");
-        let _ = run_git(
+        let _ = run_git_with_timeout(
             repo_root,
             &["fetch", "--no-tags", "--quiet", "origin", &refspec],
+            FETCH_TIMEOUT,
         );
     }
 }
@@ -306,6 +362,23 @@ fn resolve_default_base_commit(repo_root: &Path, default_branch: &str) -> Option
     None
 }
 
+/// Returns `true` when `head_sha` sits directly on `base_sha`'s first-parent line — i.e. the
+/// branch has zero commits of its own since it was branched off `default_branch` (even if
+/// `origin/<default_branch>` later advanced with other PRs). A branch tip merged via a merge
+/// commit enters `base_sha` through a second parent and is therefore NOT on the first-parent line.
+fn is_on_first_parent_line(worktree_path: &Path, head_sha: &str, base_sha: &str) -> bool {
+    let Ok(out) = run_git(worktree_path, &["rev-list", "--first-parent", base_sha]) else {
+        // Fail safe: if rev-list fails, avoid rotating or falsely claiming the branch is merged.
+        return true;
+    };
+    out.lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(head_sha))
+}
+
+/// Checks whether an existing `bridge/*` worktree's `HEAD` was merged into `origin/<default>`
+/// via a merge commit (default `bridge_pr_merge` method) and rotates it onto a fresh `-rN` branch
+/// when clean. Note: squash and rebase merges do not preserve commit ancestry and stay on their
+/// branch until the agent cuts a fresh one with `bridge_git_branch`.
 fn maybe_rotate_merged_worktree(
     repo_root: &Path,
     worktree_path: &Path,
@@ -329,8 +402,9 @@ fn maybe_rotate_merged_worktree(
         return (current_branch.to_string(), None, None);
     };
     let head_sha = head_raw.trim().to_ascii_lowercase();
-    // Do not rotate a brand-new branch sitting directly at `origin/<default>` with zero commits.
-    if head_sha == base_sha {
+    // Do not rotate or warn on a branch with zero commits of its own — whether main stayed put
+    // (`head_sha == base_sha`) or advanced with other PRs (`head_sha` on main's first-parent line).
+    if head_sha == base_sha || is_on_first_parent_line(worktree_path, &head_sha, &base_sha) {
         return (current_branch.to_string(), None, None);
     }
     let is_merged = run_git(

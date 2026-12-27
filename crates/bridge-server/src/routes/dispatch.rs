@@ -382,6 +382,8 @@ pub struct CompleteRunRequest {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
     pub usage: Option<RunUsage>,
 }
 
@@ -412,6 +414,7 @@ pub async fn complete_run(
             summary: body.summary,
             error: body.error,
             expected_agent_id,
+            worktree_branch: body.worktree_branch,
             usage: body.usage,
         })
         .await?;

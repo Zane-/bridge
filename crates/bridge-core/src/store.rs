@@ -664,6 +664,9 @@ pub struct CompleteDispatchRun {
     /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
     #[serde(default)]
     pub expected_agent_id: Option<String>,
+    /// Optional final worktree branch if rotated after claim (updates both the run and route).
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
     /// Final usage totals reported by the driver, if any.
     #[serde(default)]
     pub usage: Option<RunUsage>,

@@ -2108,15 +2108,39 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
     assert_eq!(wt1_again.rotated_from, None);
     assert_eq!(wt1_again.dirty_warning, None);
 
+    // 1b. Regression test for review #9cf8166b: advance origin/main while wt1 still has ZERO
+    //     commits of its own. Both clean AND dirty reuses MUST NOT treat the branch as merged.
+    let merger = tmp.join("merger");
+    std::fs::create_dir_all(&merger).expect("mkdir merger");
+    run(&merger, &["clone", origin.to_str().expect("utf8"), "."]);
+    std::fs::write(merger.join("other.txt"), "unrelated pr on main\n").expect("write other");
+    run(&merger, &["add", "."]);
+    run(&merger, &["commit", "-m", "advance main"]);
+    run(&merger, &["push", "origin", "main"]);
+
+    let wt_zero_clean =
+        ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "thread:rot1", "main")
+            .expect("zero-commit clean reuse after main advance");
+    assert_eq!(wt_zero_clean.branch, orig_branch);
+    assert_eq!(wt_zero_clean.rotated_from, None);
+    assert_eq!(wt_zero_clean.dirty_warning, None);
+
+    std::fs::write(wt1.path.join("uncommitted.txt"), "draft edits\n").expect("write draft");
+    let wt_zero_dirty =
+        ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "thread:rot1", "main")
+            .expect("zero-commit dirty reuse after main advance");
+    assert_eq!(wt_zero_dirty.branch, orig_branch);
+    assert_eq!(wt_zero_dirty.rotated_from, None);
+    assert_eq!(wt_zero_dirty.dirty_warning, None);
+    assert!(wt1.path.join("uncommitted.txt").exists());
+    std::fs::remove_file(wt1.path.join("uncommitted.txt")).expect("clean draft");
+
     // 2. Commit on the worktree branch and merge it into origin/main via a second clone.
     std::fs::write(wt1.path.join("feature.txt"), "feature\n").expect("write feature");
     run(&wt1.path, &["add", "."]);
     run(&wt1.path, &["commit", "-m", "add feature"]);
     run(&wt1.path, &["push", "origin", &orig_branch]);
 
-    let merger = tmp.join("merger");
-    std::fs::create_dir_all(&merger).expect("mkdir merger");
-    run(&merger, &["clone", origin.to_str().expect("utf8"), "."]);
     run(&merger, &["fetch", "origin", &orig_branch]);
     run(
         &merger,

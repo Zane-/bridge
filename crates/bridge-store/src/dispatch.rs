@@ -1156,6 +1156,7 @@ pub(crate) fn claim_dispatch(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn complete_dispatch_run(
     conn: &mut Connection,
     input: &CompleteDispatchRun,
@@ -1187,14 +1188,24 @@ pub(crate) fn complete_dispatch_run(
     };
     let summary = clean(&input.summary);
     let error = clean(&input.error);
+    let final_branch = clean(&input.worktree_branch);
 
     let duration_ms = crate::runs::duration_ms(&existing_run.started_at, &now);
     let state = input.run_state.as_str();
     tx.execute(
         "UPDATE dispatch_runs
-         SET state = ?1, summary = ?2, error = ?3, finished_at = ?4, duration_ms = ?5
-         WHERE id = ?6",
-        params![state, summary, error, now, duration_ms, run_id],
+         SET state = ?1, summary = ?2, error = ?3, finished_at = ?4, duration_ms = ?5,
+             worktree_branch = COALESCE(?6, worktree_branch)
+         WHERE id = ?7",
+        params![
+            state,
+            summary,
+            error,
+            now,
+            duration_ms,
+            final_branch,
+            run_id
+        ],
     )
     .map_err(|err| map_sqlite_err("update dispatch_run completion", &err))?;
     let events = crate::runs::record_completion_events(
@@ -1241,8 +1252,9 @@ pub(crate) fn complete_dispatch_run(
         "UPDATE session_routes
          SET state = ?1, session_id = ?2, turn_count = ?3,
              consecutive_agent_turns = ?4, last_dispatched_seq = ?5,
-             last_error = ?6, updated_at = ?7
-         WHERE id = ?8",
+             last_error = ?6, updated_at = ?7,
+             worktree_branch = COALESCE(?8, worktree_branch)
+         WHERE id = ?9",
         params![
             input.session_state.as_str(),
             next_session_id,
@@ -1251,6 +1263,7 @@ pub(crate) fn complete_dispatch_run(
             next_seq,
             error,
             now,
+            final_branch,
             route.id,
         ],
     )

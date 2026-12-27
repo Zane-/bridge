@@ -40,7 +40,7 @@ export function Badge({ label, tone = 'neutral', icon, mono = false, style }: Ba
           backgroundColor: palette.bg,
           borderWidth: 1,
           borderColor: palette.border,
-          alignSelf: 'flex-start',
+          flexShrink: 0,
         },
         style,
       ]}

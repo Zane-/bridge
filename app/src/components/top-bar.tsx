@@ -1,10 +1,8 @@
-import { Image } from 'expo-image';
 import { usePathname, useRouter } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { formatClockTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
@@ -13,14 +11,13 @@ import { ChatSearchInlineBar, ChatSearchTriggerButton } from './chat-search-bar'
 import { FilesViewModal } from './files-view-modal';
 import { Icon } from './icon';
 import { NotificationBellButton } from './notification-bell';
+import { ProjectIcon } from './project-icon';
 import { ProjectPickerModal } from './project-picker-modal';
 
-const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
-
 export function TopBar({
-  showBrand = true,
   showChatSearch,
 }: {
+  /** Retained for caller compatibility; brand icon now lives inside the project switcher. */
   showBrand?: boolean;
   showChatSearch?: boolean;
 }) {
@@ -30,7 +27,6 @@ export function TopBar({
     agents,
     caller,
     connectionState,
-    lastSyncedAt,
     projects,
   } = useBridgeStore();
   const insets = useSafeAreaInsets();
@@ -50,12 +46,20 @@ export function TopBar({
   }, [chatSearchEnabled, searchOpen]);
 
   const onlineCount = agents.filter((a) => a.online).length;
-  const isLive = connectionState === 'live';
-  const freshnessText = isLive
-    ? 'Live'
-    : lastSyncedAt
-      ? `Last updated ${formatClockTime(lastSyncedAt)}`
-      : 'Connecting…';
+  const connectionDotColor =
+    connectionState === 'live'
+      ? colors.success
+      : connectionState === 'offline'
+        ? colors.danger
+        : colors.warning;
+  const connectionStatusLabel =
+    connectionState === 'live'
+      ? 'Stream Live'
+      : connectionState === 'offline'
+        ? 'Offline'
+        : connectionState === 'reconnecting'
+          ? 'Reconnecting'
+          : 'Connecting';
 
   return (
     <>
@@ -86,38 +90,48 @@ export function TopBar({
               gap: spacing.sm,
             }}
           >
-            {/* Left: Brand emblem + Project switcher pill */}
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
-              {showBrand ? (
-                <Image
-                  source={BRIDGE_EMBLEM}
-                  style={{ width: 28, height: 28, borderRadius: 8 }}
-                  contentFit="cover"
-                />
-              ) : null}
+            {/* Left: Combined Project Icon + Switcher Pill + Files Index */}
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.sm,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Switch project"
+                accessibilityLabel={`Switch project (${activeProject?.name || activeProject?.slug || 'Bridge'})`}
                 onPress={() => setPickerOpen(true)}
                 style={({ pressed }) => ({
                   flexDirection: 'row',
                   alignItems: 'center',
-                  gap: 6,
-                  minHeight: 36,
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: 6,
+                  gap: 7,
+                  minHeight: 38,
+                  paddingLeft: 7,
+                  paddingRight: spacing.sm + 4,
+                  paddingVertical: 5,
                   borderRadius: radius.full,
                   backgroundColor: colors.surfaceRaised,
                   borderWidth: 1,
                   borderColor: colors.border,
                   opacity: pressed ? 0.75 : 1,
                   flexShrink: 1,
-                  maxWidth: chatSearchEnabled ? 132 : 168,
+                  maxWidth: chatSearchEnabled ? 196 : 236,
                 })}
               >
+                <ProjectIcon
+                  slug={activeProject?.slug || 'bridge'}
+                  name={activeProject?.name || 'Bridge'}
+                  size={24}
+                />
                 <Text
                   numberOfLines={1}
-                  style={[typography.subhead, { color: colors.text, fontWeight: '600', flexShrink: 1 }]}
+                  style={[
+                    typography.subhead,
+                    { color: colors.text, fontWeight: '600', flexShrink: 1 },
+                  ]}
                 >
                   {activeProject?.name || activeProject?.slug || 'Bridge'}
                 </Text>
@@ -126,15 +140,15 @@ export function TopBar({
                 ) : null}
               </Pressable>
 
-              {/* Project-level searchable Files index (right of project switcher) */}
+              {/* Project-level searchable Files index */}
               {activeProject?.slug ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Project files"
                   onPress={() => setFilesOpen(true)}
                   style={({ pressed }) => ({
-                    width: 36,
-                    height: 36,
+                    width: 38,
+                    height: 38,
                     flexShrink: 0,
                     borderRadius: radius.full,
                     backgroundColor:
@@ -152,44 +166,9 @@ export function TopBar({
                   />
                 </Pressable>
               ) : null}
-
-              {/* Honest freshness status */}
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  paddingHorizontal: spacing.sm,
-                  paddingVertical: 4,
-                  borderRadius: radius.full,
-                  backgroundColor: isLive ? colors.successSoft : colors.warningSoft,
-                  borderWidth: 1,
-                  borderColor: isLive ? colors.successBorder : colors.warningBorder,
-                  flexShrink: 1,
-                }}
-              >
-                <View
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: 4,
-                    backgroundColor: isLive ? colors.success : colors.warning,
-                  }}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    typography.caption,
-                    typography.tabular,
-                    { color: isLive ? colors.success : colors.warning, fontWeight: '600' },
-                  ]}
-                >
-                  {freshnessText}
-                </Text>
-              </View>
             </View>
 
-            {/* Right: Contextual Chat Search + Notification Bell + Hub & Settings Avatar Pill */}
+            {/* Right: Contextual Chat Search + Notification Bell + Hub & Settings Avatar Pill (with live status dot) */}
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
               {chatSearchEnabled ? (
                 <ChatSearchTriggerButton
@@ -200,7 +179,7 @@ export function TopBar({
               <NotificationBellButton />
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Open Hub and Settings"
+                accessibilityLabel={`Open Hub and Settings (${connectionStatusLabel})`}
                 onPress={() => router.push('/hub')}
                 style={({ pressed }) => ({
                   flexDirection: 'row',
@@ -229,7 +208,7 @@ export function TopBar({
                   name={caller?.agent_id || 'Bridge'}
                   agentId={caller?.agent_id}
                   size={30}
-                  online={isLive}
+                  statusColor={connectionDotColor}
                   isAdmin={caller?.role === 'admin'}
                 />
               </Pressable>

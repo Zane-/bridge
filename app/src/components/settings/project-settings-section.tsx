@@ -3,6 +3,7 @@ import { Pressable, Text, View } from 'react-native';
 
 import { AutopilotsView } from '@/components/autopilots-view';
 import { Icon } from '@/components/icon';
+import { ProjectIcon } from '@/components/project-icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Project, ProjectDispatchSettings } from '@/types/bridge';
@@ -263,8 +264,7 @@ export function ProjectSettingsSection({
               <SettingsRow
                 key={project.slug}
                 isFirst={idx === 0}
-                icon="code-branch"
-                iconTone={isActive ? 'accent' : 'neutral'}
+                leading={<ProjectIcon slug={project.slug} name={project.name} size={34} />}
                 title={project.name}
                 subtitle={buildProjectSubtitle(project, settings)}
                 badge={badge}

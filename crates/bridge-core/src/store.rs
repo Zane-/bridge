@@ -29,6 +29,9 @@ pub const SYSTEM_AUTHOR_ID: &str = "bridge";
 /// Prefix for `[Unblocked]` wakeup messages: `wakeup:<dependent_item_id>:<closed_blocker_id>`.
 pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 
+/// Prefix for `[Auto-Completed]` audit messages posted when all linked work finishes.
+pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
+
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
 pub fn thread_op_external_ref(thread_id: &str) -> String {

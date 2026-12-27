@@ -176,7 +176,7 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
                 .unwrap_or("your isolated worktree branch");
             let _ = writeln!(
                 out,
-                "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create`), upload mockups/attachments, and submit structured reviews.",
+                "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create` — always pass `item_id` or `parent_id`, or include `Closes <item-id>` in the PR body so Bridge auto-completes the task when the PR merges), upload mockups/attachments, and submit structured reviews.",
                 agent = input.agent_id
             );
             let _ = writeln!(

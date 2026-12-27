@@ -3,7 +3,6 @@ import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
-  RefreshControl,
   ScrollView,
   Text,
   View,
@@ -12,6 +11,7 @@ import {
 import { ActiveRunPill } from '@/components/active-run-pill';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
+import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
@@ -209,15 +209,10 @@ export function ReviewsScreen() {
   ];
 
   return (
-    <ScrollView
+    <BridgeRefreshScrollView
       contentInsetAdjustmentBehavior="automatic"
-      refreshControl={
-        <RefreshControl
-          refreshing={loading}
-          onRefresh={() => void refreshAll()}
-          tintColor={colors.accent}
-        />
-      }
+      refreshing={loading}
+      onRefresh={() => refreshAll()}
       style={{ flex: 1, backgroundColor: colors.canvas }}
       contentContainerStyle={{
         padding: spacing.lg,
@@ -720,6 +715,6 @@ export function ReviewsScreen() {
           })}
         </View>
       )}
-    </ScrollView>
+    </BridgeRefreshScrollView>
   );
 }

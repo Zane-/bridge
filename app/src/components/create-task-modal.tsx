@@ -12,6 +12,8 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
+import { type DropdownOption, SearchableDropdown } from '@/components/searchable-dropdown';
+import { formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ItemKind, Priority, WorkItem } from '@/types/bridge';
@@ -42,6 +44,7 @@ export function CreateTaskModal({
   const [milestoneId, setMilestoneId] = useState<string | null>(initialMilestoneId ?? null);
   const [description, setDescription] = useState('');
   const [acLines, setAcLines] = useState('');
+  const [openDropdown, setOpenDropdown] = useState<'milestone' | 'parent' | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -53,6 +56,7 @@ export function CreateTaskModal({
       setMilestoneId(initialMilestoneId ?? null);
       setDescription('');
       setAcLines('');
+      setOpenDropdown(null);
     }
   }, [visible, initialParentId, initialMilestoneId]);
 
@@ -68,13 +72,68 @@ export function CreateTaskModal({
 
   const eligibleParents = useMemo(
     () =>
-      items.filter(
-        (i) =>
-          (!activeProjectSlug || i.project_slug === activeProjectSlug) &&
-          !i.parent_id &&
-          !i.external_readonly,
-      ),
-    [items, activeProjectSlug],
+      items
+        .filter(
+          (i) =>
+            (!activeProjectSlug || i.project_slug === activeProjectSlug) &&
+            !i.parent_id &&
+            !i.external_readonly &&
+            ((i.status !== 'merged' && i.status !== 'closed') || i.id === parentId),
+        )
+        .sort((a, b) => {
+          const pa = PRIORITY_ORDER[a.priority] ?? 9;
+          const pb = PRIORITY_ORDER[b.priority] ?? 9;
+          if (pa !== pb) return pa - pb;
+          return b.updated_at.localeCompare(a.updated_at);
+        }),
+    [items, activeProjectSlug, parentId],
+  );
+
+  const milestoneOptions = useMemo<DropdownOption[]>(
+    () => [
+      { value: null, label: 'Unscheduled', subtitle: 'Not assigned to a milestone' },
+      ...eligibleMilestones.map((m) => ({
+        value: m.id,
+        label: m.title,
+        subtitle:
+          m.counts.total > 0
+            ? `${m.counts.done}/${m.counts.total} shipped`
+            : m.target_date
+              ? `Target ${m.target_date}`
+              : undefined,
+        badge: {
+          label: m.status === 'active' ? 'Active' : m.status === 'completed' ? 'Done' : 'Planned',
+          tone:
+            m.status === 'active'
+              ? ('accent' as const)
+              : m.status === 'completed'
+                ? ('success' as const)
+                : ('neutral' as const),
+        },
+      })),
+    ],
+    [eligibleMilestones],
+  );
+
+  const parentOptions = useMemo<DropdownOption[]>(
+    () => [
+      { value: null, label: 'None (top-level)', subtitle: 'Standalone work item' },
+      ...eligibleParents.map((p) => ({
+        value: p.id,
+        label: p.title,
+        subtitle: `${p.kind} · ${formatStatusLabel(p.status)}`,
+        badge: {
+          label: p.priority,
+          tone:
+            p.priority === 'P0'
+              ? ('danger' as const)
+              : p.priority === 'P1'
+                ? ('warning' as const)
+                : ('muted' as const),
+        },
+      })),
+    ],
+    [eligibleParents],
   );
 
   const handleCreate = async () => {
@@ -162,6 +221,7 @@ export function CreateTaskModal({
           </View>
 
           <ScrollView
+            nestedScrollEnabled
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
           >
@@ -273,60 +333,18 @@ export function CreateTaskModal({
                 <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                   MILESTONE (OPTIONAL)
                 </Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ gap: 6 }}
-                >
-                  <Pressable
-                    onPress={() => setMilestoneId(null)}
-                    style={{
-                      paddingHorizontal: spacing.sm,
-                      paddingVertical: 6,
-                      borderRadius: radius.sm,
-                      backgroundColor: milestoneId === null ? colors.accentSoft : colors.surfaceRaised,
-                      borderWidth: 1,
-                      borderColor: milestoneId === null ? colors.accentBorder : colors.border,
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.caption,
-                        { color: milestoneId === null ? colors.accent : colors.textSecondary },
-                      ]}
-                    >
-                      Unscheduled
-                    </Text>
-                  </Pressable>
-                  {eligibleMilestones.map((m) => {
-                    const selected = milestoneId === m.id;
-                    return (
-                      <Pressable
-                        key={m.id}
-                        onPress={() => setMilestoneId(m.id)}
-                        style={{
-                          paddingHorizontal: spacing.sm,
-                          paddingVertical: 6,
-                          borderRadius: radius.sm,
-                          maxWidth: 200,
-                          backgroundColor: selected ? colors.accentSoft : colors.surfaceRaised,
-                          borderWidth: 1,
-                          borderColor: selected ? colors.accentBorder : colors.border,
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            typography.caption,
-                            { color: selected ? colors.accent : colors.textSecondary },
-                          ]}
-                        >
-                          {m.title}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
+                <SearchableDropdown
+                  options={milestoneOptions}
+                  value={milestoneId}
+                  onChange={setMilestoneId}
+                  placeholder="Unscheduled"
+                  searchPlaceholder="Search milestones…"
+                  accessibilityLabel="Select milestone"
+                  open={openDropdown === 'milestone'}
+                  onToggleOpen={() =>
+                    setOpenDropdown((prev) => (prev === 'milestone' ? null : 'milestone'))
+                  }
+                />
               </View>
             ) : null}
 
@@ -336,60 +354,18 @@ export function CreateTaskModal({
                 <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                   PARENT TASK (OPTIONAL · 1-LEVEL MAX)
                 </Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ gap: 6 }}
-                >
-                  <Pressable
-                    onPress={() => setParentId(null)}
-                    style={{
-                      paddingHorizontal: spacing.sm,
-                      paddingVertical: 6,
-                      borderRadius: radius.sm,
-                      backgroundColor: parentId === null ? colors.accentSoft : colors.surfaceRaised,
-                      borderWidth: 1,
-                      borderColor: parentId === null ? colors.accentBorder : colors.border,
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.caption,
-                        { color: parentId === null ? colors.accent : colors.textSecondary },
-                      ]}
-                    >
-                      None (top-level)
-                    </Text>
-                  </Pressable>
-                  {eligibleParents.slice(0, 12).map((p) => {
-                    const selected = parentId === p.id;
-                    return (
-                      <Pressable
-                        key={p.id}
-                        onPress={() => setParentId(p.id)}
-                        style={{
-                          paddingHorizontal: spacing.sm,
-                          paddingVertical: 6,
-                          borderRadius: radius.sm,
-                          maxWidth: 200,
-                          backgroundColor: selected ? colors.accentSoft : colors.surfaceRaised,
-                          borderWidth: 1,
-                          borderColor: selected ? colors.accentBorder : colors.border,
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            typography.caption,
-                            { color: selected ? colors.accent : colors.textSecondary },
-                          ]}
-                        >
-                          {p.title}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
+                <SearchableDropdown
+                  options={parentOptions}
+                  value={parentId}
+                  onChange={setParentId}
+                  placeholder="None (top-level)"
+                  searchPlaceholder="Search parent tasks…"
+                  accessibilityLabel="Select parent task"
+                  open={openDropdown === 'parent'}
+                  onToggleOpen={() =>
+                    setOpenDropdown((prev) => (prev === 'parent' ? null : 'parent'))
+                  }
+                />
               </View>
             ) : null}
 

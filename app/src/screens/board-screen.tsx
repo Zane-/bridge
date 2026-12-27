@@ -2,7 +2,6 @@ import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
-  RefreshControl,
   ScrollView,
   Text,
   useWindowDimensions,
@@ -13,6 +12,7 @@ import { ActiveRunPill } from '@/components/active-run-pill';
 import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { Icon } from '@/components/icon';
 import { MilestoneEditorModal } from '@/components/milestone-editor-modal';
@@ -664,15 +664,10 @@ export function BoardScreen() {
           onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
         />
       ) : (
-      <ScrollView
+      <BridgeRefreshScrollView
         contentInsetAdjustmentBehavior="automatic"
-        refreshControl={
-          <RefreshControl
-            refreshing={loading}
-            onRefresh={() => void refreshAll()}
-            tintColor={colors.accent}
-          />
-        }
+        refreshing={loading}
+        onRefresh={() => refreshAll()}
         contentContainerStyle={{
           padding: spacing.lg,
           paddingBottom: spacing.xxl + 24,
@@ -703,7 +698,7 @@ export function BoardScreen() {
         ) : (
           segmentItems.map(renderWorkCard)
         )}
-      </ScrollView>
+      </BridgeRefreshScrollView>
       )}
 
       {modals}

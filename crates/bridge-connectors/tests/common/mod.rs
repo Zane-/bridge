@@ -241,6 +241,11 @@ impl BridgeStore for InMemoryStore {
         if let Some(v) = patch.is_draft {
             item.is_draft = v;
         }
+        if patch.clear_parent {
+            item.parent_id = None;
+        } else if let Some(v) = patch.parent_id {
+            item.parent_id = Some(v);
+        }
         item.updated_at = now_rfc3339();
         let cloned = item.clone();
         let _ = self.tx.send(HubEvent::ItemUpdated(cloned.clone()));

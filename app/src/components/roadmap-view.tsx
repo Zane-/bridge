@@ -2,8 +2,6 @@ import { useRouter } from 'expo-router';
 import React, { useMemo, useState } from 'react';
 import {
   Pressable,
-  RefreshControl,
-  ScrollView,
   Text,
   View,
 } from 'react-native';
@@ -11,6 +9,7 @@ import {
 import { ActiveRunPill } from '@/components/active-run-pill';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { Icon } from '@/components/icon';
 import { formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
@@ -453,15 +452,10 @@ export function RoadmapView({
   };
 
   return (
-    <ScrollView
+    <BridgeRefreshScrollView
       contentInsetAdjustmentBehavior="automatic"
-      refreshControl={
-        <RefreshControl
-          refreshing={loading}
-          onRefresh={() => void refreshAll()}
-          tintColor={colors.accent}
-        />
-      }
+      refreshing={loading}
+      onRefresh={() => refreshAll()}
       contentContainerStyle={{
         padding: spacing.lg,
         paddingBottom: spacing.xxl + 32,
@@ -920,6 +914,6 @@ export function RoadmapView({
           </View>
         )}
       </View>
-    </ScrollView>
+    </BridgeRefreshScrollView>
   );
 }

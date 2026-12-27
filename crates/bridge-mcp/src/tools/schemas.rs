@@ -742,7 +742,8 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
                     "body": { "type": "string", "description": "Markdown PR body." },
                     "base": { "type": "string", "description": "Target base branch (defaults to project.default_branch, usually 'main')." },
                     "draft": { "type": "boolean", "description": "Create as a draft PR (default true)." },
-                    "item_id": { "type": "string", "description": "Optional Bridge work item ID in the same project to attach pr_number/pr_url/branch/head_sha." }
+                    "item_id": { "type": "string", "description": "Optional Bridge work item ID in the same project to attach pr_number/pr_url/branch/head_sha (if that item already tracks another PR, creates a child PR linked under it)." },
+                    "parent_id": { "type": "string", "description": "Optional top-level parent Bridge task ID to link the created PR under so the parent auto-completes when all child PRs merge." }
                 },
                 "required": ["project", "head", "title"],
                 "additionalProperties": false

@@ -635,9 +635,196 @@ fn parse_shorthand_meta(after_at: &str) -> Option<(Option<String>, Option<String
     Some((Some(reviewer.to_string()), Some(sha_raw.to_string())))
 }
 
+/// Returns `true` if `s` is a canonical 36-char lowercase/uppercase UUID (`8-4-4-4-12` hex).
+fn is_canonical_uuid(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parses a single Bridge work-item ID token (either a full UUID or an exact 8-hex-char prefix,
+/// rejecting longer hex strings such as 40-char git SHAs and short numeric GitHub issue IDs).
+fn parse_bridge_item_id_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.'
+            )
+    });
+    let mut s = trimmed;
+    for prefix in [
+        "bridge://item/",
+        "/item/",
+        "item:",
+        "task:",
+        "parent:",
+        "bridge-item:",
+        "#",
+    ] {
+        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = &s[prefix.len()..];
+            s = s.trim_start_matches(['#', ' ']);
+        }
+    }
+    // Strip trailing punctuation left after URL/path extraction.
+    let s = s.trim_end_matches(['/', ')', ']', ',', '.', ';', ':']);
+    if is_canonical_uuid(s) {
+        return Some(s.to_ascii_lowercase());
+    }
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(s.to_ascii_lowercase());
+    }
+    None
+}
+
+fn is_closing_keyword(word: &str) -> bool {
+    let clean = word
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "close"
+            | "closes"
+            | "closed"
+            | "fix"
+            | "fixes"
+            | "fixed"
+            | "resolve"
+            | "resolves"
+            | "resolved"
+            | "complete"
+            | "completes"
+            | "completed"
+    )
+}
+
+fn push_unique(out: &mut Vec<String>, id: String) {
+    if !out.contains(&id) {
+        out.push(id);
+    }
+}
+
+/// Extracts Bridge work-item IDs (full UUIDs or exact 8-hex-char prefixes) explicitly referenced
+/// by closing directives (`Closes`, `Fixes`, `Resolves`, `Completes`) in a PR body.
+///
+/// Supports lists such as `Closes b29202c7, 1a78a2a5 and 09b04de0` or
+/// `Fixes bridge://item/b29202c7-...` while ignoring GitHub issue numbers (`#123`) and commit SHAs.
+pub(crate) fn extract_closing_item_refs(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut idx = 0;
+        while idx < tokens.len() {
+            if !is_closing_keyword(tokens[idx]) {
+                idx += 1;
+                continue;
+            }
+            let mut cursor = idx + 1;
+            let mut matched_any = false;
+            while cursor < tokens.len() {
+                let tok = tokens[cursor];
+                let lower = tok.trim_matches([',', ';', ':']).to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "and" | "&" | "item" | "items" | "task" | "tasks"
+                ) {
+                    cursor += 1;
+                    continue;
+                }
+                // Split inline comma lists without spaces like `b29202c7,1a78a2a5`.
+                let mut sub_matched = false;
+                for piece in tok.split(',') {
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    if let Some(id) = parse_bridge_item_id_token(piece) {
+                        push_unique(&mut out, id);
+                        matched_any = true;
+                        sub_matched = true;
+                    }
+                }
+                if sub_matched {
+                    cursor += 1;
+                    // Continue scanning if token ended with comma or next token is `and`/`&`/id.
+                    continue;
+                }
+                break;
+            }
+            idx = if matched_any { cursor } else { idx + 1 };
+        }
+    }
+    out
+}
+
+/// Extracts a single Bridge parent work-item reference from a PR's branch name or body:
+/// 1. Branch segment `item-<uuid-or-8hex>` (e.g. `bridge/neon-mac/item-621755a7`),
+/// 2. Explicit `Parent:` / `Item:` / `Task:` / `Bridge-Item:` line or `bridge://item/<id>` link,
+/// 3. Unambiguous single closing reference (`Closes <id>` when exactly one ref is listed).
+pub(crate) fn extract_linked_item_ref(branch: &str, body: &str) -> Option<String> {
+    for segment in branch.split('/') {
+        if segment.len() >= 13 && segment[..5].eq_ignore_ascii_case("item-") {
+            let rest = &segment[5..];
+            if rest.len() >= 36 && is_canonical_uuid(&rest[..36]) {
+                let trailing = rest.as_bytes().get(36);
+                if trailing.is_none() || matches!(trailing, Some(b'-' | b'_')) {
+                    return Some(rest[..36].to_ascii_lowercase());
+                }
+            }
+            if rest.len() >= 8 && rest[..8].bytes().all(|b| b.is_ascii_hexdigit()) {
+                let trailing = rest.as_bytes().get(8);
+                if trailing.is_none() || matches!(trailing, Some(b'-' | b'_')) {
+                    return Some(rest[..8].to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    for line in body.lines() {
+        let trimmed = line.trim().trim_start_matches(['-', '*', '>', ' ']);
+        for label in ["parent:", "bridge-item:", "item:", "task:"] {
+            if trimmed.len() > label.len() && trimmed[..label.len()].eq_ignore_ascii_case(label) {
+                let rest = trimmed[label.len()..].trim();
+                if let Some(first) = rest.split_whitespace().next()
+                    && let Some(id) = parse_bridge_item_id_token(first)
+                {
+                    return Some(id);
+                }
+            }
+        }
+        for tok in trimmed.split_whitespace() {
+            if tok.to_ascii_lowercase().contains("bridge://item/")
+                && let Some(id) = parse_bridge_item_id_token(tok)
+            {
+                return Some(id);
+            }
+        }
+    }
+
+    let closing = extract_closing_item_refs(body);
+    if closing.len() == 1 {
+        return closing.into_iter().next();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{detect_author_model, parse_bridge_branch_agent};
+    use super::{
+        detect_author_model, extract_closing_item_refs, extract_linked_item_ref,
+        parse_bridge_branch_agent,
+    };
 
     #[test]
     fn bridge_branch_agent_and_model_detection() {
@@ -669,6 +856,52 @@ mod tests {
         assert_eq!(
             detect_author_model("", "neon/tabbed-item-review"),
             "Antigravity"
+        );
+    }
+
+    #[test]
+    fn closing_and_linked_item_ref_extraction_handles_uuids_prefixes_and_rejects_shas() {
+        let body = "\
+Summary of changes.
+Closes b29202c7, `1a78a2a5` and item:09b04de0
+Fixes bridge://item/77d682cd-d9af-47a9-89b0-f0aa5f1f0b78
+Fixes #123
+Fixed commit 49c2530f8a1234567890abcdef1234567890abcd
+";
+        assert_eq!(
+            extract_closing_item_refs(body),
+            vec![
+                "b29202c7".to_string(),
+                "1a78a2a5".to_string(),
+                "09b04de0".to_string(),
+                "77d682cd-d9af-47a9-89b0-f0aa5f1f0b78".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            extract_linked_item_ref("bridge/neon-mac/item-621755a7", ""),
+            Some("621755a7".to_string())
+        );
+        assert_eq!(
+            extract_linked_item_ref("bridge/neon-mac/item-621755a7-followup", ""),
+            Some("621755a7".to_string())
+        );
+        assert_eq!(
+            extract_linked_item_ref("bridge/neon-mac/feature", "Parent: `0d9b23ef`"),
+            Some("0d9b23ef".to_string())
+        );
+        // Single closing ref links parent; multi-task closing body does not guess one parent.
+        assert_eq!(
+            extract_linked_item_ref("bridge/neon-mac/feature", "Closes 0d9b23ef"),
+            Some("0d9b23ef".to_string())
+        );
+        assert_eq!(
+            extract_linked_item_ref("bridge/neon-mac/stack", body),
+            Some("77d682cd-d9af-47a9-89b0-f0aa5f1f0b78".to_string())
+        );
+        assert_eq!(
+            extract_linked_item_ref("bridge/neon-mac/stack", "Closes b29202c7, 1a78a2a5"),
+            None
         );
     }
 }

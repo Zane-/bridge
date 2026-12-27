@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT,
-    Message, MessageRead, MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter,
-    WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
+    AUTOCLOSE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT,
+    ForumThread, MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource,
+    PostMessage, ReadMessagesFilter, WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339,
+    resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -325,17 +326,21 @@ pub(crate) fn post_message(
     conn: &mut Connection,
     input: PostMessage,
 ) -> BridgeResult<PostedMessageOutcome> {
-    // `wakeup:` refs are reserved for hub-generated blocker wakeups (inserted in-transaction by
-    // `wakeups::wake_unblocked_dependents`); a client squatting on one could otherwise make the
-    // wakeup insert collide and roll back the item update that triggered it.
-    if input
-        .external_ref
-        .as_deref()
-        .is_some_and(|r| r.trim_start().starts_with(WAKEUP_EXTERNAL_REF_PREFIX))
-    {
-        return Err(BridgeError::InvalidInput(format!(
-            "external_ref prefix '{WAKEUP_EXTERNAL_REF_PREFIX}' is reserved for Bridge wakeups"
-        )));
+    // `wakeup:` and `autoclose:` refs are reserved for hub-generated messages (inserted
+    // in-transaction by `items::update_item` / `wakeups::wake_unblocked_dependents`); a client
+    // squatting on one could otherwise collide with or spoof hub lifecycle transitions.
+    if let Some(raw_ref) = input.external_ref.as_deref() {
+        let trimmed = raw_ref.trim_start();
+        if trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX) {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{WAKEUP_EXTERNAL_REF_PREFIX}' is reserved for Bridge wakeups"
+            )));
+        }
+        if trimmed.starts_with(AUTOCLOSE_EXTERNAL_REF_PREFIX) {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{AUTOCLOSE_EXTERNAL_REF_PREFIX}' is reserved for Bridge auto-completion audits"
+            )));
+        }
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

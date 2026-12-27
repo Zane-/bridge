@@ -2,8 +2,6 @@ import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
-  RefreshControl,
-  ScrollView,
   Text,
   useWindowDimensions,
   View,
@@ -12,6 +10,7 @@ import {
 import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { ConflictRadarCard } from '@/components/conflict-radar-card';
 import { Icon, type IconName } from '@/components/icon';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
@@ -324,15 +323,10 @@ export function NowScreen() {
   };
 
   return (
-    <ScrollView
+    <BridgeRefreshScrollView
       contentInsetAdjustmentBehavior="automatic"
-      refreshControl={
-        <RefreshControl
-          refreshing={loading}
-          onRefresh={() => void refreshAll()}
-          tintColor={colors.accent}
-        />
-      }
+      refreshing={loading}
+      onRefresh={() => refreshAll()}
       style={{ flex: 1, backgroundColor: colors.canvas }}
       contentContainerStyle={{
         padding: spacing.lg,
@@ -1085,6 +1079,6 @@ export function NowScreen() {
           </View>
         </View>
       </View>
-    </ScrollView>
+    </BridgeRefreshScrollView>
   );
 }

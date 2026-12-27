@@ -3,9 +3,10 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use bridge_core::{
-    AcceptanceCriterion, BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS,
-    ItemFilter, ItemKind, ItemStatus, Priority, ReleaseItem, UpdateItem, WorkItem,
-    format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion, AgentRole, BridgeError, BridgeResult,
+    ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind, ItemStatus, MessageSource,
+    PostMessage, Priority, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem, WorkItem, format_timestamp,
+    is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -15,8 +16,16 @@ use crate::helpers::{
     decode_json, encode_json, i64_to_u64, is_unique_violation, map_sqlite_err, parse_stored_enum,
     require_non_empty, u64_to_i64, usize_to_i64,
 };
-use crate::messages::PostedMessageOutcome;
-use crate::wakeups::{just_resolved, wake_unblocked_dependents};
+use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
+use crate::wakeups::{just_resolved, resolves_blockers, wake_unblocked_dependents};
+
+/// Result of a work-item mutation that may also auto-complete its parent task and emit
+/// `[Auto-Completed]` / `[Unblocked]` system messages inside the same transaction.
+pub(crate) struct ItemMutationOutcome {
+    pub(crate) item: WorkItem,
+    pub(crate) auto_completed: Vec<WorkItem>,
+    pub(crate) wakeups: Vec<PostedMessageOutcome>,
+}
 
 const MAX_BLOCKERS_PER_ITEM: usize = 20;
 const MAX_ACCEPTANCE_CRITERIA: usize = 30;
@@ -518,13 +527,123 @@ fn apply_update_fields(
     Ok(())
 }
 
+fn fetch_children_by_parent(tx: &Connection, parent_id: &str) -> BridgeResult<Vec<WorkItem>> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM work_items WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare parent children query", &err))?;
+    let rows = stmt
+        .query_map(params![parent_id], |row| Ok(row_to_item(row)))
+        .map_err(|err| map_sqlite_err("query parent children", &err))?;
+    let mut children = Vec::new();
+    for row in rows {
+        let parsed = row.map_err(|err| map_sqlite_err("decode child work item", &err))?;
+        children.push(parsed?);
+    }
+    Ok(children)
+}
+
+fn summarize_merged_children(children: &[WorkItem]) -> String {
+    let labels: Vec<String> = children
+        .iter()
+        .filter(|child| child.status == ItemStatus::Merged)
+        .map(|child| {
+            child.pr_number.map_or_else(
+                || format!("item {}", &child.id[..child.id.len().min(8)]),
+                |pr| format!("PR #{pr}"),
+            )
+        })
+        .collect();
+    labels.join(", ")
+}
+
+/// Automatically marks a top-level parent work item `Merged` when every linked child is resolved
+/// (`Merged` or `Closed`) and at least one child actually `Merged`.
+///
+/// Safety invariants:
+/// - Never mutates `external_readonly` items or parents that already resolved.
+/// - Never overrides a parent that tracks its own direct `pr_number` (GitHub sync owns that PR).
+/// - Closing/abandoning unmerged PRs alone (`Closed` without any `Merged` child) never closes the
+///   parent task.
+/// - Releases any stale claim lease on the parent, records a deduplicated `[Auto-Completed]`
+///   system audit note, and wakes any items that were blocked on the parent.
+fn maybe_auto_complete_parent(
+    tx: &Connection,
+    parent_id: &str,
+    trigger_item: &WorkItem,
+) -> BridgeResult<(Option<WorkItem>, Vec<PostedMessageOutcome>)> {
+    let Some(mut parent) = fetch_item_by_id(tx, parent_id)? else {
+        return Ok((None, Vec::new()));
+    };
+    if parent.external_readonly || resolves_blockers(parent.status) || parent.pr_number.is_some() {
+        return Ok((None, Vec::new()));
+    }
+
+    let children = fetch_children_by_parent(tx, &parent.id)?;
+    if children.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let all_resolved = children.iter().all(|c| resolves_blockers(c.status));
+    let any_merged = children.iter().any(|c| c.status == ItemStatus::Merged);
+    if !all_resolved || !any_merged {
+        return Ok((None, Vec::new()));
+    }
+
+    parent.status = ItemStatus::Merged;
+    parent.assignee_id = None;
+    parent.claimed_at = None;
+    parent.lease_expires_at = None;
+    parent.lease_note = None;
+    parent.updated_at = now_rfc3339();
+
+    tx.execute(
+        "UPDATE work_items
+         SET status = ?1, assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL, lease_note = NULL, updated_at = ?2
+         WHERE id = ?3",
+        params![parent.status.as_str(), parent.updated_at, parent.id],
+    )
+    .map_err(|err| map_sqlite_err("auto-complete parent work item", &err))?;
+
+    let mut messages = Vec::new();
+    let merged_summary = summarize_merged_children(&children);
+    let audit_body = format!(
+        "[Auto-Completed] Marked merged after all linked work finished (merged: {merged_summary})."
+    );
+    let audit = insert_message_in_tx(
+        tx,
+        PostMessage {
+            project_slug: parent.project_slug.clone(),
+            channel: format!("item:{}", parent.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: audit_body,
+            mentions: Vec::new(),
+            source: MessageSource::System,
+            external_ref: Some(format!(
+                "{AUTOCLOSE_EXTERNAL_REF_PREFIX}{}:{}",
+                parent.id, trigger_item.id
+            )),
+        },
+    )?;
+    if audit.is_new {
+        messages.push(audit);
+    }
+
+    messages.extend(wake_unblocked_dependents(tx, &parent)?);
+    Ok((Some(parent), messages))
+}
+
 /// Applies a partial update patch to an existing work item. When the update resolves the item
-/// (merged/closed), also returns the `[Unblocked]` wakeups posted for its dependents.
+/// (merged/closed), also auto-completes its parent if all sibling work finished and returns any
+/// `[Auto-Completed]` / `[Unblocked]` system messages committed in the same transaction.
 pub(crate) fn update_item(
     conn: &mut Connection,
     item_id: &str,
     patch: UpdateItem,
-) -> BridgeResult<(WorkItem, Vec<PostedMessageOutcome>)> {
+) -> BridgeResult<ItemMutationOutcome> {
     let id = require_non_empty("item_id", item_id)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -543,6 +662,7 @@ pub(crate) fn update_item(
     reject_forged_pr_merge(effective_pr, patch.status, patch.from_github_sync)?;
 
     let previous_status = item.status;
+    let previous_parent_id = item.parent_id.clone();
     apply_update_fields(&tx, &mut item, patch)?;
 
     let pr_number_i64 = item
@@ -596,15 +716,45 @@ pub(crate) fn update_item(
         return Err(map_sqlite_err("update work item", &err));
     }
 
-    let wakeups = if just_resolved(previous_status, item.status) {
-        wake_unblocked_dependents(&tx, &item)?
-    } else {
-        Vec::new()
-    };
+    let mut wakeups = Vec::new();
+    let mut auto_completed = Vec::new();
+    let mut candidate_parents: Vec<String> = Vec::new();
+
+    if just_resolved(previous_status, item.status) {
+        wakeups.extend(wake_unblocked_dependents(&tx, &item)?);
+        if let Some(ref pid) = item.parent_id {
+            candidate_parents.push(pid.clone());
+        }
+    }
+    if previous_parent_id != item.parent_id {
+        if let Some(ref old_pid) = previous_parent_id
+            && !candidate_parents.contains(old_pid)
+        {
+            candidate_parents.push(old_pid.clone());
+        }
+        if resolves_blockers(item.status)
+            && let Some(ref new_pid) = item.parent_id
+            && !candidate_parents.contains(new_pid)
+        {
+            candidate_parents.push(new_pid.clone());
+        }
+    }
+
+    for parent_id in candidate_parents {
+        let (completed_parent, parent_msgs) = maybe_auto_complete_parent(&tx, &parent_id, &item)?;
+        if let Some(parent) = completed_parent {
+            auto_completed.push(parent);
+        }
+        wakeups.extend(parent_msgs);
+    }
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;
-    Ok((item, wakeups))
+    Ok(ItemMutationOutcome {
+        item,
+        auto_completed,
+        wakeups,
+    })
 }
 
 /// Fetches a work item by ID.
@@ -757,11 +907,12 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
 }
 
 /// Atomically releases a claim lease on a work item and optionally transitions its status
-/// (posting `[Unblocked]` wakeups when that transition resolves the item).
+/// (posting `[Auto-Completed]` / `[Unblocked]` system messages when that transition resolves the
+/// item or completes its parent).
 pub(crate) fn release_item(
     conn: &mut Connection,
     input: &ReleaseItem,
-) -> BridgeResult<(WorkItem, Vec<PostedMessageOutcome>)> {
+) -> BridgeResult<ItemMutationOutcome> {
     let item_id = require_non_empty("item_id", &input.item_id)?.to_string();
     let agent_id = require_non_empty("agent_id", &input.agent_id)?.to_string();
 
@@ -811,13 +962,24 @@ pub(crate) fn release_item(
     )
     .map_err(|err| map_sqlite_err("update released work item", &err))?;
 
-    let wakeups = if just_resolved(previous_status, item.status) {
-        wake_unblocked_dependents(&tx, &item)?
-    } else {
-        Vec::new()
-    };
+    let mut wakeups = Vec::new();
+    let mut auto_completed = Vec::new();
+    if just_resolved(previous_status, item.status) {
+        wakeups.extend(wake_unblocked_dependents(&tx, &item)?);
+        if let Some(ref pid) = item.parent_id {
+            let (completed_parent, parent_msgs) = maybe_auto_complete_parent(&tx, pid, &item)?;
+            if let Some(parent) = completed_parent {
+                auto_completed.push(parent);
+            }
+            wakeups.extend(parent_msgs);
+        }
+    }
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit release_item tx", &err))?;
-    Ok((item, wakeups))
+    Ok(ItemMutationOutcome {
+        item,
+        auto_completed,
+        wakeups,
+    })
 }

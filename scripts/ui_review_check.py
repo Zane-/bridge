@@ -146,12 +146,36 @@ def check_text_input_vertical_centering(errors: list[str]) -> None:
                 )
 
 
+def check_custom_loaders_and_refresh(errors: list[str]) -> None:
+    loader = APP_SRC / "components" / "bridge-loader.tsx"
+    refresh = APP_SRC / "components" / "bridge-refresh-scroll-view.tsx"
+    if not loader.exists():
+        errors.append("Missing shared Matrix Wave loader: app/src/components/bridge-loader.tsx")
+    if not refresh.exists():
+        errors.append(
+            "Missing custom pull-to-refresh ScrollView: app/src/components/bridge-refresh-scroll-view.tsx"
+        )
+    for path in sorted(APP_SRC.rglob("*.tsx")):
+        lines = path.read_text().splitlines()
+        for idx, line in enumerate(lines, start=1):
+            rel = path.relative_to(ROOT)
+            if re.search(r"<RefreshControl\b", line):
+                errors.append(
+                    f"{rel}:{idx}: use <BridgeRefreshScrollView> instead of stock <RefreshControl> so pull-to-refresh renders BridgeLoader"
+                )
+            if re.search(r"<ActivityIndicator\b", line):
+                errors.append(
+                    f"{rel}:{idx}: use <BridgeLoader> instead of stock <ActivityIndicator> for loading language consistency"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     check_modal_header_primitive(errors)
     check_modal_screens(errors)
     check_badge_and_container_wrapping(errors)
     check_text_input_vertical_centering(errors)
+    check_custom_loaders_and_refresh(errors)
 
     if errors:
         print("UI alignment & layout check FAILED:")
@@ -160,7 +184,7 @@ def main() -> int:
         return 1
 
     print(
-        "UI alignment & layout check passed (ModalHeader centering, modal insets, container badge-wrap, and TextInput centering guards verified)."
+        "UI alignment & layout check passed (ModalHeader centering, modal insets, container badge-wrap, TextInput centering, and custom loader/refresh guards verified)."
     )
     return 0
 

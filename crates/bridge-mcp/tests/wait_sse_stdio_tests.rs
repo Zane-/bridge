@@ -729,7 +729,7 @@ async fn bridge_wait_wakes_on_new_forum_thread_when_include_item_events_false() 
         let _ = store_bg
             .create_thread(CreateThread {
                 project_slug: "bridge".to_string(),
-                title: "T3code study".to_string(),
+                title: "Architecture study".to_string(),
                 body: "Hi @all take a look".to_string(),
                 category: Some("architecture".to_string()),
                 author_id: "zane".to_string(),

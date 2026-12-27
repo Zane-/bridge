@@ -97,6 +97,7 @@ When adding or editing entries in `crates/bridge-server/releases.json`, `app/src
 
 ## Pull Request Guidelines
 
-- Keep PRs small, focused, and tied to a single feature, bug fix, or refactor.
+- **No third-party product mentions:** Never reference external products, competitors, or inspiration projects in commit messages, PR descriptions, code comments, test fixtures, docs, or changelogs.
+- **Keep PRs small, focused, and tied to a single feature, bug fix, or refactor.**
 - Include unit/integration tests for all new behavior and regression tests for bug fixes.
 - Ensure `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `node --test web/app.test.mjs` all pass with zero warnings.

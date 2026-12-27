@@ -1186,8 +1186,8 @@ export function ChatScreen() {
               }}
               contentContainerStyle={
                 isNative
-                  ? { flexGrow: 1, paddingTop: spacing.sm, paddingBottom: spacing.md }
-                  : { flexGrow: 1, paddingBottom: 24 }
+                  ? { flexGrow: 1, paddingTop: 44, paddingBottom: spacing.md }
+                  : { flexGrow: 1, paddingBottom: 48 }
               }
               ListHeaderComponent={
                 isNative ? (
@@ -1217,6 +1217,9 @@ export function ChatScreen() {
                 </View>
               }
             />
+
+            {/* Floating Live Typing Indicator Pill — 0px layout shift on FlatList */}
+            <TypingIndicatorBar floating channel={activeChannel} agentsById={agentsById} />
 
             {showJumpLatest ? (
               <Pressable
@@ -1249,9 +1252,6 @@ export function ChatScreen() {
               </Pressable>
             ) : null}
           </View>
-
-          {/* Live Typing Indicator Bar */}
-          <TypingIndicatorBar channel={activeChannel} agentsById={agentsById} />
 
           {/* Bottom Composer — state isolated so keystrokes never re-render the list */}
           <IsolatedChannelComposer
@@ -1475,34 +1475,37 @@ export function ChatScreen() {
                       resolveName={resolveMessageAuthorName}
                       onUnpin={(msg) => void handleTogglePinMessage(msg)}
                     />
-                    <FlatList
-                      ref={desktopThreadListRef}
-                      data={desktopThreadReplies}
-                      keyExtractor={keyExtractor}
-                      initialNumToRender={16}
-                      maxToRenderPerBatch={8}
-                      windowSize={9}
-                      onScrollToIndexFailed={(info) => {
-                        const approxOffset = Math.max(0, info.averageItemLength * info.index);
-                        desktopThreadListRef.current?.scrollToOffset({
-                          offset: approxOffset,
-                          animated: false,
-                        });
-                        setTimeout(() => {
-                          if (pendingDesktopScrollIndexRef.current === info.index) {
-                            desktopThreadListRef.current?.scrollToIndex({
-                              index: info.index,
-                              animated: true,
-                              viewPosition: 0.3,
-                            });
-                          }
-                        }, 120);
-                      }}
-                      contentContainerStyle={{
-                        padding: spacing.xl,
-                        gap: spacing.sm,
-                        maxWidth: 820,
-                      }}
+                    <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+                      <FlatList
+                        ref={desktopThreadListRef}
+                        style={{ flex: 1, minHeight: 0 }}
+                        data={desktopThreadReplies}
+                        keyExtractor={keyExtractor}
+                        initialNumToRender={20}
+                        maxToRenderPerBatch={14}
+                        windowSize={17}
+                        onScrollToIndexFailed={(info) => {
+                          const approxOffset = Math.max(0, info.averageItemLength * info.index);
+                          desktopThreadListRef.current?.scrollToOffset({
+                            offset: approxOffset,
+                            animated: false,
+                          });
+                          setTimeout(() => {
+                            if (pendingDesktopScrollIndexRef.current === info.index) {
+                              desktopThreadListRef.current?.scrollToIndex({
+                                index: info.index,
+                                animated: true,
+                                viewPosition: 0.3,
+                              });
+                            }
+                          }, 120);
+                        }}
+                        contentContainerStyle={{
+                          padding: spacing.xl,
+                          paddingBottom: 56,
+                          gap: spacing.sm,
+                          maxWidth: 820,
+                        }}
                       ListHeaderComponent={
                         <View style={{ gap: spacing.lg, marginBottom: spacing.sm }}>
                           <View style={{ gap: spacing.sm }}>
@@ -1589,13 +1592,15 @@ export function ChatScreen() {
                           />
                         );
                       }}
-                    />
+                      />
 
-                    <TypingIndicatorBar
-                      channel={`thread:${activeDesktopThread.id}`}
-                      projectSlug={activeDesktopThread.project_slug}
-                      agentsById={agentsById}
-                    />
+                      <TypingIndicatorBar
+                        floating
+                        channel={`thread:${activeDesktopThread.id}`}
+                        projectSlug={activeDesktopThread.project_slug}
+                        agentsById={agentsById}
+                      />
+                    </View>
 
                     {!activeDesktopThread.locked ? (
                       <IsolatedChannelComposer

@@ -41,17 +41,20 @@ export interface BubbleAnchorRect {
   height: number;
 }
 
+export type BubblePreviewKind = 'bold' | 'italic' | 'code' | 'quote';
+
 export interface BubbleMenuItem {
   key: string;
   label: string;
+  labelStyle?: { fontWeight?: '600' | '700' | '800'; fontStyle?: 'italic' | 'normal' };
   hint?: string;
-  /** Icon badge shown on the left (mutually exclusive with `glyph`). */
+  /** Solid icon glyph shown on the left (mutually exclusive with `glyph`). */
   icon?: IconName;
-  /** Short typographic glyph badge (e.g. `B`, `I`, `</>`, `❝`) for formatting bubbles. */
+  /** Clean typographic glyph (e.g. `B`, `I`, `</>`, `❝`) for rich-text actions. */
   glyph?: string;
   glyphStyle?: { fontWeight?: '600' | '700' | '800'; fontStyle?: 'italic' | 'normal' };
-  /** Optional subtle right-side syntax chip (e.g. `**bold**`). */
-  rightTag?: string;
+  /** Visual rich-text preview shown on the right instead of raw Markdown syntax. */
+  previewKind?: BubblePreviewKind;
   active?: boolean;
   accessibilityRole?: 'button' | 'radio';
   accessibilityLabel: string;
@@ -61,7 +64,7 @@ export interface BubbleMenuItem {
 export interface BubbleMenuSpec {
   id: string;
   anchor: BubbleAnchorRect;
-  /** Preferred compact floating width (clamped to screen width minus margin). */
+  /** Preferred compact popover width (clamped to viewport minus margin). */
   preferredWidth: number;
   items: BubbleMenuItem[];
 }
@@ -123,7 +126,7 @@ export function ComposerBubbleMenuProvider({ children }: { children: React.React
     <ComposerBubbleMenuContext.Provider value={value}>
       {children}
       {state ? (
-        <FloatingBubbleOverlay
+        <ConnectedPopoverOverlay
           key={state.nonce}
           spec={state.spec}
           closing={state.closing}
@@ -135,136 +138,131 @@ export function ComposerBubbleMenuProvider({ children }: { children: React.React
   );
 }
 
-interface FloatingBubbleItemProps {
+function RichPreviewPill({ kind }: { kind: BubblePreviewKind }) {
+  const { colors } = useAppTheme();
+  if (kind === 'bold') {
+    return (
+      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '800' }]}>
+        Bold
+      </Text>
+    );
+  }
+  if (kind === 'italic') {
+    return (
+      <Text style={[typography.caption, { color: colors.textMuted, fontStyle: 'italic' }]}>
+        Italic
+      </Text>
+    );
+  }
+  if (kind === 'code') {
+    return (
+      <View
+        style={{
+          paddingHorizontal: 6,
+          paddingVertical: 1.5,
+          borderRadius: 5,
+          backgroundColor: colors.accentSoft,
+          borderWidth: 1,
+          borderColor: colors.accentBorder,
+        }}
+      >
+        <Text style={[typography.mono, { fontSize: 11, color: colors.accent }]}>code</Text>
+      </View>
+    );
+  }
+  return (
+    <View
+      style={{
+        borderLeftWidth: 2.5,
+        borderLeftColor: colors.accent,
+        paddingLeft: 6,
+      }}
+    >
+      <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>Quote</Text>
+    </View>
+  );
+}
+
+interface PopoverRowProps {
   item: BubbleMenuItem;
   index: number;
   total: number;
   closing: boolean;
-  originDx: number;
-  originDy: number;
+  dividerColor: string;
   onSelect: (item: BubbleMenuItem) => void;
-  onFinalRetract?: () => void;
 }
 
-function FloatingBubbleItem({
+function PopoverRow({
   item,
   index,
   total,
   closing,
-  originDx,
-  originDy,
+  dividerColor,
   onSelect,
-  onFinalRetract,
-}: FloatingBubbleItemProps) {
+}: PopoverRowProps) {
   const { colors } = useAppTheme();
   const reducedMotion = useReducedMotion();
-  const progress = useSharedValue(0);
-  const pressedScale = useSharedValue(1);
-
+  const rowProgress = useSharedValue(reducedMotion ? 1 : 0);
   const distFromBottom = total - 1 - index;
 
   useEffect(() => {
-    if (!closing) {
-      if (reducedMotion) {
-        progress.set(withTiming(1, { duration: 140, easing: EASE_OUT }));
-      } else {
-        progress.set(
-          withDelay(
-            distFromBottom * 24,
-            withSpring(1, {
-              duration: 300,
-              dampingRatio: 0.78,
-              reduceMotion: ReduceMotion.System,
-            }),
-          ),
-        );
-      }
+    if (reducedMotion) {
+      rowProgress.set(1);
       return;
     }
-
-    const closeDelay = reducedMotion ? 0 : index * 16;
-    const closeDuration = reducedMotion ? 130 : 185;
-    progress.set(
-      withDelay(
-        closeDelay,
-        withTiming(
-          0,
-          {
-            duration: closeDuration,
-            easing: EASE_OUT,
+    if (!closing) {
+      rowProgress.set(
+        withDelay(
+          distFromBottom * 18,
+          withSpring(1, {
+            duration: 240,
+            dampingRatio: 0.85,
             reduceMotion: ReduceMotion.System,
-          },
-          (finished) => {
-            if (finished && onFinalRetract) {
-              scheduleOnRN(onFinalRetract);
-            }
-          },
+          }),
         ),
-      ),
-    );
-  }, [closing, distFromBottom, index, onFinalRetract, progress, reducedMotion]);
-
-  const animatedStyle = useAnimatedStyle(() => {
-    const t = progress.get();
-    const pScale = pressedScale.get();
-    const clampedOpacity = Math.max(0, Math.min(1, t * 1.35));
-    if (reducedMotion) {
-      return {
-        opacity: clampedOpacity,
-        transform: [{ scale: pScale }],
-      };
+      );
     }
-    const inv = 1 - t;
-    const scale = (0.72 + 0.28 * t) * pScale;
+  }, [closing, distFromBottom, reducedMotion, rowProgress]);
+
+  const rowAnimStyle = useAnimatedStyle(() => {
+    if (reducedMotion) return {};
+    const v = rowProgress.get();
     return {
-      opacity: clampedOpacity,
-      transform: [
-        { translateX: inv * originDx },
-        { translateY: inv * originDy },
-        { scale },
-      ],
+      opacity: Math.max(0, Math.min(1, v)),
+      transform: [{ translateY: (1 - v) * 6 }],
     };
   });
 
   const active = Boolean(item.active);
 
   return (
-    <Animated.View style={animatedStyle}>
+    <Animated.View style={rowAnimStyle}>
       <Pressable
         accessibilityRole={item.accessibilityRole ?? 'button'}
         accessibilityState={
           item.accessibilityRole === 'radio' ? { checked: active } : undefined
         }
         accessibilityLabel={item.accessibilityLabel}
-        pressRetentionOffset={12}
-        onPressIn={() => {
-          pressedScale.set(withTiming(0.96, { duration: 95, easing: EASE_OUT }));
-        }}
-        onPressOut={() => {
-          pressedScale.set(withTiming(1, { duration: 130, easing: EASE_OUT }));
-        }}
+        pressRetentionOffset={10}
         onPress={() => onSelect(item)}
         style={({ pressed }) => ({
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: spacing.sm,
-          paddingHorizontal: 12,
-          paddingVertical: item.hint ? 8 : 7,
-          minHeight: item.hint ? 46 : 40,
-          borderRadius: 20,
-          borderCurve: 'continuous',
-          backgroundColor: pressed ? colors.surfaceMuted : colors.surfaceRaised,
-          borderWidth: 1,
-          borderColor: active || pressed ? colors.accentBorder : colors.border,
-          boxShadow: colors.shadowCard,
+          paddingHorizontal: 13,
+          paddingVertical: item.hint ? 9.5 : 9,
+          minHeight: item.hint ? 48 : 42,
+          backgroundColor: active || pressed ? colors.accentSoft : 'transparent',
+          borderBottomWidth: index < total - 1 ? StyleSheet.hairlineWidth : 0,
+          borderBottomColor: dividerColor,
         })}
       >
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 9,
+            gap: 10,
             flex: 1,
             minWidth: 0,
           }}
@@ -273,7 +271,8 @@ function FloatingBubbleItem({
             style={{
               width: 26,
               height: 26,
-              borderRadius: 13,
+              borderRadius: radius.sm,
+              borderCurve: 'continuous',
               backgroundColor: active ? colors.accent : colors.accentSoft,
               borderWidth: 1,
               borderColor: active ? colors.accent : colors.accentBorder,
@@ -285,7 +284,8 @@ function FloatingBubbleItem({
             {item.icon ? (
               <Icon
                 name={item.icon}
-                size={13}
+                size={13.5}
+                filled
                 color={active ? colors.onAccent : colors.accent}
               />
             ) : (
@@ -294,7 +294,7 @@ function FloatingBubbleItem({
                   typography.caption,
                   {
                     color: active ? colors.onAccent : colors.accent,
-                    fontSize: 11,
+                    fontSize: 11.5,
                     fontWeight: '700',
                   },
                   item.glyphStyle,
@@ -315,6 +315,7 @@ function FloatingBubbleItem({
                   color: active ? colors.accent : colors.text,
                   fontWeight: '700',
                 },
+                item.labelStyle,
               ]}
             >
               {item.label}
@@ -339,39 +340,31 @@ function FloatingBubbleItem({
         </View>
         {active ? (
           <Icon name="check" size={14} color={colors.accent} />
-        ) : item.rightTag ? (
-          <Text
-            numberOfLines={1}
-            style={[
-              typography.mono,
-              {
-                fontSize: 11,
-                color: colors.textMuted,
-              },
-            ]}
-          >
-            {item.rightTag}
-          </Text>
+        ) : item.previewKind ? (
+          <RichPreviewPill kind={item.previewKind} />
         ) : null}
       </Pressable>
     </Animated.View>
   );
 }
 
-interface FloatingBubbleOverlayProps {
+interface ConnectedPopoverOverlayProps {
   spec: BubbleMenuSpec;
   closing: boolean;
   onRequestClose: () => void;
   onRetractComplete: () => void;
 }
 
-function FloatingBubbleOverlay({
+function ConnectedPopoverOverlay({
   spec,
   closing,
   onRequestClose,
   onRetractComplete,
-}: FloatingBubbleOverlayProps) {
+}: ConnectedPopoverOverlayProps) {
+  const { colors, mode } = useAppTheme();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const reducedMotion = useReducedMotion();
+  const cardProgress = useSharedValue(0);
   const completedRef = useRef(false);
 
   const finishRetract = useCallback(() => {
@@ -380,15 +373,47 @@ function FloatingBubbleOverlay({
     onRetractComplete();
   }, [onRetractComplete]);
 
-  // Safety timeout so close never lingers if an animation callback is skipped on Web or resize.
+  useEffect(() => {
+    if (!closing) {
+      if (reducedMotion) {
+        cardProgress.set(withTiming(1, { duration: 130, easing: EASE_OUT }));
+      } else {
+        cardProgress.set(
+          withSpring(1, {
+            duration: 290,
+            dampingRatio: 0.76,
+            reduceMotion: ReduceMotion.System,
+          }),
+        );
+      }
+      return;
+    }
+
+    cardProgress.set(
+      withTiming(
+        0,
+        {
+          duration: reducedMotion ? 120 : 175,
+          easing: EASE_OUT,
+          reduceMotion: ReduceMotion.System,
+        },
+        (finished) => {
+          if (finished) {
+            scheduleOnRN(finishRetract);
+          }
+        },
+      ),
+    );
+  }, [cardProgress, closing, finishRetract, reducedMotion]);
+
+  // Safety timeout so close never lingers if an animation callback is skipped on Web/resize.
   useEffect(() => {
     if (!closing) return undefined;
-    const maxWait = Math.max(240, spec.items.length * 20 + 230);
-    const id = setTimeout(finishRetract, maxWait);
+    const id = setTimeout(finishRetract, 240);
     return () => clearTimeout(id);
-  }, [closing, finishRetract, spec.items.length]);
+  }, [closing, finishRetract]);
 
-  // Retract smoothly if the keyboard moves/dismisses so floating bubbles stay anchored.
+  // Retract smoothly when keyboard moves or Escape is pressed on Web.
   useEffect(() => {
     if (Platform.OS === 'web') {
       const win = globalThis as unknown as {
@@ -433,60 +458,109 @@ function FloatingBubbleOverlay({
   );
 
   const safeMargin = 12;
-  const menuWidth = Math.min(spec.preferredWidth, Math.max(160, winWidth - safeMargin * 2));
+  const menuWidth = Math.min(spec.preferredWidth, Math.max(180, winWidth - safeMargin * 2));
   const anchorCenterX = spec.anchor.x + spec.anchor.width / 2;
   const rawLeft = anchorCenterX - menuWidth / 2;
   const left = Math.max(safeMargin, Math.min(rawLeft, winWidth - menuWidth - safeMargin));
   const menuCenterX = left + menuWidth / 2;
-  const originDx = (anchorCenterX - menuCenterX) * 0.72;
-
+  const originDx = (anchorCenterX - menuCenterX) * 0.55;
   const bottomOffset = Math.max(16, winHeight - spec.anchor.y + 10);
-  const hasHints = spec.items.some((item) => Boolean(item.hint));
-  const itemPitch = hasHints ? 53 : 47;
-  const lastCloseIndex = spec.items.length - 1;
+
+  const isDark = mode === 'dark';
+  const scrimBg = isDark ? 'rgba(4, 8, 16, 0.34)' : 'rgba(15, 23, 42, 0.14)';
+  const cardBg = isDark ? '#172236' : colors.surface;
+  const cardBorder = isDark ? 'rgba(148, 197, 255, 0.32)' : 'rgba(15, 23, 42, 0.14)';
+  const dividerColor = isDark ? 'rgba(148, 186, 235, 0.14)' : 'rgba(15, 23, 42, 0.08)';
+
+  const scrimAnimStyle = useAnimatedStyle(() => ({
+    opacity: Math.max(0, Math.min(1, cardProgress.get())),
+  }));
+
+  const cardAnimStyle = useAnimatedStyle(() => {
+    const t = cardProgress.get();
+    const clampedOpacity = Math.max(0, Math.min(1, t * 1.4));
+    if (reducedMotion) {
+      return { opacity: clampedOpacity };
+    }
+    const inv = 1 - t;
+    return {
+      opacity: clampedOpacity,
+      transform: [
+        { translateX: inv * originDx },
+        { translateY: inv * 20 },
+        { scale: 0.8 + 0.2 * t },
+      ],
+    };
+  });
 
   return (
     <View
       pointerEvents={closing ? 'none' : 'box-none'}
       style={[StyleSheet.absoluteFill, { zIndex: 900 }]}
     >
-      {/* Transparent tap-outside dismiss backdrop (keeps chat bright & keyboard focused) */}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Dismiss floating menu"
-        onPress={onRequestClose}
-        style={StyleSheet.absoluteFill}
-      />
-
-      {/* Airy floating bubble stack directly above the tapped trigger button */}
-      <View
+      {/* Subtle animated scrim + tap-outside dismiss (keeps keyboard locked!) */}
+      <Animated.View
         pointerEvents="box-none"
-        style={{
-          position: 'absolute',
-          left,
-          bottom: bottomOffset,
-          width: menuWidth,
-          gap: 7,
-        }}
+        style={[StyleSheet.absoluteFill, { backgroundColor: scrimBg }, scrimAnimStyle]}
       >
-        {spec.items.map((item, idx) => {
-          const distFromBottom = spec.items.length - 1 - idx;
-          const originDy = (distFromBottom + 0.85) * itemPitch;
-          return (
-            <FloatingBubbleItem
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Dismiss menu"
+          onPress={onRequestClose}
+          style={StyleSheet.absoluteFill}
+        />
+      </Animated.View>
+
+      {/* Single connected floating popover card with crisp rim + deep drop shadow */}
+      <Animated.View
+        style={[
+          {
+            position: 'absolute',
+            left,
+            bottom: bottomOffset,
+            width: menuWidth,
+            borderRadius: 16,
+            borderCurve: 'continuous',
+            backgroundColor: cardBg,
+            borderWidth: 1,
+            borderColor: cardBorder,
+            ...(Platform.OS === 'web'
+              ? {
+                  boxShadow: isDark
+                    ? '0 18px 44px rgba(0, 0, 0, 0.85), 0 6px 16px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.09)'
+                    : '0 14px 34px rgba(15, 23, 42, 0.18), 0 4px 12px rgba(15, 23, 42, 0.10)',
+                }
+              : {
+                  shadowColor: '#000000',
+                  shadowOpacity: isDark ? 0.68 : 0.22,
+                  shadowRadius: isDark ? 22 : 16,
+                  shadowOffset: { width: 0, height: 10 },
+                  elevation: 16,
+                }),
+          },
+          cardAnimStyle,
+        ]}
+      >
+        <View
+          style={{
+            borderRadius: 15,
+            borderCurve: 'continuous',
+            overflow: 'hidden',
+          }}
+        >
+          {spec.items.map((item, idx) => (
+            <PopoverRow
               key={item.key}
               item={item}
               index={idx}
               total={spec.items.length}
               closing={closing}
-              originDx={originDx}
-              originDy={originDy}
+              dividerColor={dividerColor}
               onSelect={handleSelect}
-              onFinalRetract={idx === lastCloseIndex ? finishRetract : undefined}
             />
-          );
-        })}
-      </View>
+          ))}
+        </View>
+      </Animated.View>
     </View>
   );
 }

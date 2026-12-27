@@ -542,7 +542,7 @@ export function NowScreen() {
         ) : null}
       </View>
 
-      {/* Live & Recent Agent Runs (t3code-style observability) */}
+      {/* Live & Recent Agent Runs */}
       {liveActiveRuns.length > 0 || recentCompletedRuns.length > 0 ? (
         <View style={{ gap: spacing.sm }}>
           <View

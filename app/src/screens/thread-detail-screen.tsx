@@ -135,6 +135,32 @@ const IsolatedThreadComposer = React.memo(
   }),
 );
 
+function sameReadsList(a?: Message['reads'], b?: Message['reads']): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i].reader_id !== lb[i].reader_id || la[i].read_at !== lb[i].read_at) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameMessageSnapshot(a: Message, b: Message): boolean {
+  return (
+    a.seq === b.seq &&
+    a.body === b.body &&
+    Boolean(a.pinned) === Boolean(b.pinned) &&
+    a.author_display === b.author_display &&
+    a.author_role === b.author_role &&
+    a.source === b.source &&
+    a.created_at === b.created_at &&
+    a.external_ref === b.external_ref &&
+    sameReadsList(a.reads, b.reads)
+  );
+}
+
 export function ThreadDetailScreen({
   threadId,
   initialHighlightSeq,
@@ -182,15 +208,10 @@ export function ThreadDetailScreen({
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
-  const [isJumpingBottom, setIsJumpingBottom] = useState(false);
   const composerRef = useRef<ThreadComposerHandle>(null);
   const listRef = useRef<FlatList<Message>>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const jumpSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const jumpHardStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const jumpPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const jumpingToBottomRef = useRef(false);
   const lastReplyRenderedRef = useRef(false);
   const pendingScrollIndexRef = useRef<number | null>(null);
   const consumedInitialSeqRef = useRef<string | null>(null);
@@ -200,31 +221,30 @@ export function ThreadDetailScreen({
   const pinningSeqRef = useRef<number | null>(null);
   pinningSeqRef.current = pinningSeq;
   const prevConnectionRef = useRef(connectionState);
+  const prevReplyCacheRef = useRef<Map<number, Message>>(new Map());
+  const prevRepliesRef = useRef<Message[]>([]);
+  const prevOpMessageRef = useRef<Message | null>(null);
+  const prevThreadApprovalsRef = useRef<ApprovalRequest[]>([]);
+  const prevUnlinkedApprovalsRef = useRef<ApprovalRequest[]>([]);
+  const requestedApprovalIdsRef = useRef<Set<string>>(new Set());
+  const opMessageRef = useRef<Message | null>(null);
+  const repliesRef = useRef<Message[]>([]);
 
-  const stopJumpingToBottom = useCallback(() => {
-    jumpingToBottomRef.current = false;
-    setIsJumpingBottom(false);
-    if (jumpSettleTimerRef.current) {
-      clearTimeout(jumpSettleTimerRef.current);
-      jumpSettleTimerRef.current = null;
-    }
-    if (jumpHardStopTimerRef.current) {
-      clearTimeout(jumpHardStopTimerRef.current);
-      jumpHardStopTimerRef.current = null;
-    }
-    if (jumpPollTimerRef.current) {
-      clearInterval(jumpPollTimerRef.current);
-      jumpPollTimerRef.current = null;
-    }
-  }, []);
+  useEffect(() => {
+    prevReplyCacheRef.current = new Map();
+    prevRepliesRef.current = [];
+    prevOpMessageRef.current = null;
+    prevThreadApprovalsRef.current = [];
+    prevUnlinkedApprovalsRef.current = [];
+    requestedApprovalIdsRef.current = new Set();
+  }, [threadId]);
 
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (initialScrollTimerRef.current) clearTimeout(initialScrollTimerRef.current);
-      stopJumpingToBottom();
     };
-  }, [stopJumpingToBottom]);
+  }, []);
 
   const loadDetail = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -324,10 +344,34 @@ export function ThreadDetailScreen({
       }
     }
     const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-    const op = sorted.find((m) => m.external_ref === opRef) ?? null;
-    const filtered = sorted.filter((m) => m.external_ref !== opRef);
-    return { opMessage: op, replies: filtered };
+    const cache = prevReplyCacheRef.current;
+    const nextCache = new Map<number, Message>();
+    const stabilized = sorted.map((candidate) => {
+      const prev = cache.get(candidate.seq);
+      const stable = prev && sameMessageSnapshot(prev, candidate) ? prev : candidate;
+      nextCache.set(stable.seq, stable);
+      return stable;
+    });
+    prevReplyCacheRef.current = nextCache;
+
+    const rawOp = stabilized.find((m) => m.external_ref === opRef) ?? null;
+    const prevOp = prevOpMessageRef.current;
+    const op = rawOp && prevOp && rawOp === prevOp ? prevOp : rawOp;
+    prevOpMessageRef.current = op;
+
+    const rawFiltered = stabilized.filter((m) => m.external_ref !== opRef);
+    const prevReplies = prevRepliesRef.current;
+    const identicalReplies =
+      prevReplies.length === rawFiltered.length &&
+      prevReplies.every((item, idx) => item === rawFiltered[idx]);
+    const stableReplies = identicalReplies ? prevReplies : rawFiltered;
+    prevRepliesRef.current = stableReplies;
+
+    return { opMessage: op, replies: stableReplies };
   }, [fetchedReplies, messages, threadId]);
+
+  opMessageRef.current = opMessage;
+  repliesRef.current = replies;
 
   const agentsById = useMemo(() => {
     const map = new Map<string, AgentPresence>();
@@ -538,43 +582,13 @@ export function ThreadDetailScreen({
   }, [lastReplySeq, threadId]);
 
   const updateJumpBottomVisibility = useCallback(() => {
-    if (jumpingToBottomRef.current) return;
     const contentH = contentHeightRef.current;
     const viewportH = viewportHeightRef.current;
     if (contentH <= 0 || viewportH <= 0) return;
     const distFromBottom = contentH - (scrollOffsetRef.current + viewportH);
-    const shouldShow = distFromBottom > 120;
+    const shouldShow = distFromBottom > 140;
     setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
   }, []);
-
-  const snapToCurrentBottom = useCallback((animated: boolean) => {
-    const contentH = contentHeightRef.current;
-    const viewportH = viewportHeightRef.current;
-    if (contentH > 0 && viewportH > 0) {
-      const targetOffset = Math.max(0, contentH - viewportH);
-      listRef.current?.scrollToOffset({ offset: targetOffset, animated });
-    } else {
-      listRef.current?.scrollToEnd({ animated });
-    }
-  }, []);
-
-  const scheduleJumpSettleCheck = useCallback(() => {
-    if (!jumpingToBottomRef.current) return;
-    if (jumpSettleTimerRef.current) {
-      clearTimeout(jumpSettleTimerRef.current);
-    }
-    jumpSettleTimerRef.current = setTimeout(() => {
-      jumpSettleTimerRef.current = null;
-      if (!jumpingToBottomRef.current) return;
-      snapToCurrentBottom(false);
-      const dist =
-        contentHeightRef.current - (scrollOffsetRef.current + viewportHeightRef.current);
-      if (lastReplyRenderedRef.current && dist <= 24) {
-        stopJumpingToBottom();
-        setShowJumpBottom(false);
-      }
-    }, 200);
-  }, [snapToCurrentBottom, stopJumpingToBottom]);
 
   const handleListScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -582,30 +596,17 @@ export function ThreadDetailScreen({
       scrollOffsetRef.current = contentOffset.y;
       contentHeightRef.current = contentSize.height;
       viewportHeightRef.current = layoutMeasurement.height;
-      if (jumpingToBottomRef.current) {
-        const dist = contentSize.height - (contentOffset.y + layoutMeasurement.height);
-        if (lastReplyRenderedRef.current && dist <= 24) {
-          scheduleJumpSettleCheck();
-        }
-        return;
-      }
       updateJumpBottomVisibility();
     },
-    [scheduleJumpSettleCheck, updateJumpBottomVisibility],
+    [updateJumpBottomVisibility],
   );
 
   const handleListContentSizeChange = useCallback(
     (_w: number, h: number) => {
       contentHeightRef.current = h;
-      if (jumpingToBottomRef.current) {
-        // Chase VirtualizedList batch expansions all the way to the true last reply.
-        snapToCurrentBottom(false);
-        scheduleJumpSettleCheck();
-        return;
-      }
       updateJumpBottomVisibility();
     },
-    [scheduleJumpSettleCheck, snapToCurrentBottom, updateJumpBottomVisibility],
+    [updateJumpBottomVisibility],
   );
 
   const handleListLayout = useCallback(
@@ -617,59 +618,36 @@ export function ThreadDetailScreen({
   );
 
   const handleScrollBeginDrag = useCallback(() => {
-    if (jumpingToBottomRef.current) {
-      stopJumpingToBottom();
-    }
-  }, [stopJumpingToBottom]);
+    pendingScrollIndexRef.current = null;
+  }, []);
 
   const handleScrollToTop = useCallback(() => {
     pendingScrollIndexRef.current = null;
-    stopJumpingToBottom();
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
-  }, [stopJumpingToBottom]);
+  }, []);
 
   const handleScrollToLatest = useCallback(() => {
     pendingScrollIndexRef.current = null;
     if (Platform.OS === 'ios') {
       void Haptics.selectionAsync();
     }
-    stopJumpingToBottom();
     setShowJumpBottom(false);
 
-    // If the final reply is already mounted, a single smooth scroll reaches the exact bottom.
-    if (lastReplyRenderedRef.current || replies.length <= 12) {
-      snapToCurrentBottom(true);
+    const count = repliesRef.current.length;
+    if (count === 0) {
+      listRef.current?.scrollToEnd({ animated: true });
       return;
     }
 
-    // Long virtualized thread: chase every rendered batch until the true last reply mounts.
-    jumpingToBottomRef.current = true;
-    setIsJumpingBottom(true);
-    snapToCurrentBottom(false);
+    if (lastReplyRenderedRef.current || count <= 24) {
+      listRef.current?.scrollToEnd({ animated: true });
+      return;
+    }
 
-    jumpPollTimerRef.current = setInterval(() => {
-      if (!jumpingToBottomRef.current) return;
-      snapToCurrentBottom(false);
-      const dist =
-        contentHeightRef.current - (scrollOffsetRef.current + viewportHeightRef.current);
-      if (lastReplyRenderedRef.current && dist <= 24) {
-        scheduleJumpSettleCheck();
-      }
-    }, 60);
-
-    jumpHardStopTimerRef.current = setTimeout(() => {
-      if (!jumpingToBottomRef.current) return;
-      snapToCurrentBottom(false);
-      stopJumpingToBottom();
-      updateJumpBottomVisibility();
-    }, 2400);
-  }, [
-    replies.length,
-    scheduleJumpSettleCheck,
-    snapToCurrentBottom,
-    stopJumpingToBottom,
-    updateJumpBottomVisibility,
-  ]);
+    const lastIdx = count - 1;
+    pendingScrollIndexRef.current = lastIdx;
+    listRef.current?.scrollToIndex({ index: lastIdx, animated: true, viewPosition: 1 });
+  }, []);
 
   const handleCopyHandoff = useCallback(() => {
     if (!thread || copyingHandoff) return;
@@ -683,43 +661,67 @@ export function ThreadDetailScreen({
     void loadChannelApprovals(`thread:${threadId}`, thread?.project_slug);
   }, [loadChannelApprovals, thread?.project_slug, threadId]);
 
+  const threadApprovals = useMemo(() => {
+    const channel = `thread:${threadId}`;
+    const filtered = approvals.filter(
+      (apr) =>
+        apr.channel === channel &&
+        (!thread?.project_slug || apr.project_slug === thread.project_slug),
+    );
+    const prev = prevThreadApprovalsRef.current;
+    if (prev.length === filtered.length && prev.every((item, idx) => item === filtered[idx])) {
+      return prev;
+    }
+    prevThreadApprovalsRef.current = filtered;
+    return filtered;
+  }, [approvals, thread?.project_slug, threadId]);
+
   const { threadApprovalIndex, unlinkedThreadApprovals } = useMemo(() => {
     const channel = `thread:${threadId}`;
-    const index = buildChannelApprovalIndex(approvals, channel, thread?.project_slug);
+    const index = buildChannelApprovalIndex(threadApprovals, channel, thread?.project_slug);
     const replySeqs = new Set<number>(replies.map((r) => r.seq));
     const unlinked: ApprovalRequest[] = [];
-    for (const apr of approvals) {
-      if (apr.channel !== channel) continue;
+    for (const apr of threadApprovals) {
       if (apr.message_seq != null && replySeqs.has(apr.message_seq)) continue;
       if (apr.state === 'pending') {
         unlinked.push(apr);
       }
     }
-    return { threadApprovalIndex: index, unlinkedThreadApprovals: unlinked };
-  }, [approvals, replies, thread?.project_slug, threadId]);
+    const prevUnlinked = prevUnlinkedApprovalsRef.current;
+    const stableUnlinked =
+      prevUnlinked.length === unlinked.length &&
+      prevUnlinked.every((item, idx) => item === unlinked[idx])
+        ? prevUnlinked
+        : unlinked;
+    prevUnlinkedApprovalsRef.current = stableUnlinked;
+    return { threadApprovalIndex: index, unlinkedThreadApprovals: stableUnlinked };
+  }, [replies, thread?.project_slug, threadApprovals, threadId]);
 
   useEffect(() => {
     const missingIds = collectMissingApprovalIds(replies, threadApprovalIndex);
     for (const id of missingIds) {
+      if (requestedApprovalIdsRef.current.has(id)) continue;
+      requestedApprovalIdsRef.current.add(id);
       void loadApprovalById(id);
     }
   }, [loadApprovalById, replies, threadApprovalIndex]);
 
   const handleJumpToApprovalSeq = useCallback(
     (targetSeq: number) => {
-      if (opMessage && opMessage.seq === targetSeq) {
+      const currentOp = opMessageRef.current;
+      if (currentOp && currentOp.seq === targetSeq) {
         flashHighlight(targetSeq);
         listRef.current?.scrollToOffset({ offset: 0, animated: true });
         return;
       }
-      const idx = replies.findIndex((r) => r.seq === targetSeq);
+      const idx = repliesRef.current.findIndex((r) => r.seq === targetSeq);
       if (idx >= 0) {
         flashHighlight(targetSeq);
         pendingScrollIndexRef.current = idx;
         listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.25 });
       }
     },
-    [flashHighlight, opMessage, replies],
+    [flashHighlight],
   );
 
   const renderReply = useCallback(
@@ -1124,11 +1126,15 @@ export function ThreadDetailScreen({
                 listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
                 setTimeout(() => {
                   if (pendingScrollIndexRef.current === info.index) {
-                    listRef.current?.scrollToIndex({
-                      index: info.index,
-                      animated: true,
-                      viewPosition: 0.25,
-                    });
+                    if (info.index >= repliesRef.current.length - 1) {
+                      listRef.current?.scrollToEnd({ animated: true });
+                    } else {
+                      listRef.current?.scrollToIndex({
+                        index: info.index,
+                        animated: true,
+                        viewPosition: 0.25,
+                      });
+                    }
                   }
                 }, 120);
               }}
@@ -1146,19 +1152,30 @@ export function ThreadDetailScreen({
               }
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-              initialNumToRender={12}
-              maxToRenderPerBatch={isJumpingBottom ? 48 : 8}
-              windowSize={7}
-              updateCellsBatchingPeriod={isJumpingBottom ? 16 : 50}
+              maintainVisibleContentPosition={
+                Platform.OS !== 'web' ? { minIndexForVisible: 0 } : undefined
+              }
+              initialNumToRender={24}
+              maxToRenderPerBatch={16}
+              windowSize={21}
+              updateCellsBatchingPeriod={50}
               removeClippedSubviews={false}
               contentContainerStyle={{
                 padding: spacing.lg,
-                paddingBottom: spacing.xxl,
+                paddingBottom: 56,
                 gap: spacing.sm,
                 maxWidth: 820,
                 width: '100%',
                 alignSelf: 'center',
               }}
+            />
+
+            {/* Floating Live Typing Indicator Pill — 0px layout shift on FlatList */}
+            <TypingIndicatorBar
+              floating
+              channel={`thread:${thread.id}`}
+              projectSlug={thread.project_slug}
+              agentsById={agentsById}
             />
 
             {showJumpBottom && replies.length > 0 ? (
@@ -1187,13 +1204,6 @@ export function ThreadDetailScreen({
               </Pressable>
             ) : null}
           </View>
-
-          {/* Live Typing Indicator Bar */}
-          <TypingIndicatorBar
-            channel={`thread:${thread.id}`}
-            projectSlug={thread.project_slug}
-            agentsById={agentsById}
-          />
 
           {/* Reply Composer — state isolated so keystrokes never re-render thread replies */}
           {!thread.locked ? (

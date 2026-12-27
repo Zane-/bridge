@@ -44,7 +44,7 @@ fn a_correct_section_is_accepted_and_covers_every_kind_not_listed() {
 #[test]
 fn a_section_that_cannot_work_stops_the_start() {
     type Break = fn(&mut ApprovalProofConfig);
-    let cases: [(&str, Break); 9] = [
+    let cases: [(&str, Break); 12] = [
         ("required without enabled", |c| c.enabled = false),
         ("no keys", |c| c.keys.clear()),
         ("the same key twice", |c| c.keys.push(c.keys[0].clone())),
@@ -59,6 +59,17 @@ fn a_section_that_cannot_work_stops_the_start() {
         ("an address instead of a name", |c| {
             c.rp_id = "127.0.0.1".to_string();
             c.origins = vec!["http://127.0.0.1:8420".to_string()];
+        }),
+        ("a name with an empty part", |c| {
+            c.rp_id = ".localhost".to_string();
+            c.origins = vec!["https://a..localhost".to_string()];
+        }),
+        ("a name part that starts with a hyphen", |c| {
+            c.rp_id = "-bridge.example.com".to_string();
+            c.origins = vec!["https://-bridge.example.com".to_string()];
+        }),
+        ("port 0", |c| {
+            c.origins = vec!["http://localhost:0".to_string()];
         }),
         ("a key that is not a key", |c| {
             c.keys[0].public_key = "AAAA".to_string();

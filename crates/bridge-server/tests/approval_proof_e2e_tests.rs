@@ -270,7 +270,8 @@ async fn a_counter_that_goes_backwards_is_refused() -> Result<()> {
         (5, StatusCode::OK),
         (5, StatusCode::CONFLICT),
         (6, StatusCode::OK),
-        (0, StatusCode::OK),
+        (0, StatusCode::CONFLICT),
+        (7, StatusCode::OK),
     ] {
         let id = fx.card("merge_pr").await?;
         let challenge = fx.start(&id, "Approve", None).await?;

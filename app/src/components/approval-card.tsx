@@ -115,6 +115,7 @@ export function ApprovalCard({
     setSkippableOption(null);
     try {
       await decideApproval(approval.id, option, note.trim() || undefined, {
+        actionKind: approval.action_kind,
         approves,
         skipPasskey,
       });

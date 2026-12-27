@@ -1511,7 +1511,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const decideApprovalAction = useCallback(
     async (id: string, decision: string, note?: string, options?: DecideApprovalOptions) => {
       const proof = options?.approves
-        ? await proveDecision(api, id, decision, note, options.skipPasskey)
+        ? await proveDecision(api, id, decision, note, options)
         : undefined;
       const res = await api.decideApproval(id, decision, note, proof);
       setApprovals((prev) => upsertByKey(prev, res.approval, (x) => x.id));

@@ -137,6 +137,8 @@ pub(crate) fn annotate(
 }
 
 /// Refuses to use an approval whose required proof doesn't hold.
+///
+/// Where no proof is required this never refuses, not even for an invalid one: the card shows it.
 pub(crate) fn ensure_usable(
     approval: &ApprovalRequest,
     policy: &ApprovalProofPolicy,
@@ -167,6 +169,8 @@ fn ensure_enabled(policy: &ApprovalProofPolicy) -> BridgeResult<()> {
     ))
 }
 
+/// Uses up a challenge. The caller's transaction rolls this back when the proof is refused, so the
+/// same request can be tried again until it expires; an accepted proof uses it up for good.
 fn use_nonce(tx: &Connection, approval_id: &str, nonce: &str) -> BridgeResult<()> {
     let expires_at: Option<String> = tx
         .query_row(
@@ -196,8 +200,9 @@ fn check_sign_count(tx: &Connection, credential_id: &str, count: u32) -> BridgeR
         )
         .map_err(|err| map_sqlite_err("read passkey counter", &err))?;
     let last = last.unwrap_or(0);
-    // Synced passkeys always report 0, so the counter only means something when both are set.
-    if last > 0 && count > 0 && i64::from(count) <= last {
+    // Synced passkeys always report 0. A key that has counted before must keep counting up, so a
+    // later 0 is refused too.
+    if last > 0 && i64::from(count) <= last {
         return Err(BridgeError::Conflict(
             "the passkey confirmation was not accepted: its counter went backwards".to_string(),
         ));

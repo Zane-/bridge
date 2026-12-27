@@ -363,10 +363,14 @@ fn check_authenticator_data(data: &[u8], rp_id: &str) -> Result<u32, ProofReject
 }
 
 fn validate_rp_id(rp_id: &str) -> BridgeResult<()> {
-    let well_formed = !rp_id.is_empty()
-        && rp_id
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '.'));
+    let well_formed = rp_id.split('.').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    });
     if !well_formed || rp_id.parse::<IpAddr>().is_ok() {
         return Err(invalid(
             "rp_id must be a lowercase host name such as localhost; IP addresses don't work",
@@ -383,7 +387,7 @@ fn validate_origin(origin: &str, rp_id: &str) -> BridgeResult<()> {
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
     };
-    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n.to_string() == p));
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n != 0 && n.to_string() == p));
     let scheme_ok = scheme == "https" || (scheme == "http" && host == "localhost");
     if !scheme_ok || !port_ok || validate_rp_id(host).is_err() {
         return Err(invalid(&format!(

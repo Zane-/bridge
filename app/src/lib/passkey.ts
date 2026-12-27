@@ -8,6 +8,8 @@ const PASSKEY_TIMEOUT_MS = 120_000;
 const ES256 = -7;
 
 export interface DecideApprovalOptions {
+  /** The card's kind. The hub may list some kinds that never need a passkey. */
+  actionKind: string;
   /** Whether the chosen option approves. Refusing never needs a passkey. */
   approves: boolean;
   /** Set after the operator chose to go on without the passkey. */
@@ -74,13 +76,14 @@ export async function proveDecision(
   approvalId: string,
   decision: string,
   note: string | undefined,
-  skipPasskey = false,
+  options: DecideApprovalOptions,
 ): Promise<ApprovalProof | undefined> {
-  if (skipPasskey) return undefined;
+  if (options.skipPasskey) return undefined;
   const info = await api.approvalProofInfo();
   if (!info.enabled) return undefined;
 
-  const canSkip = !info.required;
+  const kind = options.actionKind.trim().toLowerCase();
+  const canSkip = !info.required || info.low_risk_action_kinds.includes(kind);
   if (!browserHasPasskeys() || !info.origins.includes(window.location.origin)) {
     // Without enforcement a phone or another address decides as before, shown as unconfirmed.
     if (canSkip) return undefined;

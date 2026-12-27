@@ -41,9 +41,11 @@ import { MessageRow } from '@/components/message-row';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
+import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
+import type { ThreadSearchCandidate, ThreadSearchMatch } from '@/lib/fuzzy-search';
 import { useBridgeStore } from '@/state/bridge-store';
-import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, ForumThread, Message } from '@/types/bridge';
 
 interface ThreadComposerHandle {
@@ -154,10 +156,20 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const composerRef = useRef<ThreadComposerHandle>(null);
+  const listRef = useRef<FlatList<Message>>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingScrollIndexRef = useRef<number | null>(null);
   const pinningSeqRef = useRef<number | null>(null);
   pinningSeqRef.current = pinningSeq;
   const prevConnectionRef = useRef(connectionState);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -378,6 +390,88 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
 
   const keyExtractor = useCallback((item: Message) => String(item.seq), []);
 
+  const searchCandidates = useMemo<ThreadSearchCandidate[]>(() => {
+    const out: ThreadSearchCandidate[] = [];
+    if (thread) {
+      const opAuthor = findAgent(thread.author_id);
+      const opName = opMessage?.author_display || opAuthor?.display_name || thread.author_id;
+      out.push({
+        key: `op-${thread.id}`,
+        seq: opMessage?.seq ?? null,
+        replyIndex: -1,
+        isOpeningPost: true,
+        authorId: thread.author_id,
+        authorName: opName,
+        avatarUrl: opAuthor?.avatar_url,
+        createdAt: opMessage?.created_at || thread.created_at,
+        body: `${thread.title}\n${thread.body}`,
+      });
+    }
+    for (let i = 0; i < replies.length; i += 1) {
+      const r = replies[i];
+      const agent = findAgent(r.author_id);
+      out.push({
+        key: `seq-${r.seq}`,
+        seq: r.seq,
+        replyIndex: i,
+        isOpeningPost: false,
+        authorId: r.author_id,
+        authorName: r.author_display || agent?.display_name || r.author_id,
+        avatarUrl: agent?.avatar_url,
+        createdAt: r.created_at,
+        body: r.body,
+      });
+    }
+    return out;
+  }, [findAgent, opMessage, replies, thread]);
+
+  const flashHighlight = useCallback((seq: number | null) => {
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    setHighlightedSeq(seq);
+    if (seq !== null) {
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightedSeq(null);
+      }, 2200);
+    }
+  }, []);
+
+  const handleSelectSearchMatch = useCallback(
+    (match: ThreadSearchMatch) => {
+      Keyboard.dismiss();
+      const { candidate } = match;
+      flashHighlight(candidate.seq);
+      if (candidate.isOpeningPost || candidate.replyIndex < 0) {
+        pendingScrollIndexRef.current = null;
+        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        return;
+      }
+      pendingScrollIndexRef.current = candidate.replyIndex;
+      listRef.current?.scrollToIndex({
+        index: candidate.replyIndex,
+        animated: true,
+        viewPosition: 0.25,
+      });
+    },
+    [flashHighlight],
+  );
+
+  const handleScrollToTop = useCallback(() => {
+    pendingScrollIndexRef.current = null;
+    listRef.current?.scrollToOffset({ offset: 0, animated: true });
+  }, []);
+
+  const handleScrollToLatest = useCallback(() => {
+    pendingScrollIndexRef.current = null;
+    listRef.current?.scrollToEnd({ animated: true });
+  }, []);
+
+  const handleCopyHandoff = useCallback(() => {
+    if (!thread || copyingHandoff) return;
+    setCopyingHandoff(true);
+    void copyHandoff({ thread_id: thread.id }).finally(() => setCopyingHandoff(false));
+  }, [copyHandoff, copyingHandoff, thread]);
+
   const renderReply = useCallback(
     ({ item: reply }: { item: Message }) => {
       const agent = findAgent(reply.author_id);
@@ -391,13 +485,22 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
           pinBusy={pinningSeq === reply.seq}
           variant="card"
           foldLong
+          highlighted={highlightedSeq === reply.seq}
           onQuote={handleQuoteReply}
           onReply={handleReplyToMessage}
           onTogglePin={handleTogglePinReply}
         />
       );
     },
-    [agentsById, findAgent, handleQuoteReply, handleReplyToMessage, handleTogglePinReply, pinningSeq],
+    [
+      agentsById,
+      findAgent,
+      handleQuoteReply,
+      handleReplyToMessage,
+      handleTogglePinReply,
+      highlightedSeq,
+      pinningSeq,
+    ],
   );
 
   const handleToggleFollow = useCallback(async () => {
@@ -653,178 +756,24 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       style={{ flex: 1, backgroundColor: colors.canvas }}
     >
-      {/* Header */}
-      <View
-        style={{
-          paddingTop: insets.top,
-          backgroundColor: colors.surface,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-        }}
-      >
-        <View
-          style={{
-            minHeight: 54,
-            paddingHorizontal: spacing.md,
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: spacing.sm,
-          }}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Back"
-              onPress={() => router.back()}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                minHeight: MIN_TOUCH_TARGET,
-                paddingRight: spacing.xs,
-              }}
-            >
-              <Icon name="chevron-left" size={20} color={colors.accent} />
-              <Text style={[typography.headline, { color: colors.accent }]}>Back</Text>
-            </Pressable>
-            {connectionState !== 'live' ? (
-              <Badge
-                label={connectionState === 'reconnecting' ? 'Syncing…' : 'Offline'}
-                tone={connectionState === 'reconnecting' ? 'warning' : 'danger'}
-              />
-            ) : null}
-          </View>
-
-          {thread ? (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Copy portable handoff"
-                disabled={copyingHandoff}
-                onPress={() => {
-                  if (copyingHandoff) return;
-                  setCopyingHandoff(true);
-                  void copyHandoff({ thread_id: thread.id }).finally(() =>
-                    setCopyingHandoff(false),
-                  );
-                }}
-                style={{
-                  minHeight: 36,
-                  paddingHorizontal: spacing.sm,
-                  borderRadius: radius.sm,
-                  backgroundColor: colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  opacity: copyingHandoff ? 0.55 : 1,
-                }}
-              >
-                <Icon name="clipboard" size={14} color={colors.textSecondary} />
-                <Text style={[typography.caption, { color: colors.textSecondary }]}>Handoff</Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={isFollowing ? 'Unfollow thread' : 'Follow thread'}
-                disabled={togglingFollow}
-                onPress={() => void handleToggleFollow()}
-                style={{
-                  minHeight: 36,
-                  paddingHorizontal: spacing.sm,
-                  borderRadius: radius.sm,
-                  backgroundColor: isFollowing ? colors.accentSoft : colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: isFollowing ? colors.accentBorder : colors.border,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  opacity: togglingFollow ? 0.55 : 1,
-                }}
-              >
-                <Icon
-                  name="bell"
-                  size={14}
-                  color={isFollowing ? colors.accent : colors.textSecondary}
-                  filled={isFollowing}
-                />
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: isFollowing ? colors.accent : colors.textSecondary },
-                  ]}
-                >
-                  {isFollowing ? 'Following' : 'Follow'}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={thread.pinned ? 'Unpin thread' : 'Pin thread'}
-                onPress={() => void handleTogglePin()}
-                style={{
-                  minHeight: 36,
-                  paddingHorizontal: spacing.sm,
-                  borderRadius: radius.sm,
-                  backgroundColor: thread.pinned ? colors.accentSoft : colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: thread.pinned ? colors.accentBorder : colors.border,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-              >
-                <Icon
-                  name="pin"
-                  size={14}
-                  color={thread.pinned ? colors.accent : colors.textSecondary}
-                />
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: thread.pinned ? colors.accent : colors.textSecondary },
-                  ]}
-                >
-                  {thread.pinned ? 'Pinned' : 'Pin'}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={thread.locked ? 'Unlock thread' : 'Lock thread'}
-                onPress={() => void handleToggleLock()}
-                style={{
-                  minHeight: 36,
-                  paddingHorizontal: spacing.sm,
-                  borderRadius: radius.sm,
-                  backgroundColor: thread.locked ? colors.warningSoft : colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: thread.locked ? colors.warningBorder : colors.border,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-              >
-                <Icon
-                  name="lock"
-                  size={14}
-                  color={thread.locked ? colors.warning : colors.textSecondary}
-                />
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: thread.locked ? colors.warning : colors.textSecondary },
-                  ]}
-                >
-                  {thread.locked ? 'Locked' : 'Lock'}
-                </Text>
-              </Pressable>
-            </View>
-          ) : null}
-        </View>
-      </View>
+      {/* Streamlined Header: Back + Expandable Fuzzy Search + 3-Dot Actions Menu */}
+      <ThreadHeaderBar
+        topInset={insets.top}
+        thread={thread}
+        connectionState={connectionState}
+        isFollowing={isFollowing}
+        togglingFollow={togglingFollow}
+        copyingHandoff={copyingHandoff}
+        searchCandidates={searchCandidates}
+        onBack={() => router.back()}
+        onCopyHandoff={handleCopyHandoff}
+        onToggleFollow={() => void handleToggleFollow()}
+        onTogglePin={() => void handleTogglePin()}
+        onToggleLock={() => void handleToggleLock()}
+        onScrollToTop={handleScrollToTop}
+        onScrollToLatest={handleScrollToLatest}
+        onSelectSearchMatch={handleSelectSearchMatch}
+      />
 
       {loading && !thread ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
@@ -861,11 +810,25 @@ export function ThreadDetailScreen({ threadId }: { threadId: string }) {
             onUnpin={(msg) => void handleTogglePinReply(msg)}
           />
           <FlatList
+            ref={listRef}
             style={{ flex: 1, minHeight: 0 }}
             data={replies}
             keyExtractor={keyExtractor}
             renderItem={renderReply}
             ListHeaderComponent={threadHeader}
+            onScrollToIndexFailed={(info) => {
+              const approxOffset = Math.max(0, info.averageItemLength * info.index);
+              listRef.current?.scrollToOffset({ offset: approxOffset, animated: false });
+              setTimeout(() => {
+                if (pendingScrollIndexRef.current === info.index) {
+                  listRef.current?.scrollToIndex({
+                    index: info.index,
+                    animated: true,
+                    viewPosition: 0.25,
+                  });
+                }
+              }, 120);
+            }}
             refreshControl={
               <RefreshControl
                 refreshing={refreshing}

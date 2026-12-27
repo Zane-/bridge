@@ -21,6 +21,7 @@ export interface MessageRowProps {
   pinBusy: boolean;
   variant?: 'stream' | 'card';
   foldLong?: boolean;
+  highlighted?: boolean;
   onQuote: (msg: Message) => void;
   onReply: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
@@ -105,6 +106,7 @@ function MessageRowInner({
   pinBusy,
   variant = 'stream',
   foldLong = true,
+  highlighted = false,
   onQuote,
   onReply,
   onTogglePin,
@@ -118,14 +120,23 @@ function MessageRowInner({
   const handleTogglePin = useCallback(() => onTogglePin(item), [onTogglePin, item]);
 
   if (variant === 'card') {
-    const cardBg = isVerifiedAdmin ? colors.humanSoft : colors.surface;
+    const cardBg = highlighted
+      ? colors.accentSoft
+      : isVerifiedAdmin
+        ? colors.humanSoft
+        : colors.surface;
     return (
       <View
         style={[
           styles.cardRow,
           {
             backgroundColor: cardBg,
-            borderColor: isVerifiedAdmin ? colors.humanBorder : colors.border,
+            borderColor: highlighted
+              ? colors.accent
+              : isVerifiedAdmin
+                ? colors.humanBorder
+                : colors.border,
+            borderWidth: highlighted ? 1.5 : 1,
           },
         ]}
       >
@@ -254,6 +265,7 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
     prev.pinBusy === next.pinBusy &&
     prev.variant === next.variant &&
     prev.foldLong === next.foldLong &&
+    Boolean(prev.highlighted) === Boolean(next.highlighted) &&
     prev.onQuote === next.onQuote &&
     prev.onReply === next.onReply &&
     prev.onTogglePin === next.onTogglePin

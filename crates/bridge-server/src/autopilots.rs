@@ -167,7 +167,7 @@ async fn on_verification_updated(state: &AppState, run: VerificationRun) {
                 evaluate_and_fire(state, &rule, &ctx, false).await;
             }
         }
-        VerificationState::Passed => {
+        VerificationState::Passed | VerificationState::Skipped => {
             let rules = load_enabled_rules(
                 state,
                 &run.project_slug,
@@ -1015,6 +1015,8 @@ mod tests {
                         required: true,
                         env: BTreeMap::new(),
                         link_paths: vec![],
+                        paths: vec![],
+                        npm_dirs: vec![],
                     }])),
                     ..ProjectDispatchSettingsPatch::default()
                 },

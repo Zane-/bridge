@@ -349,6 +349,61 @@ async fn verify_runs_admin_suites_at_exact_sha_and_gates_auto_merge() -> Result<
     Ok(())
 }
 
+/// Commits `path` on the current branch and returns the new SHA.
+fn commit_file(repo: &Path, path: &str) -> Result<String> {
+    let file = repo.join(path);
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(file, "change\n")?;
+    git(repo, &["add", path])?;
+    git(repo, &["commit", "--quiet", "-m", path])?;
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn path_filtered_suites_skip_unrelated_commits_and_still_gate_merges() -> Result<()> {
+    let (repo, base) = temp_repo("paths")?;
+    git(&repo.0, &["branch", "-M", "main"])?;
+    git(&repo.0, &["checkout", "--quiet", "-b", "feature"])?;
+    let docs_only = commit_file(&repo.0, "docs/readme.md")?;
+    let touches_app = commit_file(&repo.0, "app/src/screen.ts")?;
+
+    let srv = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    setup_project(&srv, &admin, &repo.0).await?;
+    let set = srv
+        .patch_json(
+            "/api/dispatch/projects/penny",
+            Some(&admin),
+            json!({ "verify_suites": [
+                { "name": "app", "command": ["false"], "paths": ["app/**"] }
+            ]}),
+        )
+        .await?;
+    assert_eq!(set.status(), StatusCode::OK);
+
+    for (sha, expected) in [
+        (&docs_only, "skipped"),
+        (&touches_app, "failed"),
+        // Already on the default branch: nothing to compare against, so the suite runs.
+        (&base, "failed"),
+    ] {
+        let started = srv
+            .post_json(
+                "/api/verifications",
+                Some(&opus),
+                json!({ "project_slug": "penny", "sha": sha }),
+            )
+            .await?;
+        assert_eq!(started.status(), StatusCode::ACCEPTED);
+        let runs = wait_terminal(&srv, &opus, sha).await?;
+        assert_eq!(runs[0]["state"], expected, "{}", runs[0]);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn running_suite_publishes_live_log_before_it_finishes() -> Result<()> {
     let (repo, sha) = temp_repo("live")?;

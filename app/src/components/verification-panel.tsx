@@ -29,6 +29,8 @@ export interface SuiteVerificationRow {
   suite: string;
   required: boolean;
   command: string[];
+  /** Current path filters of a configured suite. */
+  paths?: string[];
   latestRun: VerificationRun | null;
   staleRun: VerificationRun | null;
 }
@@ -61,6 +63,13 @@ function isRunStateFailed(state: VerificationState): boolean {
   return state === 'failed' || state === 'timed_out' || state === 'error';
 }
 
+/** Mirrors hub `VerifySuite::satisfied_by`: a skip only counts under the current path filters. */
+function runSatisfiesSuite(run: VerificationRun, paths?: string[]): boolean {
+  if (run.state === 'passed') return true;
+  if (run.state !== 'skipped' || !paths?.length) return false;
+  return run.log_tail === `[bridge] skipped: no changes match ${paths.join(', ')}`;
+}
+
 export function verificationStateBadge(state: VerificationState): {
   label: string;
   tone: BadgeTone;
@@ -77,6 +86,8 @@ export function verificationStateBadge(state: VerificationState): {
       return { label: 'Failed', tone: 'danger', icon: 'x-circle' };
     case 'timed_out':
       return { label: 'Timed out', tone: 'warning', icon: 'clock' };
+    case 'skipped':
+      return { label: 'Skipped', tone: 'muted', icon: 'check' };
     case 'error':
     default:
       return { label: 'Error', tone: 'danger', icon: 'alert' };
@@ -124,12 +135,18 @@ export function summarizeVerificationsForSha(
     seenSuites.add(key);
     const suiteRuns = runsBySuite.get(key) ?? [];
     // Mirror hub `check_verification_gate`: only runs matching the current suite argv qualify.
-    const matchingRun = suiteRuns.find((r) => commandsEqual(r.command, suite.command)) ?? null;
-    const staleRun = matchingRun ? null : (suiteRuns[0] ?? null);
+    const newestRun = suiteRuns.find((r) => commandsEqual(r.command, suite.command)) ?? null;
+    // A skip recorded under other path filters no longer counts.
+    const matchingRun =
+      newestRun?.state === 'skipped' && !runSatisfiesSuite(newestRun, suite.paths)
+        ? null
+        : newestRun;
+    const staleRun = matchingRun ? null : (newestRun ?? suiteRuns[0] ?? null);
     rows.push({
       suite: suite.name,
       required: suite.required,
       command: suite.command,
+      paths: suite.paths,
       latestRun: matchingRun,
       staleRun,
     });
@@ -175,9 +192,10 @@ export function summarizeVerificationsForSha(
     if (!row.latestRun && row.staleRun) {
       staleCount += 1;
     }
-    const st = row.latestRun?.state;
-    if (!st) continue;
-    if (st === 'passed') {
+    const run = row.latestRun;
+    if (!run) continue;
+    const st = run.state;
+    if (runSatisfiesSuite(run, row.paths)) {
       passedCount += 1;
       if (row.required) requiredPassedCount += 1;
     } else if (isRunStateActive(st)) {
@@ -711,7 +729,7 @@ function VerificationLogDrawer({
       >
         <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
           {isStale
-            ? `Previous ${suite} output tail (command changed)`
+            ? `Previous ${suite} output tail (suite changed)`
             : 'Sanitized hub output tail'}
         </Text>
         <Pressable

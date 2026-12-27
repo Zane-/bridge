@@ -473,10 +473,19 @@ impl BridgeHooks for GitHubBridgeHooks {
         runs: Vec<(VerificationRun, VerifySuite)>,
     ) -> BridgeResult<()> {
         let repo_dir = self.resolve_project_repo_dir(project).await?;
+        let base_branch = self
+            .store
+            .get_project(project)
+            .await?
+            .map(|p| p.default_branch.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "main".to_string());
         let job = crate::verify::VerifyJob {
             store: Arc::clone(&self.store),
             repo_dir,
             sha: sha.to_string(),
+            base_branch,
+            cache_dir: crate::verify::default_cache_dir(),
             runs,
         };
         tokio::spawn(crate::verify::run_job(Arc::clone(&self.verify_gate), job));

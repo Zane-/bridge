@@ -139,7 +139,13 @@ pub(crate) fn update_verification_run(
     let finished_at = update.state.is_terminal().then(|| now.clone());
     let log_tail = update.log_tail.as_deref().map_or_else(
         || current.log_tail.clone(),
-        |text| tail_utf8(text, VERIFY_LOG_TAIL_BYTES),
+        // Mask anything credential-shaped a suite printed before it is stored or broadcast.
+        |text| {
+            tail_utf8(
+                &bridge_core::runs::redact_secrets(text),
+                VERIFY_LOG_TAIL_BYTES,
+            )
+        },
     );
     let duration = update
         .duration_ms

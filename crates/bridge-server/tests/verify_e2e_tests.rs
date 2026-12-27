@@ -179,7 +179,7 @@ async fn verify_runs_admin_suites_at_exact_sha_and_gates_auto_merge() -> Result<
     // Agents cannot define suites; invalid suites are rejected for admins too.
     let suites = json!({ "verify_suites": [
         { "name": "content", "command": ["grep", "-q", "verified-content", "marker.txt"] },
-        { "name": "lint", "command": ["sh", "-c", "echo lint-broke; exit 1"] },
+        { "name": "lint", "command": ["sh", "-c", "echo lint-broke token=ghp_abcdefghijklmnopqrstuvwxyz0123456789; exit 1"] },
         { "name": "advisory", "command": ["false"], "required": false }
     ]});
     assert_eq!(
@@ -238,7 +238,7 @@ async fn verify_runs_admin_suites_at_exact_sha_and_gates_auto_merge() -> Result<
     assert!(
         run_for(&runs, "lint")["log_tail"]
             .as_str()
-            .is_some_and(|l| l.contains("lint-broke"))
+            .is_some_and(|l| l.contains("lint-broke") && !l.contains("ghp_abcdefghijklmnop"))
     );
     assert_eq!(run_for(&runs, "advisory")["state"], "failed");
     assert_eq!(run_for(&runs, "content")["requested_by"], "opus-mac");

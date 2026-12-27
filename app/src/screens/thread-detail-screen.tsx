@@ -47,6 +47,7 @@ import { MessageRow } from '@/components/message-row';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
+import { SelectTextIconButton } from '@/components/select-text-modal';
 import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
@@ -830,7 +831,7 @@ export function ThreadDetailScreen({
               <Badge key={tag} label={`#${tag}`} tone="muted" />
             ))}
           </View>
-          <Text selectable style={[typography.title, { color: colors.text }]}>
+          <Text selectable={Platform.OS === 'web'} style={[typography.title, { color: colors.text }]}>
             {thread.title}
           </Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
@@ -866,7 +867,13 @@ export function ThreadDetailScreen({
             <View style={{ flex: 1, minWidth: 0 }}>
               <RichText content={thread.body || 'No description provided.'} />
             </View>
-            <CopyIconButton text={thread.body || thread.title} label="Copy opening post" />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <SelectTextIconButton
+                text={thread.body || thread.title}
+                title="Select Opening Post"
+              />
+              <CopyIconButton text={thread.body || thread.title} label="Copy opening post" />
+            </View>
           </View>
           <View
             style={{
@@ -1002,7 +1009,7 @@ export function ThreadDetailScreen({
                       <Icon name="code-branch" size={11} color={colors.accent} />
                       <Text
                         numberOfLines={1}
-                        selectable
+                        selectable={Platform.OS === 'web'}
                         style={[typography.mono, { fontSize: 11, color: colors.textMuted, flex: 1 }]}
                       >
                         {route.worktree_branch}
@@ -1152,17 +1159,15 @@ export function ThreadDetailScreen({
               }
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-              maintainVisibleContentPosition={
-                Platform.OS !== 'web' ? { minIndexForVisible: 0 } : undefined
-              }
-              initialNumToRender={24}
-              maxToRenderPerBatch={16}
-              windowSize={21}
+              initialNumToRender={30}
+              maxToRenderPerBatch={24}
+              windowSize={41}
               updateCellsBatchingPeriod={50}
               removeClippedSubviews={false}
+              ListFooterComponent={<View style={{ height: 48 }} />}
               contentContainerStyle={{
                 padding: spacing.lg,
-                paddingBottom: 56,
+                paddingBottom: 64,
                 gap: spacing.sm,
                 maxWidth: 820,
                 width: '100%',

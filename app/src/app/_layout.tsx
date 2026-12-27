@@ -13,6 +13,7 @@ import { AuthGate } from '@/components/auth-gate';
 import { ComposerBubbleMenuProvider } from '@/components/composer-bubble-menu';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { RunInspectorModal } from '@/components/run-inspector-modal';
+import { SelectTextProvider } from '@/components/select-text-modal';
 import { ToastHost } from '@/components/toast-host';
 import { WhatsNewModal } from '@/components/whats-new-modal';
 import {
@@ -163,7 +164,9 @@ export default function RootLayout() {
           <AppThemeProvider>
             <BridgeStoreProvider>
               <ComposerBubbleMenuProvider>
-                <AppNavigator />
+                <SelectTextProvider>
+                  <AppNavigator />
+                </SelectTextProvider>
               </ComposerBubbleMenuProvider>
             </BridgeStoreProvider>
           </AppThemeProvider>

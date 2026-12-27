@@ -10,6 +10,7 @@ import { MessageActions } from '@/components/message-actions';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
+import { SelectTextIconButton } from '@/components/select-text-modal';
 import { formatMessageDeepLink } from '@/lib/bridge-links';
 import { formatSourceLabel } from '@/lib/format';
 import type { InlineApprovalMode } from '@/lib/inline-approvals';
@@ -341,7 +342,10 @@ function MessageRowInner({
               style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
             />
           </View>
-          <CopyIconButton text={item.body} label="Copy message" />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <SelectTextIconButton text={item.body} title={`Select · ${displayName}`} />
+            <CopyIconButton text={item.body} label="Copy message" />
+          </View>
         </View>
         {bodyContent}
         <View style={styles.footerRow}>
@@ -412,7 +416,10 @@ function MessageRowInner({
               style={[typography.caption, typography.tabular, { color: colors.textMuted }]}
             />
           </View>
-          <CopyIconButton text={item.body} label="Copy message" />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <SelectTextIconButton text={item.body} title={`Select · ${displayName}`} />
+            <CopyIconButton text={item.body} label="Copy message" />
+          </View>
         </View>
 
         {bodyContent}

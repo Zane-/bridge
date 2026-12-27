@@ -241,6 +241,21 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           <path d="M10.3 19a1.9 1.9 0 0 0 3.4 0" />
         </>
       );
+    case 'search':
+      return (
+        <>
+          <circle cx="11" cy="11" r="6.5" />
+          <path d="M16 16l4.5 4.5" />
+        </>
+      );
+    case 'more':
+      return (
+        <>
+          <circle cx="5.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="18.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+        </>
+      );
   }
 }
 

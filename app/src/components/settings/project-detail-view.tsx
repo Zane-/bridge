@@ -199,7 +199,7 @@ export function ProjectDetailView({
       settings?.lead_agent &&
       settings.lead_agent.toLowerCase() === lower
     ) {
-      patch.lead_agent = '';
+      patch.lead_agent = null;
     }
     void patchPerms(patch);
   };
@@ -590,14 +590,14 @@ export function ProjectDetailView({
               Triage lead for @all
             </Text>
             <Text style={[typography.caption, { color: colors.textMuted }]}>
-              When set, @all-only messages wake just the lead agent to answer or hand off
+              When set, @all-only messages wake just the lead agent to answer or hand off (Default inherits dispatch.toml)
             </Text>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, paddingTop: 2 }}>
               <OptionPill
-                label="None (fan out)"
+                label="Default (toml)"
                 selected={!settings?.lead_agent}
                 disabled={!isAdmin || savingPerms}
-                onPress={() => void patchPerms({ lead_agent: '' })}
+                onPress={() => void patchPerms({ lead_agent: null })}
               />
               {leadCandidateAgents.map((agentId) => (
                 <OptionPill

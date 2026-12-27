@@ -28,6 +28,137 @@ const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDra
 const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
 const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
 const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraft";
+const PR_CREATE_LOOKUP_JSON_FIELDS: &str = "number,url,isDraft,headRefOid,baseRefName,headRefName";
+const MAX_PR_TITLE_CHARS: usize = 256;
+const MAX_PR_BODY_BYTES: usize = 64 * 1024;
+
+/// Result returned by [`GitHubBridge::push_branch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchPush {
+    /// Branch pushed (under `bridge/*`).
+    pub branch: String,
+    /// Exact 40-char commit SHA pushed.
+    pub head_sha: String,
+    /// Remote pushed to (`"origin"`).
+    pub remote: String,
+}
+
+/// Result returned by [`GitHubBridge::create_pr`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedPr {
+    /// GitHub repository (`owner/repo`).
+    pub repo: String,
+    /// Pull request number.
+    pub pr_number: u64,
+    /// Pull request HTML URL.
+    pub url: String,
+    /// Head branch name.
+    pub head: String,
+    /// Base branch name.
+    pub base: String,
+    /// Current 40-char head commit SHA on GitHub.
+    pub head_sha: String,
+    /// Whether the PR is a draft.
+    pub is_draft: bool,
+    /// `true` when newly created, `false` when an open PR for `head` already existed.
+    pub created: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhPrSummary {
+    number: u64,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    head_ref_oid: String,
+    #[serde(default)]
+    base_ref_name: String,
+    #[serde(default)]
+    head_ref_name: String,
+}
+
+fn pr_summary_to_created(
+    repo: &str,
+    pr: GhPrSummary,
+    fallback_head: &str,
+    fallback_base: &str,
+    url_hint: Option<&str>,
+    created: bool,
+) -> CreatedPr {
+    CreatedPr {
+        repo: repo.to_string(),
+        pr_number: pr.number,
+        url: if pr.url.is_empty() {
+            url_hint.unwrap_or("").to_string()
+        } else {
+            pr.url
+        },
+        head: if pr.head_ref_name.is_empty() {
+            fallback_head.to_string()
+        } else {
+            pr.head_ref_name
+        },
+        base: if pr.base_ref_name.is_empty() {
+            fallback_base.to_string()
+        } else {
+            pr.base_ref_name
+        },
+        head_sha: pr.head_ref_oid,
+        is_draft: pr.is_draft,
+        created,
+    }
+}
+
+/// Validates a git branch name against refspec smuggling, flag injection, and invalid git refs.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if `branch` is empty, over 200 chars, or contains
+/// disallowed characters or git ref sequences.
+pub fn validate_safe_branch_name(branch: &str) -> BridgeResult<String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        return Err(BridgeError::InvalidInput(
+            "branch name must be 1..=200 characters".to_string(),
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "invalid git branch name '{trimmed}'"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "branch name '{trimmed}' contains disallowed characters"
+        )));
+    }
+    if trimmed.split('/').any(|seg| {
+        seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || std::path::Path::new(seg)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+    }) {
+        return Err(BridgeError::InvalidInput(format!(
+            "invalid git branch segment in '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 /// Live GitHub state of one pull request, as read before (and returned after) a gated merge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +515,271 @@ impl GitHubBridge {
             )));
         }
         Ok(())
+    }
+
+    /// Pushes a local `bridge/*` branch in `repo_dir` to `origin` using an explicit
+    /// `refs/heads/<branch>:refs/heads/<branch>` refspec (never force, never `--no-verify`).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for non-`bridge/*` or malformed branch names /
+    /// invalid paths, [`BridgeError::NotFound`] if the local branch does not exist,
+    /// [`BridgeError::Conflict`] if `expected_head_sha` does not match the local branch tip,
+    /// or [`BridgeError::Connector`] when `git` fails.
+    pub async fn push_branch(
+        &self,
+        repo_dir: &std::path::Path,
+        branch: &str,
+        expected_head_sha: Option<&str>,
+    ) -> BridgeResult<GitBranchPush> {
+        let branch = validate_safe_branch_name(branch)?;
+        if !branch.starts_with("bridge/") {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to push '{branch}': only 'bridge/*' branches may be pushed hub-side"
+            )));
+        }
+        if !repo_dir.is_absolute() {
+            return Err(BridgeError::InvalidInput(
+                "repository directory must be an absolute path".to_string(),
+            ));
+        }
+        if !repo_dir.join(".git").exists() {
+            return Err(BridgeError::NotFound(format!(
+                "git repository at '{}' not found",
+                repo_dir.display()
+            )));
+        }
+        let expected = match expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sha) => {
+                let lower = sha.to_ascii_lowercase();
+                if !is_full_sha(&lower) {
+                    return Err(BridgeError::InvalidInput(
+                        "expected_head_sha must be a full 40-character commit SHA".to_string(),
+                    ));
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+
+        let repo_arg = repo_dir.display().to_string();
+        let ref_name = format!("refs/heads/{branch}");
+        let rev_args = vec![
+            "-C".to_string(),
+            repo_arg.clone(),
+            "rev-parse".to_string(),
+            "--verify".to_string(),
+            format!("{ref_name}^{{commit}}"),
+        ];
+        let rev_out = self.runner.run("git", &rev_args, None).await?;
+        if !rev_out.is_success() {
+            return Err(BridgeError::NotFound(format!(
+                "local branch '{branch}' not found in '{}': {}",
+                repo_dir.display(),
+                first_stderr_line(&rev_out.stderr)
+            )));
+        }
+        let head_sha = rev_out.stdout.trim().to_ascii_lowercase();
+        if !is_full_sha(&head_sha) {
+            return Err(BridgeError::Connector(format!(
+                "unexpected git rev-parse output for '{branch}': '{head_sha}'"
+            )));
+        }
+        if let Some(ref exp) = expected
+            && head_sha != *exp
+        {
+            return Err(BridgeError::Conflict(format!(
+                "branch '{branch}' is at '{head_sha}', not expected_head_sha '{exp}'"
+            )));
+        }
+
+        let push_args = vec![
+            "-C".to_string(),
+            repo_arg,
+            "push".to_string(),
+            "--set-upstream".to_string(),
+            "origin".to_string(),
+            format!("{ref_name}:{ref_name}"),
+        ];
+        let push_out = self.runner.run("git", &push_args, None).await?;
+        if !push_out.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "git push failed for '{branch}' (exit {}): {}",
+                push_out.status_code,
+                first_stderr_line(&push_out.stderr)
+            )));
+        }
+
+        Ok(GitBranchPush {
+            branch,
+            head_sha,
+            remote: "origin".to_string(),
+        })
+    }
+
+    /// Creates a GitHub pull request for `head` against `base` in `repo`, or returns the existing
+    /// open pull request for `head` (idempotent).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for invalid repo, branch, title, or body, or
+    /// [`BridgeError::Connector`] if `gh` fails or returns malformed JSON.
+    pub async fn create_pr(
+        &self,
+        repo: &str,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> BridgeResult<CreatedPr> {
+        let repo = repo.trim();
+        let valid_repo = repo.split_once('/').is_some_and(|(owner, name)| {
+            bridge_core::github_repo::is_valid_github_owner(owner)
+                && bridge_core::github_repo::is_valid_github_repo_name(name)
+        });
+        if !valid_repo {
+            return Err(BridgeError::InvalidInput(format!(
+                "invalid GitHub repository '{repo}'"
+            )));
+        }
+        let head = validate_safe_branch_name(head)?;
+        if !head.starts_with("bridge/") {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to create PR from '{head}': only 'bridge/*' head branches are allowed"
+            )));
+        }
+        let base = validate_safe_branch_name(base)?;
+        if head == base {
+            return Err(BridgeError::InvalidInput(
+                "head and base branches must differ".to_string(),
+            ));
+        }
+        let title = title.trim();
+        if title.is_empty()
+            || title.chars().count() > MAX_PR_TITLE_CHARS
+            || title.chars().any(char::is_control)
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "PR title must be a non-empty single line (at most {MAX_PR_TITLE_CHARS} chars)"
+            )));
+        }
+        if body.len() > MAX_PR_BODY_BYTES {
+            return Err(BridgeError::InvalidInput(format!(
+                "PR body exceeds {MAX_PR_BODY_BYTES} bytes"
+            )));
+        }
+
+        if let Some(existing) = self.find_open_pr_by_head(repo, &head, &base).await? {
+            return Ok(existing);
+        }
+
+        let mut create_args = vec![
+            "pr".to_string(),
+            "create".to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--head".to_string(),
+            head.clone(),
+            "--base".to_string(),
+            base.clone(),
+            "--title".to_string(),
+            title.to_string(),
+            "--body-file".to_string(),
+            "-".to_string(),
+        ];
+        if draft {
+            create_args.push("--draft".to_string());
+        }
+        let create_out = self.runner.run("gh", &create_args, Some(body)).await?;
+        if !create_out.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "gh pr create failed for {repo} ({head} -> {base}, exit {}): {}",
+                create_out.status_code,
+                first_stderr_line(&create_out.stderr)
+            )));
+        }
+
+        let pr_url_hint = create_out
+            .stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| l.starts_with("https://github.com/"))
+            .unwrap_or(&head);
+
+        self.view_created_pr_summary(repo, pr_url_hint, &head, &base)
+            .await
+    }
+
+    async fn find_open_pr_by_head(
+        &self,
+        repo: &str,
+        head: &str,
+        base: &str,
+    ) -> BridgeResult<Option<CreatedPr>> {
+        let list_args = vec![
+            "pr".to_string(),
+            "list".to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--head".to_string(),
+            head.to_string(),
+            "--state".to_string(),
+            "open".to_string(),
+            "--limit".to_string(),
+            "1".to_string(),
+            "--json".to_string(),
+            PR_CREATE_LOOKUP_JSON_FIELDS.to_string(),
+        ];
+        let list_out = self.runner.run("gh", &list_args, None).await?;
+        if !list_out.is_success() {
+            return Ok(None);
+        }
+        let Ok(existing) = serde_json::from_str::<Vec<GhPrSummary>>(&list_out.stdout) else {
+            return Ok(None);
+        };
+        Ok(existing
+            .into_iter()
+            .next()
+            .map(|pr| pr_summary_to_created(repo, pr, head, base, None, false)))
+    }
+
+    async fn view_created_pr_summary(
+        &self,
+        repo: &str,
+        pr_url_hint: &str,
+        head: &str,
+        base: &str,
+    ) -> BridgeResult<CreatedPr> {
+        let view_args = vec![
+            "pr".to_string(),
+            "view".to_string(),
+            pr_url_hint.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--json".to_string(),
+            PR_CREATE_LOOKUP_JSON_FIELDS.to_string(),
+        ];
+        let view_out = self.runner.run("gh", &view_args, None).await?;
+        if !view_out.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "PR was created at '{pr_url_hint}', but gh pr view failed (exit {}): {}",
+                view_out.status_code,
+                first_stderr_line(&view_out.stderr)
+            )));
+        }
+        let pr: GhPrSummary = serde_json::from_str(&view_out.stdout).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse gh pr view JSON for '{pr_url_hint}': {err}"
+            ))
+        })?;
+        Ok(pr_summary_to_created(
+            repo,
+            pr,
+            head,
+            base,
+            Some(pr_url_hint),
+            true,
+        ))
     }
 
     async fn fetch_prs(

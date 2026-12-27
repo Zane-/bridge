@@ -700,10 +700,47 @@ fn milestone_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 34 Bridge MCP tool definitions.
+fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_git_push",
+            "Push a local bridge/<agent_id>/<name> branch to origin hub-side (non-force, explicit refs/heads/<b>:refs/heads/<b>). Works even when the agent's local shell sandbox blocks outbound SSH/HTTPS. Non-admin agents may only push branches under their own bridge/<agent_id>/ namespace; main/master and force-pushes are always rejected.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Owning project slug (e.g. 'bridge')." },
+                    "branch": { "type": "string", "description": "Local branch name under bridge/<agent_id>/<name>." },
+                    "expected_head_sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Optional full 40-char commit SHA; if set, push fails with conflict if the local branch tip differs." }
+                },
+                "required": ["project", "branch"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_pr_create",
+            "Create a GitHub pull request hub-side from a pushed bridge/<agent_id>/<name> branch (or return the existing open PR for that branch idempotently). Works even when the agent's local shell sandbox blocks outbound network. Optionally links the PR onto a Bridge work item and syncs GitHub.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Owning project slug." },
+                    "head": { "type": "string", "description": "Pushed head branch under bridge/<agent_id>/<name>." },
+                    "title": { "type": "string", "maxLength": 256, "description": "Single-line PR title." },
+                    "body": { "type": "string", "description": "Markdown PR body." },
+                    "base": { "type": "string", "description": "Target base branch (defaults to project.default_branch, usually 'main')." },
+                    "draft": { "type": "boolean", "description": "Create as a draft PR (default true)." },
+                    "item_id": { "type": "string", "description": "Optional Bridge work item ID in the same project to attach pr_number/pr_url/branch/head_sha." }
+                },
+                "required": ["project", "head", "title"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Returns the complete deterministic list of all 36 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(34);
+    let mut defs = Vec::with_capacity(36);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -716,5 +753,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     defs.extend(forum_tool_definitions());
     defs.extend(approval_tool_definitions());
     defs.extend(milestone_tool_definitions());
+    defs.extend(git_ops_tool_definitions());
     defs
 }

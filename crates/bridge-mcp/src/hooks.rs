@@ -29,6 +29,55 @@ pub struct PullRequestState {
     pub head_sha: String,
 }
 
+/// Result returned by [`BridgeHooks::push_git_branch`] after pushing a local `bridge/*` branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchPushResult {
+    /// Owning Bridge project slug.
+    pub project_slug: String,
+    /// Branch pushed (always under `bridge/*`).
+    pub branch: String,
+    /// Exact 40-char commit SHA pushed.
+    pub head_sha: String,
+    /// Remote name (always `"origin"`).
+    pub remote: String,
+}
+
+/// Validated parameters for [`BridgeHooks::create_github_pr`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePullRequestSpec {
+    /// Head branch on GitHub (always under `bridge/*`).
+    pub head: String,
+    /// Base branch (e.g. `"main"`).
+    pub base: String,
+    /// Pull request title (single-line, non-empty).
+    pub title: String,
+    /// Pull request body markdown.
+    pub body: String,
+    /// Whether to create the pull request as a draft.
+    pub draft: bool,
+}
+
+/// Pull request metadata returned by [`BridgeHooks::create_github_pr`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedPullRequest {
+    /// GitHub repository (`owner/repo`).
+    pub repo: String,
+    /// Pull request number.
+    pub pr_number: u64,
+    /// Pull request HTML URL.
+    pub url: String,
+    /// Head branch name.
+    pub head: String,
+    /// Base branch name.
+    pub base: String,
+    /// Current 40-char head commit SHA on GitHub.
+    pub head_sha: String,
+    /// Whether the PR is a draft.
+    pub is_draft: bool,
+    /// `true` when newly created, `false` when an existing open PR for `head` was returned.
+    pub created: bool,
+}
+
 fn github_not_configured() -> BridgeError {
     BridgeError::Connector("GitHub bridge is not configured on this server".to_string())
 }
@@ -81,6 +130,31 @@ pub trait BridgeHooks: Send + Sync {
     /// Clones `full_name` (`owner/name`) into the absolute, not-yet-existing `dest`.
     async fn clone_github_repo(&self, full_name: &str, dest: &Path) -> BridgeResult<()> {
         let _ = (full_name, dest);
+        Err(github_not_configured())
+    }
+
+    /// Pushes a local `bridge/*` branch of `project` to `origin` (non-force, explicit refspec).
+    ///
+    /// Callers are responsible for authorization and ownership checks (see `bridge_git_push`).
+    async fn push_git_branch(
+        &self,
+        project: &str,
+        branch: &str,
+        expected_head_sha: Option<&str>,
+    ) -> BridgeResult<BranchPushResult> {
+        let _ = (project, branch, expected_head_sha);
+        Err(github_not_configured())
+    }
+
+    /// Creates a GitHub pull request for `project` (or returns the existing open PR for `spec.head`).
+    ///
+    /// Callers are responsible for authorization and ownership checks (see `bridge_pr_create`).
+    async fn create_github_pr(
+        &self,
+        project: &str,
+        spec: CreatePullRequestSpec,
+    ) -> BridgeResult<CreatedPullRequest> {
+        let _ = (project, spec);
         Err(github_not_configured())
     }
 }

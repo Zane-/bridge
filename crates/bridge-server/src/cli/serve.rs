@@ -133,13 +133,17 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     );
 
     let bridges = BridgeRuntimeStatus::new(github_status, discord_status);
+    let dispatch_baseline = DispatchBaseline::default();
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
-    let hooks = Arc::new(GitHubBridgeHooks::new(
-        Arc::clone(&store_dyn),
-        Arc::clone(&github_bridge),
-        cfg.github.default_repo.clone(),
-        bridges.clone(),
-    ));
+    let hooks = Arc::new(
+        GitHubBridgeHooks::new(
+            Arc::clone(&store_dyn),
+            Arc::clone(&github_bridge),
+            cfg.github.default_repo.clone(),
+            bridges.clone(),
+        )
+        .with_dispatch_baseline(dispatch_baseline.clone()),
+    );
 
     let bind_addr = cfg.bind_addr();
     let hub_public_url = format!("http://{bind_addr}");
@@ -154,7 +158,6 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         .parent()
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let push_service = Arc::new(PushService::from_env(&data_dir));
-    let dispatch_baseline = DispatchBaseline::default();
     let state = AppState::new(
         Arc::clone(&store_dyn),
         hooks,
@@ -580,6 +583,13 @@ fn maybe_spawn_embedded_dispatcher(
     }
 
     baseline.set(local_project_baseline(&dispatch_cfg));
+    baseline.set_repo_paths(
+        dispatch_cfg
+            .projects
+            .iter()
+            .map(|(slug, p)| (slug.trim().to_ascii_lowercase(), p.cwd.clone()))
+            .collect(),
+    );
     let seed_agents = dispatch_cfg.agents.clone();
     let runner = match DispatcherRunner::from_config(dispatch_cfg, false, &BTreeMap::new()) {
         Ok(r) => r,

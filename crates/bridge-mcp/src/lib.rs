@@ -7,7 +7,10 @@ pub mod state;
 pub mod stdio;
 pub mod tools;
 
-pub use hooks::{BridgeHooks, NoopBridgeHooks, PullRequestState};
+pub use hooks::{
+    BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest, NoopBridgeHooks,
+    PullRequestState,
+};
 pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
     MCP_SESSION_HEADER, SERVER_NAME, SERVER_VERSION, ToolCallResult, ToolDefinition,

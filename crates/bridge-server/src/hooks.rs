@@ -1,6 +1,7 @@
 //! Bridge runtime status tracking and [`GitHubBridgeHooks`] adapter for `bridge-mcp` and REST.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -9,9 +10,13 @@ use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
     ReviewRecord, WorkItem, now_rfc3339,
 };
-use bridge_mcp::{BridgeHooks, PullRequestState};
+use bridge_mcp::{
+    BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest, PullRequestState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::state::DispatchBaseline;
 
 /// Runtime health snapshot for the GitHub PR/review bridge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +181,7 @@ pub struct GitHubBridgeHooks {
     bridge: Arc<GitHubBridge>,
     default_repo: Option<String>,
     status: BridgeRuntimeStatus,
+    dispatch_baseline: DispatchBaseline,
 }
 
 impl std::fmt::Debug for GitHubBridgeHooks {
@@ -204,7 +210,16 @@ impl GitHubBridgeHooks {
             bridge,
             default_repo: cleaned_repo,
             status,
+            dispatch_baseline: DispatchBaseline::default(),
         }
+    }
+
+    /// Shares the [`DispatchBaseline`] so `bridge_git_push` can resolve each project's local repo
+    /// path from `dispatch.toml` before falling back to `project.codepaths`.
+    #[must_use]
+    pub fn with_dispatch_baseline(mut self, baseline: DispatchBaseline) -> Self {
+        self.dispatch_baseline = baseline;
+        self
     }
 
     /// Constructs hooks backed by the system `gh` CLI binary.
@@ -242,6 +257,35 @@ impl GitHubBridgeHooks {
                     "project '{project_slug}' has no configured GitHub repo (set project.repo or --github-repo)"
                 ))
             })
+    }
+
+    async fn resolve_project_repo_dir(&self, project_slug: &str) -> BridgeResult<PathBuf> {
+        let slug = project_slug.trim();
+        let project = self
+            .store
+            .get_project(slug)
+            .await?
+            .ok_or_else(|| BridgeError::NotFound(format!("project '{slug}'")))?;
+        if let Some(path) = self.dispatch_baseline.repo_path_for(&project.slug)
+            && path.is_absolute()
+            && path.join(".git").exists()
+        {
+            return Ok(path);
+        }
+        for raw in &project.codepaths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains("://") {
+                continue;
+            }
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_absolute() && candidate.join(".git").exists() {
+                return Ok(candidate);
+            }
+        }
+        Err(BridgeError::InvalidInput(format!(
+            "project '{}' has no local git repository path configured (set repo_path in dispatch.toml or add an absolute local checkout path to project.codepaths)",
+            project.slug
+        )))
     }
 }
 
@@ -347,6 +391,55 @@ impl BridgeHooks for GitHubBridgeHooks {
 
     async fn clone_github_repo(&self, full_name: &str, dest: &std::path::Path) -> BridgeResult<()> {
         self.bridge.clone_repo(full_name, dest).await
+    }
+
+    async fn push_git_branch(
+        &self,
+        project: &str,
+        branch: &str,
+        expected_head_sha: Option<&str>,
+    ) -> BridgeResult<BranchPushResult> {
+        let slug = project.trim();
+        let repo_dir = self.resolve_project_repo_dir(slug).await?;
+        let pushed = self
+            .bridge
+            .push_branch(&repo_dir, branch, expected_head_sha)
+            .await?;
+        Ok(BranchPushResult {
+            project_slug: slug.to_string(),
+            branch: pushed.branch,
+            head_sha: pushed.head_sha,
+            remote: pushed.remote,
+        })
+    }
+
+    async fn create_github_pr(
+        &self,
+        project: &str,
+        spec: CreatePullRequestSpec,
+    ) -> BridgeResult<CreatedPullRequest> {
+        let repo = self.require_project_repo(project).await?;
+        let pr = self
+            .bridge
+            .create_pr(
+                &repo,
+                &spec.head,
+                &spec.base,
+                &spec.title,
+                &spec.body,
+                spec.draft,
+            )
+            .await?;
+        Ok(CreatedPullRequest {
+            repo: pr.repo,
+            pr_number: pr.pr_number,
+            url: pr.url,
+            head: pr.head,
+            base: pr.base,
+            head_sha: pr.head_sha,
+            is_draft: pr.is_draft,
+            created: pr.created,
+        })
     }
 }
 

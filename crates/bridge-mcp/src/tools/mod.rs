@@ -3,6 +3,7 @@
 mod approvals;
 mod attachments;
 mod forum;
+mod git_ops;
 mod merge;
 mod messaging;
 mod review_lock;
@@ -20,8 +21,8 @@ use crate::state::{McpCaller, McpState};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 
-/// All supported MCP tool names in deterministic order (34 tools).
-pub const TOOL_NAMES: [&str; 34] = [
+/// All supported MCP tool names in deterministic order (36 tools).
+pub const TOOL_NAMES: [&str; 36] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -56,6 +57,8 @@ pub const TOOL_NAMES: [&str; 34] = [
     "bridge_approval_cancel",
     "bridge_milestone_list",
     "bridge_milestone_upsert",
+    "bridge_git_push",
+    "bridge_pr_create",
 ];
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
@@ -84,6 +87,8 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_approval_cancel"
             | "bridge_pr_merge"
             | "bridge_milestone_upsert"
+            | "bridge_git_push"
+            | "bridge_pr_create"
     )
 }
 
@@ -121,6 +126,8 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_approval_cancel"
                 | "bridge_pr_merge"
                 | "bridge_milestone_upsert"
+                | "bridge_git_push"
+                | "bridge_pr_create"
         ),
     }
 }
@@ -237,6 +244,8 @@ pub(crate) async fn dispatch_tool(
         "bridge_pr_merge" => merge::handle_pr_merge(state, caller, raw_args).await,
         "bridge_milestone_list" => work::handle_milestone_list(state, raw_args).await,
         "bridge_milestone_upsert" => work::handle_milestone_upsert(state, caller, raw_args).await,
+        "bridge_git_push" => git_ops::handle_git_push(state, caller, raw_args).await,
+        "bridge_pr_create" => git_ops::handle_pr_create(state, caller, raw_args).await,
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     };
 

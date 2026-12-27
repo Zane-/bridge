@@ -8,10 +8,20 @@
 //!
 //! The live PR is checked (open, non-draft, head == SHA) before the card is consumed, and the
 //! merge itself is pinned with `--match-head-commit`, so a push after approval cannot ride along.
+//!
+//! **Auto-merge.** When `approval_id` is omitted, the merge is allowed only if a human admin
+//! turned on `auto_merge` for the project (admin-only REST; agents cannot set it) and the PR's
+//! work item passes [`check_auto_merge_policy`]: an `approved` review at the exact head from a
+//! different agent on a different model than the author, no reviewer whose latest verdict at that
+//! head is `changes_requested`, and an item that is not blocked or draft. The same live-PR checks
+//! and SHA-pinned merge apply, and a `[PR Auto-Merged]` audit is posted to `#merges`.
+
+use std::collections::BTreeMap;
 
 use bridge_core::{
-    ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, MessageSource,
-    PostMessage, PrMergeMethod, is_expired, now_utc,
+    ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, ItemStatus,
+    MessageSource, PostMessage, PrMergeMethod, ReviewRecord, ReviewVerdict, WorkItem, is_expired,
+    now_utc,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,7 +38,8 @@ const MIN_TARGET_SHA_LEN: usize = 7;
 
 #[derive(Debug, Deserialize)]
 struct PrMergeArgs {
-    approval_id: String,
+    #[serde(default)]
+    approval_id: Option<String>,
     pr_number: u64,
     head_sha: String,
     #[serde(default, alias = "project")]
@@ -137,6 +148,101 @@ pub(crate) fn check_merge_card(
     Ok(())
 }
 
+fn same_handle(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+fn known_model(model: Option<&str>) -> Option<String> {
+    model
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+}
+
+/// Verifies that `item` may be merged at `head_sha` by `caller_id` under the project
+/// auto-merge policy, returning the qualifying cross-model approval.
+///
+/// Rules: the item is not draft/blocked/closed/merged and (when recorded) sits at `head_sha`;
+/// among reviews at exactly `head_sha`, each reviewer's **latest** verdict counts; none may be
+/// `changes_requested`; and at least one `approved` must come from a reviewer who is neither the
+/// author nor the caller, on a known model different from the author's known model.
+pub(crate) fn check_auto_merge_policy(
+    item: &WorkItem,
+    reviews: &[ReviewRecord],
+    caller_id: &str,
+    head_sha: &str,
+) -> BridgeResult<ReviewRecord> {
+    let pr = item.pr_number.unwrap_or_default();
+    if item.is_draft {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr} item is a draft"
+        )));
+    }
+    if matches!(
+        item.status,
+        ItemStatus::Blocked | ItemStatus::Closed | ItemStatus::Merged
+    ) {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr} item is {}",
+            item.status
+        )));
+    }
+    if let Some(item_head) = item.head_sha.as_deref().filter(|h| !h.trim().is_empty())
+        && !item_head.trim().eq_ignore_ascii_case(head_sha)
+    {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr} item is at {item_head}, not {head_sha}; sync and re-review the new head"
+        )));
+    }
+    if let Some(checks) = item.checks_status.as_deref() {
+        let checks = checks.to_ascii_lowercase();
+        if ["fail", "error", "cancel", "pending", "running", "queued"]
+            .iter()
+            .any(|bad| checks.contains(bad))
+        {
+            return Err(BridgeError::Conflict(format!(
+                "auto-merge: PR #{pr} checks are not green ({checks})"
+            )));
+        }
+    }
+    let Some(author_model) = known_model(item.author_model.as_deref()) else {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr} item has no author_model, so cross-model review can't be verified; raise a merge_pr approval card instead"
+        )));
+    };
+
+    // Latest verdict per reviewer at exactly this head (reviews arrive chronologically).
+    let mut latest: BTreeMap<String, &ReviewRecord> = BTreeMap::new();
+    for review in reviews
+        .iter()
+        .filter(|r| r.head_sha.trim().eq_ignore_ascii_case(head_sha))
+    {
+        latest.insert(review.reviewer_id.trim().to_ascii_lowercase(), review);
+    }
+    if let Some(blocking) = latest
+        .values()
+        .find(|r| r.verdict == ReviewVerdict::ChangesRequested)
+    {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge: {} requested changes at this head (review {})",
+            blocking.reviewer_id, blocking.id
+        )));
+    }
+    latest
+        .values()
+        .find(|r| {
+            r.verdict == ReviewVerdict::Approved
+                && !same_handle(&r.reviewer_id, &item.author_id)
+                && !same_handle(&r.reviewer_id, caller_id)
+                && known_model(r.reviewer_model.as_deref()).is_some_and(|m| m != author_model)
+        })
+        .map(|r| (*r).clone())
+        .ok_or_else(|| {
+            BridgeError::Conflict(format!(
+                "auto-merge: PR #{pr} has no cross-model approval at {head_sha} from an agent other than the author and caller"
+            ))
+        })
+}
+
 fn check_pr_ready(pr: &PullRequestState, pr_number: u64, head_sha: &str) -> BridgeResult<()> {
     if pr.merged {
         return Err(BridgeError::Conflict(format!(
@@ -166,7 +272,6 @@ pub(super) async fn handle_pr_merge(
     raw_args: Value,
 ) -> BridgeResult<Value> {
     let args: PrMergeArgs = parse_args(raw_args)?;
-    let approval_id = require_non_empty("approval_id", &args.approval_id)?;
     let head_sha = require_non_empty("head_sha", &args.head_sha)?.to_ascii_lowercase();
     if !is_full_sha(&head_sha) {
         return Err(BridgeError::InvalidInput(
@@ -179,9 +284,35 @@ pub(super) async fn handle_pr_merge(
         ));
     }
 
+    let source = if caller.dispatched {
+        MessageSource::Dispatched
+    } else {
+        MessageSource::Mcp
+    };
+    match args
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(approval_id) => {
+            merge_with_card(state, caller, &args, approval_id, &head_sha, source).await
+        }
+        None => auto_merge(state, caller, &args, &head_sha, source).await,
+    }
+}
+
+async fn merge_with_card(
+    state: &McpState,
+    caller: &McpCaller,
+    args: &PrMergeArgs,
+    approval_id: &str,
+    head_sha: &str,
+    source: MessageSource,
+) -> BridgeResult<Value> {
     let card = state
         .store
-        .get_approval(&approval_id)
+        .get_approval(approval_id)
         .await?
         .ok_or_else(|| BridgeError::NotFound(format!("approval '{approval_id}'")))?;
     if let Some(project) = args.project_slug.as_deref().map(str::trim)
@@ -193,32 +324,27 @@ pub(super) async fn handle_pr_merge(
             card.project_slug
         )));
     }
-    check_merge_card(&card, &caller.agent_id, args.pr_number, &head_sha)?;
+    check_merge_card(&card, &caller.agent_id, args.pr_number, head_sha)?;
 
     // Check the live PR before spending the card, so a stale head doesn't burn the approval.
     let live = state
         .hooks
         .github_pr_state(&card.project_slug, args.pr_number)
         .await?;
-    check_pr_ready(&live, args.pr_number, &head_sha)?;
+    check_pr_ready(&live, args.pr_number, head_sha)?;
 
     let consumed = state
         .store
-        .consume_approval(&approval_id, &caller.agent_id)
+        .consume_approval(approval_id, &caller.agent_id)
         .await?;
 
-    let source = if caller.dispatched {
-        MessageSource::Dispatched
-    } else {
-        MessageSource::Mcp
-    };
     let short = &head_sha[..12];
     let merged = match state
         .hooks
         .merge_github_pr(
             &card.project_slug,
             args.pr_number,
-            &head_sha,
+            head_sha,
             args.merge_method,
         )
         .await
@@ -229,7 +355,15 @@ pub(super) async fn handle_pr_merge(
                 "[Merge Failed] PR #{} @ {short}: {err}\nApproval `{approval_id}` was consumed; raise a new card to retry.",
                 args.pr_number
             );
-            post_audit(state, caller, &card, body, source).await;
+            post_audit(
+                state,
+                caller,
+                &card.project_slug,
+                &card.channel,
+                body,
+                source,
+            )
+            .await;
             return Err(err);
         }
     };
@@ -242,19 +376,16 @@ pub(super) async fn handle_pr_merge(
         caller.agent_id,
         consumed.decided_by.as_deref().unwrap_or("admin"),
     );
-    post_audit(state, caller, &card, body, source).await;
-
-    let sync = match state
-        .hooks
-        .sync_github(&card.project_slug, Some(vec![args.pr_number]))
-        .await
-    {
-        Ok(report) => report,
-        Err(err) => {
-            warn!(error = %err, pr = args.pr_number, "post-merge GitHub sync failed");
-            json!({ "error": err.to_string() })
-        }
-    };
+    post_audit(
+        state,
+        caller,
+        &card.project_slug,
+        &card.channel,
+        body,
+        source,
+    )
+    .await;
+    let sync = sync_after_merge(state, &card.project_slug, args.pr_number).await;
 
     Ok(json!({
         "merged": true,
@@ -265,18 +396,144 @@ pub(super) async fn handle_pr_merge(
     }))
 }
 
+/// Channel that receives `[PR Auto-Merged]` audits.
+const AUTO_MERGE_AUDIT_CHANNEL: &str = "merges";
+
+async fn auto_merge(
+    state: &McpState,
+    caller: &McpCaller,
+    args: &PrMergeArgs,
+    head_sha: &str,
+    source: MessageSource,
+) -> BridgeResult<Value> {
+    let project = args
+        .project_slug
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            BridgeError::InvalidInput(
+                "approval_id is required (or pass project_slug to auto-merge on a project with auto_merge enabled)"
+                    .to_string(),
+            )
+        })?;
+    let enabled = state
+        .store
+        .list_project_dispatch_settings()
+        .await?
+        .into_iter()
+        .find(|s| s.project_slug.eq_ignore_ascii_case(&project))
+        .and_then(|s| s.auto_merge)
+        .unwrap_or(false);
+    if !enabled {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge is off for project '{project}'; raise a merge_pr approval card and pass its approval_id"
+        )));
+    }
+    let item = state
+        .store
+        .find_item_by_pr(&project, args.pr_number)
+        .await?
+        .ok_or_else(|| {
+            BridgeError::NotFound(format!(
+                "work item for PR #{} in project '{project}' (run bridge_github_sync first)",
+                args.pr_number
+            ))
+        })?;
+    let reviews = state.store.list_reviews(&item.id).await?;
+    let approval = check_auto_merge_policy(&item, &reviews, &caller.agent_id, head_sha)?;
+
+    let live = state
+        .hooks
+        .github_pr_state(&project, args.pr_number)
+        .await?;
+    check_pr_ready(&live, args.pr_number, head_sha)?;
+
+    let short = &head_sha[..12];
+    let merged = match state
+        .hooks
+        .merge_github_pr(&project, args.pr_number, head_sha, args.merge_method)
+        .await
+    {
+        Ok(merged) => merged,
+        Err(err) => {
+            let body = format!(
+                "[Merge Failed] PR #{} @ {short} (auto-merge): {err}",
+                args.pr_number
+            );
+            post_audit(
+                state,
+                caller,
+                &project,
+                AUTO_MERGE_AUDIT_CHANNEL,
+                body,
+                source,
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let body = format!(
+        "[PR Auto-Merged] {}#{} @ {short} ({}) by {} under the project auto-merge policy: cross-model approval `{}` by {} ({}) on work by {} ({}).",
+        merged.repo,
+        args.pr_number,
+        args.merge_method,
+        caller.agent_id,
+        approval.id,
+        approval.reviewer_id,
+        approval.reviewer_model.as_deref().unwrap_or("?"),
+        item.author_id,
+        item.author_model.as_deref().unwrap_or("?"),
+    );
+    post_audit(
+        state,
+        caller,
+        &project,
+        AUTO_MERGE_AUDIT_CHANNEL,
+        body,
+        source,
+    )
+    .await;
+    let sync = sync_after_merge(state, &project, args.pr_number).await;
+
+    Ok(json!({
+        "merged": true,
+        "auto_merge": true,
+        "pull_request": merged,
+        "merge_method": args.merge_method,
+        "review": approval,
+        "sync": sync,
+    }))
+}
+
+async fn sync_after_merge(state: &McpState, project: &str, pr_number: u64) -> Value {
+    match state
+        .hooks
+        .sync_github(project, Some(vec![pr_number]))
+        .await
+    {
+        Ok(report) => report,
+        Err(err) => {
+            warn!(error = %err, pr = pr_number, "post-merge GitHub sync failed");
+            json!({ "error": err.to_string() })
+        }
+    }
+}
+
 async fn post_audit(
     state: &McpState,
     caller: &McpCaller,
-    card: &ApprovalRequest,
+    project_slug: &str,
+    channel: &str,
     body: String,
     source: MessageSource,
 ) {
     let posted = state
         .store
         .post_message(PostMessage {
-            project_slug: card.project_slug.clone(),
-            channel: card.channel.clone(),
+            project_slug: project_slug.to_string(),
+            channel: channel.to_string(),
             author_id: caller.agent_id.clone(),
             author_display: None,
             author_role: Some(caller.role),
@@ -287,7 +544,7 @@ async fn post_audit(
         })
         .await;
     if let Err(err) = posted {
-        warn!(error = %err, approval = %card.id, "failed to post merge audit message");
+        warn!(error = %err, channel, "failed to post merge audit message");
     }
 }
 
@@ -408,6 +665,179 @@ mod tests {
         let mut dashed = card();
         dashed.action_kind = "Merge-PR".to_string();
         assert!(check(&dashed, "opus-mac", 2).is_ok());
+    }
+
+    fn pr_item() -> WorkItem {
+        serde_json::from_value(json!({
+            "id": "item-1",
+            "project_slug": "bridge",
+            "title": "PR",
+            "kind": "pr",
+            "status": "in_review",
+            "priority": "P2",
+            "author_id": "neon-mac",
+            "author_model": "gemini-3-pro",
+            "pr_number": 2,
+            "head_sha": SHA,
+            "created_at": "",
+            "updated_at": ""
+        }))
+        .expect("work item fixture")
+    }
+
+    fn review(
+        id: &str,
+        reviewer: &str,
+        model: Option<&str>,
+        verdict: ReviewVerdict,
+    ) -> ReviewRecord {
+        serde_json::from_value(json!({
+            "id": id,
+            "item_id": "item-1",
+            "reviewer_id": reviewer,
+            "reviewer_model": model,
+            "head_sha": SHA,
+            "verdict": verdict,
+            "summary": "",
+            "created_at": ""
+        }))
+        .expect("review fixture")
+    }
+
+    fn policy(
+        item: &WorkItem,
+        reviews: &[ReviewRecord],
+        caller: &str,
+    ) -> BridgeResult<ReviewRecord> {
+        check_auto_merge_policy(item, reviews, caller, SHA)
+    }
+
+    #[test]
+    fn auto_merge_accepts_cross_model_approval_at_exact_head() {
+        let ok = review(
+            "r1",
+            "opus-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::Approved,
+        );
+        let got = policy(&pr_item(), &[ok], "neon-mac").expect("policy passes");
+        assert_eq!(got.id, "r1");
+        // A later re-approval after changes_requested by the same reviewer clears the block.
+        let reviews = [
+            review(
+                "r0",
+                "opus-mac",
+                Some("claude-opus-5-5"),
+                ReviewVerdict::ChangesRequested,
+            ),
+            review(
+                "r1",
+                "opus-mac",
+                Some("claude-opus-5-5"),
+                ReviewVerdict::Approved,
+            ),
+        ];
+        assert!(policy(&pr_item(), &reviews, "neon-mac").is_ok());
+        let mut passing = pr_item();
+        passing.checks_status = Some("passing".to_string());
+        let ok = review(
+            "r1",
+            "opus-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::Approved,
+        );
+        assert!(policy(&passing, &[ok], "neon-mac").is_ok());
+    }
+
+    #[test]
+    fn auto_merge_rejects_same_model_self_and_unknown_model_reviews() {
+        let same_model = review("r1", "gem-2", Some("Gemini-3-Pro"), ReviewVerdict::Approved);
+        let by_author = review(
+            "r2",
+            "neon-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::Approved,
+        );
+        let by_caller = review(
+            "r3",
+            "opus-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::Approved,
+        );
+        let no_model = review("r4", "opus-mac", None, ReviewVerdict::Approved);
+        let comment = review(
+            "r5",
+            "opus-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::Commented,
+        );
+        for (name, r, caller) in [
+            ("same model", same_model, "neon-mac"),
+            ("author self-review", by_author, "opus-mac"),
+            ("caller self-review", by_caller, "opus-mac"),
+            ("unknown reviewer model", no_model, "neon-mac"),
+            ("comment only", comment, "neon-mac"),
+        ] {
+            assert!(
+                policy(&pr_item(), &[r], caller).is_err(),
+                "{name} must not qualify"
+            );
+        }
+        let mut no_author_model = pr_item();
+        no_author_model.author_model = None;
+        let ok = review(
+            "r1",
+            "opus-mac",
+            Some("claude-opus-5-5"),
+            ReviewVerdict::Approved,
+        );
+        assert!(policy(&no_author_model, &[ok], "neon-mac").is_err());
+    }
+
+    #[test]
+    fn auto_merge_rejects_open_changes_requested_stale_heads_and_bad_item_state() {
+        let ok = || {
+            review(
+                "r1",
+                "opus-mac",
+                Some("claude-opus-5-5"),
+                ReviewVerdict::Approved,
+            )
+        };
+        let changes = review(
+            "r2",
+            "sonnet",
+            Some("claude-sonnet-5-5"),
+            ReviewVerdict::ChangesRequested,
+        );
+        assert!(policy(&pr_item(), &[ok(), changes], "neon-mac").is_err());
+
+        let mut stale = ok();
+        stale.head_sha = "0".repeat(40);
+        assert!(policy(&pr_item(), &[stale], "neon-mac").is_err());
+
+        let mut moved = pr_item();
+        moved.head_sha = Some("1".repeat(40));
+        let mut draft = pr_item();
+        draft.is_draft = true;
+        let mut blocked = pr_item();
+        blocked.status = ItemStatus::Blocked;
+        let mut failing = pr_item();
+        failing.checks_status = Some("FAILING".to_string());
+        let mut pending = pr_item();
+        pending.checks_status = Some("pending".to_string());
+        for (name, item) in [
+            ("moved head", moved),
+            ("draft", draft),
+            ("blocked", blocked),
+            ("failing checks", failing),
+            ("pending checks", pending),
+        ] {
+            assert!(
+                policy(&item, &[ok()], "neon-mac").is_err(),
+                "{name} must not auto-merge"
+            );
+        }
     }
 
     #[test]

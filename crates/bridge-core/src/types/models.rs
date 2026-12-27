@@ -83,6 +83,12 @@ pub struct ProjectDispatchSettings {
     /// Optional triage lead for `@all`-only messages (must be dispatchable on the project).
     #[serde(default)]
     pub lead_agent: Option<String>,
+    /// Admin opt-in letting `bridge_pr_merge` merge **without** an approval card when the PR
+    /// passes the hub's auto-merge policy (cross-model approval at the exact head, no open
+    /// `changes_requested`, open non-draft PR at that head). `None`/`false` = human card required.
+    /// Only settable through the admin-only REST settings endpoint, never by agents over MCP.
+    #[serde(default)]
+    pub auto_merge: Option<bool>,
     /// RFC 3339 UTC timestamp of the last update.
     #[serde(default)]
     pub updated_at: Option<String>,

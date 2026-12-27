@@ -521,7 +521,7 @@ pub(crate) fn upsert_agent_dispatch_settings(
 
 const PROJECT_SETTINGS_COLUMNS: &str = "
     project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
-    allowed_agents_json, lead_agent, updated_at, updated_by
+    allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge
 ";
 
 fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSettings> {
@@ -570,6 +570,7 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
         updated_by: row
             .get(7)
             .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_by", &err))?,
+        auto_merge: read(8, "auto_merge")?.map(|v| v != 0),
         local: None,
     })
 }
@@ -691,8 +692,8 @@ pub(crate) fn patch_project_dispatch_settings(
     tx.execute(
         "INSERT INTO dispatch_project_settings (
             project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
-            allowed_agents_json, lead_agent, updated_at, updated_by
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(project_slug) DO UPDATE SET
             enabled = excluded.enabled,
             allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
@@ -700,7 +701,8 @@ pub(crate) fn patch_project_dispatch_settings(
             allowed_agents_json = excluded.allowed_agents_json,
             lead_agent = excluded.lead_agent,
             updated_at = excluded.updated_at,
-            updated_by = excluded.updated_by",
+            updated_by = excluded.updated_by,
+            auto_merge = excluded.auto_merge",
         params![
             row.project_slug,
             row.enabled.map(i64::from),
@@ -710,6 +712,7 @@ pub(crate) fn patch_project_dispatch_settings(
             row.lead_agent,
             row.updated_at.as_deref().unwrap_or(""),
             row.updated_by.as_deref(),
+            row.auto_merge.map(i64::from),
         ],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;

@@ -295,7 +295,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     allowed_agents_json TEXT,
     lead_agent TEXT,
     updated_at TEXT NOT NULL,
-    updated_by TEXT
+    updated_by TEXT,
+    auto_merge INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -421,7 +422,21 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_work_item_task_columns(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_run_columns(conn)?;
+    ensure_project_settings_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `dispatch_project_settings` gains the admin `auto_merge` policy column.
+fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "dispatch_project_settings")?;
+    if !columns.contains("auto_merge") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN auto_merge INTEGER",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.auto_merge", &err))?;
+    }
     Ok(())
 }
 

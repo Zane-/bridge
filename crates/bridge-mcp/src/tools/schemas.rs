@@ -547,17 +547,17 @@ fn handoff_tool_definition() -> ToolDefinition {
 fn pr_merge_tool_definition() -> ToolDefinition {
     tool(
         "bridge_pr_merge",
-        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item.",
+        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item. AUTO-MERGE: if a human admin enabled auto_merge in the project's settings, you may omit approval_id and pass project_slug instead. The hub then requires the PR's work item to have an 'approved' review at exactly head_sha from an agent that is neither the author nor you, on a different model than the item's author_model, with no reviewer's latest verdict at that head being changes_requested. It then runs the same live-PR checks and SHA-pinned merge and posts [PR Auto-Merged] to #merges. If auto-merge is off or the policy fails, fall back to an approval card.",
         json!({
             "type": "object",
             "properties": {
-                "approval_id": { "type": "string", "description": "Approved merge card ID (apr-...) that you requested." },
+                "approval_id": { "type": "string", "description": "Approved merge card ID (apr-...) that you requested. Omit only for auto-merge projects." },
                 "pr_number": { "type": "integer", "minimum": 1, "description": "Pull request number named in the card's target." },
-                "head_sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Full 40-char head commit SHA; must match the card target and GitHub's current head." },
-                "project_slug": { "type": "string", "description": "Optional; must equal the card's project when given." },
+                "head_sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Full 40-char head commit SHA; must match the card target (or reviewed head) and GitHub's current head." },
+                "project_slug": { "type": "string", "description": "Required for auto-merge; otherwise optional and must equal the card's project." },
                 "merge_method": { "type": "string", "enum": ["merge", "squash", "rebase"], "description": "Merge strategy (default 'merge')." }
             },
-            "required": ["approval_id", "pr_number", "head_sha"],
+            "required": ["pr_number", "head_sha"],
             "additionalProperties": false
         }),
     )

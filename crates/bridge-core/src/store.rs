@@ -763,6 +763,9 @@ pub struct ProjectDispatchSettingsPatch {
     /// Triage lead override.
     #[serde(default, deserialize_with = "tri_state")]
     pub lead_agent: Option<Option<String>>,
+    /// Auto-merge policy opt-in (`null` clears it back to off).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub auto_merge: Option<Option<bool>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -783,6 +786,9 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.lead_agent {
             current.lead_agent = v;
+        }
+        if let Some(v) = self.auto_merge {
+            current.auto_merge = v;
         }
         current
     }

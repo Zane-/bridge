@@ -4,6 +4,7 @@
 //! CLI sessions (`ClaudeDriver`, `AgyDriver`, `MockDriver`) with strict provenance gating,
 //! record-first Hub claims, interactive waiter stand-down, bounce caps, and turn/idle rotation.
 
+pub mod agy_stream;
 pub mod config;
 pub mod driver;
 pub mod hub_client;
@@ -14,6 +15,9 @@ pub mod run_stream;
 pub mod runner;
 pub mod worktree;
 
+pub use agy_stream::{
+    AgyTranscriptParser, default_agy_brain_dir, prompt_fingerprint, transcript_path_for_session,
+};
 pub use config::{
     AgentDispatchConfig, ConfigError, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
     DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, DEFAULT_DAILY_TURN_CAP, DEFAULT_DISPATCH_HUB_URL,

@@ -680,7 +680,7 @@ function VerificationLogDrawer({
   onCopy: () => void;
 }) {
   const { colors } = useAppTheme();
-  const verticalScrollRef = useRef<ScrollView>(null);
+  const verticalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   useEffect(() => {
     const timer = setTimeout(() => {

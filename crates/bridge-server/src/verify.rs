@@ -6,7 +6,7 @@
 //! 2. checks it out in a throwaway **detached** worktree under the system temp dir;
 //! 3. records a suite as `skipped` when it has `paths` filters and the commit changes nothing
 //!    matching them against the default branch; otherwise provides `node_modules` for its
-//!    `npm_dirs` from a lockfile-keyed hub cache and symlinks its `link_paths` from the main
+//!    `npm_dirs` from a manifest-keyed hub cache and symlinks its `link_paths` from the main
 //!    checkout;
 //! 4. runs each suite's argv directly (no shell) with a cleared environment, in its own process
 //!    group, under a timeout (the whole group is killed on timeout);
@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bridge_core::{
-    BridgeStore, UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationRun, VerificationState,
-    VerifySuite, is_full_commit_sha, tail_utf8,
+    BridgeStore, MAX_VERIFY_TIMEOUT_SECS, UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES,
+    VerificationRun, VerificationState, VerifySuite, is_full_commit_sha, tail_utf8,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -196,35 +196,44 @@ async fn git(repo: &Path, args: &[&str]) -> Result<(), String> {
 /// With an `origin` remote the tracking ref is refetched first, so a locally rewritten ref can't
 /// be used to hide changes from a path filter.
 async fn changed_paths(repo: &Path, base_branch: &str, sha: &str) -> Option<Vec<String>> {
+    match diff_against_base(repo, base_branch, sha).await {
+        Ok(changed) => changed,
+        Err(err) => {
+            warn!(%sha, base = %base_branch, error = %err, "path filters unavailable; running every suite");
+            None
+        }
+    }
+}
+
+async fn diff_against_base(
+    repo: &Path,
+    base_branch: &str,
+    sha: &str,
+) -> Result<Option<Vec<String>>, String> {
     let base_ref = if git(repo, &["remote", "get-url", "origin"]).await.is_ok() {
         let tracking = format!("refs/remotes/origin/{base_branch}");
         let refspec = format!("+refs/heads/{base_branch}:{tracking}");
-        git(repo, &["fetch", "--no-tags", "--quiet", "origin", &refspec])
-            .await
-            .ok()?;
+        git(repo, &["fetch", "--no-tags", "--quiet", "origin", &refspec]).await?;
         tracking
     } else {
         format!("refs/heads/{base_branch}")
     };
-    let merge_base = git_stdout(repo, &["merge-base", &base_ref, sha])
-        .await
-        .ok()?;
+    let merge_base = git_stdout(repo, &["merge-base", &base_ref, sha]).await?;
     let merge_base = merge_base.trim();
     if merge_base.eq_ignore_ascii_case(sha) {
-        return None;
+        return Ok(None);
     }
     let diff = git_stdout(
         repo,
         &["diff", "--name-only", "--no-renames", "-z", merge_base, sha],
     )
-    .await
-    .ok()?;
-    Some(
+    .await?;
+    Ok(Some(
         diff.split('\0')
             .filter(|p| !p.is_empty())
             .map(ToString::to_string)
             .collect(),
-    )
+    ))
 }
 
 /// Like [`git`], returning stdout on success.
@@ -329,6 +338,13 @@ const NPM_INSTALL: [&str; 5] = ["npm", "ci", "--ignore-scripts", "--no-audit", "
 /// Cached `node_modules` trees kept (most recently used first).
 const NPM_CACHE_KEEP: usize = 5;
 const CACHE_STAMP: &str = ".last-used";
+/// The files that determine an install; together they key the cache.
+const NPM_MANIFESTS: [&str; 2] = ["package.json", "package-lock.json"];
+const STAGING_PREFIX: &str = ".staging-";
+const TRASH_PREFIX: &str = ".trash-";
+/// Age at which a staging directory must be a leftover: no install can run this long. Younger
+/// ones may belong to another hub process sharing the cache.
+const STAGING_MAX_AGE: Duration = Duration::from_secs(2 * MAX_VERIFY_TIMEOUT_SECS);
 
 /// The hub's default dependency cache root (`~/.cache/bridge/verify`).
 pub(crate) fn default_cache_dir() -> PathBuf {
@@ -360,7 +376,7 @@ fn install_error(started: Instant, message: &str) -> SuiteOutcome {
 }
 
 impl NodeModules<'_> {
-    /// Symlinks `<dir>/node_modules` to the cache entry for the commit's lockfile, installing it
+    /// Symlinks `<dir>/node_modules` to the cache entry for the commit's manifests, installing it
     /// first on a miss. Install scripts are disabled so the shared tree holds only package files.
     /// Returns a log note, or the outcome to record for the run.
     async fn provide(&self, suite: &VerifySuite) -> Result<String, SuiteOutcome> {
@@ -378,22 +394,28 @@ impl NodeModules<'_> {
         if !real.starts_with(&root) {
             return Err(fail("directory resolves outside the worktree".to_string()));
         }
-        for name in ["package.json", "package-lock.json"] {
-            let meta = tokio::fs::symlink_metadata(source.join(name)).await;
+        // Keyed on both files, so a package.json that drifted from its lockfile misses the cache
+        // and fails in `npm ci`.
+        let mut hasher = Sha256::new();
+        for name in NPM_MANIFESTS {
+            let path = source.join(name);
+            let meta = tokio::fs::symlink_metadata(&path).await;
             if !meta.is_ok_and(|m| m.is_file()) {
                 return Err(fail(format!("{name} is missing or not a regular file")));
             }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|err| fail(err.to_string()))?;
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
         }
-        let lock = tokio::fs::read(source.join("package-lock.json"))
-            .await
-            .map_err(|err| fail(err.to_string()))?;
-        let hash = hex::encode(Sha256::digest(&lock));
+        let hash = hex::encode(hasher.finalize());
         let npm_root = self.cache_dir.join("npm");
         let entry = npm_root.join(&hash);
         let cached = entry.join("node_modules");
         let hit = tokio::fs::try_exists(&cached).await.unwrap_or(false);
         if !hit {
-            let staging = npm_root.join(format!(".staging-{}", self.staging_tag));
+            let staging = npm_root.join(format!("{STAGING_PREFIX}{}", self.staging_tag));
             let installed = self.install(suite, &source, &staging).await;
             let stored = match installed {
                 Ok(()) => tokio::fs::rename(&staging, &entry)
@@ -421,9 +443,9 @@ impl NodeModules<'_> {
         symlink(&cached, &link)
             .await
             .map_err(|err| fail(format!("could not link cached node_modules: {err}")))?;
-        prune_cache(&npm_root, NPM_CACHE_KEEP).await;
+        prune_cache(&npm_root, NPM_CACHE_KEEP, STAGING_MAX_AGE).await;
         Ok(format!(
-            "[bridge] node_modules for {dir}: {} (lockfile {})\n",
+            "[bridge] node_modules for {dir}: {} (key {})\n",
             if hit { "cache hit" } else { "installed" },
             &hash[..12]
         ))
@@ -437,7 +459,7 @@ impl NodeModules<'_> {
     ) -> Result<(), SuiteOutcome> {
         let io = |err: std::io::Error| install_error(Instant::now(), &format!("npm cache: {err}"));
         tokio::fs::create_dir_all(staging).await.map_err(io)?;
-        for name in ["package.json", "package-lock.json"] {
+        for name in NPM_MANIFESTS {
             tokio::fs::copy(source.join(name), staging.join(name))
                 .await
                 .map_err(io)?;
@@ -469,23 +491,50 @@ impl NodeModules<'_> {
     }
 }
 
-/// Removes all but the `keep` most recently used cache entries.
-async fn prune_cache(npm_root: &Path, keep: usize) {
+/// Removes all but the `keep` most recently used cache entries, plus whatever killed installs and
+/// evictions left behind. Entries are renamed away before deletion, so an interrupted eviction
+/// never leaves a partial tree that looks like a cache hit.
+async fn prune_cache(npm_root: &Path, keep: usize, staging_max_age: Duration) {
     let Ok(mut dir) = tokio::fs::read_dir(npm_root).await else {
         return;
     };
     let mut entries = Vec::new();
     while let Ok(Some(entry)) = dir.next_entry().await {
-        let stamp = tokio::fs::metadata(entry.path().join(CACHE_STAMP)).await;
-        if let Ok(used) = stamp.and_then(|m| m.modified()) {
-            entries.push((used, entry.path()));
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(TRASH_PREFIX) {
+            remove_cache_dir(&path).await;
+            continue;
+        }
+        // An install killed before its first stamp falls back to the directory's own mtime.
+        let meta = match tokio::fs::metadata(path.join(CACHE_STAMP)).await {
+            Ok(meta) => Ok(meta),
+            Err(_) => entry.metadata().await,
+        };
+        let Ok(used) = meta.and_then(|m| m.modified()) else {
+            continue;
+        };
+        if !name.starts_with(STAGING_PREFIX) {
+            entries.push((used, path, name));
+        } else if used.elapsed().is_ok_and(|age| age >= staging_max_age) {
+            remove_cache_dir(&path).await;
         }
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.0));
-    for (_, path) in entries.into_iter().skip(keep) {
-        if let Err(err) = tokio::fs::remove_dir_all(&path).await {
-            warn!(path = %path.display(), error = %err, "failed to prune npm cache entry");
+    for (_, path, name) in entries.into_iter().skip(keep) {
+        let trash = npm_root.join(format!("{TRASH_PREFIX}{name}"));
+        match tokio::fs::rename(&path, &trash).await {
+            Ok(()) => remove_cache_dir(&trash).await,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to evict npm cache entry");
+            }
         }
+    }
+}
+
+async fn remove_cache_dir(path: &Path) {
+    if let Err(err) = tokio::fs::remove_dir_all(path).await {
+        warn!(path = %path.display(), error = %err, "failed to remove npm cache directory");
     }
 }
 
@@ -765,7 +814,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_modules_are_installed_once_per_lockfile() {
+    async fn node_modules_are_installed_once_per_manifest_pair() {
         let root = temp_dir("npm");
         let cache = root.join("cache");
         let install = [
@@ -773,17 +822,17 @@ mod tests {
             "-c",
             "mkdir -p node_modules && echo dep > node_modules/dep",
         ];
-        let checkout = |name: &str, lock: &str| {
+        let checkout = |name: &str, package: &str, lock: &str| {
             let app = root.join(name).join("app");
             std::fs::create_dir_all(&app).expect("app dir");
-            std::fs::write(app.join("package.json"), "{}").expect("package.json");
+            std::fs::write(app.join("package.json"), package).expect("package.json");
             std::fs::write(app.join("package-lock.json"), lock).expect("lockfile");
             root.join(name)
         };
         let entries = || std::fs::read_dir(cache.join("npm")).expect("cache").count();
         let mut notes = Vec::new();
         for (name, lock) in [("a", "one"), ("b", "one"), ("c", "two")] {
-            let worktree = checkout(name, lock);
+            let worktree = checkout(name, "{}", lock);
             let modules = NodeModules {
                 cache_dir: &cache,
                 worktree: &worktree,
@@ -810,8 +859,9 @@ mod tests {
         let note = again.provide(&suite(&["true"], None)).await;
         assert!(note.expect("provide twice").contains("cache hit"));
 
-        // A failed install fails the run and leaves no cache entry behind.
-        let worktree = checkout("d", "three");
+        // A package.json that drifted from a cached lockfile must reach the installer, and a
+        // failed install fails the run and leaves no cache entry behind.
+        let worktree = checkout("d", r#"{"dependencies":{"new":"1"}}"#, "one");
         let failing = NodeModules {
             cache_dir: &cache,
             worktree: &worktree,
@@ -826,9 +876,38 @@ mod tests {
         assert_eq!(outcome.state, VerificationState::Failed);
         assert!(outcome.log.contains("lock out of sync"), "{}", outcome.log);
         assert_eq!(entries(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
-        prune_cache(&cache.join("npm"), 1).await;
-        assert_eq!(entries(), 1);
+    #[tokio::test]
+    async fn prune_evicts_old_entries_and_sweeps_leftovers() {
+        let root = temp_dir("prune");
+        let make = |name: &str| {
+            std::fs::create_dir_all(root.join(name).join("node_modules")).expect("entry");
+        };
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&root)
+                .expect("cache")
+                .map(|e| {
+                    let name = e.expect("entry").file_name();
+                    name.to_string_lossy().into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        // `old` has no stamp, as after a kill between the install and its first use.
+        for name in ["old", ".trash-old", ".staging-live"] {
+            make(name);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        make("new");
+        std::fs::write(root.join("new").join(CACHE_STAMP), b"").expect("stamp");
+
+        prune_cache(&root, 1, STAGING_MAX_AGE).await;
+        assert_eq!(names(), [".staging-live", "new"]);
+        prune_cache(&root, 1, Duration::ZERO).await;
+        assert_eq!(names(), ["new"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

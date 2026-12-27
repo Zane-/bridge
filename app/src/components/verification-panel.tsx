@@ -135,8 +135,13 @@ export function summarizeVerificationsForSha(
     seenSuites.add(key);
     const suiteRuns = runsBySuite.get(key) ?? [];
     // Mirror hub `check_verification_gate`: only runs matching the current suite argv qualify.
-    const matchingRun = suiteRuns.find((r) => commandsEqual(r.command, suite.command)) ?? null;
-    const staleRun = matchingRun ? null : (suiteRuns[0] ?? null);
+    const newestRun = suiteRuns.find((r) => commandsEqual(r.command, suite.command)) ?? null;
+    // A skip recorded under other path filters no longer counts.
+    const matchingRun =
+      newestRun?.state === 'skipped' && !runSatisfiesSuite(newestRun, suite.paths)
+        ? null
+        : newestRun;
+    const staleRun = matchingRun ? null : (newestRun ?? suiteRuns[0] ?? null);
     rows.push({
       suite: suite.name,
       required: suite.required,
@@ -724,7 +729,7 @@ function VerificationLogDrawer({
       >
         <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
           {isStale
-            ? `Previous ${suite} output tail (command changed)`
+            ? `Previous ${suite} output tail (suite changed)`
             : 'Sanitized hub output tail'}
         </Text>
         <Pressable

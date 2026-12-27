@@ -406,7 +406,7 @@ export interface VerifySuite {
   link_paths?: string[];
   /** Path filters (`app/**` or an exact file); the suite is skipped when a commit matches none. */
   paths?: string[];
-  /** Directories whose `node_modules` the hub installs once per lockfile hash. */
+  /** Directories whose `node_modules` the hub installs once per package.json + lockfile hash. */
   npm_dirs?: string[];
 }
 

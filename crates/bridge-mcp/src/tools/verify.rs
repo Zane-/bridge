@@ -29,7 +29,7 @@ pub struct VerifyRequest {
     /// Optional subset of configured suite names (default: all).
     #[serde(default)]
     pub suites: Option<Vec<String>>,
-    /// Re-run even when a queued/running/passed run already exists at this SHA.
+    /// Re-run even when a queued/running/passed/skipped run already exists at this SHA.
     #[serde(default)]
     pub force: bool,
 }
@@ -88,7 +88,7 @@ fn select_suites(
 }
 
 /// Returns the latest run of `suite` at `sha` that should be reused instead of re-running: one
-/// that is still queued/running, or that passed with the same argv.
+/// with the same argv that is still queued/running or already satisfies the suite.
 fn reusable_run<'a>(
     runs: &'a [VerificationRun],
     suite: &VerifySuite,
@@ -98,8 +98,8 @@ fn reusable_run<'a>(
         .filter(|r| {
             matches!(
                 r.state,
-                VerificationState::Queued | VerificationState::Running | VerificationState::Passed
-            )
+                VerificationState::Queued | VerificationState::Running
+            ) || suite.satisfied_by(r)
         })
 }
 
@@ -112,7 +112,7 @@ pub(super) async fn handle_verify(
     start_verifications(state, &caller.agent_id, args).await
 }
 
-/// Queues hub verification runs for `args.sha` (reusing live/passed runs unless `force`) and
+/// Queues hub verification runs for `args.sha` (reusing live/satisfied runs unless `force`) and
 /// hands them to [`crate::BridgeHooks::start_verification`]. `requested_by` must be the
 /// authenticated caller. Returns `{project_slug, sha, started, reused, hint}`.
 ///
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn reuse_only_live_or_passed_runs_with_the_same_argv() {
+    fn reuse_only_live_or_satisfied_runs_with_the_same_argv() {
         let s = suite("rust", "cargo");
         let passed = [run("rust", "cargo", VerificationState::Passed)];
         assert!(reusable_run(&passed, &s).is_some());
@@ -280,5 +280,13 @@ mod tests {
             run("rust", "cargo", VerificationState::Passed),
         ];
         assert!(reusable_run(&mixed, &s).is_none());
+        // A skip is reused only under the path filters it was recorded with.
+        let mut filtered = suite("app", "npm");
+        filtered.paths = vec!["app/**".to_string()];
+        let mut skipped = [run("app", "npm", VerificationState::Skipped)];
+        skipped[0].log_tail = filtered.skip_note();
+        assert!(reusable_run(&skipped, &filtered).is_some());
+        filtered.paths.push("web/**".to_string());
+        assert!(reusable_run(&skipped, &filtered).is_none());
     }
 }

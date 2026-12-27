@@ -755,14 +755,14 @@ fn verify_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             "bridge_verify",
-            "Run the project's admin-defined verification suites hub-side against an exact commit. The hub checks out the full 40-char sha in a throwaway detached worktree and runs each suite's fixed argv (no shell, cleared environment, timeout); suites are never read from the commit itself. Returns immediately with queued runs (reusing queued/running/passed runs at that sha unless force=true); poll bridge_verification_list for results. When suites are configured, auto-merge requires every required suite to have passed at the PR head.",
+            "Run the project's admin-defined verification suites hub-side against an exact commit. The hub checks out the full 40-char sha in a throwaway detached worktree and runs each suite's fixed argv (no shell, cleared environment, timeout); suites are never read from the commit itself. Returns immediately with queued runs (reusing queued/running/passed/skipped runs at that sha unless force=true); poll bridge_verification_list for results. When suites are configured, auto-merge requires every required suite to have passed (or been skipped by its path filters) at the PR head.",
             json!({
                 "type": "object",
                 "properties": {
                     "project_slug": { "type": "string", "description": "Owning project slug." },
                     "sha": { "type": "string", "minLength": 40, "maxLength": 40, "description": "Full 40-char commit SHA to verify (e.g. the PR head)." },
                     "suites": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional subset of configured suite names (default: all)." },
-                    "force": { "type": "boolean", "description": "Re-run even if a queued, running, or passed run already exists at this sha." }
+                    "force": { "type": "boolean", "description": "Re-run even if a queued, running, passed, or skipped run already exists at this sha." }
                 },
                 "required": ["project_slug", "sha"],
                 "additionalProperties": false

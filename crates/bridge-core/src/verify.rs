@@ -58,7 +58,7 @@ pub struct VerifySuite {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Directories holding a `package-lock.json` (`"."` for the repo root) whose `node_modules`
-    /// the hub installs once per lockfile hash and reuses across runs.
+    /// the hub installs once per `package.json` + lockfile hash and reuses across runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub npm_dirs: Vec<String>,
 }
@@ -501,11 +501,13 @@ mod tests {
             VerificationState::Failed,
             VerificationState::TimedOut,
             VerificationState::Error,
+            VerificationState::Skipped,
         ] {
             assert_eq!(s.as_str().parse::<VerificationState>().unwrap(), s);
         }
         assert!(!VerificationState::Running.is_terminal());
         assert!(VerificationState::TimedOut.is_terminal());
+        assert!(VerificationState::Skipped.is_terminal());
     }
 
     #[test]

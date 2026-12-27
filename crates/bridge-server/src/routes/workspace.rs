@@ -210,6 +210,18 @@ pub async fn get_bootstrap(
         .store
         .list_followed_threads(&caller.agent_id, active_project.as_deref())
         .await?;
+    let custom_channels: Vec<String> = if let Some(ref slug) = active_project {
+        state
+            .store
+            .list_channels(slug)
+            .await?
+            .into_iter()
+            .map(|c| c.name)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let notification_prefs = state.store.get_notification_prefs(&caller.agent_id).await?;
     let bridges = state
         .bridges
         .snapshot_for_project(active_repo, active_discord);
@@ -233,6 +245,8 @@ pub async fn get_bootstrap(
         "pending_approvals": pending_approvals,
         "pending_approvals_total": pending_approvals_total,
         "followed_thread_ids": followed_thread_ids,
+        "channels": custom_channels,
+        "notification_prefs": notification_prefs,
         "dispatch": dispatch,
         "agent_telemetry": agent_telemetry,
         "latest_seq": latest_seq,

@@ -423,6 +423,8 @@ export interface BootstrapResponse {
   pending_approvals?: ApprovalRequest[];
   pending_approvals_total?: number;
   followed_thread_ids?: string[];
+  channels?: string[];
+  notification_prefs?: NotificationPreferences;
   dispatch?: DispatchBootstrapSnapshot;
   agent_telemetry?: AgentTelemetry[];
   latest_seq: number;
@@ -510,6 +512,57 @@ export interface SessionResponse {
   agent_id?: string;
   role?: AgentRole;
   dev_no_auth?: boolean;
+}
+
+export interface NotificationPreferences {
+  agent_id: string;
+  enabled: boolean;
+  direct_mentions: boolean;
+  followed_threads: boolean;
+  prs_merged: boolean;
+  needs_you: boolean;
+  updated_at: string;
+}
+
+export interface ApnsStatus {
+  configured: boolean;
+  key_id_configured: boolean;
+  team_id_configured: boolean;
+  key_file_present: boolean;
+  key_path: string;
+  missing: string[];
+  error?: string | null;
+}
+
+export interface RedactedPushDevice {
+  id: string;
+  platform: string;
+  token_preview: string;
+  bundle_id: string;
+  sandbox: boolean;
+  device_name?: string | null;
+  updated_at: string;
+}
+
+export interface NotificationsSettingsResponse {
+  prefs: NotificationPreferences;
+  apns: ApnsStatus;
+  devices: RedactedPushDevice[];
+}
+
+export interface TestPushReport {
+  apns_configured: boolean;
+  devices_targeted: number;
+  sent: number;
+  failed: number;
+  details: string[];
+}
+
+export interface ProjectChannel {
+  project_slug: string;
+  name: string;
+  created_by: string;
+  created_at: string;
 }
 
 export type HubEvent =

@@ -12,7 +12,7 @@ pub use models::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalOption,
     ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest, AttachmentMeta, ClaimDispatchOutcome,
     DEFAULT_THREAD_CATEGORY, DispatchControl, DispatchRun, DriverCapabilities, ForumThread,
-    HandoffPacket, HubEvent, Message, MessageRead, MessageReadEvent, Project, ReleaseSeen,
-    ResourceLock, ReviewFinding, ReviewRecord, SessionRoute, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    HandoffPacket, HubEvent, Message, MessageRead, MessageReadEvent, NotificationPreferences,
+    Project, ProjectChannel, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
+    SessionRoute, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

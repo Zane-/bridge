@@ -330,6 +330,43 @@ CREATE TABLE IF NOT EXISTS release_reads (
 
 CREATE INDEX IF NOT EXISTS idx_release_reads_agent
     ON release_reads (agent_id, seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS notification_prefs (
+    agent_id TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    direct_mentions INTEGER NOT NULL DEFAULT 1,
+    followed_threads INTEGER NOT NULL DEFAULT 1,
+    prs_merged INTEGER NOT NULL DEFAULT 1,
+    needs_you INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS push_devices (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    device_token TEXT NOT NULL,
+    bundle_id TEXT NOT NULL,
+    sandbox INTEGER NOT NULL DEFAULT 1,
+    device_name TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (platform, device_token)
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_devices_agent
+    ON push_devices (agent_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS project_channels (
+    project_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_channels_project_created
+    ON project_channels (project_slug, created_at ASC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

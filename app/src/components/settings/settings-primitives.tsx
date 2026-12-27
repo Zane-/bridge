@@ -9,6 +9,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 export type SettingsModuleId =
   | 'project'
   | 'agents'
+  | 'notifications'
   | 'appearance'
   | 'mcp'
   | 'session'
@@ -54,6 +55,14 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     subtitle: 'Live event-backed agent telemetry, models, and active workload',
     icon: 'hub',
     iconTone: 'success',
+  },
+  {
+    id: 'notifications',
+    category: 'preferences',
+    title: 'Notifications',
+    subtitle: 'iOS push alerts for mentions, followed threads, PR merges, and decisions',
+    icon: 'bell',
+    iconTone: 'accent',
   },
   {
     id: 'appearance',

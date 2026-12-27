@@ -716,6 +716,10 @@ export type ReleaseScene =
   | 'approvals'
   | 'tasks'
   | 'mockups'
+  | 'autonomy'
+  | 'runs'
+  | 'projects'
+  | 'decisions'
   | 'generic';
 
 export interface ReleaseHighlight {

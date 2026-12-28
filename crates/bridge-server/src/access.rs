@@ -14,11 +14,12 @@ use bridge_core::access::ProjectFrom::{
 /// One row per method of every route in `routes/`.
 #[rustfmt::skip]
 pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
-    // Workspace
+    // Workspace. Bootstrap also carries dispatcher settings, routes and runs, which are closed to
+    // members on their own routes; filtering it for members has to leave them out.
     (Method::GET, "/api/bootstrap", MemberProjects(Viewer)),
     (Method::GET, "/api/bridges/status", OwnerOnly),
     (Method::GET, "/api/config-snippets", OwnerOnly),
-    // Carries the pending approval count of every project until it is filtered by membership.
+    // `pending_approvals_total` counts every project, so this waits for that count to be filtered.
     (Method::GET, "/api/releases", MemberProjects(Viewer)),
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
@@ -41,13 +42,16 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/tokens", OwnerOnly),
     (Method::DELETE, "/api/tokens/{id}", OwnerOnly),
 
-    // Skills are instructions fed to the owner's agents, so only the owner writes them.
+    // Skills are instructions fed to the owner's agents, so only the owner writes them. Reading
+    // them runs `git fetch` in the hub's checkout, which the handler skips for members.
     (Method::GET, "/api/projects/{slug}/skills", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/skills", OwnerOnly),
     (Method::PATCH, "/api/skills/{id}", OwnerOnly),
     (Method::DELETE, "/api/skills/{id}", OwnerOnly),
 
     // Work items and reviews. Assigning starts an agent on work, which is delegation.
+    // Setting a PR item's `head_sha` picks the commit that diffs read and that a `run_verify`
+    // autopilot executes on the hub machine, so members may not write an item's GitHub fields.
     (Method::GET, "/api/items", MemberProjects(Viewer)),
     (Method::POST, "/api/items", Project(Named, Contributor)),
     (Method::GET, "/api/items/{id}", Project(Item, Viewer)),
@@ -56,6 +60,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/items/{id}/release", Project(Item, Contributor)),
     (Method::POST, "/api/items/{id}/assign", OwnerOnly),
     (Method::GET, "/api/items/{id}/reviews", Project(Item, Viewer)),
+    // Members may not set `post_to_github`: it uses the hub's GitHub login.
     (Method::POST, "/api/items/{id}/reviews", Project(Item, Contributor)),
     (Method::GET, "/api/items/{id}/diff", Project(Item, Viewer)),
     (Method::GET, "/api/review-queue", MemberProjects(Viewer)),
@@ -80,6 +85,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/threads/{id}", Project(Thread, Viewer)),
     (Method::PATCH, "/api/threads/{id}", Project(Thread, Contributor)),
     (Method::POST, "/api/threads/{id}/follow", Project(Thread, Viewer)),
+    // Without a project the upload goes to "default", so a member has to name theirs.
     (Method::POST, "/api/attachments", Project(Named, Contributor)),
     (Method::GET, "/api/attachments/{id}", Project(Attachment, Viewer)),
 
@@ -92,7 +98,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),
 
-    // Approval cards. Deciding one needs the hub admin, as a card can authorize a merge.
+    // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, and
+    // consuming one spends it, so both stay with the owner.
     (Method::GET, "/api/approvals", MemberProjects(Viewer)),
     (Method::POST, "/api/approvals", Project(Named, Contributor)),
     (Method::GET, "/api/approvals/{id}", Project(Approval, Viewer)),
@@ -100,7 +107,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/approvals/{id}/consume", OwnerOnly),
     (Method::POST, "/api/approvals/{id}/cancel", Project(Approval, Contributor)),
 
-    // Milestones
+    // Milestones. Deleting one already requires the hub admin.
     (Method::GET, "/api/projects/{slug}/milestones", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/milestones", Project(Named, Contributor)),
     (Method::GET, "/api/milestones/{id}", Project(Milestone, Viewer)),
@@ -119,7 +126,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/goals/{id}/evidence", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
 
-    // Verification runs a commit's own code on the hub machine; autopilots start agents.
+    // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
+    // unsandboxed. Autopilots start agents, which is delegation.
     (Method::GET, "/api/verifications", MemberProjects(Viewer)),
     (Method::POST, "/api/verifications", OwnerOnly),
     (Method::GET, "/api/verifications/{id}", Project(Verification, Viewer)),
@@ -179,6 +187,17 @@ mod tests {
 
     const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
+    /// Method handlers this test can't match to a rule, so a route using one fails it.
+    const UNSUPPORTED_METHODS: [&str; 6] = ["any", "connect", "head", "on", "options", "trace"];
+
+    /// The only routes registered outside `routes/`. They need no token, so they have no rule.
+    const PUBLIC_ROUTES: [(&str, &str); 4] = [
+        ("DELETE", "/api/auth/session"),
+        ("GET", "/"),
+        ("GET", "/health"),
+        ("POST", "/api/auth/session"),
+    ];
+
     /// The text of a call's arguments, given what follows its opening parenthesis.
     fn call_arguments(rest: &str) -> Option<&str> {
         let mut depth = 1_usize;
@@ -224,6 +243,11 @@ mod tests {
                 .strip_prefix('"')
                 .and_then(|quoted| quoted.split_once('"'))
                 .ok_or_else(|| format!("route path is not a literal: {arguments}"))?;
+            if handlers.contains("_service(")
+                || UNSUPPORTED_METHODS.iter().any(|m| uses_method(handlers, m))
+            {
+                return Err(format!("{path} has a handler this test can't check"));
+            }
             let before = routes.len();
             for method in METHODS {
                 if uses_method(handlers, method) {
@@ -241,10 +265,49 @@ mod tests {
         let mut all = BTreeSet::new();
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
         for entry in std::fs::read_dir(dir)? {
-            let source = std::fs::read_to_string(entry?.path())?;
-            all.extend(registered_routes(&source)?);
+            let path = entry?.path();
+            if path.is_dir() {
+                return Err(format!("{} is not scanned by this test", path.display()).into());
+            }
+            all.extend(registered_routes(&std::fs::read_to_string(path)?)?);
         }
         Ok(all)
+    }
+
+    #[test]
+    fn http_rs_registers_only_public_routes() -> Result<(), Box<dyn std::error::Error>> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http.rs");
+        // The app fallback serves embedded files only.
+        let source = std::fs::read_to_string(path)?.replacen(".fallback(assets::serve_spa)", "", 1);
+        let registered: BTreeSet<_> = registered_routes(&source)?.into_iter().collect();
+        let public: BTreeSet<_> = PUBLIC_ROUTES
+            .iter()
+            .map(|(method, path)| ((*method).to_string(), (*path).to_string()))
+            .collect();
+        assert_eq!(registered, public);
+        Ok(())
+    }
+
+    #[test]
+    fn routes_the_coverage_test_cannot_check_are_rejected() {
+        for source in [
+            r#".route("/api/x", get(a).head(b))"#,
+            r#".route("/api/x", get(a).options(b))"#,
+            r#".route("/api/x", any(a))"#,
+            r#".route("/api/x", get(a).on(MethodFilter::TRACE, b))"#,
+            r#".route("/api/x", get(a).post_service(b))"#,
+            ".route(PATH, get(a))",
+            r#".nest("/api/x", other())"#,
+        ] {
+            assert!(registered_routes(source).is_err(), "{source}");
+        }
+        assert_eq!(
+            registered_routes(r#".route("/api/x", get(a).delete(b))"#),
+            Ok(vec![
+                ("GET".to_string(), "/api/x".to_string()),
+                ("DELETE".to_string(), "/api/x".to_string()),
+            ])
+        );
     }
 
     #[test]
@@ -292,6 +355,15 @@ mod tests {
             if path.starts_with("/api/dispatch/") || path.starts_with("/api/tokens") {
                 assert_eq!(*access, OwnerOnly, "{method} {path}");
             }
+        }
+        for (method, path) in [
+            (Method::POST, "/api/verifications"),
+            (Method::POST, "/api/approvals/{id}/decide"),
+            (Method::POST, "/api/approvals/{id}/consume"),
+            (Method::DELETE, "/api/milestones/{id}"),
+            (Method::DELETE, "/api/goals/{id}"),
+        ] {
+            assert_eq!(route_access(&method, path), OwnerOnly, "{method} {path}");
         }
         assert_eq!(route_access(&Method::GET, "/api/nope"), OwnerOnly);
         assert_eq!(route_access(&Method::DELETE, "/api/items/{id}"), OwnerOnly);

@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use bridge_core::{AgentRole, BridgeStore, PermissionProfile};
+use bridge_core::{
+    AgentRole, BridgeResult, BridgeStore, Message, MessageSource, PermissionProfile, PostMessage,
+};
 use uuid::Uuid;
 
 use crate::hooks::{BridgeHooks, NoopBridgeHooks};
@@ -26,6 +28,8 @@ pub struct McpCaller {
     /// Server-side permission profile enforced when `dispatched == true`.
     /// Missing or unrecognized headers fail closed to [`PermissionProfile::ReadReviewReply`].
     pub dispatched_profile: Option<PermissionProfile>,
+    /// The run a dispatched session says it is serving. The Hub only honors the caller's own.
+    pub dispatched_run_id: Option<String>,
     /// Admin-bound model from the caller's API token, if any. When set, the hub records this
     /// model for the caller's own reviews, items, and presence instead of self-reported values.
     pub model: Option<String>,
@@ -43,6 +47,7 @@ impl McpCaller {
             role,
             dispatched: false,
             dispatched_profile: None,
+            dispatched_run_id: None,
             model: None,
             member: None,
         }
@@ -53,6 +58,16 @@ impl McpCaller {
     pub fn with_member(mut self, member: MemberScope) -> Self {
         self.member = Some(Arc::new(member));
         self
+    }
+
+    /// The transport to record on a message this caller causes.
+    #[must_use]
+    pub const fn message_source(&self) -> MessageSource {
+        if self.dispatched {
+            MessageSource::Dispatched
+        } else {
+            MessageSource::Mcp
+        }
     }
 
     /// Binds an admin-assigned token model to this caller (blank values are ignored).
@@ -84,6 +99,7 @@ impl Default for McpCaller {
             role: AgentRole::Agent,
             dispatched: false,
             dispatched_profile: None,
+            dispatched_run_id: None,
             model: None,
             member: None,
         }
@@ -115,6 +131,18 @@ impl McpState {
             hooks,
             wait_presence_heartbeat_interval: WAIT_PRESENCE_HEARTBEAT_INTERVAL,
             sessions: RwLock::new(BTreeSet::new()),
+        }
+    }
+
+    /// Posts a message caused by `caller`, naming the run its session is serving, if any.
+    pub(crate) async fn post_as(
+        &self,
+        caller: &McpCaller,
+        input: PostMessage,
+    ) -> BridgeResult<Message> {
+        match &caller.dispatched_run_id {
+            Some(run_id) => self.store.post_session_message(input, run_id).await,
+            None => self.store.post_message(input).await,
         }
     }
 

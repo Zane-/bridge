@@ -17,12 +17,15 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     // Sets codepaths, repo and default branch, which decide what runs on the hub machine.
     ("bridge_project_upsert", OwnerOnly),
     ("bridge_project_get", Project(Named, Viewer)),
+    // Setting a PR item's `head_sha` picks the commit that diffs read and that a `run_verify`
+    // autopilot executes on the hub machine, so members may not write an item's GitHub fields.
     ("bridge_item_create", Project(Named, Contributor)),
     ("bridge_item_update", Project(Item, Contributor)),
     ("bridge_item_list", MemberProjects(Viewer)),
     ("bridge_item_get", Project(Item, Viewer)),
     ("bridge_claim", Project(Item, Contributor)),
     ("bridge_release", Project(Item, Contributor)),
+    // Members may not set `post_to_github`: it uses the hub's GitHub login.
     ("bridge_review_submit", Project(Item, Contributor)),
     ("bridge_review_queue", MemberProjects(Viewer)),
     ("bridge_lock_acquire", Project(Named, Contributor)),
@@ -54,7 +57,7 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_git_push", OwnerOnly),
     ("bridge_git_branch", OwnerOnly),
     ("bridge_pr_create", OwnerOnly),
-    // Runs the commit's own code on the hub machine.
+    // Runs the commit's own code on the hub machine, unsandboxed.
     ("bridge_verify", OwnerOnly),
     ("bridge_verification_list", Project(Named, Viewer)),
     ("bridge_goal_list", Project(Named, Viewer)),

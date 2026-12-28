@@ -293,11 +293,7 @@ pub(super) async fn handle_pr_merge(
         ));
     }
 
-    let source = if caller.dispatched {
-        MessageSource::Dispatched
-    } else {
-        MessageSource::Mcp
-    };
+    let source = caller.message_source();
     match args
         .approval_id
         .as_deref()
@@ -612,18 +608,20 @@ async fn post_audit(
     source: MessageSource,
 ) {
     let posted = state
-        .store
-        .post_message(PostMessage {
-            project_slug: project_slug.to_string(),
-            channel: channel.to_string(),
-            author_id: caller.agent_id.clone(),
-            author_display: None,
-            author_role: Some(caller.role),
-            body,
-            mentions: Vec::new(),
-            source,
-            external_ref: None,
-        })
+        .post_as(
+            caller,
+            PostMessage {
+                project_slug: project_slug.to_string(),
+                channel: channel.to_string(),
+                author_id: caller.agent_id.clone(),
+                author_display: None,
+                author_role: Some(caller.role),
+                body,
+                mentions: Vec::new(),
+                source,
+                external_ref: None,
+            },
+        )
         .await;
     if let Err(err) = posted {
         warn!(error = %err, channel, "failed to post merge audit message");

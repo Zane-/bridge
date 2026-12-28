@@ -81,10 +81,21 @@ pub(crate) async fn authorize_request(
         .map_err(IntoResponse::into_response)?;
     let mut fields: Vec<(String, Value)> = params
         .iter()
-        .map(|(key, value)| (key.to_string(), Value::from(value)))
+        .map(|(key, value)| {
+            let key = if key == "slug" { "project_slug" } else { key };
+            (key.to_string(), Value::from(value))
+        })
         .collect();
     let Query(query) = Query::<Vec<(String, String)>>::try_from_uri(req.uri())
         .map_err(IntoResponse::into_response)?;
+    // POST, PATCH and PUT handlers read the body, the others read the query. A value sent in the
+    // half a handler ignores could name a project it never sees, so a member may not send one.
+    let reads_body = matches!(method, Method::POST | Method::PATCH | Method::PUT);
+    if reads_body && !query.is_empty() {
+        return Err(refuse(BridgeError::InvalidInput(
+            "this request takes no query string".into(),
+        )));
+    }
     fields.extend(
         query
             .into_iter()
@@ -101,6 +112,11 @@ pub(crate) async fn authorize_request(
         .await
         .map_err(|_| refuse(BridgeError::InvalidInput("request body too large".into())))?;
     if !bytes.is_empty() {
+        if !reads_body {
+            return Err(refuse(BridgeError::InvalidInput(
+                "this request takes no body".into(),
+            )));
+        }
         // Only an object: serde would also build a request struct from an array, by position.
         let Ok(Value::Object(map)) = serde_json::from_slice(&bytes) else {
             return Err(refuse(BridgeError::InvalidInput(

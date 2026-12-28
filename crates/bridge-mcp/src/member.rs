@@ -56,8 +56,9 @@ const CLOSED_KEYS: &[&str] = &[
     "post_to_github",
 ];
 
-/// Keys that name the project outright.
-const PROJECT_KEYS: &[&str] = &["project", "project_slug", "slug"];
+/// Keys that name the project outright. A caller whose operation reads the project from `slug`
+/// passes it as `project_slug`; anywhere else `slug` is ignored by the handler, so it names nothing.
+const PROJECT_KEYS: &[&str] = &["project", "project_slug"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {

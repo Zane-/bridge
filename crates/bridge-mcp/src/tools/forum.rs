@@ -1,16 +1,16 @@
 //! Tool schemas and handlers for rich project context and project-organized forum threads.
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT,
-    MessageSource, PostMessage, ReadMessagesFilter, ThreadFilter, UpdateThread, extract_mentions,
-    redact_webhook_url, thread_channel, thread_op_external_ref,
+    BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT, PostMessage,
+    ReadMessagesFilter, ThreadFilter, UpdateThread, extract_mentions, redact_webhook_url,
+    thread_channel, thread_op_external_ref,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
 use crate::state::{McpCaller, McpState};
-use crate::tools::{parse_args, require_non_empty, resolve_actor};
+use crate::tools::{parse_args, require_non_empty, resolve_self_actor};
 
 pub(crate) fn project_get_tool_definition() -> ToolDefinition {
     ToolDefinition {
@@ -167,7 +167,8 @@ pub(crate) async fn handle_thread_create(
     let args: ThreadCreateArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let title = require_non_empty("title", &args.title)?;
-    let author_id = resolve_actor(args.author_id, caller, "author_id")?;
+    // The opening post counts as coming from this handle's person, so it can't be someone else's.
+    let author_id = resolve_self_actor(args.author_id, caller, "author_id")?;
     let category = args.category.and_then(|c| {
         let trimmed = c.trim().to_ascii_lowercase();
         if trimmed.is_empty() {
@@ -199,18 +200,20 @@ pub(crate) async fn handle_thread_create(
             format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
         };
         let _ = state
-            .store
-            .post_message(PostMessage {
-                project_slug: thread.project_slug.clone(),
-                channel: thread_channel(&thread.id),
-                author_id: thread.author_id.clone(),
-                author_display: None,
-                author_role: Some(caller.role),
-                body: op_body,
-                mentions: Vec::new(),
-                source: MessageSource::Mcp,
-                external_ref: Some(thread_op_external_ref(&thread.id)),
-            })
+            .post_as(
+                caller,
+                PostMessage {
+                    project_slug: thread.project_slug.clone(),
+                    channel: thread_channel(&thread.id),
+                    author_id: thread.author_id.clone(),
+                    author_display: None,
+                    author_role: Some(caller.role),
+                    body: op_body,
+                    mentions: Vec::new(),
+                    source: caller.message_source(),
+                    external_ref: Some(thread_op_external_ref(&thread.id)),
+                },
+            )
             .await;
     }
 

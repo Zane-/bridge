@@ -456,6 +456,33 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} {shown}");
     }
 
+    // An upload that names no project goes to "default". Neither a `slug` in the body nor a
+    // project in the query names one, because the handler reads neither.
+    let file = json!({ "slug": "alpha", "filename": "b.txt", "data_base64": "aGVsbG8=" });
+    for (method, path, body, expected) in [
+        (
+            Method::POST,
+            "/api/attachments",
+            file.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            "/api/attachments?project_slug=alpha",
+            file,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::GET,
+            "/api/channels",
+            json!({ "project": "alpha" }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let status = hub.status(method.clone(), path, Some(body)).await?;
+        assert_eq!(status, expected, "{method} {path}");
+    }
+
     // A request struct could be filled by position from an array, past the key checks.
     let array = hub
         .status(
@@ -486,6 +513,7 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         ),
         ("bridge_post", json!(["beta", "general", "hi"])),
         ("bridge_register", json!({ "display_name": "owner-bot" })),
+        ("bridge_project_get", json!({ "slug": "beta" })),
     ] {
         assert!(
             hub.tool_is_forbidden(&session, name, arguments.clone())
@@ -533,6 +561,7 @@ async fn a_member_works_in_their_project_and_loses_it_with_the_role() -> Result<
             json!({ "project_slug": "alpha", "channel": channel, "body": "on it" }),
         ),
         ("bridge_item_get", json!({ "item_id": hub.alpha.item })),
+        ("bridge_project_get", json!({ "slug": "alpha" })),
     ] {
         let (is_error, text) = hub.tool(&session, name, arguments).await?;
         assert!(!is_error, "{name}: {text}");

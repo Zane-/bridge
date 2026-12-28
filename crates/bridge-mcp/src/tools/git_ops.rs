@@ -480,6 +480,7 @@ mod tests {
             member: None,
             dispatched: true,
             dispatched_profile: Some(bridge_core::PermissionProfile::WorktreeEdit),
+            dispatched_run_id: None,
         }
     }
 

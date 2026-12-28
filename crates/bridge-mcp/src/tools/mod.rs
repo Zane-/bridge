@@ -317,7 +317,18 @@ async fn authorize_member_tool(
     // Only an object: serde would also build an argument struct from an array, by position.
     let fields: Vec<(String, Value)> = match arguments {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(key, value)| {
+                // The one tool a member may call that reads its project from `slug`.
+                let key = if name == "bridge_project_get" && key == "slug" {
+                    "project_slug"
+                } else {
+                    key
+                };
+                (key.to_string(), value.clone())
+            })
+            .collect(),
         Some(_) => return Err(BridgeError::Forbidden),
     };
     let locked = match name {

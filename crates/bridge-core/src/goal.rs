@@ -1,0 +1,742 @@
+//! Long-running project objectives ("Goals"), many-to-many links, and append-only evidence.
+//!
+//! Only hub-measured evidence (backed by a passing `verification_runs` row on the same project
+//! and suite) moves a numeric goal's `current_value`. Agent-reported numbers are recorded strictly
+//! as `hypothesis` entries and never advance progress. Qualitative (`checklist`) goals advance
+//! only when an admin checks items off.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{BridgeError, BridgeResult};
+
+/// Maximum goal title length (characters).
+pub const MAX_GOAL_TITLE_CHARS: usize = 200;
+/// Maximum goal statement length (characters).
+pub const MAX_GOAL_STATEMENT_CHARS: usize = 4_000;
+/// Maximum metric name length (characters).
+pub const MAX_GOAL_METRIC_NAME_CHARS: usize = 100;
+/// Maximum metric unit length (characters).
+pub const MAX_GOAL_METRIC_UNIT_CHARS: usize = 32;
+/// Maximum verify suite name length (characters).
+pub const MAX_GOAL_SUITE_NAME_CHARS: usize = 64;
+/// Maximum checklist items per qualitative goal.
+pub const MAX_GOAL_CHECKLIST_ITEMS: usize = 50;
+/// Maximum characters per checklist item text.
+pub const MAX_GOAL_CHECKLIST_TEXT_CHARS: usize = 300;
+/// Maximum characters per checklist proof note.
+pub const MAX_GOAL_CHECKLIST_PROOF_CHARS: usize = 500;
+/// Maximum characters per evidence summary.
+pub const MAX_GOAL_EVIDENCE_SUMMARY_CHARS: usize = 2_000;
+/// Maximum goals stored per project.
+pub const MAX_GOALS_PER_PROJECT: usize = 200;
+/// Default daily turn budget per goal (decided in `apr-7c14ea21`).
+pub const DEFAULT_GOAL_DAILY_TURN_BUDGET: u32 = 10;
+/// Maximum daily turn budget per goal.
+pub const MAX_GOAL_DAILY_TURN_BUDGET: u32 = 500;
+/// Default flat check-ins before auto-pausing a goal.
+pub const DEFAULT_STOP_AFTER_FLAT_CHECKINS: u32 = 3;
+/// Maximum flat check-ins setting.
+pub const MAX_STOP_AFTER_FLAT_CHECKINS: u32 = 50;
+/// Default evidence rows returned when listing a goal's timeline.
+pub const DEFAULT_GOAL_EVIDENCE_LIMIT: usize = 100;
+/// Maximum evidence rows returned per query.
+pub const MAX_GOAL_EVIDENCE_LIMIT: usize = 500;
+/// Ratio threshold (`max / min`) above which numeric progress displays on a base-10 log scale.
+pub const LOG_SCALE_RATIO_THRESHOLD: f64 = 10.0;
+
+macro_rules! impl_str_enum {
+    ($ty:ty, $label:literal, [ $( $variant:ident => $str:literal ),+ $(,)? ]) => {
+        impl $ty {
+            /// Canonical `snake_case` string representation.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $str, )+
+                }
+            }
+        }
+
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $ty {
+            type Err = BridgeError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    $( $str => Ok(Self::$variant), )+
+                    other => Err(BridgeError::InvalidInput(format!(
+                        "invalid {} '{other}'", $label
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+/// How a goal measures progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalKind {
+    /// Numeric metric moved solely by hub-measured verification runs.
+    #[default]
+    Numeric,
+    /// Qualitative checklist ticked solely by a human admin.
+    Checklist,
+}
+
+impl_str_enum!(GoalKind, "goal kind", [
+    Numeric => "numeric",
+    Checklist => "checklist",
+]);
+
+/// Whether lower or higher numeric values represent progress toward target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalDirection {
+    /// Lower is better (e.g. latency, bundle size, failure rate).
+    Lower,
+    /// Higher is better (e.g. throughput, coverage, hit rate).
+    Higher,
+}
+
+impl_str_enum!(GoalDirection, "goal direction", [
+    Lower => "lower",
+    Higher => "higher",
+]);
+
+/// Lifecycle state of a [`Goal`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    /// Newly proposed goal awaiting human approval and baseline.
+    #[default]
+    Draft,
+    /// Actively tracked goal.
+    Active,
+    /// Target met and signed off by a human.
+    Met,
+    /// Stopped after flat check-ins without improvement.
+    Stalled,
+    /// Temporarily halted by human or agent.
+    Paused,
+    /// Archived historical goal.
+    Archived,
+}
+
+impl_str_enum!(GoalStatus, "goal status", [
+    Draft => "draft",
+    Active => "active",
+    Met => "met",
+    Stalled => "stalled",
+    Paused => "paused",
+    Archived => "archived",
+]);
+
+/// Target entity kind linked from a goal via `goal_links`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalLinkKind {
+    /// Roadmap milestone (`milestones.id`).
+    Milestone,
+    /// Work item (`work_items.id`: task, PR, bug, design, discussion).
+    Item,
+    /// Forum thread (`forum_threads.id`).
+    Thread,
+}
+
+impl_str_enum!(GoalLinkKind, "goal link kind", [
+    Milestone => "milestone",
+    Item => "item",
+    Thread => "thread",
+]);
+
+/// Origin and trust class of an append-only [`GoalEvidence`] entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalEvidenceSource {
+    /// Recorded against a passing hub verification run on the same project/suite; advances `current_value`.
+    HubMeasured,
+    /// Agent- or human-reported unverified estimate; never moves `current_value`.
+    Hypothesis,
+    /// Audit row emitted when an admin toggles a checklist item on a qualitative goal.
+    Checklist,
+}
+
+impl_str_enum!(GoalEvidenceSource, "goal evidence source", [
+    HubMeasured => "hub_measured",
+    Hypothesis => "hypothesis",
+    Checklist => "checklist",
+]);
+
+/// Check-in scheduling cadence stored on a goal (executed by future Autopilot round wiring).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalCheckinCadence {
+    /// Only triggered manually via "Run check-in now".
+    #[default]
+    Manual,
+    /// Scheduled every 6 hours.
+    Every6h,
+    /// Scheduled daily.
+    Daily,
+    /// Triggered after merges affecting the goal.
+    OnMerge,
+}
+
+impl_str_enum!(GoalCheckinCadence, "goal check-in cadence", [
+    Manual => "manual",
+    Every6h => "every_6h",
+    Daily => "daily",
+    OnMerge => "on_merge",
+]);
+
+/// One qualitative step on a [`GoalKind::Checklist`] goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalChecklistItem {
+    /// Stable identifier (generated automatically when omitted).
+    #[serde(default)]
+    pub id: String,
+    /// Human-readable requirement text.
+    pub text: String,
+    /// Whether a human admin has checked this step off.
+    #[serde(default)]
+    pub done: bool,
+    /// Optional commit SHA, test name, or attachment link proving completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+/// Many-to-many link connecting a goal to a milestone, work item, or forum thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalLink {
+    /// Owning goal ID.
+    pub goal_id: String,
+    /// Linked entity type.
+    pub target_kind: GoalLinkKind,
+    /// Linked entity ID in the same project.
+    pub target_id: String,
+    /// Handle that added the link.
+    pub created_by: String,
+    /// RFC 3339 UTC timestamp.
+    pub created_at: String,
+}
+
+/// First-class long-running project goal.
+///
+/// Note that `current_value` is strictly server-owned and updated solely when a
+/// [`GoalEvidenceSource::HubMeasured`] row is appended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Goal {
+    /// Unique goal UUID.
+    pub id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Concise goal title (e.g. `"Make Bridge MCP 100× faster"`).
+    pub title: String,
+    /// Goal statement and non-negotiable constraints.
+    #[serde(default)]
+    pub statement: String,
+    /// Numeric benchmark vs qualitative human-ticked checklist.
+    pub kind: GoalKind,
+    /// Lifecycle state.
+    pub status: GoalStatus,
+    /// Numeric metric label (e.g. `"p95 tool latency"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_name: Option<String>,
+    /// Numeric metric unit (e.g. `"ms"`, `"s"`, `"%"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_unit: Option<String>,
+    /// Improvement direction for numeric goals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<GoalDirection>,
+    /// Name of the admin-defined verification suite producing measurements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_suite: Option<String>,
+    /// Baseline numeric reading (initialized by creator or first `hub_measured` entry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_value: Option<f64>,
+    /// Latest hub-measured reading. Never modified by `UpdateGoal` or hypotheses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_value: Option<f64>,
+    /// Target numeric reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_value: Option<f64>,
+    /// Checklist steps for qualitative goals.
+    #[serde(default)]
+    pub checklist: Vec<GoalChecklistItem>,
+    /// Maximum agent turns per UTC day allowed for this goal (`apr-7c14ea21`).
+    pub daily_turn_budget: u32,
+    /// Check-in cadence.
+    pub checkin_cadence: GoalCheckinCadence,
+    /// Consecutive flat check-ins before auto-pausing.
+    pub stop_after_flat_checkins: u32,
+    /// Optional dedicated forum thread ID for structured check-in rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Handle that proposed/created the goal.
+    pub created_by: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC last update timestamp.
+    pub updated_at: String,
+    /// Server-computed progress percentage (`0..=100`), or `None` when not yet measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    /// Whether `progress_pct` was computed on a base-10 log scale (`max/min >= 10`).
+    #[serde(default)]
+    pub uses_log_scale: bool,
+    /// Attached many-to-many links.
+    #[serde(default)]
+    pub links: Vec<GoalLink>,
+}
+
+/// Immutable append-only evidence checkpoint linked to a [`Goal`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalEvidence {
+    /// Unique evidence UUID.
+    pub id: String,
+    /// Owning goal ID.
+    pub goal_id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Trust classification of this entry.
+    pub source: GoalEvidenceSource,
+    /// Numeric measurement or hypothesis value (required for numeric `hub_measured`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// Backing hub verification run ID (required for `hub_measured`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_run_id: Option<String>,
+    /// Commit SHA associated with this evidence entry (auto-populated from verification run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// Optional same-project attachment ID (benchmark log, chart, screenshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    /// Human-readable summary of the checkpoint or hypothesis.
+    #[serde(default)]
+    pub summary: String,
+    /// Actor handle that recorded this entry.
+    pub recorded_by: String,
+    /// RFC 3339 UTC timestamp.
+    pub created_at: String,
+}
+
+/// Input DTO for creating a new goal.
+///
+/// Intentionally omits `current_value`: only `hub_measured` evidence may set it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateGoal {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Concise goal title.
+    pub title: String,
+    /// Detailed statement and constraints.
+    #[serde(default)]
+    pub statement: String,
+    /// Measurement mode.
+    #[serde(default)]
+    pub kind: GoalKind,
+    /// Initial lifecycle status (non-admins are restricted to `draft`).
+    #[serde(default)]
+    pub status: Option<GoalStatus>,
+    /// Numeric metric name.
+    #[serde(default)]
+    pub metric_name: Option<String>,
+    /// Numeric metric unit.
+    #[serde(default)]
+    pub metric_unit: Option<String>,
+    /// Improvement direction (`lower` or `higher`).
+    #[serde(default)]
+    pub direction: Option<GoalDirection>,
+    /// Admin-defined verification suite name.
+    #[serde(default)]
+    pub verify_suite: Option<String>,
+    /// Optional initial baseline value.
+    #[serde(default)]
+    pub baseline_value: Option<f64>,
+    /// Target value (for numeric goals).
+    #[serde(default)]
+    pub target_value: Option<f64>,
+    /// Qualitative checklist items.
+    #[serde(default)]
+    pub checklist: Vec<GoalChecklistItem>,
+    /// Daily turn budget (defaults to [`DEFAULT_GOAL_DAILY_TURN_BUDGET`]).
+    #[serde(default)]
+    pub daily_turn_budget: Option<u32>,
+    /// Check-in cadence (defaults to [`GoalCheckinCadence::Manual`]).
+    #[serde(default)]
+    pub checkin_cadence: Option<GoalCheckinCadence>,
+    /// Flat check-in auto-pause threshold (defaults to [`DEFAULT_STOP_AFTER_FLAT_CHECKINS`]).
+    #[serde(default)]
+    pub stop_after_flat_checkins: Option<u32>,
+    /// Optional same-project forum thread ID.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Handle creating the goal.
+    pub created_by: String,
+}
+
+/// Partial update DTO for an existing goal.
+///
+/// Intentionally omits `current_value`: only `hub_measured` evidence may modify it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct UpdateGoal {
+    /// Updated title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Updated statement.
+    #[serde(default)]
+    pub statement: Option<String>,
+    /// Updated lifecycle status.
+    #[serde(default)]
+    pub status: Option<GoalStatus>,
+    /// Updated metric name.
+    #[serde(default)]
+    pub metric_name: Option<String>,
+    /// Clear `metric_name`.
+    #[serde(default)]
+    pub clear_metric_name: bool,
+    /// Updated metric unit.
+    #[serde(default)]
+    pub metric_unit: Option<String>,
+    /// Clear `metric_unit`.
+    #[serde(default)]
+    pub clear_metric_unit: bool,
+    /// Updated direction.
+    #[serde(default)]
+    pub direction: Option<GoalDirection>,
+    /// Updated verify suite name.
+    #[serde(default)]
+    pub verify_suite: Option<String>,
+    /// Clear `verify_suite`.
+    #[serde(default)]
+    pub clear_verify_suite: bool,
+    /// Updated baseline value.
+    #[serde(default)]
+    pub baseline_value: Option<f64>,
+    /// Clear `baseline_value`.
+    #[serde(default)]
+    pub clear_baseline_value: bool,
+    /// Updated target value.
+    #[serde(default)]
+    pub target_value: Option<f64>,
+    /// Clear `target_value`.
+    #[serde(default)]
+    pub clear_target_value: bool,
+    /// Replacement checklist (ticking/unticking `done` requires admin).
+    #[serde(default)]
+    pub checklist: Option<Vec<GoalChecklistItem>>,
+    /// Updated daily turn budget.
+    #[serde(default)]
+    pub daily_turn_budget: Option<u32>,
+    /// Updated check-in cadence.
+    #[serde(default)]
+    pub checkin_cadence: Option<GoalCheckinCadence>,
+    /// Updated flat check-in pause threshold.
+    #[serde(default)]
+    pub stop_after_flat_checkins: Option<u32>,
+    /// Set dedicated check-in thread ID.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Clear dedicated check-in thread ID.
+    #[serde(default)]
+    pub clear_thread_id: bool,
+}
+
+/// Filter options for listing goals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalFilter {
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Optional status filter.
+    #[serde(default)]
+    pub status: Option<GoalStatus>,
+}
+
+/// Input DTO for adding a many-to-many link on a goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddGoalLink {
+    /// Target goal ID.
+    pub goal_id: String,
+    /// Target entity kind (`milestone`, `item`, or `thread`).
+    pub target_kind: GoalLinkKind,
+    /// Target entity ID in the same project.
+    pub target_id: String,
+    /// Actor adding the link.
+    pub created_by: String,
+}
+
+/// Input DTO for appending an immutable [`GoalEvidence`] record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordGoalEvidence {
+    /// Target goal ID.
+    pub goal_id: String,
+    /// Trust classification (`hub_measured` requires admin + passing verification run).
+    pub source: GoalEvidenceSource,
+    /// Numeric value (finite; required for `hub_measured`).
+    #[serde(default)]
+    pub value: Option<f64>,
+    /// Backing hub verification run ID (required for `hub_measured`).
+    #[serde(default)]
+    pub verification_run_id: Option<String>,
+    /// Optional commit SHA (must match verification run SHA when `hub_measured`).
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    /// Optional same-project attachment ID.
+    #[serde(default)]
+    pub attachment_id: Option<String>,
+    /// Concise checkpoint summary or hypothesis rationale.
+    #[serde(default)]
+    pub summary: String,
+    /// Actor handle recording the evidence.
+    pub recorded_by: String,
+}
+
+/// Computes `(progress_pct, uses_log_scale)` without mutating goal state.
+///
+/// For numeric goals where `baseline` and `target` are strictly positive and differ by at least
+/// [`LOG_SCALE_RATIO_THRESHOLD`] (10×), progress uses a base-10 log scale so a 6.2× speedup
+/// toward a 100× goal reads honestly as `~40%` instead of `~84%`.
+#[must_use]
+pub fn compute_goal_progress(
+    kind: GoalKind,
+    direction: Option<GoalDirection>,
+    baseline: Option<f64>,
+    current: Option<f64>,
+    target: Option<f64>,
+    checklist: &[GoalChecklistItem],
+) -> (Option<u8>, bool) {
+    match kind {
+        GoalKind::Checklist => {
+            if checklist.is_empty() {
+                return (None, false);
+            }
+            let done = checklist.iter().filter(|item| item.done).count();
+            let pct = ((done * 100) + (checklist.len() / 2)) / checklist.len();
+            let clamped = u8::try_from(pct.min(100)).unwrap_or(100);
+            (Some(clamped), false)
+        }
+        GoalKind::Numeric => {
+            let (Some(b), Some(c), Some(t)) = (baseline, current, target) else {
+                return (None, false);
+            };
+            if !b.is_finite() || !c.is_finite() || !t.is_finite() || (t - b).abs() <= f64::EPSILON {
+                return (None, false);
+            }
+            if let Some(dir) = direction {
+                match dir {
+                    GoalDirection::Lower if t >= b => return (None, false),
+                    GoalDirection::Higher if t <= b => return (None, false),
+                    _ => {}
+                }
+            }
+            let (ratio, uses_log) = if b > 0.0 && t > 0.0 && c > 0.0 {
+                let min_ref = b.min(t);
+                let max_ref = b.max(t);
+                if max_ref / min_ref >= LOG_SCALE_RATIO_THRESHOLD {
+                    let num = c.log10() - b.log10();
+                    let den = t.log10() - b.log10();
+                    (num / den, true)
+                } else {
+                    ((c - b) / (t - b), false)
+                }
+            } else {
+                ((c - b) / (t - b), false)
+            };
+            if !ratio.is_finite() {
+                return (None, uses_log);
+            }
+            let pct = (ratio.clamp(0.0, 1.0) * 100.0).round();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rounded = (pct as u8).min(100);
+            (Some(rounded), uses_log)
+        }
+    }
+}
+
+/// Validates a finite numeric reading.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if `value` is `NaN` or infinite.
+pub fn validate_finite_number(field: &str, value: f64) -> BridgeResult<f64> {
+    if !value.is_finite() {
+        return Err(BridgeError::InvalidInput(format!(
+            "{field} must be a finite number"
+        )));
+    }
+    Ok(value)
+}
+
+/// Validates numeric direction/baseline/target compatibility when present.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if either bound is non-finite, equal, or inverted for
+/// `direction`.
+pub fn validate_numeric_bounds(
+    direction: Option<GoalDirection>,
+    baseline: Option<f64>,
+    target: Option<f64>,
+) -> BridgeResult<()> {
+    if let Some(b) = baseline {
+        validate_finite_number("baseline_value", b)?;
+    }
+    if let Some(t) = target {
+        validate_finite_number("target_value", t)?;
+    }
+    if let (Some(b), Some(t)) = (baseline, target) {
+        if (t - b).abs() <= f64::EPSILON {
+            return Err(BridgeError::InvalidInput(
+                "target_value must differ from baseline_value".to_string(),
+            ));
+        }
+        if let Some(dir) = direction {
+            match dir {
+                GoalDirection::Lower if t >= b => {
+                    return Err(BridgeError::InvalidInput(
+                        "for direction 'lower', target_value must be less than baseline_value"
+                            .to_string(),
+                    ));
+                }
+                GoalDirection::Higher if t <= b => {
+                    return Err(BridgeError::InvalidInput(
+                        "for direction 'higher', target_value must be greater than baseline_value"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_log_scale_progress_reports_honest_100x_percentage() {
+        // 420 -> 68 -> 4.2 is a 6.18x speedup toward 100x: log10(420/68)/log10(100) ≈ 39.5% -> 40%.
+        let (pct, is_log) = compute_goal_progress(
+            GoalKind::Numeric,
+            Some(GoalDirection::Lower),
+            Some(420.0),
+            Some(68.0),
+            Some(4.2),
+            &[],
+        );
+        assert!(is_log);
+        assert_eq!(pct, Some(40));
+    }
+
+    #[test]
+    fn numeric_linear_progress_clamps_and_respects_higher_direction() {
+        let (pct, is_log) = compute_goal_progress(
+            GoalKind::Numeric,
+            Some(GoalDirection::Lower),
+            Some(2.4),
+            Some(1.35),
+            Some(1.0),
+            &[],
+        );
+        assert!(!is_log);
+        assert_eq!(pct, Some(75));
+
+        let (pct_hi, is_log_hi) = compute_goal_progress(
+            GoalKind::Numeric,
+            Some(GoalDirection::Higher),
+            Some(10.0),
+            Some(18.0),
+            Some(20.0),
+            &[],
+        );
+        assert!(!is_log_hi);
+        assert_eq!(pct_hi, Some(80));
+
+        // Regressions clamp at 0; overshoot clamps at 100.
+        assert_eq!(
+            compute_goal_progress(
+                GoalKind::Numeric,
+                Some(GoalDirection::Lower),
+                Some(100.0),
+                Some(150.0),
+                Some(50.0),
+                &[],
+            )
+            .0,
+            Some(0)
+        );
+        assert_eq!(
+            compute_goal_progress(
+                GoalKind::Numeric,
+                Some(GoalDirection::Lower),
+                Some(100.0),
+                Some(20.0),
+                Some(50.0),
+                &[],
+            )
+            .0,
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn checklist_progress_computes_rounded_ratio() {
+        let items = vec![
+            GoalChecklistItem {
+                id: "1".into(),
+                text: "a".into(),
+                done: true,
+                proof: None,
+            },
+            GoalChecklistItem {
+                id: "2".into(),
+                text: "b".into(),
+                done: false,
+                proof: None,
+            },
+            GoalChecklistItem {
+                id: "3".into(),
+                text: "c".into(),
+                done: false,
+                proof: None,
+            },
+        ];
+        assert_eq!(
+            compute_goal_progress(GoalKind::Checklist, None, None, None, None, &items),
+            (Some(33), false)
+        );
+        assert_eq!(
+            compute_goal_progress(GoalKind::Checklist, None, None, None, None, &[]),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn numeric_bounds_reject_non_finite_and_wrong_direction() {
+        assert!(
+            validate_numeric_bounds(Some(GoalDirection::Lower), Some(f64::NAN), Some(1.0)).is_err()
+        );
+        assert!(
+            validate_numeric_bounds(Some(GoalDirection::Lower), Some(10.0), Some(10.0)).is_err()
+        );
+        assert!(
+            validate_numeric_bounds(Some(GoalDirection::Lower), Some(10.0), Some(20.0)).is_err()
+        );
+        assert!(
+            validate_numeric_bounds(Some(GoalDirection::Higher), Some(20.0), Some(10.0)).is_err()
+        );
+        assert!(
+            validate_numeric_bounds(Some(GoalDirection::Lower), Some(20.0), Some(10.0)).is_ok()
+        );
+    }
+}

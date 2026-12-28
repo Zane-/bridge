@@ -290,7 +290,10 @@ impl DiscordBridge {
             | HubEvent::MilestoneDeleted { .. }
             | HubEvent::VerificationUpdated(_)
             | HubEvent::AutopilotUpdated(_)
-            | HubEvent::AutopilotDeleted { .. } => Ok(None),
+            | HubEvent::AutopilotDeleted { .. }
+            | HubEvent::GoalUpdated { .. }
+            | HubEvent::GoalDeleted { .. }
+            | HubEvent::GoalEvidenceRecorded { .. } => Ok(None),
         }
     }
 

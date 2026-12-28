@@ -2052,6 +2052,104 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    // --- Goals, many-to-many links, and append-only evidence ---
+
+    /// Lists goals for a project (optionally filtered by status), including links and progress.
+    async fn list_goals(&self, filter: crate::GoalFilter) -> BridgeResult<Vec<crate::Goal>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single goal by ID with its links and computed progress.
+    async fn get_goal(&self, goal_id: &str) -> BridgeResult<Option<crate::Goal>> {
+        let _ = goal_id;
+        Ok(None)
+    }
+
+    /// Creates a new goal (always initializing `current_value` to `None`).
+    async fn create_goal(&self, input: crate::CreateGoal) -> BridgeResult<crate::Goal> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_goal is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Applies a partial update to an existing goal (never modifying `current_value`).
+    ///
+    /// When `audit_actor` is supplied and checklist completion changes, appends a
+    /// [`crate::GoalEvidenceSource::Checklist`] audit row atomically.
+    async fn update_goal(
+        &self,
+        goal_id: &str,
+        patch: crate::UpdateGoal,
+        audit_actor: &str,
+    ) -> BridgeResult<crate::Goal> {
+        let _ = (goal_id, patch, audit_actor);
+        Err(crate::BridgeError::Storage(
+            "update_goal is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Deletes a goal (and its cascaded links and evidence), returning the owning project slug.
+    async fn delete_goal(&self, goal_id: &str) -> BridgeResult<String> {
+        let _ = goal_id;
+        Err(crate::BridgeError::Storage(
+            "delete_goal is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists all `goal_links` for `goal_id`.
+    async fn list_goal_links(&self, goal_id: &str) -> BridgeResult<Vec<crate::GoalLink>> {
+        let _ = goal_id;
+        Ok(Vec::new())
+    }
+
+    /// Adds a same-project link (idempotent) from `goal_id` to a milestone, item, or thread.
+    async fn add_goal_link(&self, input: crate::AddGoalLink) -> BridgeResult<crate::GoalLink> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "add_goal_link is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Removes a link from `goal_id`, returning `(project_slug, removed)`.
+    async fn remove_goal_link(
+        &self,
+        goal_id: &str,
+        target_kind: crate::GoalLinkKind,
+        target_id: &str,
+    ) -> BridgeResult<(String, bool)> {
+        let _ = (goal_id, target_kind, target_id);
+        Err(crate::BridgeError::Storage(
+            "remove_goal_link is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists append-only evidence checkpoints for `goal_id`, newest first.
+    async fn list_goal_evidence(
+        &self,
+        goal_id: &str,
+        source: Option<crate::GoalEvidenceSource>,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::GoalEvidence>> {
+        let _ = (goal_id, source, limit);
+        Ok(Vec::new())
+    }
+
+    /// Appends an immutable evidence entry to `goal_id`.
+    ///
+    /// Only [`crate::GoalEvidenceSource::HubMeasured`] entries backed by a passing
+    /// `verification_runs` row update `goals.current_value` (and seed `baseline_value` if unset).
+    async fn record_goal_evidence(
+        &self,
+        input: crate::RecordGoalEvidence,
+    ) -> BridgeResult<(crate::GoalEvidence, crate::Goal)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "record_goal_evidence is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.

@@ -683,6 +683,31 @@ pub enum HubEvent {
         /// Deleted rule ID.
         rule_id: String,
     },
+    /// A goal was created, updated, or its links changed.
+    GoalUpdated {
+        /// Owning project slug.
+        project_slug: String,
+        /// Updated goal ID.
+        goal_id: String,
+    },
+    /// A goal was deleted.
+    GoalDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted goal ID.
+        goal_id: String,
+    },
+    /// An append-only evidence checkpoint was recorded on a goal.
+    GoalEvidenceRecorded {
+        /// Owning project slug.
+        project_slug: String,
+        /// Owning goal ID.
+        goal_id: String,
+        /// Appended evidence row ID.
+        evidence_id: String,
+        /// Trust classification (`hub_measured`, `hypothesis`, or `checklist`).
+        source: crate::goal::GoalEvidenceSource,
+    },
 }
 
 impl HubEvent {
@@ -707,6 +732,9 @@ impl HubEvent {
             Self::VerificationUpdated(_) => "verification_updated",
             Self::AutopilotUpdated(_) => "autopilot_updated",
             Self::AutopilotDeleted { .. } => "autopilot_deleted",
+            Self::GoalUpdated { .. } => "goal_updated",
+            Self::GoalDeleted { .. } => "goal_deleted",
+            Self::GoalEvidenceRecorded { .. } => "goal_evidence_recorded",
         }
     }
 
@@ -721,7 +749,10 @@ impl HubEvent {
             | Self::TypingUpdated { project_slug, .. }
             | Self::RunEvent { project_slug, .. }
             | Self::MilestoneDeleted { project_slug, .. }
-            | Self::AutopilotDeleted { project_slug, .. } => Some(project_slug.as_str()),
+            | Self::AutopilotDeleted { project_slug, .. }
+            | Self::GoalUpdated { project_slug, .. }
+            | Self::GoalDeleted { project_slug, .. }
+            | Self::GoalEvidenceRecorded { project_slug, .. } => Some(project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),

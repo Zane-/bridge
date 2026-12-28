@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
 use crate::tools::forum::{forum_tool_definitions, project_get_tool_definition};
+use crate::tools::goals::goal_tool_definitions;
 
 fn tool(name: &str, description: &str, input_schema: Value) -> ToolDefinition {
     ToolDefinition {
@@ -787,10 +788,10 @@ fn verify_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 39 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 44 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(39);
+    let mut defs = Vec::with_capacity(44);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -805,5 +806,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     defs.extend(milestone_tool_definitions());
     defs.extend(git_ops_tool_definitions());
     defs.extend(verify_tool_definitions());
+    defs.extend(goal_tool_definitions());
     defs
 }

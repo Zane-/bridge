@@ -249,6 +249,7 @@ struct WaitMatcher {
 }
 
 impl WaitMatcher {
+    #[allow(clippy::too_many_lines)]
     async fn matches(&self, store: &dyn BridgeStore, event: &HubEvent) -> BridgeResult<bool> {
         match event {
             HubEvent::MessagePosted(msg) => Ok(self.matches_message(msg)),
@@ -348,7 +349,10 @@ impl WaitMatcher {
             | HubEvent::MilestoneUpdated(_)
             | HubEvent::MilestoneDeleted { .. }
             | HubEvent::AutopilotUpdated(_)
-            | HubEvent::AutopilotDeleted { .. } => Ok(false),
+            | HubEvent::AutopilotDeleted { .. }
+            | HubEvent::GoalUpdated { .. }
+            | HubEvent::GoalDeleted { .. }
+            | HubEvent::GoalEvidenceRecorded { .. } => Ok(false),
         }
     }
 

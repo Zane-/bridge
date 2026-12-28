@@ -1,0 +1,572 @@
+//! Goals, many-to-many `goal_links`, and append-only `goal_evidence` invariants.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::assert_is_empty,
+    clippy::too_many_lines
+)]
+
+use bridge_core::{
+    AddGoalLink, BridgeError, BridgeStore, CreateAttachment, CreateGoal, CreateItem,
+    CreateMilestone, CreateThread, CreateVerificationRun, GoalCheckinCadence, GoalChecklistItem,
+    GoalDirection, GoalEvidenceSource, GoalFilter, GoalKind, GoalLinkKind, GoalStatus, HubEvent,
+    ItemKind, ItemStatus, Priority, RecordGoalEvidence, UpdateGoal, UpdateVerificationRun,
+    UpsertProject, VerificationState,
+};
+use bridge_store::SqliteStore;
+
+async fn setup_store() -> SqliteStore {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    for slug in ["bridge", "other"] {
+        store
+            .upsert_project(UpsertProject {
+                slug: slug.to_string(),
+                name: slug.to_string(),
+                repo: None,
+                default_branch: Some("main".to_string()),
+                goal: Some(String::new()),
+                codepaths: Some(Vec::new()),
+                conventions: Some(String::new()),
+                discord_channel_id: None,
+                discord_webhook_url: None,
+            })
+            .await
+            .expect("create project");
+    }
+    store
+}
+
+const SHA_A: &str = "1111111111111111111111111111111111111111";
+const SHA_B: &str = "2222222222222222222222222222222222222222";
+
+#[tokio::test]
+async fn only_hub_measured_evidence_advances_current_value_and_requires_passing_run() {
+    let store = setup_store().await;
+    let mut rx = store.subscribe();
+
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Make Bridge MCP 100x faster".to_string(),
+            statement: "Cut p95 latency without dropping durability".to_string(),
+            kind: GoalKind::Numeric,
+            status: Some(GoalStatus::Active),
+            metric_name: Some("p95 tool latency".to_string()),
+            metric_unit: Some("ms".to_string()),
+            direction: Some(GoalDirection::Lower),
+            verify_suite: Some("mcp_bench".to_string()),
+            baseline_value: None, // seeded by first hub_measured run!
+            target_value: Some(4.2),
+            checklist: Vec::new(),
+            daily_turn_budget: Some(12),
+            checkin_cadence: Some(GoalCheckinCadence::Every6h),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create goal");
+
+    assert_eq!(goal.current_value, None);
+    assert_eq!(goal.progress_pct, None);
+
+    // 1. Hypothesis NEVER moves current_value or baseline_value.
+    let (hyp, after_hyp) = store
+        .record_goal_evidence(RecordGoalEvidence {
+            goal_id: goal.id.clone(),
+            source: GoalEvidenceSource::Hypothesis,
+            value: Some(20.0),
+            verification_run_id: None,
+            commit_sha: Some(SHA_A.to_string()),
+            attachment_id: None,
+            summary: "Local branch estimate".to_string(),
+            recorded_by: "neon-mac".to_string(),
+        })
+        .await
+        .expect("record hypothesis");
+    assert_eq!(hyp.source, GoalEvidenceSource::Hypothesis);
+    assert_eq!(after_hyp.baseline_value, None);
+    assert_eq!(after_hyp.current_value, None);
+
+    // 2. hub_measured rejects missing verification_run_id.
+    assert!(matches!(
+        store
+            .record_goal_evidence(RecordGoalEvidence {
+                goal_id: goal.id.clone(),
+                source: GoalEvidenceSource::HubMeasured,
+                value: Some(420.0),
+                verification_run_id: None,
+                commit_sha: None,
+                attachment_id: None,
+                summary: "Spoofed".to_string(),
+                recorded_by: "zane".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    // 3. Create queued (non-passed), wrong-suite, wrong-project, and valid passing runs.
+    let queued_run = store
+        .create_verification_run(CreateVerificationRun {
+            project_slug: "bridge".to_string(),
+            sha: SHA_A.to_string(),
+            suite: "mcp_bench".to_string(),
+            command: vec!["true".to_string()],
+            required: false,
+            requested_by: "zane".to_string(),
+        })
+        .await
+        .expect("queued run");
+    assert!(matches!(
+        store
+            .record_goal_evidence(RecordGoalEvidence {
+                goal_id: goal.id.clone(),
+                source: GoalEvidenceSource::HubMeasured,
+                value: Some(420.0),
+                verification_run_id: Some(queued_run.id.clone()),
+                commit_sha: None,
+                attachment_id: None,
+                summary: "Not passed yet".to_string(),
+                recorded_by: "zane".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    let wrong_suite = store
+        .create_verification_run(CreateVerificationRun {
+            project_slug: "bridge".to_string(),
+            sha: SHA_A.to_string(),
+            suite: "other_suite".to_string(),
+            command: vec!["true".to_string()],
+            required: false,
+            requested_by: "zane".to_string(),
+        })
+        .await
+        .expect("wrong suite run");
+    store
+        .update_verification_run(
+            &wrong_suite.id,
+            UpdateVerificationRun {
+                state: VerificationState::Passed,
+                exit_code: Some(0),
+                duration_ms: Some(10),
+                log_tail: None,
+            },
+        )
+        .await
+        .expect("pass wrong suite");
+    assert!(matches!(
+        store
+            .record_goal_evidence(RecordGoalEvidence {
+                goal_id: goal.id.clone(),
+                source: GoalEvidenceSource::HubMeasured,
+                value: Some(420.0),
+                verification_run_id: Some(wrong_suite.id),
+                commit_sha: None,
+                attachment_id: None,
+                summary: "Wrong suite".to_string(),
+                recorded_by: "zane".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    let other_proj_run = store
+        .create_verification_run(CreateVerificationRun {
+            project_slug: "other".to_string(),
+            sha: SHA_A.to_string(),
+            suite: "mcp_bench".to_string(),
+            command: vec!["true".to_string()],
+            required: false,
+            requested_by: "zane".to_string(),
+        })
+        .await
+        .expect("other project run");
+    store
+        .update_verification_run(
+            &other_proj_run.id,
+            UpdateVerificationRun {
+                state: VerificationState::Passed,
+                exit_code: Some(0),
+                duration_ms: Some(10),
+                log_tail: None,
+            },
+        )
+        .await
+        .expect("pass other project");
+    assert!(matches!(
+        store
+            .record_goal_evidence(RecordGoalEvidence {
+                goal_id: goal.id.clone(),
+                source: GoalEvidenceSource::HubMeasured,
+                value: Some(420.0),
+                verification_run_id: Some(other_proj_run.id),
+                commit_sha: None,
+                attachment_id: None,
+                summary: "Cross project".to_string(),
+                recorded_by: "zane".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    // Pass queued_run -> valid baseline measurement (420 ms).
+    store
+        .update_verification_run(
+            &queued_run.id,
+            UpdateVerificationRun {
+                state: VerificationState::Passed,
+                exit_code: Some(0),
+                duration_ms: Some(500),
+                log_tail: Some("p95=420".to_string()),
+            },
+        )
+        .await
+        .expect("pass baseline run");
+
+    // Mismatched SHA rejected.
+    assert!(matches!(
+        store
+            .record_goal_evidence(RecordGoalEvidence {
+                goal_id: goal.id.clone(),
+                source: GoalEvidenceSource::HubMeasured,
+                value: Some(420.0),
+                verification_run_id: Some(queued_run.id.clone()),
+                commit_sha: Some(SHA_B.to_string()),
+                attachment_id: None,
+                summary: "Wrong SHA".to_string(),
+                recorded_by: "zane".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    // Cross-project attachment rejected.
+    let other_att = store
+        .create_attachment(CreateAttachment {
+            project_slug: "other".to_string(),
+            uploader_id: "zane".to_string(),
+            filename: "bench.json".to_string(),
+            content_type: "application/json".to_string(),
+            data: b"{}".to_vec(),
+        })
+        .await
+        .expect("other attachment");
+    assert!(matches!(
+        store
+            .record_goal_evidence(RecordGoalEvidence {
+                goal_id: goal.id.clone(),
+                source: GoalEvidenceSource::HubMeasured,
+                value: Some(420.0),
+                verification_run_id: Some(queued_run.id.clone()),
+                commit_sha: None,
+                attachment_id: Some(other_att.id),
+                summary: "Wrong attachment project".to_string(),
+                recorded_by: "zane".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    // Valid baseline auto-populates commit_sha from run and seeds baseline_value.
+    let (ev_b0, g_b0) = store
+        .record_goal_evidence(RecordGoalEvidence {
+            goal_id: goal.id.clone(),
+            source: GoalEvidenceSource::HubMeasured,
+            value: Some(420.0),
+            verification_run_id: Some(queued_run.id.clone()),
+            commit_sha: None,
+            attachment_id: None,
+            summary: "Baseline on main".to_string(),
+            recorded_by: "zane".to_string(),
+        })
+        .await
+        .expect("record baseline");
+    assert_eq!(ev_b0.commit_sha.as_deref(), Some(SHA_A));
+    assert_eq!(g_b0.baseline_value, Some(420.0));
+    assert_eq!(g_b0.current_value, Some(420.0));
+    assert_eq!(g_b0.progress_pct, Some(0));
+    assert!(g_b0.uses_log_scale);
+
+    // Second passing run at 68 ms -> honest log-scale 40%.
+    let run_c4 = store
+        .create_verification_run(CreateVerificationRun {
+            project_slug: "bridge".to_string(),
+            sha: SHA_B.to_string(),
+            suite: "mcp_bench".to_string(),
+            command: vec!["true".to_string()],
+            required: false,
+            requested_by: "zane".to_string(),
+        })
+        .await
+        .expect("run c4");
+    store
+        .update_verification_run(
+            &run_c4.id,
+            UpdateVerificationRun {
+                state: VerificationState::Passed,
+                exit_code: Some(0),
+                duration_ms: Some(400),
+                log_tail: Some("p95=68".to_string()),
+            },
+        )
+        .await
+        .expect("pass c4");
+    let (_, after_c4) = store
+        .record_goal_evidence(RecordGoalEvidence {
+            goal_id: goal.id.clone(),
+            source: GoalEvidenceSource::HubMeasured,
+            value: Some(68.0),
+            verification_run_id: Some(run_c4.id),
+            commit_sha: Some(SHA_B.to_string()),
+            attachment_id: None,
+            summary: "WAL read pool".to_string(),
+            recorded_by: "zane".to_string(),
+        })
+        .await
+        .expect("record c4");
+    assert_eq!(after_c4.baseline_value, Some(420.0));
+    assert_eq!(after_c4.current_value, Some(68.0));
+    assert_eq!(after_c4.progress_pct, Some(40));
+    assert!(after_c4.uses_log_scale);
+    // Target check doesn't silently flip status to Met — human sign-off required.
+    assert_eq!(after_c4.status, GoalStatus::Active);
+
+    // UpdateGoal never overwrites current_value.
+    let updated = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                title: Some("Make Bridge MCP 100× faster".to_string()),
+                ..Default::default()
+            },
+            "zane",
+        )
+        .await
+        .expect("update goal");
+    assert_eq!(updated.current_value, Some(68.0));
+
+    // Append-only evidence filtering works.
+    let all = store.list_goal_evidence(&goal.id, None, 50).await.unwrap();
+    assert_eq!(all.len(), 3);
+    let measured = store
+        .list_goal_evidence(&goal.id, Some(GoalEvidenceSource::HubMeasured), 50)
+        .await
+        .unwrap();
+    assert_eq!(measured.len(), 2);
+    let hyps = store
+        .list_goal_evidence(&goal.id, Some(GoalEvidenceSource::Hypothesis), 50)
+        .await
+        .unwrap();
+    assert_eq!(hyps.len(), 1);
+
+    // Confirm GoalEvidenceRecorded and GoalUpdated SSE events arrived.
+    let mut saw_ev = false;
+    let mut saw_updated = false;
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            HubEvent::GoalEvidenceRecorded { goal_id, .. } if goal_id == goal.id => saw_ev = true,
+            HubEvent::GoalUpdated { goal_id, .. } if goal_id == goal.id => saw_updated = true,
+            _ => {}
+        }
+    }
+    assert!(saw_ev && saw_updated);
+}
+
+#[tokio::test]
+async fn goal_links_enforce_same_project_and_are_idempotent() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Ship goals".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: None,
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "s1".to_string(),
+                text: "Design".to_string(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: None,
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "neon-mac".to_string(),
+        })
+        .await
+        .expect("create goal");
+
+    let ms = store
+        .create_milestone(CreateMilestone {
+            project_slug: "bridge".to_string(),
+            title: "v0.8.0".to_string(),
+            description: String::new(),
+            status: None,
+            target_date: None,
+            sort_order: None,
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("milestone");
+    let item = store
+        .create_item(CreateItem {
+            project_slug: "bridge".to_string(),
+            external_id: None,
+            title: "Task".to_string(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::Ready),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "neon-mac".to_string(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+        })
+        .await
+        .expect("item");
+    let thread = store
+        .create_thread(CreateThread {
+            project_slug: "bridge".to_string(),
+            title: "Check-in".to_string(),
+            category: Some("architecture".to_string()),
+            body: "Round 1".to_string(),
+            author_id: "zane".to_string(),
+            author_model: None,
+            tags: Vec::new(),
+            pinned: false,
+        })
+        .await
+        .expect("thread");
+    let other_item = store
+        .create_item(CreateItem {
+            project_slug: "other".to_string(),
+            external_id: None,
+            title: "Wrong project".to_string(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::Ready),
+            priority: Priority::P2,
+            description: String::new(),
+            author_id: "neon-mac".to_string(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+        })
+        .await
+        .expect("other item");
+
+    // Cross-project link rejected.
+    assert!(matches!(
+        store
+            .add_goal_link(AddGoalLink {
+                goal_id: goal.id.clone(),
+                target_kind: GoalLinkKind::Item,
+                target_id: other_item.id,
+                created_by: "neon-mac".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    // Same-project links succeed and are idempotent.
+    for (kind, tid) in [
+        (GoalLinkKind::Milestone, ms.id.as_str()),
+        (GoalLinkKind::Item, item.id.as_str()),
+        (GoalLinkKind::Thread, thread.id.as_str()),
+        (GoalLinkKind::Item, item.id.as_str()),
+    ] {
+        store
+            .add_goal_link(AddGoalLink {
+                goal_id: goal.id.clone(),
+                target_kind: kind,
+                target_id: tid.to_string(),
+                created_by: "neon-mac".to_string(),
+            })
+            .await
+            .expect("add link");
+    }
+
+    let fetched = store.get_goal(&goal.id).await.unwrap().unwrap();
+    assert_eq!(fetched.links.len(), 3);
+
+    // Checklist tick emits an automatic audit evidence row.
+    let ticked = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                checklist: Some(vec![GoalChecklistItem {
+                    id: "s1".to_string(),
+                    text: "Design".to_string(),
+                    done: true,
+                    proof: Some("1067ecab".to_string()),
+                }]),
+                ..Default::default()
+            },
+            "zane",
+        )
+        .await
+        .expect("tick checklist");
+    assert_eq!(ticked.progress_pct, Some(100));
+    let ev = store
+        .list_goal_evidence(&goal.id, Some(GoalEvidenceSource::Checklist), 10)
+        .await
+        .unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].recorded_by, "zane");
+
+    // Removing a link and deleting the goal cascades cleanly.
+    let (_, removed) = store
+        .remove_goal_link(&goal.id, GoalLinkKind::Item, &item.id)
+        .await
+        .expect("remove link");
+    assert!(removed);
+    let listed = store
+        .list_goals(GoalFilter {
+            project_slug: "bridge".to_string(),
+            status: Some(GoalStatus::Draft),
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].links.len(), 2);
+
+    store.delete_goal(&goal.id).await.expect("delete goal");
+    assert!(store.get_goal(&goal.id).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .list_goal_evidence(&goal.id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+}

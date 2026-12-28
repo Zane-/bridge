@@ -10,6 +10,7 @@ mod files;
 mod goal_checkins;
 mod goals;
 mod helpers;
+mod invites;
 mod items;
 mod locks;
 mod members;

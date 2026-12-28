@@ -26,7 +26,7 @@ const RESERVED_HANDLES: [&str; 4] = [
 /// Every column that records who did something, or whom something belongs to, by handle.
 ///
 /// A handle found in any of them is taken: its next holder would inherit that history.
-const HANDLE_COLUMNS: [(&str, &str); 35] = [
+const HANDLE_COLUMNS: [(&str, &str); 36] = [
     ("agents", "agent_id"),
     ("api_tokens", "agent_id"),
     ("approvals", "decided_by"),
@@ -52,6 +52,7 @@ const HANDLE_COLUMNS: [(&str, &str); 35] = [
     ("milestones", "created_by"),
     ("notification_prefs", "agent_id"),
     ("project_channels", "created_by"),
+    ("project_invites", "created_by"),
     ("project_skills", "created_by"),
     ("push_devices", "agent_id"),
     ("release_reads", "agent_id"),

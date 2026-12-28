@@ -26,7 +26,7 @@ use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
     message_requests_read_only_mode, resolve_lead_routing, resolve_turn_model_selection,
-    resolve_turn_permission_profile_for_project, resolve_turn_phase, skill_mode_for_turn_phase,
+    resolve_turn_permission_profile_for_message, resolve_turn_phase, skill_mode_for_turn_phase,
 };
 use crate::run_live::LiveRun;
 use crate::worktree::{
@@ -1021,12 +1021,11 @@ impl DispatcherRunner {
         let explicit_read_only =
             message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only();
         let escalate_worktree = !explicit_read_only
-            && resolve_turn_permission_profile_for_project(
+            && resolve_turn_permission_profile_for_message(
                 agent.config.permission_profile,
                 caps.max_supported_profile,
                 human_triggered,
-                msg.source,
-                msg.author_role,
+                msg,
                 policy.allow_agent_worktree_edit,
             ) == PermissionProfile::WorktreeEdit;
         let allow_approval_gated_merge = escalate_worktree && policy.allow_approval_gated_merge;

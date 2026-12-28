@@ -12,11 +12,14 @@ use crate::types::AgentPresence;
 /// Prefix shared by all Bridge bearer tokens.
 pub const TOKEN_PREFIX: &str = "brg_";
 
+/// Prefix of project invite codes, distinct from bearer tokens so neither passes as the other.
+pub const INVITE_PREFIX: &str = "bri_";
+
 /// Number of random bytes used to mint a bearer token (192 bits -> 48 lowercase hex chars).
 const TOKEN_RANDOM_BYTES: usize = 24;
 
-/// Length of `"brg_"` plus 8 hex prefix characters used for display/indexing.
-const TOKEN_DISPLAY_PREFIX_LEN: usize = TOKEN_PREFIX.len() + 8;
+/// Hex characters kept after the kind prefix for display/indexing.
+const DISPLAY_HEX_CHARS: usize = 8;
 
 /// Computes the lowercase 64-character SHA-256 hex digest of a plaintext token.
 #[must_use]
@@ -41,13 +44,24 @@ pub fn verify_token_hash(plaintext: &str, stored_hex: &str) -> bool {
 /// - `sha256_hex` is the lowercase 64-char SHA-256 hex hash of `plaintext`.
 #[must_use]
 pub fn generate_token() -> (String, String, String) {
+    generate_secret(TOKEN_PREFIX)
+}
+
+/// Generates a project invite code, returning `(plaintext, prefix, sha256_hex)` in the same shape
+/// as [`generate_token`] but starting with [`INVITE_PREFIX`].
+#[must_use]
+pub fn generate_invite_code() -> (String, String, String) {
+    generate_secret(INVITE_PREFIX)
+}
+
+fn generate_secret(kind: &str) -> (String, String, String) {
     let mut raw = [0_u8; TOKEN_RANDOM_BYTES];
     rand::rng().fill_bytes(&mut raw);
     let random_hex = hex::encode(raw);
-    let plaintext = format!("{TOKEN_PREFIX}{random_hex}");
+    let plaintext = format!("{kind}{random_hex}");
     let prefix = plaintext
-        .get(..TOKEN_DISPLAY_PREFIX_LEN)
-        .unwrap_or(TOKEN_PREFIX)
+        .get(..kind.len() + DISPLAY_HEX_CHARS)
+        .unwrap_or(kind)
         .to_string();
     let sha256_hex = hash_token(&plaintext);
     (plaintext, prefix, sha256_hex)

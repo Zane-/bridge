@@ -1664,7 +1664,22 @@ mod allowlist_tests {
         assert!(edit_json.contains("command(bash)"));
 
         assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_item_get"));
+        assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_list"));
+        assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_get"));
+        assert!(!DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_upsert"));
+        assert!(!DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_link"));
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_evidence_record")
+        );
         assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"Bash(git worktree list:*)"));
+        assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"mcp__bridge__bridge_goal_list"));
+        assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"mcp__bridge__bridge_goal_get"));
+        assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"mcp__bridge__bridge_goal_upsert"));
+        assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"mcp__bridge__bridge_goal_link"));
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+                .contains(&"mcp__bridge__bridge_goal_evidence_record")
+        );
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git worktree list:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git merge:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git grep:*)"));

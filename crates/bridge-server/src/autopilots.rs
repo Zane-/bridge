@@ -11,12 +11,12 @@
 use std::time::Duration;
 
 use bridge_core::{
-    AgentRole, AutopilotAction, AutopilotRule, AutopilotRun, AutopilotRunOutcome, AutopilotTrigger,
-    BridgeError, BridgeResult, HubEvent, ItemFilter, ItemKind, ItemStatus, MessageSource,
-    PostMessage, RecordAutopilotRun, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
-    VerificationFilter, VerificationRun, VerificationState, VerifySuite, WorkItem,
-    all_required_suites_passed_for_sha, is_full_commit_sha, now_utc, parse_timestamp,
-    render_autopilot_prompt,
+    AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole, AutopilotAction,
+    AutopilotRule, AutopilotRun, AutopilotRunOutcome, AutopilotTrigger, BridgeError, BridgeResult,
+    HubEvent, ItemFilter, ItemKind, ItemStatus, MessageSource, PostMessage, RecordAutopilotRun,
+    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, VerificationFilter, VerificationRun,
+    VerificationState, VerifySuite, WorkItem, all_required_suites_passed_for_sha,
+    is_full_commit_sha, now_utc, parse_timestamp, render_autopilot_prompt,
 };
 use bridge_mcp::{VerifyRequest, start_verifications};
 use tokio::sync::{broadcast, watch};
@@ -41,6 +41,10 @@ struct FireContext {
     suite: Option<String>,
     failure_detail: Option<String>,
     review_summary: Option<String>,
+    /// True only for internal hub work triggers (authenticated Bridge `changes_requested` or
+    /// hub-executed `verification_failed`, or admin manual trigger of those rules) so
+    /// `execute_post_wakeup` tags them with `autopilot-work:` instead of read-only `autopilot:`.
+    allow_worktree_wakeup: bool,
 }
 
 /// Runs the background Autopilots worker until `shutdown_rx` signals `true`.
@@ -161,6 +165,7 @@ async fn on_verification_updated(state: &AppState, run: VerificationRun) {
                     run.exit_code
                         .map_or_else(String::new, |c| format!(" (exit {c})"))
                 )),
+                allow_worktree_wakeup: true,
                 ..FireContext::default()
             };
             for rule in rules {
@@ -237,6 +242,9 @@ async fn on_review_submitted(state: &AppState, review: ReviewRecord) {
         sha: Some(review.head_sha.clone()),
         item: Some(item),
         review_summary: Some(review.summary.clone()),
+        // Only authenticated internal Bridge reviews may escalate the author's wakeup turn to
+        // `worktree_edit`; GitHub-synced external reviews stay strictly read-only.
+        allow_worktree_wakeup: !review.from_github_sync,
         ..FireContext::default()
     };
     for rule in rules {
@@ -333,6 +341,10 @@ pub(crate) async fn trigger_rule_manually(
         scope_key,
         item,
         sha,
+        allow_worktree_wakeup: matches!(
+            rule.trigger,
+            AutopilotTrigger::ChangesRequested | AutopilotTrigger::VerificationFailed
+        ),
         ..FireContext::default()
     };
 
@@ -512,6 +524,16 @@ async fn execute_post_wakeup(
     let body = format!("{mention_prefix}[Autopilot: {}] {rendered}", rule.name);
     let mentions = resolved_agent.clone().into_iter().collect();
 
+    let ref_prefix = if ctx.allow_worktree_wakeup
+        && matches!(
+            rule.trigger,
+            AutopilotTrigger::ChangesRequested | AutopilotTrigger::VerificationFailed
+        ) {
+        AUTOPILOT_WORK_EXTERNAL_REF_PREFIX
+    } else {
+        AUTOPILOT_EXTERNAL_REF_PREFIX
+    };
+
     let post = PostMessage {
         project_slug: ctx.project_slug.clone(),
         channel: channel.clone(),
@@ -521,7 +543,7 @@ async fn execute_post_wakeup(
         body,
         mentions,
         source: MessageSource::System,
-        external_ref: Some(format!("autopilot:{}:{}", rule.id, ctx.trigger_ref)),
+        external_ref: Some(format!("{ref_prefix}{}:{}", rule.id, ctx.trigger_ref)),
     };
 
     match state.store.post_message(post).await {
@@ -1520,6 +1542,161 @@ mod tests {
         assert!(msgs[0].body.starts_with("@neon-mac "));
         assert!(!msgs[0].body.contains("@github"));
         assert_eq!(msgs[0].mentions, vec!["neon-mac".to_string()]);
+        assert!(
+            msgs[0]
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)),
+            "internal bridge changes_requested wakeup must tag autopilot-work:, got {:?}",
+            msgs[0].external_ref
+        );
         let _ = rule;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn github_synced_changes_requested_stays_readonly_while_verify_failure_uses_work_prefix()
+    {
+        let state = test_state().await;
+        let sha = "d".repeat(40);
+        let pr_item = state
+            .store
+            .create_item(CreateItem {
+                project_slug: "bridge".to_string(),
+                external_id: Some("GH-99".to_string()),
+                title: "Guard wakeup escalation".to_string(),
+                description: String::new(),
+                kind: ItemKind::Pr,
+                status: Some(ItemStatus::InReview),
+                priority: Priority::P1,
+                author_id: "neon-mac".to_string(),
+                author_model: Some("gemini-4-neon-high".to_string()),
+                pr_number: Some(99),
+                pr_url: None,
+                is_draft: false,
+                branch: Some("bridge/neon-mac/wakeup-guard".to_string()),
+                head_sha: Some(sha.clone()),
+                checks_status: None,
+                parent_id: None,
+                blocked_by: vec![],
+                acceptance_criteria: vec![],
+                external_readonly: false,
+                from_github_sync: false,
+                milestone_id: None,
+            })
+            .await
+            .unwrap();
+
+        let _creq_rule = state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Wake Author on Changes Requested".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChangesRequested,
+                action: AutopilotAction::PostWakeup,
+                channel: Some("item".to_string()),
+                target_agent: Some("author".to_string()),
+                prompt_template: String::new(),
+                schedule_interval_mins: None,
+                cooldown_secs: Some(30),
+                created_by: "zane".to_string(),
+            })
+            .await
+            .unwrap();
+        let _vfail_rule = state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Wake Author on Verification Failure".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::VerificationFailed,
+                action: AutopilotAction::PostWakeup,
+                channel: Some("item".to_string()),
+                target_agent: Some("author".to_string()),
+                prompt_template: String::new(),
+                schedule_interval_mins: None,
+                cooldown_secs: Some(30),
+                created_by: "zane".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // External GitHub-synced changes_requested MUST stay on read-only `autopilot:` prefix.
+        let gh_review = state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr_item.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-6".to_string()),
+                head_sha: sha.clone(),
+                verdict: ReviewVerdict::ChangesRequested,
+                summary: "External review comment".to_string(),
+                findings: vec![],
+                github_comment_url: Some("https://github.com/Zane-/bridge/pull/99#r1".to_string()),
+                from_github_sync: true,
+            })
+            .await
+            .unwrap();
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(gh_review)).await;
+
+        // Hub-executed verification failure MUST tag `autopilot-work:` so the author can push a fix.
+        let vrun = state
+            .store
+            .create_verification_run(CreateVerificationRun {
+                project_slug: "bridge".to_string(),
+                sha: sha.clone(),
+                suite: "rust".to_string(),
+                command: vec!["cargo".into(), "test".into()],
+                required: true,
+                requested_by: "bridge".to_string(),
+            })
+            .await
+            .unwrap();
+        let failed = state
+            .store
+            .update_verification_run(
+                &vrun.id,
+                UpdateVerificationRun {
+                    state: VerificationState::Failed,
+                    exit_code: Some(101),
+                    ..UpdateVerificationRun::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(&state, HubEvent::VerificationUpdated(failed)).await;
+
+        let msgs = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_item.id)),
+                since: None,
+                before: None,
+                limit: Some(10),
+                mention: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(
+            msgs[0]
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(AUTOPILOT_EXTERNAL_REF_PREFIX)),
+            "GitHub-synced changes_requested must stay read-only autopilot:, got {:?}",
+            msgs[0].external_ref
+        );
+        assert!(
+            msgs[1]
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)),
+            "hub verification_failed wakeup must tag autopilot-work:, got {:?}",
+            msgs[1].external_ref
+        );
     }
 }

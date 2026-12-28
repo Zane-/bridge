@@ -195,21 +195,31 @@ async fn mentions_in_titles_are_defanged_and_wakeup_refs_are_reserved() {
         .await
         .unwrap();
 
-    // A client cannot squat on a reserved `wakeup:` ref (which would roll back the item update).
-    let squat = store
-        .post_message(bridge_core::PostMessage {
-            project_slug: "bridge".to_string(),
-            channel: format!("item:{}", dependent.id),
-            author_id: "neon-mac".to_string(),
-            author_display: None,
-            author_role: None,
-            body: "squatting".to_string(),
-            mentions: Vec::new(),
-            source: MessageSource::Mcp,
-            external_ref: Some(format!("wakeup:{}:{}", dependent.id, blocker.id)),
-        })
-        .await;
-    assert!(squat.is_err(), "wakeup: external_ref must be reserved");
+    // A client cannot squat on reserved `wakeup:` or `autopilot*:` refs.
+    for reserved_ref in [
+        format!("wakeup:{}:{}", dependent.id, blocker.id),
+        "autopilot:rule-1:creq:1".to_string(),
+        "autopilot-work:rule-1:creq:1".to_string(),
+        "autopilot-health:rule-1:sched:1".to_string(),
+    ] {
+        let squat = store
+            .post_message(bridge_core::PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: format!("item:{}", dependent.id),
+                author_id: "neon-mac".to_string(),
+                author_display: None,
+                author_role: None,
+                body: "squatting".to_string(),
+                mentions: Vec::new(),
+                source: MessageSource::Mcp,
+                external_ref: Some(reserved_ref.clone()),
+            })
+            .await;
+        assert!(
+            squat.is_err(),
+            "{reserved_ref} external_ref must be reserved for hub system messages"
+        );
+    }
 
     set_status(&store, &blocker, ItemStatus::Closed).await;
     let msgs = item_messages(&store, &dependent).await;

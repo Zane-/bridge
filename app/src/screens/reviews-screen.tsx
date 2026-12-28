@@ -109,6 +109,46 @@ function fallbackSummary(item: WorkItem): ReviewSummary {
   };
 }
 
+function isDraftReviewItem(item: WorkItem, summary: ReviewSummary): boolean {
+  return Boolean(
+    item.is_draft ||
+      summary.is_draft ||
+      (item.kind === 'pr' && item.status === 'in_progress'),
+  );
+}
+
+/**
+ * Reviews only surfaces items that are actively in review — never unstarted backlog/ready
+ * or non-PR in-progress tasks (which belong on the Work tab). Draft/WIP PRs are hidden from
+ * the default "Ready" view and shown only when the user opts into "+ Drafts".
+ */
+function isItemInReviewView(
+  item: WorkItem,
+  summary: ReviewSummary,
+  includeDrafts: boolean,
+): boolean {
+  if (
+    item.status === 'merged' ||
+    item.status === 'closed' ||
+    item.status === 'backlog' ||
+    item.status === 'ready'
+  ) {
+    return false;
+  }
+  const draft = isDraftReviewItem(item, summary);
+  if (draft) {
+    return includeDrafts;
+  }
+  if (
+    item.status === 'in_review' ||
+    item.status === 'changes_requested' ||
+    item.status === 'approved'
+  ) {
+    return true;
+  }
+  return item.status === 'blocked' && (item.kind === 'pr' || item.pr_number != null);
+}
+
 function isSyncStale(iso?: string | null): boolean {
   if (!iso) return true;
   const parsed = Date.parse(iso);
@@ -136,7 +176,7 @@ export function ReviewsScreen() {
     copyText,
   } = useBridgeStore();
 
-  const [scope, setScope] = useState<'prs' | 'all'>('prs');
+  const [scope, setScope] = useState<'ready' | 'drafts'>('ready');
   const [bucketFilter, setBucketFilter] = useState<BucketFilter>('all');
 
   useEffect(() => {
@@ -144,21 +184,26 @@ export function ReviewsScreen() {
     void loadVerifications({ project_slug: activeProjectSlug, limit: 100 });
   }, [activeProjectSlug, loadVerifications]);
 
+  const draftPrCount = useMemo(() => {
+    let count = 0;
+    for (const item of items) {
+      if (activeProjectSlug && item.project_slug !== activeProjectSlug) continue;
+      if (item.status === 'merged' || item.status === 'closed') continue;
+      const summary = reviewSummaries[item.id] ?? fallbackSummary(item);
+      if (isDraftReviewItem(item, summary)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [items, reviewSummaries, activeProjectSlug]);
+
   const scopedEntries = useMemo(() => {
+    const includeDrafts = scope === 'drafts';
     return items
       .filter((item) => {
         if (activeProjectSlug && item.project_slug !== activeProjectSlug) return false;
-        if (item.status === 'merged' || item.status === 'closed') return false;
-        if (scope === 'prs') {
-          return (
-            item.kind === 'pr' ||
-            item.status === 'in_review' ||
-            item.status === 'changes_requested' ||
-            item.status === 'approved' ||
-            item.status === 'blocked'
-          );
-        }
-        return true;
+        const summary = reviewSummaries[item.id] ?? fallbackSummary(item);
+        return isItemInReviewView(item, summary, includeDrafts);
       })
       .map((item) => ({
         item,
@@ -198,11 +243,20 @@ export function ReviewsScreen() {
   const repoLabel = bridges.github.repo || activeProject?.repo || null;
 
   const filterChips: { id: BucketFilter; label: string; count: number; tone?: BadgeTone }[] = [
-    { id: 'all', label: 'All Open', count: scopedEntries.length },
+    { id: 'all', label: 'All', count: scopedEntries.length },
     { id: 'ready', label: 'Ready', count: bucketCounts.ready, tone: 'success' },
     { id: 'needs_reviewer', label: 'Needs review', count: bucketCounts.needs_reviewer, tone: 'warning' },
     { id: 'needs_author', label: 'Changes / Fail', count: bucketCounts.needs_author, tone: 'danger' },
-    { id: 'running', label: 'Draft / Checks', count: bucketCounts.running, tone: 'accent' },
+    ...(scope === 'drafts' || bucketCounts.running > 0
+      ? [
+          {
+            id: 'running' as const,
+            label: scope === 'drafts' ? 'Draft / Checks' : 'Checks',
+            count: bucketCounts.running,
+            tone: 'accent' as const,
+          },
+        ]
+      : []),
     ...(bucketCounts.needs_zane > 0
       ? [{ id: 'needs_zane' as const, label: 'Needs Zane', count: bucketCounts.needs_zane, tone: 'danger' as const }]
       : []),
@@ -297,14 +351,25 @@ export function ReviewsScreen() {
                 borderColor: colors.border,
               }}
             >
-              {(['prs', 'all'] as const).map((mode) => {
+              {(['ready', 'drafts'] as const).map((mode) => {
                 const active = scope === mode;
+                const label =
+                  mode === 'ready'
+                    ? 'Ready'
+                    : draftPrCount > 0
+                      ? `+ Drafts (${draftPrCount})`
+                      : '+ Drafts';
                 return (
                   <Pressable
                     key={mode}
                     accessibilityRole="tab"
                     accessibilityState={{ selected: active }}
-                    onPress={() => setScope(mode)}
+                    onPress={() => {
+                      setScope(mode);
+                      if (mode === 'ready' && bucketFilter === 'running') {
+                        setBucketFilter('all');
+                      }
+                    }}
                     style={{
                       minHeight: 32,
                       paddingHorizontal: spacing.sm,
@@ -324,7 +389,7 @@ export function ReviewsScreen() {
                         },
                       ]}
                     >
-                      {mode === 'prs' ? 'PR Gate' : 'All Active'}
+                      {label}
                     </Text>
                   </Pressable>
                 );
@@ -446,8 +511,10 @@ export function ReviewsScreen() {
           </Text>
           <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
             {bucketFilter === 'all'
-              ? 'All synced pull requests are reviewed and up to date.'
-              : 'Tap All Open above to view the full head-bound PR gate.'}
+              ? scope === 'ready' && draftPrCount > 0
+                ? `No non-draft reviews waiting. ${draftPrCount} draft ${draftPrCount === 1 ? 'PR is' : 'PRs are'} hidden under + Drafts.`
+                : 'All ready pull requests are reviewed and up to date.'
+              : 'Tap All above to view every item in the review queue.'}
           </Text>
         </View>
       ) : (

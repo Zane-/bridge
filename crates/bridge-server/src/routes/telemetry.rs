@@ -62,6 +62,7 @@ pub(crate) struct LoadedTelemetryContext<'a> {
     pub locks: &'a [ResourceLock],
     pub typing: &'a [TypingIndicator],
     pub routes: &'a [SessionRoute],
+    pub project_slug: Option<&'a str>,
     pub waiters: &'a [ActiveWaiter],
 }
 
@@ -95,13 +96,17 @@ pub(crate) async fn compute_agent_telemetry_with_loaded(
         typing: ctx.typing,
         routes: ctx.routes,
         runs: &runs,
+        project_slug: ctx.project_slug,
         waiters: ctx.waiters,
     }))
 }
 
 /// Loads all authoritative server signals in O(1) queries (single batch review query) and computes
 /// [`AgentTelemetry`] across registered agents.
-pub(crate) async fn load_agent_telemetry(state: &AppState) -> ApiResult<Vec<AgentTelemetry>> {
+pub(crate) async fn load_agent_telemetry(
+    state: &AppState,
+    project_slug: Option<&str>,
+) -> ApiResult<Vec<AgentTelemetry>> {
     let agents = state.store.list_agents().await?;
     let items = state.store.list_items(ItemFilter::default()).await?;
     let reviews = state.store.list_all_reviews().await?;
@@ -124,6 +129,7 @@ pub(crate) async fn load_agent_telemetry(state: &AppState) -> ApiResult<Vec<Agen
             locks: &locks,
             typing: &typing,
             routes: &routes,
+            project_slug,
             waiters: &waiters,
         },
     )
@@ -137,10 +143,11 @@ pub async fn get_agent_telemetry(
     Query(query): Query<ProjectQuery>,
 ) -> ApiResult<Json<AgentTelemetryResponse>> {
     let _caller = extract_caller(caller_ext)?;
-    let agents = load_agent_telemetry(&state).await?;
+    let project_slug = clean_opt(query.project);
+    let agents = load_agent_telemetry(&state, project_slug.as_deref()).await?;
     Ok(Json(AgentTelemetryResponse {
         computed_at: format_timestamp(now_utc()),
-        project_slug: clean_opt(query.project),
+        project_slug,
         agents,
     }))
 }

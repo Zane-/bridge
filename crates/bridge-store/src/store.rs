@@ -1610,16 +1610,16 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
-    async fn record_pr_task_ref(
+    async fn record_pr_task_refs(
         &self,
         project_slug: &str,
         pr_number: u64,
-        item_id: &str,
+        item_refs: &[String],
     ) -> BridgeResult<()> {
         let project_slug = project_slug.to_string();
-        let item_id = item_id.to_string();
+        let item_refs = item_refs.to_vec();
         self.with_conn(move |conn| {
-            goals::record_pr_task_ref(conn, &project_slug, pr_number, &item_id)
+            goals::record_pr_task_refs(conn, &project_slug, pr_number, &item_refs)
         })
         .await
     }

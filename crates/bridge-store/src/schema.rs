@@ -944,11 +944,13 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
 /// been tied to, so auto-merge can refuse goal PRs. Both tables are append-only: unlinking or
 /// deleting a goal, re-parenting a task, or moving a PR number never releases a hold. Triggers
 /// cover every write path; the two trailing inserts backfill rows written before they existed.
+/// One level of parents is enough: `items::validate_parent_id` rejects anything deeper.
 fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS goal_item_holds (
-            item_id TEXT PRIMARY KEY NOT NULL,
-            goal_id TEXT NOT NULL
+            item_id TEXT NOT NULL,
+            goal_id TEXT NOT NULL,
+            PRIMARY KEY (item_id, goal_id)
         );
 
         CREATE TABLE IF NOT EXISTS pr_task_refs (

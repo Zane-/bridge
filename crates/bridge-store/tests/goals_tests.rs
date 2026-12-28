@@ -946,10 +946,17 @@ async fn goal_pr_hold_is_permanent_and_follows_tasks_and_prs() {
         .await
         .unwrap();
     store
-        .record_pr_task_ref("bridge", 3, &child.id)
+        .record_pr_task_refs("bridge", 3, &[child.id[..8].to_uppercase()])
         .await
         .unwrap();
     assert_eq!(store.goal_holding_pr("bridge", 3).await.unwrap(), held);
+
+    // A ref too short to name an item ties the PR to nothing.
+    store
+        .record_pr_task_refs("bridge", 5, &[String::new(), child.id[..7].to_string()])
+        .await
+        .unwrap();
+    assert_eq!(store.goal_holding_pr("bridge", 5).await.unwrap(), None);
 
     // Moving the PR number off the held task does not free the PR.
     store

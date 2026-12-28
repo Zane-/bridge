@@ -2238,16 +2238,19 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Permanently ties a PR to a work item it was opened for, beyond the item tracking it.
-    async fn record_pr_task_ref(
+    /// Permanently ties a PR to the work items it was opened for, beyond the item tracking it.
+    ///
+    /// Each ref is a full item ID or a prefix of at least 8 characters. An ambiguous prefix ties
+    /// the PR to every match, because this only ever makes merging stricter.
+    async fn record_pr_task_refs(
         &self,
         project_slug: &str,
         pr_number: u64,
-        item_id: &str,
+        item_refs: &[String],
     ) -> BridgeResult<()> {
-        let _ = (project_slug, pr_number, item_id);
+        let _ = (project_slug, pr_number, item_refs);
         Err(crate::BridgeError::Storage(
-            "record_pr_task_ref is not implemented for this store".to_string(),
+            "record_pr_task_refs is not implemented for this store".to_string(),
         ))
     }
 

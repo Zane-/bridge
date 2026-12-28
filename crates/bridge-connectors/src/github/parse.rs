@@ -92,6 +92,14 @@ pub(super) struct GhPrLifecycle {
     pub(super) head_ref_oid: String,
     #[serde(default, rename = "isDraft")]
     pub(super) is_draft: bool,
+    #[serde(
+        default,
+        rename = "headRefName",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub(super) head_ref_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) body: String,
 }
 
 impl GhPrLifecycle {
@@ -653,6 +661,13 @@ fn is_canonical_uuid(s: &str) -> bool {
     true
 }
 
+/// Strips an ASCII `prefix` from `s` in any case. Never slices inside a multi-byte character, so
+/// it is safe on arbitrary PR text.
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = s.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 /// Parses a single Bridge work-item ID token (either a full UUID or an exact 8-hex-char prefix,
 /// rejecting longer hex strings such as 40-char git SHAs and short numeric GitHub issue IDs).
 fn parse_bridge_item_id_token(raw: &str) -> Option<String> {
@@ -673,9 +688,8 @@ fn parse_bridge_item_id_token(raw: &str) -> Option<String> {
         "bridge-item:",
         "#",
     ] {
-        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            s = &s[prefix.len()..];
-            s = s.trim_start_matches(['#', ' ']);
+        if let Some(rest) = strip_prefix_ignore_case(s, prefix) {
+            s = rest.trim_start_matches(['#', ' ']);
         }
     }
     // Strip trailing punctuation left after URL/path extraction.
@@ -768,43 +782,92 @@ pub(crate) fn extract_closing_item_refs(body: &str) -> Vec<String> {
     out
 }
 
+const ITEM_LINE_LABELS: [&str; 4] = ["parent:", "bridge-item:", "item:", "task:"];
+const ITEM_LINK_PREFIX: &str = "bridge://item/";
+
+/// Extracts the item ID from every `item-<uuid-or-8hex>` segment of a branch name.
+fn branch_item_refs(branch: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for segment in branch.split('/') {
+        let Some(rest) = strip_prefix_ignore_case(segment, "item-") else {
+            continue;
+        };
+        for len in [36, 8] {
+            let Some((id, trailing)) = rest.split_at_checked(len) else {
+                continue;
+            };
+            let ends_cleanly = trailing.is_empty() || trailing.starts_with(['-', '_']);
+            if ends_cleanly && let Some(id) = parse_bridge_item_id_token(id) {
+                push_unique(&mut out, id);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn trim_list_marker(line: &str) -> &str {
+    line.trim().trim_start_matches(['-', '*', '>', ' '])
+}
+
+/// Extracts every Bridge work item a PR says it is for: branch segments, `Parent:` / `Item:` /
+/// `Task:` / `Bridge-Item:` lines, `bridge://item/<id>` links, and closing directives.
+///
+/// Unlike [`extract_linked_item_ref`], which picks one parent, this feeds the goal merge gate,
+/// so it must not drop a reference because the PR names another item first.
+#[must_use]
+pub fn extract_task_refs(branch: &str, body: &str) -> Vec<String> {
+    let mut out = branch_item_refs(branch);
+    for line in body.lines() {
+        let trimmed = trim_list_marker(line);
+        for label in ITEM_LINE_LABELS {
+            if let Some(rest) = strip_prefix_ignore_case(trimmed, label) {
+                for id in rest
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter_map(parse_bridge_item_id_token)
+                {
+                    push_unique(&mut out, id);
+                }
+            }
+        }
+        // Links can sit inside markdown, e.g. `[task](bridge://item/<id>)`. ASCII lowercasing
+        // keeps byte offsets.
+        for link in line.to_ascii_lowercase().split(ITEM_LINK_PREFIX).skip(1) {
+            let end = link
+                .find(|c: char| !c.is_ascii_hexdigit() && c != '-')
+                .unwrap_or(link.len());
+            if let Some(id) = parse_bridge_item_id_token(&link[..end]) {
+                push_unique(&mut out, id);
+            }
+        }
+    }
+    for id in extract_closing_item_refs(body) {
+        push_unique(&mut out, id);
+    }
+    out
+}
+
 /// Extracts a single Bridge parent work-item reference from a PR's branch name or body:
 /// 1. Branch segment `item-<uuid-or-8hex>` (e.g. `bridge/neon-mac/item-621755a7`),
 /// 2. Explicit `Parent:` / `Item:` / `Task:` / `Bridge-Item:` line or `bridge://item/<id>` link,
 /// 3. Unambiguous single closing reference (`Closes <id>` when exactly one ref is listed).
 pub(crate) fn extract_linked_item_ref(branch: &str, body: &str) -> Option<String> {
-    for segment in branch.split('/') {
-        if segment.len() >= 13 && segment[..5].eq_ignore_ascii_case("item-") {
-            let rest = &segment[5..];
-            if rest.len() >= 36 && is_canonical_uuid(&rest[..36]) {
-                let trailing = rest.as_bytes().get(36);
-                if trailing.is_none() || matches!(trailing, Some(b'-' | b'_')) {
-                    return Some(rest[..36].to_ascii_lowercase());
-                }
-            }
-            if rest.len() >= 8 && rest[..8].bytes().all(|b| b.is_ascii_hexdigit()) {
-                let trailing = rest.as_bytes().get(8);
-                if trailing.is_none() || matches!(trailing, Some(b'-' | b'_')) {
-                    return Some(rest[..8].to_ascii_lowercase());
-                }
-            }
-        }
+    if let Some(id) = branch_item_refs(branch).into_iter().next() {
+        return Some(id);
     }
 
     for line in body.lines() {
-        let trimmed = line.trim().trim_start_matches(['-', '*', '>', ' ']);
-        for label in ["parent:", "bridge-item:", "item:", "task:"] {
-            if trimmed.len() > label.len() && trimmed[..label.len()].eq_ignore_ascii_case(label) {
-                let rest = trimmed[label.len()..].trim();
-                if let Some(first) = rest.split_whitespace().next()
-                    && let Some(id) = parse_bridge_item_id_token(first)
-                {
-                    return Some(id);
-                }
+        let trimmed = trim_list_marker(line);
+        for label in ITEM_LINE_LABELS {
+            if let Some(rest) = strip_prefix_ignore_case(trimmed, label)
+                && let Some(first) = rest.split_whitespace().next()
+                && let Some(id) = parse_bridge_item_id_token(first)
+            {
+                return Some(id);
             }
         }
         for tok in trimmed.split_whitespace() {
-            if tok.to_ascii_lowercase().contains("bridge://item/")
+            if tok.to_ascii_lowercase().contains(ITEM_LINK_PREFIX)
                 && let Some(id) = parse_bridge_item_id_token(tok)
             {
                 return Some(id);
@@ -822,9 +885,38 @@ pub(crate) fn extract_linked_item_ref(branch: &str, body: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_author_model, extract_closing_item_refs, extract_linked_item_ref,
+        detect_author_model, extract_closing_item_refs, extract_linked_item_ref, extract_task_refs,
         parse_bridge_branch_agent,
     };
+
+    #[test]
+    fn task_refs_include_every_named_item_and_survive_multibyte_text() {
+        let body = "\
+Closes 11111111, 22222222
+- Task: 33333333, 44444444
+Parent: `55555555`
+See [the task](bridge://item/77d682cd-d9af-47a9-89b0-f0aa5f1f0b78).
+Mentions 99999999 in passing; fixed #12.
+……… Fixes “quoted” text
+";
+        assert_eq!(
+            extract_task_refs("bridge/opus-mac/item-66666666-fix", body),
+            [
+                "66666666",
+                "33333333",
+                "44444444",
+                "55555555",
+                "77d682cd-d9af-47a9-89b0-f0aa5f1f0b78",
+                "11111111",
+                "22222222",
+            ]
+        );
+        assert_eq!(
+            extract_task_refs("feature/é-item", ""),
+            Vec::<String>::new()
+        );
+        assert_eq!(extract_linked_item_ref("item-é1234567", "………"), None);
+    }
 
     #[test]
     fn bridge_branch_agent_and_model_detection() {

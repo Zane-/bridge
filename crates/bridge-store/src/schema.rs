@@ -688,26 +688,52 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Remembers every project that has ever had a member, so removing them doesn't forget that they
-/// could have had a hand in its work. Sharing a project also clears the origin of what the hub had
-/// already posted there, and in projects on the same repository.
-fn ensure_shared_projects(conn: &Connection) -> BridgeResult<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS shared_projects (project_slug TEXT PRIMARY KEY NOT NULL);
+/// Marks every project on a shared repository as shared, and clears the origin of what the hub had
+/// already posted in shared projects. Safe to run again.
+const MARK_SHARED_SQL: &str = "
+INSERT INTO shared_repos (repo)
+SELECT DISTINCT TRIM(LOWER(repo)) FROM projects
+WHERE slug IN (SELECT project_slug FROM shared_projects) AND TRIM(repo) != ''
+  AND TRIM(LOWER(repo)) NOT IN (SELECT repo FROM shared_repos);
 
-        CREATE TRIGGER IF NOT EXISTS shared_projects_ai AFTER INSERT ON project_memberships BEGIN
-            INSERT OR IGNORE INTO shared_projects (project_slug) VALUES (new.project_slug);
-            UPDATE messages SET origin_json = NULL
-            WHERE source = 'system' AND (project_slug = new.project_slug OR project_slug IN (
-                SELECT other.slug FROM projects AS shared
-                JOIN projects AS other ON LOWER(other.repo) = LOWER(shared.repo)
-                WHERE shared.slug = new.project_slug
-            ));
+INSERT INTO shared_projects (project_slug)
+SELECT slug FROM projects
+WHERE TRIM(LOWER(repo)) IN (SELECT repo FROM shared_repos)
+  AND slug NOT IN (SELECT project_slug FROM shared_projects);
+
+UPDATE messages SET origin_json = NULL
+WHERE source = 'system' AND origin_json IS NOT NULL
+  AND project_slug IN (SELECT project_slug FROM shared_projects);
+";
+
+/// Remembers every project that has ever had a member, and every repository such a project has
+/// pointed at, so that removing the member or repointing the project doesn't forget that they could
+/// have had a hand in the work. Projects are matched by `repo` only, not by `codepaths`.
+fn ensure_shared_projects(conn: &Connection) -> BridgeResult<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS shared_projects (project_slug TEXT PRIMARY KEY NOT NULL);
+        CREATE TABLE IF NOT EXISTS shared_repos (repo TEXT PRIMARY KEY NOT NULL);
+
+        CREATE TRIGGER IF NOT EXISTS shared_on_membership AFTER INSERT ON project_memberships BEGIN
+            INSERT INTO shared_projects (project_slug) SELECT new.project_slug
+            WHERE new.project_slug NOT IN (SELECT project_slug FROM shared_projects);
+            {MARK_SHARED_SQL}
         END;
 
-        INSERT OR IGNORE INTO shared_projects (project_slug)
-        SELECT project_slug FROM project_memberships;",
-    )
+        CREATE TRIGGER IF NOT EXISTS shared_on_project AFTER INSERT ON projects BEGIN
+            {MARK_SHARED_SQL}
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS shared_on_repo AFTER UPDATE OF repo ON projects
+        WHEN old.repo IS NOT new.repo BEGIN
+            {MARK_SHARED_SQL}
+        END;
+
+        INSERT INTO shared_projects (project_slug)
+        SELECT DISTINCT project_slug FROM project_memberships
+        WHERE project_slug NOT IN (SELECT project_slug FROM shared_projects);
+        {MARK_SHARED_SQL}"
+    ))
     .map_err(|err| map_sqlite_err("record shared projects", &err))
 }
 

@@ -564,3 +564,38 @@ async fn a_project_once_shared_stays_shared() {
     assert_eq!(hub_post(&store, "solo", "autopilot:a:3").await.1, None);
     assert_eq!(hub_post(&store, "twin", "autopilot:a:4").await.1, None);
 }
+
+#[tokio::test]
+async fn repointing_a_repository_keeps_shared_work_shared() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    another_project(&store, "shared", Some("acme/app")).await;
+    another_project(&store, "twin", Some(" Acme/App ")).await;
+    another_project(&store, "solo", None).await;
+    another_project(&store, "blank", Some("  ")).await;
+    another_project(&store, "empty", Some("")).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    let owner = Some(Origin::owner());
+
+    let (waiting, origin) = hub_post(&store, "solo", "autopilot:a:1").await;
+    assert_eq!(origin, owner);
+    store
+        .set_project_membership(&sam, "shared", MemberRole::Contributor)
+        .await
+        .unwrap();
+    // Blank repositories don't join projects together.
+    assert_eq!(hub_post(&store, "blank", "autopilot:a:2").await.1, owner);
+    assert_eq!(hub_post(&store, "empty", "autopilot:a:3").await.1, owner);
+
+    // Moving the shared project elsewhere doesn't make its old twin the owner's alone again.
+    another_project(&store, "shared", Some("acme/other")).await;
+    assert_eq!(hub_post(&store, "twin", "autopilot:a:4").await.1, None);
+
+    // Pointing a project at either repository shares it, including what already waits there.
+    assert_eq!(store.message_origin(waiting).await.unwrap(), owner);
+    another_project(&store, "solo", Some("ACME/app")).await;
+    assert_eq!(store.message_origin(waiting).await.unwrap(), None);
+    assert_eq!(hub_post(&store, "solo", "autopilot:a:5").await.1, None);
+    another_project(&store, "late", Some("acme/other")).await;
+    assert_eq!(hub_post(&store, "late", "autopilot:a:6").await.1, None);
+}

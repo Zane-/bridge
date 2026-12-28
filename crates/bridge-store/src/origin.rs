@@ -131,14 +131,7 @@ pub(crate) fn for_hub_message(
     }
     let shared: bool = conn
         .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM shared_projects WHERE project_slug = ?1
-                 UNION ALL
-                 SELECT 1 FROM projects AS mine
-                 JOIN projects AS other ON LOWER(other.repo) = LOWER(mine.repo)
-                 JOIN shared_projects AS s ON s.project_slug = other.slug
-                 WHERE mine.slug = ?1
-             )",
+            "SELECT EXISTS(SELECT 1 FROM shared_projects WHERE project_slug = ?1)",
             params![project_slug],
             |row| row.get(0),
         )

@@ -136,6 +136,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/goals/{id}/links/{kind}/{target_id}", Project(Goal, Contributor)),
     (Method::GET, "/api/goals/{id}/evidence", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
+    (Method::GET, "/api/goals/{id}/checkins", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/checkin", OwnerOnly),
 
     // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
     // unsandboxed. Autopilots start agents, which is delegation.

@@ -31,9 +31,9 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, dispatch, files, goals, invites, items, locks, members,
-    messages, milestones, notifications, origin, projects, releases, reviews, runs, schema, search,
-    skills, threads, tokens, verifications,
+    approvals, attachments, autopilots, dispatch, files, goal_checkins, goals, invites, items,
+    locks, members, messages, milestones, notifications, origin, projects, releases, reviews, runs,
+    schema, search, skills, threads, tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -1605,9 +1605,12 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<bridge_core::Goal> {
         let id = goal_id.to_string();
         let actor = audit_actor.to_string();
-        let goal = self
+        let (goal, cancelled_cards) = self
             .with_conn(move |conn| goals::update_goal(conn, &id, patch, &actor, is_admin))
             .await?;
+        for card in cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
+        }
         self.emit(HubEvent::GoalUpdated {
             project_slug: goal.project_slug.clone(),
             goal_id: goal.id.clone(),
@@ -1722,6 +1725,223 @@ impl BridgeStore for SqliteStore {
             });
         }
         Ok((evidence, goal))
+    }
+
+    async fn list_active_goals_for_checkin(&self) -> BridgeResult<Vec<bridge_core::Goal>> {
+        self.with_conn(|conn| goal_checkins::list_active_goals_for_checkin(conn))
+            .await
+    }
+
+    async fn list_goal_checkins(
+        &self,
+        goal_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::GoalCheckin>> {
+        let id = goal_id.to_string();
+        self.with_conn(move |conn| goal_checkins::list_goal_checkins(conn, &id, limit))
+            .await
+    }
+
+    async fn list_pending_goal_checkins_for_run(
+        &self,
+        verification_run_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::GoalCheckin>> {
+        let run_id = verification_run_id.to_string();
+        self.with_conn(move |conn| goal_checkins::list_pending_goal_checkins_for_run(conn, &run_id))
+            .await
+    }
+
+    async fn list_all_pending_goal_checkins(&self) -> BridgeResult<Vec<bridge_core::GoalCheckin>> {
+        self.with_conn(|conn| goal_checkins::list_all_pending_goal_checkins(conn))
+            .await
+    }
+
+    async fn list_unposted_finalized_goal_checkins(
+        &self,
+        min_age_secs: u64,
+    ) -> BridgeResult<Vec<bridge_core::GoalCheckin>> {
+        self.with_conn(move |conn| {
+            goal_checkins::list_unposted_finalized_goal_checkins(conn, min_age_secs)
+        })
+        .await
+    }
+
+    async fn post_goal_checkin_message(
+        &self,
+        checkin_id: &str,
+        thread_id: Option<&str>,
+        input: PostMessage,
+    ) -> BridgeResult<(Message, bridge_core::GoalCheckin)> {
+        let cid = checkin_id.to_string();
+        let tid = thread_id.map(ToString::to_string);
+        let (outcome, updated_checkin) = self
+            .with_conn(move |conn| {
+                goal_checkins::post_goal_checkin_message(conn, &cid, tid.as_deref(), input)
+            })
+            .await?;
+        if outcome.is_new {
+            self.emit(HubEvent::MessagePosted(outcome.message.clone()));
+            if let Some(updated_thread) = outcome.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
+        Ok((outcome.message, updated_checkin))
+    }
+
+    async fn ensure_goal_checkin_decision_card(
+        &self,
+        checkin_id: &str,
+        input: CreateApproval,
+    ) -> BridgeResult<Option<String>> {
+        let cid = checkin_id.to_string();
+        let outcome = self
+            .with_conn(move |conn| {
+                goal_checkins::ensure_goal_checkin_decision_card(conn, &cid, &input)
+            })
+            .await?;
+        if let Some(posted) = outcome.posted
+            && posted.is_new
+        {
+            self.emit(HubEvent::MessagePosted(posted.message));
+            if let Some(updated_thread) = posted.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
+        if let Some(created) = outcome.created {
+            self.emit(HubEvent::ApprovalUpdated(created));
+        }
+        for cancelled in outcome.cancelled {
+            self.emit(HubEvent::ApprovalUpdated(cancelled));
+        }
+        Ok(outcome.decision_id)
+    }
+
+    async fn list_unapplied_goal_checkin_decisions(&self) -> BridgeResult<Vec<String>> {
+        self.with_conn(|conn| goal_checkins::list_unapplied_goal_checkin_decisions(conn))
+            .await
+    }
+
+    async fn apply_goal_checkin_decision(
+        &self,
+        approval_id: &str,
+    ) -> BridgeResult<Option<bridge_core::Goal>> {
+        let aid = approval_id.to_string();
+        let (updated_goal, cancelled_cards) = self
+            .with_conn(move |conn| goal_checkins::apply_goal_checkin_decision(conn, &aid))
+            .await?;
+        for card in cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
+        }
+        if let Some(ref goal) = updated_goal {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: goal.project_slug.clone(),
+                goal_id: goal.id.clone(),
+            });
+        }
+        Ok(updated_goal)
+    }
+
+    async fn count_daily_goal_turns(
+        &self,
+        project_slug: &str,
+        scope_keys: Vec<String>,
+        since_iso: &str,
+    ) -> BridgeResult<u64> {
+        let project = project_slug.to_string();
+        let since = since_iso.to_string();
+        self.with_conn(move |conn| {
+            goal_checkins::count_daily_goal_turns(conn, &project, &scope_keys, &since)
+        })
+        .await
+    }
+
+    async fn ensure_goal_thread(
+        &self,
+        goal_id: &str,
+        req: CreateThread,
+    ) -> BridgeResult<(ForumThread, bool)> {
+        let gid = goal_id.to_string();
+        let (thread, created) = self
+            .with_conn(move |conn| goal_checkins::ensure_goal_thread(conn, &gid, &req))
+            .await?;
+        if created {
+            self.emit(HubEvent::ThreadUpdated(thread.clone()));
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: thread.project_slug.clone(),
+                goal_id: goal_id.trim().to_string(),
+            });
+        }
+        Ok((thread, created))
+    }
+
+    async fn create_goal_checkin(
+        &self,
+        input: bridge_core::CreateGoalCheckin,
+    ) -> BridgeResult<Option<bridge_core::GoalCheckin>> {
+        self.with_conn(move |conn| goal_checkins::create_goal_checkin(conn, &input))
+            .await
+    }
+
+    async fn finalize_goal_checkin(
+        &self,
+        input: bridge_core::FinalizeGoalCheckin,
+    ) -> BridgeResult<
+        Option<(
+            bridge_core::GoalCheckin,
+            bridge_core::Goal,
+            Option<bridge_core::GoalEvidence>,
+        )>,
+    > {
+        let Some(outcome) = self
+            .with_conn(move |conn| goal_checkins::finalize_goal_checkin(conn, &input))
+            .await?
+        else {
+            return Ok(None);
+        };
+        for card in outcome.cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
+        }
+        if let Some(ref ev) = outcome.evidence {
+            self.emit(HubEvent::GoalEvidenceRecorded {
+                project_slug: ev.project_slug.clone(),
+                goal_id: ev.goal_id.clone(),
+                evidence_id: ev.id.clone(),
+                source: ev.source,
+            });
+        }
+        if outcome.evidence.is_some()
+            || matches!(
+                outcome.goal.status,
+                bridge_core::GoalStatus::Paused | bridge_core::GoalStatus::Stalled
+            )
+        {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: outcome.goal.project_slug.clone(),
+                goal_id: outcome.goal.id.clone(),
+            });
+        }
+        Ok(Some((outcome.checkin, outcome.goal, outcome.evidence)))
+    }
+
+    async fn attach_goal_checkin_message(
+        &self,
+        checkin_id: &str,
+        thread_id: Option<&str>,
+        message_seq: Option<i64>,
+        decision_id: Option<String>,
+    ) -> BridgeResult<bridge_core::GoalCheckin> {
+        let cid = checkin_id.to_string();
+        let tid = thread_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            goal_checkins::attach_goal_checkin_message(
+                conn,
+                &cid,
+                tid.as_deref(),
+                message_seq,
+                decision_id.as_deref(),
+            )
+        })
+        .await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

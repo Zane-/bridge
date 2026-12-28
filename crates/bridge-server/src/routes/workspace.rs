@@ -139,6 +139,7 @@ pub async fn get_bootstrap(
             locks: &all_locks,
             typing: &all_typing,
             routes: &all_routes,
+            project_slug: active_project.as_deref(),
             waiters: &waiters,
         },
     )

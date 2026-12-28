@@ -453,7 +453,7 @@ export function GoalEditorModal({
                 Trust &amp; merge policy
               </Text>
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {`New goals start as Draft${isAdmin ? ' (activate from the detail page once ready)' : ' (an admin activates it)'}. Only hub-measured passing verification runs move numeric progress, and every goal PR uses an approval card.`}
+                {`New goals start as Draft${isAdmin ? ' (activate from the detail page once ready)' : ' (an admin activates it)'}. Only hub-measured passing verification runs move numeric progress. Planned (not yet enforced by the hub): requiring an approval card for every goal PR even when auto-merge is enabled.`}
               </Text>
             </View>
           </ScrollView>

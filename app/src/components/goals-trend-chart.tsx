@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, type StyleProp, Text, View, type ViewStyle } from 'react-native';
 
 import {
   buildTrendSeries,
@@ -12,6 +12,50 @@ import type { Goal, GoalEvidence } from '@/types/bridge';
 
 const PLOT_HEIGHT = 148;
 
+function DashedLine({
+  color,
+  count,
+  dashWidth = 6,
+  gap = 4,
+  thickness = 1.5,
+  style,
+}: {
+  color: string;
+  count: number;
+  dashWidth?: number;
+  gap?: number;
+  thickness?: number;
+  style?: StyleProp<ViewStyle>;
+}) {
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        {
+          flexDirection: 'row',
+          alignItems: 'center',
+          overflow: 'hidden',
+          gap,
+        },
+        style,
+      ]}
+    >
+      {Array.from({ length: count }).map((_, idx) => (
+        <View
+          key={idx}
+          style={{
+            width: dashWidth,
+            height: thickness,
+            borderRadius: thickness / 2,
+            backgroundColor: color,
+            flexShrink: 0,
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
 export function GoalsTrendChart({
   goal,
   evidence,
@@ -23,6 +67,7 @@ export function GoalsTrendChart({
   const defaultScale = useLogScaleByDefault(goal) ? 'log' : 'linear';
   const [scale, setScale] = useState<'log' | 'linear'>(defaultScale);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [plotWidth, setPlotWidth] = useState(320);
 
   useEffect(() => {
     setScale(defaultScale);
@@ -139,7 +184,13 @@ export function GoalsTrendChart({
           overflow: 'hidden',
         }}
       >
-        <View style={{ position: 'relative', height: PLOT_HEIGHT, width: '100%' }}>
+        <View
+          onLayout={(e) => {
+            const w = e.nativeEvent.layout.width;
+            if (w > 0 && Math.abs(w - plotWidth) > 4) setPlotWidth(w);
+          }}
+          style={{ position: 'relative', height: PLOT_HEIGHT, width: '100%' }}
+        >
           {/* Grid lines */}
           <View
             style={{
@@ -172,18 +223,16 @@ export function GoalsTrendChart({
             }}
           />
 
-          {/* Target dashed reference line */}
+          {/* Target dashed reference line (segmented Views render reliably on iOS + Web) */}
           {series.targetPct !== null ? (
-            <View
-              pointerEvents="none"
+            <DashedLine
+              color={colors.success}
+              count={Math.max(12, Math.ceil(plotWidth / 10))}
               style={{
                 position: 'absolute',
                 left: 0,
                 right: 0,
                 bottom: `${series.targetPct}%`,
-                borderTopWidth: 1.5,
-                borderStyle: 'dashed',
-                borderTopColor: colors.success,
               }}
             />
           ) : null}
@@ -296,14 +345,7 @@ export function GoalsTrendChart({
         </View>
         {goal.target_value !== null && goal.target_value !== undefined ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-            <View
-              style={{
-                width: 14,
-                borderTopWidth: 2,
-                borderStyle: 'dashed',
-                borderTopColor: colors.success,
-              }}
-            />
+            <DashedLine color={colors.success} count={3} dashWidth={4} gap={2} thickness={2} style={{ width: 16 }} />
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               {`Target ${formatMetricValue(goal.target_value, goal.metric_unit)}`}
             </Text>

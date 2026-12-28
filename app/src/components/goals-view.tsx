@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -42,7 +42,7 @@ import type {
 } from '@/types/bridge';
 
 type EvidenceFilter = 'all' | GoalEvidenceSource;
-type StatusFilter = 'all' | 'active' | 'draft' | 'paused' | 'met';
+type StatusFilter = 'all' | 'active' | 'draft' | 'paused' | 'stalled' | 'met' | 'archived';
 
 export function GoalsView({
   projectSlug,
@@ -70,6 +70,8 @@ export function GoalsView({
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [selectedGoal, setSelectedGoal] = useState<Goal | null>(null);
   const [evidence, setEvidence] = useState<GoalEvidence[]>([]);
+  const [timelineEvidence, setTimelineEvidence] = useState<GoalEvidence[] | null>(null);
+  const [timelineLoading, setTimelineLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter>('all');
   const [mutating, setMutating] = useState(false);
@@ -79,62 +81,168 @@ export function GoalsView({
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
   const [linkKind, setLinkKind] = useState<GoalLinkKind>('item');
 
+  const listReqRef = useRef(0);
+  const detailReqRef = useRef(0);
+  const evidenceReqRef = useRef(0);
+  const activeProjectRef = useRef(projectSlug);
+  const activeGoalIdRef = useRef<string | null>(selectedGoalId);
+  const activeEvidenceFilterRef = useRef<EvidenceFilter>(evidenceFilter);
+  const selectedGoalRef = useRef<Goal | null>(selectedGoal);
+
+  useEffect(() => {
+    activeEvidenceFilterRef.current = evidenceFilter;
+  }, [evidenceFilter]);
+
+  useEffect(() => {
+    selectedGoalRef.current = selectedGoal;
+  }, [selectedGoal]);
+
   const fetchGoals = useCallback(
     async (opts?: { silent?: boolean }) => {
-      if (!projectSlug) {
+      const reqId = ++listReqRef.current;
+      const reqProject = projectSlug;
+      if (!reqProject) {
         setGoals([]);
         setLoading(false);
+        setRefreshing(false);
         return;
       }
       if (!opts?.silent) setLoading(true);
       setLoadError(null);
       try {
-        const list = await api.listGoals(projectSlug);
+        const list = await api.listGoals(reqProject);
+        if (reqId !== listReqRef.current || activeProjectRef.current !== reqProject) return;
         setGoals(list);
       } catch (err) {
+        if (reqId !== listReqRef.current || activeProjectRef.current !== reqProject) return;
         if (err instanceof ApiError && err.status === 404) {
           setLoadError('The connected hub does not include the Goals API yet. Deploy main to enable Goals.');
         } else {
           setLoadError(err instanceof Error ? err.message : 'Failed to load goals');
         }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqId === listReqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [api, projectSlug],
   );
 
-  const fetchDetail = useCallback(
-    async (goalId: string) => {
-      setDetailLoading(true);
+  const fetchFilteredEvidence = useCallback(
+    async (goalId: string, filter: EvidenceFilter) => {
+      const reqId = ++evidenceReqRef.current;
+      if (filter === 'all') {
+        setTimelineEvidence(null);
+        setTimelineLoading(false);
+        return;
+      }
+      const reqProject = activeProjectRef.current;
+      setTimelineEvidence(null);
+      setTimelineLoading(true);
       try {
-        const [goal, ev] = await Promise.all([
+        const filtered = await api.listGoalEvidence(goalId, { source: filter, limit: 150 });
+        if (
+          reqId !== evidenceReqRef.current ||
+          activeGoalIdRef.current !== goalId ||
+          activeProjectRef.current !== reqProject ||
+          activeEvidenceFilterRef.current !== filter
+        ) {
+          return;
+        }
+        setTimelineEvidence(filtered);
+      } catch (err) {
+        if (
+          reqId === evidenceReqRef.current &&
+          activeGoalIdRef.current === goalId &&
+          activeProjectRef.current === reqProject
+        ) {
+          showToast(err instanceof Error ? err.message : 'Failed to filter evidence', 'danger');
+        }
+      } finally {
+        if (reqId === evidenceReqRef.current) {
+          setTimelineLoading(false);
+        }
+      }
+    },
+    [api, showToast],
+  );
+
+  const fetchDetail = useCallback(
+    async (goalId: string, opts?: { isRefresh?: boolean }) => {
+      const reqId = ++detailReqRef.current;
+      const reqProject = activeProjectRef.current;
+      const reqFilter = activeEvidenceFilterRef.current;
+      if (!opts?.isRefresh) setDetailLoading(true);
+      try {
+        const [goal, ev, filteredEv] = await Promise.all([
           api.getGoal(goalId),
           api.listGoalEvidence(goalId, { limit: 150 }),
+          reqFilter === 'all'
+            ? Promise.resolve<GoalEvidence[] | null>(null)
+            : api.listGoalEvidence(goalId, { source: reqFilter, limit: 150 }),
         ]);
+        if (
+          reqId !== detailReqRef.current ||
+          activeGoalIdRef.current !== goalId ||
+          activeProjectRef.current !== reqProject ||
+          goal.project_slug !== reqProject
+        ) {
+          return;
+        }
         setSelectedGoal(goal);
+        selectedGoalRef.current = goal;
         setEvidence(ev);
+        if (filteredEv !== null && activeEvidenceFilterRef.current === reqFilter) {
+          setTimelineEvidence(filteredEv);
+        }
         setGoals((prev) => {
           const exists = prev.some((g) => g.id === goal.id);
           return exists ? prev.map((g) => (g.id === goal.id ? goal : g)) : [goal, ...prev];
         });
       } catch (err) {
+        if (
+          reqId !== detailReqRef.current ||
+          activeGoalIdRef.current !== goalId ||
+          activeProjectRef.current !== reqProject
+        ) {
+          return;
+        }
         showToast(err instanceof Error ? err.message : 'Failed to load goal details', 'danger');
-        setSelectedGoalId(null);
-        setSelectedGoal(null);
+        const isNotFound = err instanceof ApiError && err.status === 404;
+        const hasLoaded = selectedGoalRef.current?.id === goalId;
+        if (isNotFound || (!opts?.isRefresh && !hasLoaded)) {
+          setSelectedGoalId(null);
+          setSelectedGoal(null);
+          selectedGoalRef.current = null;
+        }
       } finally {
-        setDetailLoading(false);
+        if (reqId === detailReqRef.current) {
+          setDetailLoading(false);
+        }
       }
     },
     [api, showToast],
   );
 
   useEffect(() => {
+    activeProjectRef.current = projectSlug;
+    activeGoalIdRef.current = null;
+    listReqRef.current += 1;
+    detailReqRef.current += 1;
+    evidenceReqRef.current += 1;
+    setGoals([]);
     setSelectedGoalId(null);
     setSelectedGoal(null);
+    selectedGoalRef.current = null;
     setEvidence([]);
+    setTimelineEvidence(null);
+    setTimelineLoading(false);
+    setEvidenceFilter('all');
+    activeEvidenceFilterRef.current = 'all';
     setConfirmDelete(false);
+    setRefreshing(false);
     void fetchGoals();
   }, [projectSlug, fetchGoals]);
 
@@ -145,44 +253,71 @@ export function GoalsView({
   }, [resetNonce]);
 
   useEffect(() => {
+    activeGoalIdRef.current = selectedGoalId;
+    detailReqRef.current += 1;
+    evidenceReqRef.current += 1;
+    setRefreshing(false);
     if (!selectedGoalId) {
       setSelectedGoal(null);
+      selectedGoalRef.current = null;
       setEvidence([]);
+      setTimelineEvidence(null);
+      setTimelineLoading(false);
       setConfirmDelete(false);
       return;
     }
+    setSelectedGoal((prev) => (prev && prev.id === selectedGoalId ? prev : null));
+    setEvidence([]);
+    setTimelineEvidence(null);
+    setTimelineLoading(false);
     setEvidenceFilter('all');
+    activeEvidenceFilterRef.current = 'all';
     setConfirmDelete(false);
     void fetchDetail(selectedGoalId);
   }, [selectedGoalId, fetchDetail]);
 
+  const handleSelectEvidenceFilter = useCallback(
+    (next: EvidenceFilter) => {
+      setEvidenceFilter(next);
+      activeEvidenceFilterRef.current = next;
+      if (activeGoalIdRef.current) {
+        void fetchFilteredEvidence(activeGoalIdRef.current, next);
+      }
+    },
+    [fetchFilteredEvidence],
+  );
+
   const handleRefresh = useCallback(() => {
     setRefreshing(true);
-    if (selectedGoalId) {
-      void fetchDetail(selectedGoalId).finally(() => setRefreshing(false));
+    const goalId = activeGoalIdRef.current;
+    if (goalId) {
+      const reqId = detailReqRef.current + 1;
+      void fetchDetail(goalId, { isRefresh: true }).finally(() => {
+        if (detailReqRef.current === reqId) setRefreshing(false);
+      });
     } else {
       void fetchGoals({ silent: true });
     }
-  }, [fetchDetail, fetchGoals, selectedGoalId]);
+  }, [fetchDetail, fetchGoals]);
 
   const filteredGoals = useMemo(() => {
     if (statusFilter === 'all') return goals;
     return goals.filter((g) => g.status === statusFilter);
   }, [goals, statusFilter]);
 
-  const filteredEvidence = useMemo(() => {
-    if (evidenceFilter === 'all') return evidence;
-    return evidence.filter((ev) => ev.source === evidenceFilter);
-  }, [evidence, evidenceFilter]);
+  const displayedEvidence = evidenceFilter === 'all' ? evidence : (timelineEvidence ?? []);
 
   const kpis = useMemo(() => {
     const active = goals.filter((g) => g.status === 'active').length;
     const drafts = goals.filter((g) => g.status === 'draft').length;
+    const paused = goals.filter((g) => g.status === 'paused').length;
+    const stalled = goals.filter((g) => g.status === 'stalled').length;
     const met = goals.filter((g) => g.status === 'met').length;
+    const archived = goals.filter((g) => g.status === 'archived').length;
     const totalBudget = goals
       .filter((g) => g.status === 'active')
       .reduce((sum, g) => sum + g.daily_turn_budget, 0);
-    return { active, drafts, met, totalBudget };
+    return { active, drafts, paused, stalled, met, archived, totalBudget };
   }, [goals]);
 
   const projectMilestones = useMemo(
@@ -227,14 +362,22 @@ export function GoalsView({
   );
 
   const handleStatusChange = async (goal: Goal, nextStatus: GoalStatus) => {
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
     setMutating(true);
     try {
-      const updated = await api.updateGoal(goal.id, { status: nextStatus });
-      setSelectedGoal(updated);
+      const updated = await api.updateGoal(reqGoalId, { status: nextStatus });
+      if (activeProjectRef.current !== reqProject) return;
       setGoals((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+      if (activeGoalIdRef.current === reqGoalId) {
+        setSelectedGoal(updated);
+        selectedGoalRef.current = updated;
+      }
       showToast(`Goal marked ${goalStatusLabel(nextStatus)}`, 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Status update failed', 'danger');
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Status update failed', 'danger');
+      }
     } finally {
       setMutating(false);
     }
@@ -242,60 +385,105 @@ export function GoalsView({
 
   const handleToggleChecklist = async (goal: Goal, itemId: string) => {
     if (!isAdmin) return;
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
+    const reqFilter = activeEvidenceFilterRef.current;
     setMutating(true);
     try {
-      const nextList = goal.checklist.map((item) =>
+      const fresh = await api.getGoal(reqGoalId);
+      if (activeProjectRef.current !== reqProject || activeGoalIdRef.current !== reqGoalId) return;
+      const target = fresh.checklist.find((item) => item.id === itemId);
+      if (!target) {
+        setSelectedGoal(fresh);
+        selectedGoalRef.current = fresh;
+        setGoals((prev) => prev.map((g) => (g.id === fresh.id ? fresh : g)));
+        showToast('That checklist item was removed elsewhere. Refreshed goal.', 'info');
+        return;
+      }
+      const nextList = fresh.checklist.map((item) =>
         item.id === itemId ? { ...item, done: !item.done } : item,
       );
-      const updated = await api.updateGoal(goal.id, { checklist: nextList });
-      setSelectedGoal(updated);
+      const updated = await api.updateGoal(reqGoalId, { checklist: nextList });
+      if (activeProjectRef.current !== reqProject) return;
       setGoals((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
-      const ev = await api.listGoalEvidence(goal.id, { limit: 150 });
+      if (activeGoalIdRef.current !== reqGoalId) return;
+      setSelectedGoal(updated);
+      selectedGoalRef.current = updated;
+      const [ev, filteredEv] = await Promise.all([
+        api.listGoalEvidence(reqGoalId, { limit: 150 }),
+        reqFilter === 'all'
+          ? Promise.resolve<GoalEvidence[] | null>(null)
+          : api.listGoalEvidence(reqGoalId, { source: reqFilter, limit: 150 }),
+      ]);
+      if (activeProjectRef.current !== reqProject || activeGoalIdRef.current !== reqGoalId) return;
       setEvidence(ev);
+      if (filteredEv !== null && activeEvidenceFilterRef.current === reqFilter) {
+        setTimelineEvidence(filteredEv);
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to update checklist', 'danger');
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Failed to update checklist', 'danger');
+      }
     } finally {
       setMutating(false);
     }
   };
 
   const handleDeleteGoal = async (goal: Goal) => {
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
     setMutating(true);
     try {
-      await api.deleteGoal(goal.id);
-      setGoals((prev) => prev.filter((g) => g.id !== goal.id));
-      setSelectedGoalId(null);
-      setSelectedGoal(null);
+      await api.deleteGoal(reqGoalId);
+      if (activeProjectRef.current !== reqProject) return;
+      setGoals((prev) => prev.filter((g) => g.id !== reqGoalId));
+      if (activeGoalIdRef.current === reqGoalId) {
+        setSelectedGoalId(null);
+        setSelectedGoal(null);
+        selectedGoalRef.current = null;
+      }
       showToast(`Deleted "${goal.title}"`, 'info');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to delete goal', 'danger');
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Failed to delete goal', 'danger');
+      }
     } finally {
       setMutating(false);
     }
   };
 
   const handleAddLink = async (goal: Goal, kind: GoalLinkKind, targetId: string) => {
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
     setMutating(true);
     try {
-      await api.addGoalLink(goal.id, { target_kind: kind, target_id: targetId });
+      await api.addGoalLink(reqGoalId, { target_kind: kind, target_id: targetId });
+      if (activeProjectRef.current !== reqProject || activeGoalIdRef.current !== reqGoalId) return;
       setLinkPickerOpen(false);
-      await fetchDetail(goal.id);
+      await fetchDetail(reqGoalId, { isRefresh: true });
       showToast('Link added', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to add link', 'danger');
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Failed to add link', 'danger');
+      }
     } finally {
       setMutating(false);
     }
   };
 
   const handleRemoveLink = async (goal: Goal, link: GoalLink) => {
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
     setMutating(true);
     try {
-      await api.removeGoalLink(goal.id, link.target_kind, link.target_id);
-      await fetchDetail(goal.id);
+      await api.removeGoalLink(reqGoalId, link.target_kind, link.target_id);
+      if (activeProjectRef.current !== reqProject || activeGoalIdRef.current !== reqGoalId) return;
+      await fetchDetail(reqGoalId, { isRefresh: true });
       showToast('Link removed', 'info');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to remove link', 'danger');
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Failed to remove link', 'danger');
+      }
     } finally {
       setMutating(false);
     }
@@ -328,11 +516,19 @@ export function GoalsView({
 
   // --- DEDICATED GOAL DETAIL PAGE ---
   if (selectedGoalId !== null) {
-    const goal = selectedGoal ?? goals.find((g) => g.id === selectedGoalId) ?? null;
+    const goal =
+      (selectedGoal &&
+      selectedGoal.id === selectedGoalId &&
+      selectedGoal.project_slug === projectSlug
+        ? selectedGoal
+        : null) ??
+      goals.find((g) => g.id === selectedGoalId && g.project_slug === projectSlug) ??
+      null;
 
     const canPause = canWrite && goal?.status === 'active';
     const canActivate = isAdmin && goal && (goal.status === 'draft' || goal.status === 'paused' || goal.status === 'stalled');
     const canMarkMet = isAdmin && goal && (goal.status === 'active' || goal.status === 'paused' || goal.status === 'stalled');
+    const canArchive = isAdmin && goal && goal.status !== 'archived';
 
     const pickerCandidates: { id: string; title: string; subtitle: string }[] =
       linkKind === 'milestone'
@@ -409,7 +605,7 @@ export function GoalsView({
             <View style={[cardStyle, { gap: spacing.md }]}>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, alignItems: 'center' }}>
                 <Badge label={goalStatusLabel(goal.status)} tone={goalStatusTone(goal.status)} />
-                <Badge label="Approval card per PR" tone="neutral" icon="shield" />
+                <Badge label="Planned: approval card per PR" tone="neutral" icon="shield" />
                 <Badge label={goalCadenceLabel(goal.checkin_cadence)} tone="muted" icon="clock" />
                 {goal.verify_suite ? (
                   <Badge label={`suite: ${goal.verify_suite}`} tone="accent" mono />
@@ -524,6 +720,27 @@ export function GoalsView({
                   >
                     <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
                       Mark Met
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {canArchive ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={mutating}
+                    onPress={() => void handleStatusChange(goal, 'archived')}
+                    style={({ pressed }) => ({
+                      minHeight: 36,
+                      paddingHorizontal: spacing.md,
+                      justifyContent: 'center',
+                      borderRadius: radius.md,
+                      backgroundColor: colors.surfaceMuted,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      opacity: mutating ? 0.5 : pressed ? 0.78 : 1,
+                    })}
+                  >
+                    <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
+                      Archive
                     </Text>
                   </Pressable>
                 ) : null}
@@ -668,7 +885,7 @@ export function GoalsView({
                             key={tab.key}
                             accessibilityRole="button"
                             accessibilityState={{ selected: active }}
-                            onPress={() => setEvidenceFilter(tab.key)}
+                            onPress={() => handleSelectEvidenceFilter(tab.key)}
                             style={({ pressed }) => ({
                               paddingHorizontal: 9,
                               paddingVertical: 4,
@@ -696,12 +913,16 @@ export function GoalsView({
                     </View>
                   </View>
 
-                  {filteredEvidence.length === 0 ? (
+                  {timelineLoading ? (
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      Loading filtered evidence…
+                    </Text>
+                  ) : displayedEvidence.length === 0 ? (
                     <Text style={[typography.caption, { color: colors.textMuted }]}>
                       No evidence entries match this filter yet.
                     </Text>
                   ) : (
-                    filteredEvidence.map((ev) => (
+                    displayedEvidence.map((ev) => (
                       <View
                         key={ev.id}
                         style={{
@@ -771,13 +992,13 @@ export function GoalsView({
                     BUDGET &amp; STOP CONDITIONS
                   </Text>
                   <Text style={[typography.subhead, typography.tabular, { color: colors.text, fontWeight: '700' }]}>
-                    {`${goal.daily_turn_budget} turns / day (UTC)`}
+                    {`${goal.daily_turn_budget} turns / day (UTC) · target budget`}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {`Auto-pause after ${goal.stop_after_flat_checkins} flat check-in${goal.stop_after_flat_checkins === 1 ? '' : 's'} without measured improvement.`}
+                    {`Planned (not yet enforced until check-in rounds land): auto-pause after ${goal.stop_after_flat_checkins} flat check-in${goal.stop_after_flat_checkins === 1 ? '' : 's'} without measured improvement.`}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Stops and waits for human sign-off when the target is met. Honors global dispatcher pause.
+                    Planned: pause and request human sign-off when the target is met, and honor global dispatcher pause.
                   </Text>
                 </View>
 
@@ -892,13 +1113,13 @@ export function GoalsView({
                     PERMISSIONS &amp; TRUST
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {'• PR merging: Approval card per PR (never auto-merge).'}
+                    {'• PR merging: Planned policy is an approval card per goal PR — not yet enforced by the hub when auto-merge is enabled.'}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
                     {'• Progress: Only passing hub verification runs move numeric goals.'}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {'• Check-ins: Scheduled rounds open in a dedicated thread once wired.'}
+                    {'• Check-ins: Scheduled rounds and automatic pauses are planned once check-in automation lands.'}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
                     {`Created by ${goal.created_by} · ${formatRelativeTime(goal.created_at)}`}
@@ -1133,8 +1354,10 @@ export function GoalsView({
               { key: 'all', label: `All (${goals.length})` },
               { key: 'active', label: `Active (${kpis.active})` },
               { key: 'draft', label: `Draft (${kpis.drafts})` },
-              { key: 'paused', label: 'Paused' },
+              { key: 'paused', label: `Paused (${kpis.paused})` },
+              { key: 'stalled', label: `Stalled (${kpis.stalled})` },
               { key: 'met', label: `Met (${kpis.met})` },
+              { key: 'archived', label: `Archived (${kpis.archived})` },
             ] as const
           ).map((pill) => {
             const active = statusFilter === pill.key;
@@ -1199,7 +1422,7 @@ export function GoalsView({
           { label: 'Active Goals', value: String(kpis.active), sub: `${kpis.drafts} draft` },
           { label: 'Daily Budget Cap', value: String(kpis.totalBudget), sub: 'turns / day (UTC)' },
           { label: 'Goals Met', value: String(kpis.met), sub: 'human signed off' },
-          { label: 'Merge Policy', value: 'Approval', sub: 'card per PR' },
+          { label: 'Paused / Stalled', value: String(kpis.paused + kpis.stalled), sub: `${kpis.stalled} stalled` },
         ].map((kpi) => (
           <View
             key={kpi.label}

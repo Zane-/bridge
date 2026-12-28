@@ -66,12 +66,20 @@ export function goalEvidenceSourceLabel(source: GoalEvidenceSource): string {
 
 export function formatMetricValue(value: number | null | undefined, unit?: string | null): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
   const rounded =
-    Math.abs(value) >= 100
-      ? value.toFixed(0)
-      : Math.abs(value) >= 10
-        ? value.toFixed(1).replace(/\.0$/, '')
-        : value.toFixed(2).replace(/\.?0+$/, '');
+    abs === 0
+      ? '0'
+      : abs >= 100
+        ? value.toFixed(0)
+        : abs >= 10
+          ? value.toFixed(1).replace(/\.0$/, '')
+          : abs >= 1
+            ? value.toFixed(2).replace(/\.?0+$/, '')
+            : value
+                .toPrecision(3)
+                .replace(/(\.\d*?[1-9])0+$/, '$1')
+                .replace(/\.0+$/, '');
   return unit ? `${rounded} ${unit}` : rounded;
 }
 
@@ -193,15 +201,30 @@ export function buildTrendSeries(
   const span = maxM - minM || 1;
   const pctAt = (v: number) => Math.max(4, Math.min(96, ((mapVal(v) - minM) / span) * 100));
 
+  const hasBaseline = typeof baseline === 'number' && Number.isFinite(baseline);
   let measuredIdx = 0;
+  let baselineLabeled = false;
   let hypIdx = 0;
   const points: TrendPlotPoint[] = numericEvidence.map((ev) => {
     const measured = ev.source === 'hub_measured';
-    const label = measured
-      ? measuredIdx++ === 0
-        ? 'B0'
-        : `M${measuredIdx - 1}`
-      : `H${++hypIdx}`;
+    let label: string;
+    if (measured) {
+      const matchesBaseline =
+        hasBaseline &&
+        !baselineLabeled &&
+        measuredIdx === 0 &&
+        Math.abs(ev.value - baseline) <= 1e-9 * Math.max(1, Math.abs(baseline));
+      if (matchesBaseline) {
+        baselineLabeled = true;
+        measuredIdx += 1;
+        label = 'B0';
+      } else {
+        measuredIdx += 1;
+        label = baselineLabeled ? `M${measuredIdx - 1}` : `M${measuredIdx}`;
+      }
+    } else {
+      label = `H${++hypIdx}`;
+    }
     return {
       id: ev.id,
       label,

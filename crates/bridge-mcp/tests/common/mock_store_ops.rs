@@ -32,7 +32,13 @@ impl MockStore {
                 slug: input.slug.clone(),
                 name: input.name.clone(),
                 repo: input.repo.clone(),
-                default_branch: input.default_branch.clone(),
+                default_branch: input
+                    .default_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("main")
+                    .to_string(),
                 goal: String::new(),
                 codepaths: Vec::new(),
                 conventions: String::new(),
@@ -44,7 +50,11 @@ impl MockStore {
         if input.repo.is_some() {
             entry.repo = input.repo;
         }
-        entry.default_branch = input.default_branch;
+        if let Some(branch) = input.default_branch.as_deref().map(str::trim)
+            && !branch.is_empty()
+        {
+            entry.default_branch = branch.to_string();
+        }
         if let Some(v) = input.goal {
             entry.goal = v;
         }

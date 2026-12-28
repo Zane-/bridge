@@ -26,7 +26,7 @@ async fn seed_project(
             slug: slug.to_string(),
             name: slug.to_string(),
             repo: None,
-            default_branch: "main".to_string(),
+            default_branch: Some("main".to_string()),
             goal: None,
             codepaths: None,
             conventions: None,

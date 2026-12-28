@@ -97,7 +97,7 @@ async fn sqlite_migrates_legacy_db_missing_avatar_url_and_discord_webhook_url() 
             slug: "penny".to_string(),
             name: "Penny".to_string(),
             repo: None,
-            default_branch: "main".to_string(),
+            default_branch: Some("main".to_string()),
             goal: None,
             codepaths: None,
             conventions: None,

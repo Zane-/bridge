@@ -22,7 +22,7 @@ import Animated, {
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { BridgeLoader } from '@/components/bridge-loader';
-import { radius, spacing, useAppTheme } from '@/theme';
+import { radius, useAppTheme } from '@/theme';
 
 const PULL_THRESHOLD = 68;
 const HOLD_HEIGHT = 56;
@@ -225,24 +225,31 @@ export function BridgeRefreshScrollView({
     },
   });
 
+  const accentColor = colors.accent;
+  const accentBorderColor = colors.accentBorder;
+
   const indicatorStyle = useAnimatedStyle(() => {
     const revealed = Math.max(pullDistance.get(), holdOffset.get());
-    const opacity = interpolate(revealed, [6, 40], [0, 1], Extrapolation.CLAMP);
+    const opacity = interpolate(revealed, [4, 22], [0, 1], Extrapolation.CLAMP);
+    const borderColor =
+      isRefreshingSV.get() || armed.get() ? accentColor : accentBorderColor;
     if (reducedMotion) {
       return {
         opacity,
-        transform: [{ translateY: 0 }, { scale: 1 }],
+        borderColor,
+        transform: [{ translateY: 0 }],
       };
     }
     const clampedReveal = Math.min(revealed, HOLD_HEIGHT * 1.45);
-    const translateY = clampedReveal * 0.5 - HOLD_HEIGHT * 0.5;
-    const baseScale = interpolate(revealed, [0, PULL_THRESHOLD], [0.78, 1], Extrapolation.CLAMP);
-    const scale = isRefreshingSV.get() ? 1 : armed.get() ? 1.06 : baseScale;
+    // Keep the pill at native 1:1 scale on whole integer points so iOS Core Animation never
+    // bilinearly resamples its 1pt border or 4pt matrix cells while pulling or holding armed.
+    const translateY = Math.round(clampedReveal * 0.5 - HOLD_HEIGHT * 0.5);
     return {
       opacity,
-      transform: [{ translateY }, { scale }],
+      borderColor,
+      transform: [{ translateY }],
     };
-  }, [reducedMotion]);
+  }, [accentBorderColor, accentColor, reducedMotion]);
 
   const scrollShiftStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: holdOffset.get() }],
@@ -258,34 +265,33 @@ export function BridgeRefreshScrollView({
 
   return (
     <View style={[{ flex: 1, overflow: 'hidden' }, containerStyle]}>
-      <Animated.View
+      <View
         pointerEvents="none"
-        style={[
-          {
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            right: 0,
-            height: HOLD_HEIGHT,
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 2,
-          },
-          indicatorStyle,
-        ]}
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          height: HOLD_HEIGHT,
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 2,
+        }}
       >
-        <View
-          style={{
-            paddingHorizontal: spacing.sm + 2,
-            paddingVertical: spacing.xs + 3,
-            borderRadius: radius.md,
-            borderCurve: 'continuous',
-            backgroundColor: colors.surfaceMuted,
-            borderWidth: 1,
-            borderColor: colors.accentBorder,
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
+        <Animated.View
+          style={[
+            {
+              padding: 9,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              backgroundColor: colors.surfaceMuted,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              alignItems: 'center',
+              justifyContent: 'center',
+            },
+            indicatorStyle,
+          ]}
         >
           <BridgeLoader
             size={22}
@@ -295,8 +301,8 @@ export function BridgeRefreshScrollView({
             animating={pullActive}
             accessibilityLabel="Pull to refresh"
           />
-        </View>
-      </Animated.View>
+        </Animated.View>
+      </View>
 
       <Animated.ScrollView
         {...rest}

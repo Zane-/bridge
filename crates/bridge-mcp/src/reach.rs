@@ -42,6 +42,15 @@ impl ProjectReach {
         }
     }
 
+    /// This reach, narrowed to `projects`.
+    #[must_use]
+    pub fn held_to(self, projects: &BTreeSet<String>) -> Self {
+        Self::Only(match self {
+            Self::All => projects.clone(),
+            Self::Only(own) => own.intersection(projects).cloned().collect(),
+        })
+    }
+
     /// `true` for the hub owner.
     #[must_use]
     pub const fn is_all(&self) -> bool {

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::HeaderMap;
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchModelCatalogResponse,
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
+use crate::routes::me::made_with_sign_in_token;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
 
@@ -124,9 +126,17 @@ pub async fn get_dispatch_status(
         .await?;
     let mut agent_settings = state.store.list_agent_dispatch_settings().await?;
     let mut project_settings = state.store.list_project_dispatch_settings().await?;
-    // The people the owner's dispatcher takes work from besides the owner. A member's own
-    // dispatcher takes it from that member only, so it gets none.
-    let mut teammates = Vec::new();
+    // The people a dispatcher takes work from besides its own person: for the owner's, every
+    // member who signed in; for a member's, those they gave a work grant.
+    let teammates = match caller.member.as_deref() {
+        Some(member) => {
+            state
+                .store
+                .list_work_grantee_handles(&member.member_id)
+                .await?
+        }
+        None => state.store.list_member_sign_in_handles().await?,
+    };
     if own.is_some() {
         let own = own.as_ref();
         let reach = caller.reach(MemberRole::Contributor);
@@ -142,7 +152,6 @@ pub async fn get_dispatch_status(
     } else {
         // The baseline is read from the owner's `dispatch.toml`, so only the owner gets it.
         project_settings = state.dispatch_baseline.annotate(project_settings);
-        teammates = state.store.list_member_sign_in_handles().await?;
     }
 
     Ok(Json(json!({
@@ -498,14 +507,23 @@ async fn verify_member_trigger(
 }
 
 /// `POST /api/dispatch/claim`
+///
+/// Refuses a member's sign-in token. A claimed turn's session holds the runner's token, and only
+/// the sign-in token can give other people work on the member's agents.
 pub async fn claim_dispatch(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
     Json(mut body): Json<ClaimDispatchRequest>,
 ) -> ApiResult<Json<ClaimDispatchOutcome>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     if !body.agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    if let Some(member) = caller.member.as_deref()
+        && made_with_sign_in_token(&state, &member.member_id, &headers).await?
+    {
         return Err(ApiError(BridgeError::Forbidden));
     }
     if let Some(own) = member_agents(&state, &caller).await? {

@@ -14,16 +14,16 @@ use bridge_core::{
     CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
     DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask,
-    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
-    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
-    Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite,
-    ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
-    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
-    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode,
-    StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
-    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
-    UpdateThread, UpsertProject, WorkItem, WorkQueueHandout, WorkQueueShift, is_expired,
-    now_rfc3339, now_utc, rfc3339_after_secs_from,
+    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole,
+    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
+    Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
+    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
+    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
+    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter,
+    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem,
+    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem,
+    WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -1656,6 +1656,52 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<Vec<DelegationGrant>> {
         let slug = project_slug.to_string();
         self.with_conn(move |conn| delegation::list_grants(conn, &slug))
+            .await
+    }
+
+    async fn set_member_work_grant(
+        &self,
+        owner_id: &str,
+        grantee_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<MemberWorkGrant> {
+        let (owner_id, grantee_id) = (owner_id.to_string(), grantee_id.to_string());
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| {
+            delegation::set_member_grant(conn, &owner_id, &grantee_id, &slug)
+        })
+        .await
+    }
+
+    async fn remove_member_work_grant(
+        &self,
+        owner_id: &str,
+        grantee_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<bool> {
+        let (owner_id, grantee_id) = (owner_id.to_string(), grantee_id.to_string());
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| {
+            delegation::remove_member_grant(conn, &owner_id, &grantee_id, &slug)
+        })
+        .await
+    }
+
+    async fn list_member_work_grants(&self, owner_id: &str) -> BridgeResult<Vec<MemberWorkGrant>> {
+        let owner_id = owner_id.to_string();
+        self.with_conn(move |conn| delegation::list_member_grants(conn, &owner_id))
+            .await
+    }
+
+    async fn list_work_grantee_handles(&self, owner_id: &str) -> BridgeResult<Vec<String>> {
+        let owner_id = owner_id.to_string();
+        self.with_conn(move |conn| members::work_grantee_handles(conn, &owner_id))
+            .await
+    }
+
+    async fn member_sign_in_token_id(&self, member_id: &str) -> BridgeResult<Option<String>> {
+        let member_id = member_id.to_string();
+        self.with_conn(move |conn| members::sign_in_token_id(conn, &member_id))
             .await
     }
 

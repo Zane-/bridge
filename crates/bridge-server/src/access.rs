@@ -46,6 +46,11 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/me", OwnData),
     (Method::POST, "/api/me/agents", OwnData),
     (Method::DELETE, "/api/me/agents/{id}", OwnData),
+    // Who may hand work to a member's agents. The handlers take the member's sign-in alone, so an
+    // agent holding one of their tokens cannot widen it.
+    (Method::GET, "/api/me/work-grants", OwnData),
+    (Method::PUT, "/api/me/work-grants/{slug}/{grantee}", OwnData),
+    (Method::DELETE, "/api/me/work-grants/{slug}/{grantee}", OwnData),
 
     // Invites and members decide who can reach the hub. Redeeming a code is public (`http.rs`).
     (Method::GET, "/api/projects/{slug}/invites", OwnerOnly),

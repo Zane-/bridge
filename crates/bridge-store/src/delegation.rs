@@ -1,8 +1,8 @@
-//! Who may hand work to the hub owner's agents.
+//! Who may hand work to whose agents.
 //!
 //! Anyone on a project can talk to an agent. Work (an edit session) needs a grant from the agent's
-//! owner, per person and per project. Only the hub owner can grant so far, so a member's agents
-//! take work from that member alone.
+//! owner, per person and per project. The hub owner grants it for the hub's agents, and each
+//! member for their own. Neither can grant it for the other's.
 //!
 //! Work done for anyone but the hub owner never auto-merges. The hub records it where it happens:
 //! at claim time on the run, and at its own git and review tools.
@@ -12,7 +12,10 @@
 
 use std::collections::BTreeSet;
 
-use bridge_core::{ActingSession, BridgeError, BridgeResult, DelegationGrant, Origin, now_rfc3339};
+use bridge_core::{
+    ActingSession, BridgeError, BridgeResult, DelegationGrant, HUB_OWNER_GRANTEE, MemberWorkGrant,
+    Origin, now_rfc3339,
+};
 use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
 use crate::helpers::map_sqlite_err;
@@ -51,6 +54,18 @@ fn granted(conn: &Connection, member_id: &str, project_slug: &str) -> BridgeResu
         "SELECT 1 FROM delegation_grants WHERE member_id = ?1 AND project_slug = ?2",
         params![member_id, project_slug],
     )? && can_contribute(conn, member_id, project_slug)?)
+}
+
+/// Whether `owner` lets `grantee` hand work to their agents on the project, and both still have a
+/// role that can do work there.
+fn lent(conn: &Connection, owner: &str, grantee: &str, project_slug: &str) -> BridgeResult<bool> {
+    Ok(exists(
+        conn,
+        "SELECT 1 FROM member_work_grants
+         WHERE owner_id = ?1 AND grantee_id = ?2 AND project_slug = ?3",
+        params![owner, grantee, project_slug],
+    )? && can_contribute(conn, owner, project_slug)?
+        && (grantee == HUB_OWNER_GRANTEE || can_contribute(conn, grantee, project_slug)?))
 }
 
 /// Whether the hub has ever had a member. Without one there is nobody to restrict.
@@ -230,7 +245,8 @@ pub(crate) fn delegated_pr(
 /// Whether work with this origin may run as an edit session for `agent_id` on the project.
 ///
 /// A hub that has never had a member has nobody to restrict. Otherwise an unrecorded origin is
-/// talk, and everyone behind the work must own the agent or hold a grant from its owner.
+/// talk, and everyone behind the work, the hub owner included, must own the agent or hold a grant
+/// from its owner.
 pub(crate) fn may_work(
     conn: &Connection,
     agent_id: &str,
@@ -243,20 +259,114 @@ pub(crate) fn may_work(
     let Some(origin) = origin.filter(|origin| !origin.unrecorded) else {
         return Ok(false);
     };
-    let agent_owner = member_of(conn, agent_id)?;
-    if agent_owner.is_some() && origin.involves_owner() {
+    let Some(owner) = member_of(conn, agent_id)? else {
+        for member in &origin.member_ids {
+            if !granted(conn, member, project_slug)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    };
+    if origin.involves_owner() && !lent(conn, &owner, HUB_OWNER_GRANTEE, project_slug)? {
         return Ok(false);
     }
     for member in &origin.member_ids {
-        let allowed = match &agent_owner {
-            Some(owner) => owner == member,
-            None => granted(conn, member, project_slug)?,
-        };
-        if !allowed {
+        if *member != owner && !lent(conn, &owner, member, project_slug)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+const MEMBER_GRANT_SELECT: &str =
+    "SELECT owner_id, grantee_id, project_slug, created_at FROM member_work_grants";
+
+fn row_to_member_grant(row: &Row<'_>) -> rusqlite::Result<MemberWorkGrant> {
+    Ok(MemberWorkGrant {
+        owner_id: row.get(0)?,
+        grantee_id: row.get(1)?,
+        project_slug: row.get(2)?,
+        created_at: row.get(3)?,
+    })
+}
+
+/// Lets `grantee_id` hand work to `owner_id`'s agents on one project. Repeating it is a no-op.
+pub(crate) fn set_member_grant(
+    conn: &mut Connection,
+    owner_id: &str,
+    grantee_id: &str,
+    project_slug: &str,
+) -> BridgeResult<MemberWorkGrant> {
+    if owner_id == grantee_id {
+        return Err(BridgeError::InvalidInput(
+            "your own agents already take work from you".to_string(),
+        ));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_member_grant tx", &err))?;
+    require_active_member(&tx, owner_id)?;
+    if !can_contribute(&tx, owner_id, project_slug)? {
+        return Err(BridgeError::Conflict(format!(
+            "you need the contributor or admin role on '{project_slug}' to give work permission"
+        )));
+    }
+    // An unknown person reads the same as one without the role.
+    if grantee_id != HUB_OWNER_GRANTEE && !can_contribute(&tx, grantee_id, project_slug)? {
+        return Err(BridgeError::Conflict(format!(
+            "only a contributor or admin on '{project_slug}' can be given work permission"
+        )));
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO member_work_grants (owner_id, grantee_id, project_slug, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![owner_id, grantee_id, project_slug, now_rfc3339()],
+    )
+    .map_err(|err| map_sqlite_err("insert member work grant", &err))?;
+    let grant = tx
+        .query_row(
+            &format!(
+                "{MEMBER_GRANT_SELECT}
+                 WHERE owner_id = ?1 AND grantee_id = ?2 AND project_slug = ?3"
+            ),
+            params![owner_id, grantee_id, project_slug],
+            row_to_member_grant,
+        )
+        .map_err(|err| map_sqlite_err("read member work grant", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_member_grant tx", &err))?;
+    Ok(grant)
+}
+
+/// Takes a member's grant back, returning `false` if there was none.
+pub(crate) fn remove_member_grant(
+    conn: &Connection,
+    owner_id: &str,
+    grantee_id: &str,
+    project_slug: &str,
+) -> BridgeResult<bool> {
+    let removed = conn
+        .execute(
+            "DELETE FROM member_work_grants
+             WHERE owner_id = ?1 AND grantee_id = ?2 AND project_slug = ?3",
+            params![owner_id, grantee_id, project_slug],
+        )
+        .map_err(|err| map_sqlite_err("delete member work grant", &err))?;
+    Ok(removed > 0)
+}
+
+pub(crate) fn list_member_grants(
+    conn: &Connection,
+    owner_id: &str,
+) -> BridgeResult<Vec<MemberWorkGrant>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "{MEMBER_GRANT_SELECT} WHERE owner_id = ?1 ORDER BY project_slug ASC, grantee_id ASC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_member_grants", &err))?;
+    stmt.query_map(params![owner_id], row_to_member_grant)
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list member work grants", &err))
 }
 
 /// Lets a member hand work to the hub owner's agents on one project. Repeating it is a no-op.

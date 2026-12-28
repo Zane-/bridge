@@ -71,7 +71,8 @@ struct PendingTrigger {
     scope: ResolvedScope,
     human_triggered: bool,
     /// `message` was typed in the web app by a member whose work this dispatcher may take: on a
-    /// collaborator's machine that member, on the hub owner's a teammate.
+    /// collaborator's machine that member or someone they gave a work grant, on the hub owner's a
+    /// teammate.
     from_member: bool,
     escalate_worktree: bool,
     allow_approval_gated_merge: bool,
@@ -1167,20 +1168,18 @@ impl DispatcherRunner {
             }
         };
         // Members' own messages carry the `agent` role. One typed in the web app is a person's:
-        // on a collaborator's machine, under a handle of theirs that isn't an agent here; on the
-        // owner's, under a teammate's sign-in handle.
+        // under a teammate's sign-in handle the hub lists for this dispatcher, or on a
+        // collaborator's machine under a handle of theirs that isn't an agent here.
         let author = msg.author_id.to_ascii_lowercase();
+        let own_handle = member_handles.as_ref().is_some_and(|handles| {
+            handles.contains(&author)
+                && !snap
+                    .agents
+                    .iter()
+                    .any(|a| a.config.agent_id.eq_ignore_ascii_case(&author))
+        });
         let from_member = msg.source == MessageSource::Web
-            && match member_handles {
-                Some(handles) => {
-                    handles.contains(&author)
-                        && !snap
-                            .agents
-                            .iter()
-                            .any(|a| a.config.agent_id.eq_ignore_ascii_case(&author))
-                }
-                None => hub_snap.teammates.contains(&author),
-            };
+            && (own_handle || hub_snap.teammates.contains(&author));
         let collaborator = member_handles.is_some();
 
         let effective: Vec<_> = snap
@@ -1294,7 +1293,6 @@ impl DispatcherRunner {
             &scope.scope_key,
             human_triggered,
             from_member,
-            collaborator,
             policy,
         )
         .await;
@@ -1401,21 +1399,16 @@ async fn turn_may_edit(
     scope_key: &str,
     human_triggered: bool,
     from_member: bool,
-    collaborator: bool,
     policy: &EffectiveProjectPolicy,
 ) -> bool {
     if message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only() {
         return false;
     }
-    // Admin is the hub owner, who can only talk to a member's agents.
-    if collaborator && !from_member && msg.author_role == Some(AgentRole::Admin) {
-        return false;
-    }
     let configured = agent.config.permission_profile;
     let driver_max = agent.driver.capabilities().max_supported_profile;
     let profile = if from_member {
-        // A member typing has the say an admin has: over their own dispatcher, or over the hub
-        // owner's as a teammate. The hub still decides whether their work may edit.
+        // A member typing has the say an admin has: over their own dispatcher, or as a teammate
+        // over someone else's. The hub still decides whether their work may edit.
         resolve_turn_permission_profile(
             configured,
             driver_max,
@@ -1938,7 +1931,6 @@ async fn narrow_permissions(
             &trigger.scope.scope_key,
             trigger.human_triggered,
             trigger.from_member,
-            trigger.collaborator,
             policy,
         )
         .await;

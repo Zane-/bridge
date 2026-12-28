@@ -1300,6 +1300,7 @@ export function GoalsView({
           animationType="slide"
           presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'overFullScreen'}
           transparent={Platform.OS !== 'ios'}
+          allowSwipeDismissal={Platform.OS === 'ios'}
           onRequestClose={() => setLinkPickerOpen(false)}
         >
           <View

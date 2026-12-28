@@ -208,6 +208,7 @@ export function GoalEditorModal({
       animationType="slide"
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'overFullScreen'}
       transparent={Platform.OS !== 'ios'}
+      allowSwipeDismissal={Platform.OS === 'ios'}
       onRequestClose={onClose}
     >
       <KeyboardAvoidingView

@@ -154,26 +154,34 @@ export function AssignRunModal({
   if (!item) return null;
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'overFullScreen'}
+      transparent={Platform.OS !== 'ios'}
+      allowSwipeDismissal={Platform.OS === 'ios'}
+      onRequestClose={onClose}
+    >
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={{
           flex: 1,
-          backgroundColor: 'rgba(0,0,0,0.55)',
-          justifyContent: 'flex-end',
-          alignItems: 'center',
-          paddingTop: insets.top + 24,
+          backgroundColor: Platform.OS === 'ios' ? colors.surface : 'rgba(0,0,0,0.55)',
+          justifyContent: Platform.OS === 'ios' ? 'flex-start' : 'flex-end',
+          alignItems: Platform.OS === 'ios' ? 'stretch' : 'center',
+          paddingTop: Platform.OS === 'ios' ? 0 : insets.top + 24,
         }}
       >
         <View
           style={{
+            flex: Platform.OS === 'ios' ? 1 : undefined,
             width: '100%',
-            maxWidth: 560,
-            maxHeight: '88%',
+            maxWidth: Platform.OS === 'ios' ? undefined : 560,
+            maxHeight: Platform.OS === 'ios' ? undefined : '88%',
             backgroundColor: colors.surface,
-            borderTopLeftRadius: radius.lg,
-            borderTopRightRadius: radius.lg,
-            borderWidth: 1,
+            borderTopLeftRadius: Platform.OS === 'ios' ? 0 : radius.lg,
+            borderTopRightRadius: Platform.OS === 'ios' ? 0 : radius.lg,
+            borderWidth: Platform.OS === 'ios' ? 0 : 1,
             borderColor: colors.border,
             paddingBottom: Math.max(insets.bottom, spacing.md),
             overflow: 'hidden',

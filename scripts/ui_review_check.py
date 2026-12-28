@@ -210,10 +210,28 @@ def check_switch_contrast(errors: list[str]) -> None:
                 )
 
 
+def check_modal_swipe_dismissal(errors: list[str]) -> None:
+    """Every iOS pageSheet/formSheet <Modal> must set allowSwipeDismissal so UIKit tracks the finger smoothly."""
+    modal_tag_re = re.compile(r"<Modal\b[^>]*>", re.DOTALL)
+    for path in sorted(APP_SRC.rglob("*.tsx")):
+        text = path.read_text()
+        for match in modal_tag_re.finditer(text):
+            tag = match.group(0)
+            if "pageSheet" not in tag and "formSheet" not in tag:
+                continue
+            if "allowSwipeDismissal" not in tag:
+                line = text.count("\n", 0, match.start()) + 1
+                rel = path.relative_to(ROOT)
+                errors.append(
+                    f"{rel}:{line}: iOS pageSheet/formSheet <Modal> must set allowSwipeDismissal={{Platform.OS === 'ios'}} so dragging down glides smoothly instead of rubber-banding and snapping"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     check_modal_header_primitive(errors)
     check_modal_screens(errors)
+    check_modal_swipe_dismissal(errors)
     check_badge_and_container_wrapping(errors)
     check_text_input_vertical_centering(errors)
     check_custom_loaders_and_refresh(errors)
@@ -226,7 +244,7 @@ def main() -> int:
         return 1
 
     print(
-        "UI alignment & layout check passed (ModalHeader centering, modal insets, container badge-wrap, TextInput centering, switch contrast, and custom loader/refresh guards verified)."
+        "UI alignment & layout check passed (ModalHeader centering, modal insets, iOS sheet swipe dismissal, container badge-wrap, TextInput centering, switch contrast, and custom loader/refresh guards verified)."
     )
     return 0
 

@@ -366,6 +366,7 @@ function AuthenticatedFileModal({
       visible
       animationType="slide"
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
+      allowSwipeDismissal={Platform.OS === 'ios'}
       onRequestClose={onClose}
     >
       <View style={{ flex: 1, backgroundColor: colors.canvas }}>
@@ -1218,6 +1219,7 @@ export function FilesViewModal({
       visible={visible}
       animationType="slide"
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
+      allowSwipeDismissal={Platform.OS === 'ios'}
       onRequestClose={onClose}
     >
       <View

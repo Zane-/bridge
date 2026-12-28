@@ -110,6 +110,7 @@ export function SelectTextProvider({ children }: { children: React.ReactNode }) 
         visible={payload !== null}
         animationType="slide"
         presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
+        allowSwipeDismissal={Platform.OS === 'ios'}
         onRequestClose={close}
       >
         <View

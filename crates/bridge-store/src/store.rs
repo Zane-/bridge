@@ -33,7 +33,7 @@ use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, autopilots, delegation, dispatch, files, goal_checkins, goals, invites,
     items, locks, members, messages, milestones, notifications, origin, projects, releases,
-    reviews, runs, schema, search, skills, threads, tokens, verifications,
+    reports, reviews, runs, schema, search, skills, threads, tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -1194,6 +1194,95 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<bridge_core::ProjectFilesResponse> {
         self.with_conn(move |conn| files::list_project_files(conn, &query))
             .await
+    }
+
+    async fn get_report_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<bridge_core::ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::get_report_settings(conn, &slug))
+            .await
+    }
+
+    async fn update_report_settings(
+        &self,
+        project_slug: &str,
+        update: bridge_core::UpdateReportSettings,
+    ) -> BridgeResult<bridge_core::ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::update_report_settings(conn, &slug, update))
+            .await
+    }
+
+    async fn list_daily_reports(
+        &self,
+        project_slug: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::DailyReport>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::list_daily_reports(conn, &slug, limit))
+            .await
+    }
+
+    async fn get_daily_report(
+        &self,
+        project_slug: &str,
+        report_date: &str,
+    ) -> BridgeResult<Option<bridge_core::DailyReport>> {
+        let (slug, date) = (project_slug.to_string(), report_date.to_string());
+        self.with_conn(move |conn| reports::get_daily_report(conn, &slug, &date))
+            .await
+    }
+
+    async fn save_daily_report(
+        &self,
+        input: bridge_core::SaveDailyReport,
+    ) -> BridgeResult<(bridge_core::DailyReport, bool)> {
+        self.with_conn(move |conn| reports::save_daily_report(conn, &input))
+            .await
+    }
+
+    async fn set_daily_report_message(
+        &self,
+        attachment_id: &str,
+        message_seq: i64,
+    ) -> BridgeResult<()> {
+        let id = attachment_id.to_string();
+        self.with_conn(move |conn| reports::set_daily_report_message(conn, &id, message_seq))
+            .await
+    }
+
+    async fn list_items_merged_between(
+        &self,
+        project_slug: &str,
+        since: &str,
+        until: &str,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let (slug, since, until) = (
+            project_slug.to_string(),
+            since.to_string(),
+            until.to_string(),
+        );
+        self.with_conn(move |conn| reports::list_items_merged_between(conn, &slug, &since, &until))
+            .await
+    }
+
+    async fn count_dispatch_turns_by_agent(
+        &self,
+        project_slug: &str,
+        since: &str,
+        until: &str,
+    ) -> BridgeResult<Vec<bridge_core::AgentTurnCount>> {
+        let (slug, since, until) = (
+            project_slug.to_string(),
+            since.to_string(),
+            until.to_string(),
+        );
+        self.with_conn(move |conn| {
+            reports::count_dispatch_turns_by_agent(conn, &slug, &since, &until)
+        })
+        .await
     }
 
     async fn create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {

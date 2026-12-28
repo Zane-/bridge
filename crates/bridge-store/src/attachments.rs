@@ -84,6 +84,20 @@ pub(crate) fn create_attachment(
     conn: &mut Connection,
     input: &CreateAttachment,
 ) -> BridgeResult<AttachmentMeta> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_attachment tx", &err))?;
+    let meta = insert_attachment(&tx, input)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit create_attachment tx", &err))?;
+    Ok(meta)
+}
+
+/// Validates and inserts one attachment on `conn`, which may be an open transaction.
+pub(crate) fn insert_attachment(
+    conn: &Connection,
+    input: &CreateAttachment,
+) -> BridgeResult<AttachmentMeta> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let uploader_id = require_non_empty("uploader_id", &input.uploader_id)?.to_string();
     if input.data.is_empty() {
@@ -108,11 +122,7 @@ pub(crate) fn create_attachment(
     let is_image = is_safe_inline_image(&content_type);
     let url = format!("/api/attachments/{id}");
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin create_attachment tx", &err))?;
-
-    tx.execute(
+    conn.execute(
         "INSERT INTO attachments
             (id, project_slug, uploader_id, filename, content_type, size_bytes, data, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -128,9 +138,6 @@ pub(crate) fn create_attachment(
         ],
     )
     .map_err(|err| map_sqlite_err("insert attachment", &err))?;
-
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit create_attachment tx", &err))?;
 
     Ok(AttachmentMeta {
         id,

@@ -1720,6 +1720,89 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    // --- Daily reports ---
+
+    /// A project's report settings, with defaults where nothing was set.
+    async fn get_report_settings(&self, project_slug: &str) -> BridgeResult<crate::ReportSettings> {
+        Ok(crate::ReportSettings::defaults(project_slug))
+    }
+
+    /// Validates and stores a change to a project's report settings.
+    async fn update_report_settings(
+        &self,
+        project_slug: &str,
+        update: crate::UpdateReportSettings,
+    ) -> BridgeResult<crate::ReportSettings> {
+        let _ = (project_slug, update);
+        Err(crate::BridgeError::Storage(
+            "update_report_settings is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// A project's reports, newest date first.
+    async fn list_daily_reports(
+        &self,
+        project_slug: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::DailyReport>> {
+        let _ = (project_slug, limit);
+        Ok(Vec::new())
+    }
+
+    /// The report for one date.
+    async fn get_daily_report(
+        &self,
+        project_slug: &str,
+        report_date: &str,
+    ) -> BridgeResult<Option<crate::DailyReport>> {
+        let _ = (project_slug, report_date);
+        Ok(None)
+    }
+
+    /// Stores a report as a project attachment, atomically with its index row. Unless
+    /// `regenerate` is set, an existing report for the date is returned unchanged with `false`.
+    async fn save_daily_report(
+        &self,
+        input: crate::SaveDailyReport,
+    ) -> BridgeResult<(crate::DailyReport, bool)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "save_daily_report is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records the message announcing a report revision.
+    async fn set_daily_report_message(
+        &self,
+        attachment_id: &str,
+        message_seq: i64,
+    ) -> BridgeResult<()> {
+        let _ = (attachment_id, message_seq);
+        Ok(())
+    }
+
+    /// Work items that reached `merged` in `[since, until)`.
+    async fn list_items_merged_between(
+        &self,
+        project_slug: &str,
+        since: &str,
+        until: &str,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let _ = (project_slug, since, until);
+        Ok(Vec::new())
+    }
+
+    /// Dispatched turns per agent started in `[since, until)`, retired claims excluded.
+    async fn count_dispatch_turns_by_agent(
+        &self,
+        project_slug: &str,
+        since: &str,
+        until: &str,
+    ) -> BridgeResult<Vec<crate::AgentTurnCount>> {
+        let _ = (project_slug, since, until);
+        Ok(Vec::new())
+    }
+
     // --- Forum threads ---
 
     /// Creates a new project forum thread and broadcasts [`HubEvent::ThreadUpdated`].

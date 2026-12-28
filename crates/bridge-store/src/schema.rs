@@ -240,6 +240,27 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
     ON attachments (project_slug, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS daily_reports (
+    project_slug TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    attachment_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_end TEXT NOT NULL,
+    message_seq INTEGER,
+    generated_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, report_date)
+);
+
+CREATE TABLE IF NOT EXISTS daily_report_settings (
+    project_slug TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER NOT NULL,
+    time_utc TEXT NOT NULL,
+    channel TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dispatch_control (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     paused INTEGER NOT NULL DEFAULT 0,
@@ -661,6 +682,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_goal_merge_holds(conn)?;
+    ensure_item_merge_times(conn)?;
     ensure_goal_autonomy_columns(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_control_columns(conn)?;
@@ -1104,6 +1126,34 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
         SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;",
     )
     .map_err(|err| map_sqlite_err("init goal merge holds", &err))
+}
+
+/// Records when each work item first reached `merged`, which `updated_at` can't answer once a
+/// merged item is edited. Triggers cover every write path; the trailing insert backfills items
+/// merged before they existed with their last update, the closest time on record.
+fn ensure_item_merge_times(conn: &Connection) -> BridgeResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS item_merge_times (
+            item_id TEXT PRIMARY KEY NOT NULL,
+            merged_at TEXT NOT NULL
+        );
+
+        CREATE TRIGGER IF NOT EXISTS item_merge_times_ai AFTER INSERT ON work_items
+        WHEN new.status = 'merged' BEGIN
+            INSERT OR IGNORE INTO item_merge_times (item_id, merged_at)
+            VALUES (new.id, new.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS item_merge_times_au AFTER UPDATE OF status ON work_items
+        WHEN new.status = 'merged' AND old.status != 'merged' BEGIN
+            INSERT OR IGNORE INTO item_merge_times (item_id, merged_at)
+            VALUES (new.id, new.updated_at);
+        END;
+
+        INSERT OR IGNORE INTO item_merge_times (item_id, merged_at)
+        SELECT id, updated_at FROM work_items WHERE status = 'merged';",
+    )
+    .map_err(|err| map_sqlite_err("init item merge times", &err))
 }
 
 /// Ensures `goals` tables written before per-goal autonomy gain its columns. The defaults keep

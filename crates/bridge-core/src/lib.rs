@@ -14,6 +14,7 @@ pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
 pub mod origin;
+pub mod report;
 pub mod runs;
 pub mod skill;
 pub mod store;
@@ -86,6 +87,12 @@ pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
 pub use origin::Origin;
+pub use report::{
+    AgentTurnCount, DEFAULT_REPORT_CHANNEL, DEFAULT_REPORT_TIME_UTC, DEFAULT_REPORTS_LIMIT,
+    DailyReport, MAX_REPORTS_LIMIT, RenderedReport, ReportInput, ReportSettings, SaveDailyReport,
+    UpdateReportSettings, normalize_report_channel, parse_report_time, render_daily_report,
+    report_due_date, report_window_start,
+};
 pub use runs::{
     AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
     RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,

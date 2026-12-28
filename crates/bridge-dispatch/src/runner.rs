@@ -83,8 +83,30 @@ impl PendingTrigger {
 #[derive(Debug, Default)]
 struct ScopeQueueState {
     running: bool,
+    /// Oldest message the current turn still has to deliver.
     active_seq: Option<i64>,
     pending: Option<PendingTrigger>,
+}
+
+impl ScopeQueueState {
+    /// Makes `trigger` the current turn. Until the hub records its claim, a restart has to
+    /// redeliver the whole batch.
+    fn activate(&mut self, trigger: &PendingTrigger) {
+        self.running = true;
+        self.active_seq = Some(trigger.first_seq());
+    }
+
+    /// The hub recorded the claim. It refuses only the triggering message a second time, so the
+    /// rest of the batch must not be redelivered.
+    fn claimed(&mut self, trigger: &PendingTrigger) {
+        self.active_seq = Some(trigger.message.seq);
+    }
+
+    /// The oldest message a restart would have to redeliver.
+    fn first_undelivered_seq(&self) -> Option<i64> {
+        let pending = self.pending.as_ref().map(PendingTrigger::first_seq);
+        self.active_seq.into_iter().chain(pending).min()
+    }
 }
 
 struct DynamicConcurrencyGate {
@@ -711,11 +733,7 @@ impl DispatcherRunner {
         let guard = self.scopes.lock().await;
         let min_inflight = guard
             .values()
-            .flat_map(|s| {
-                s.active_seq
-                    .into_iter()
-                    .chain(s.pending.as_ref().map(|p| p.message.seq))
-            })
+            .filter_map(ScopeQueueState::first_undelivered_seq)
             .min();
         match min_inflight {
             Some(seq) => poll_cursor.min(seq.saturating_sub(1)),
@@ -1074,8 +1092,7 @@ impl DispatcherRunner {
                 entry.pending = Some(trigger);
                 None
             } else {
-                entry.running = true;
-                entry.active_seq = Some(trigger.message.seq);
+                entry.activate(&trigger);
                 Some(trigger)
             }
         };
@@ -1220,8 +1237,16 @@ async fn run_scope_loop(
 ) {
     let mut current = Some(first_trigger);
     while let Some(trigger) = current {
-        let outcome =
-            execute_single_trigger(&agent, &trigger, &worker_id, &cwd, &worktree_root).await;
+        let outcome = execute_single_trigger(
+            &agent,
+            &trigger,
+            &worker_id,
+            &cwd,
+            &worktree_root,
+            &scopes,
+            &scope_map_key,
+        )
+        .await;
 
         let mut guard = scopes.lock().await;
         if outcome == TriggerOutcome::Requeue {
@@ -1240,7 +1265,7 @@ async fn run_scope_loop(
         }
         if let Some(state) = guard.get_mut(&scope_map_key) {
             if let Some(next) = state.pending.take() {
-                state.active_seq = Some(next.message.seq);
+                state.activate(&next);
                 current = Some(next);
             } else {
                 state.running = false;
@@ -1432,6 +1457,8 @@ async fn execute_single_trigger(
     worker_id: &str,
     cwd: &Path,
     worktree_root: &Path,
+    scopes: &ScopeQueueMap,
+    scope_map_key: &ScopeMapKey,
 ) -> TriggerOutcome {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
@@ -1565,6 +1592,9 @@ async fn execute_single_trigger(
         } else {
             TriggerOutcome::Done
         };
+    }
+    if let Some(state) = scopes.lock().await.get_mut(scope_map_key) {
+        state.claimed(trigger);
     }
     let (Some(mut route), Some(run)) = (outcome.route, outcome.run) else {
         return TriggerOutcome::Done;
@@ -2169,6 +2199,62 @@ fn utc_day_start_rfc3339() -> String {
     let ts = now_rfc3339();
     let date_prefix = ts.get(..10).unwrap_or("1970-01-01");
     format!("{date_prefix}T00:00:00.000Z")
+}
+
+#[cfg(test)]
+mod scope_queue_tests {
+    use bridge_core::{AgentRole, MessageSource};
+
+    use super::*;
+
+    fn trigger(seq: i64, coalesced_seqs: Vec<i64>) -> PendingTrigger {
+        PendingTrigger {
+            message: Message {
+                seq,
+                project_slug: "penny".to_string(),
+                channel: "general".to_string(),
+                author_id: "zane".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Admin),
+                body: "@opus-mac go".to_string(),
+                mentions: vec!["opus-mac".to_string()],
+                source: MessageSource::Web,
+                external_ref: None,
+                pinned: false,
+                reads: Vec::new(),
+                created_at: now_utc().to_string(),
+            },
+            scope: ResolvedScope {
+                scope_key: "channel:general".to_string(),
+                reply_channel: "general".to_string(),
+            },
+            human_triggered: true,
+            escalate_worktree: false,
+            allow_approval_gated_merge: false,
+            lead_roster: None,
+            coalesced_seqs,
+        }
+    }
+
+    #[test]
+    fn a_batch_is_redelivered_from_its_oldest_message_until_it_is_claimed() {
+        let mut state = ScopeQueueState::default();
+        assert_eq!(state.first_undelivered_seq(), None);
+
+        let batch = trigger(12, vec![11]);
+        state.pending = Some(batch.clone());
+        assert_eq!(state.first_undelivered_seq(), Some(11));
+
+        state.pending = None;
+        state.activate(&batch);
+        assert_eq!(state.first_undelivered_seq(), Some(11));
+
+        state.claimed(&batch);
+        assert_eq!(state.first_undelivered_seq(), Some(12));
+
+        state.pending = Some(trigger(14, vec![13]));
+        assert_eq!(state.first_undelivered_seq(), Some(12));
+    }
 }
 
 #[cfg(test)]

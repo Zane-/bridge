@@ -99,6 +99,8 @@ async fn handle_post(
         .get(DISPATCHED_RUN_HEADER)
         .filter(|_| caller.dispatched)
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
         .map(str::to_string);
     let incoming_session = headers
         .get(MCP_SESSION_HEADER_LOWER)

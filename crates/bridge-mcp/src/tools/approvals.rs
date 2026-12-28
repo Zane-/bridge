@@ -88,6 +88,7 @@ pub(super) async fn handle_approval_request(
             ttl_secs: args.ttl_secs,
             post_message: true,
             source: caller.message_source(),
+            session_run_id: caller.dispatched_run_id.clone(),
         })
         .await?;
 

@@ -787,6 +787,9 @@ pub struct CreateApproval {
     /// Originating transport for the linked request message.
     #[serde(default = "default_approval_source")]
     pub source: MessageSource,
+    /// The run a dispatched session named when raising the card. Never read from a request body.
+    #[serde(skip)]
+    pub session_run_id: Option<String>,
 }
 
 /// Deserializes a field so that "absent" (`None`) and explicit `null` (`Some(None)`) differ.

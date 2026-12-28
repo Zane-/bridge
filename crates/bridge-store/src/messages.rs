@@ -217,7 +217,7 @@ pub(crate) fn insert_message_in_tx(
 }
 
 /// [`insert_message_in_tx`] for a dispatched session that named the run it is serving.
-fn insert_session_message_in_tx(
+pub(crate) fn insert_session_message_in_tx(
     tx: &Connection,
     input: PostMessage,
     session_run_id: Option<&str>,

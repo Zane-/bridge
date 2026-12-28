@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
 use crate::state::{McpCaller, McpState};
-use crate::tools::{parse_args, require_non_empty, resolve_actor};
+use crate::tools::{parse_args, require_non_empty, resolve_self_actor};
 
 pub(crate) fn project_get_tool_definition() -> ToolDefinition {
     ToolDefinition {
@@ -167,7 +167,8 @@ pub(crate) async fn handle_thread_create(
     let args: ThreadCreateArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let title = require_non_empty("title", &args.title)?;
-    let author_id = resolve_actor(args.author_id, caller, "author_id")?;
+    // The opening post counts as coming from this handle's person, so it can't be someone else's.
+    let author_id = resolve_self_actor(args.author_id, caller, "author_id")?;
     let category = args.category.and_then(|c| {
         let trimmed = c.trim().to_ascii_lowercase();
         if trimmed.is_empty() {

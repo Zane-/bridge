@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
-use crate::routes::{clean_opt, extract_caller, resolve_actor};
+use crate::routes::{clean_opt, extract_caller, resolve_actor, resolve_self_actor};
 use crate::state::AppState;
 
 const THREAD_REPLIES_LIMIT: usize = 200;
@@ -513,7 +513,13 @@ pub async fn create_thread(
 ) -> ApiResult<(StatusCode, Json<ForumThread>)> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
-    let author_id = resolve_actor(body.author_id, &caller)?;
+    // The opening post counts as coming from this handle's person, so it can't be someone else's.
+    let author_id = resolve_self_actor(body.author_id, &caller)?;
+    if author_id.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID) {
+        return Err(ApiError::bad_request(
+            "author 'bridge' is reserved for messages Bridge generates",
+        ));
+    }
 
     let thread = state
         .store

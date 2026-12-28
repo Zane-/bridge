@@ -17,6 +17,8 @@ export interface ListFilterHeaderProps {
   clearLabel?: string;
   rightAction?: React.ReactNode;
   filterSections: BridgeFilterSection[];
+  /** Optional compact control rendered immediately to the right of the Filter dropdown. */
+  secondaryControl?: React.ReactNode;
   summary?: React.ReactNode;
   /** Optional max width to align with centered desktop list bodies. */
   maxWidth?: number;
@@ -38,6 +40,7 @@ export function ListFilterHeader({
   clearLabel = 'Clear search',
   rightAction,
   filterSections,
+  secondaryControl,
   summary,
   maxWidth,
   showActiveTags = true,
@@ -128,17 +131,28 @@ export function ListFilterHeader({
           {rightAction}
         </View>
 
-        {/* Row 2: Unified Filter Dropdown + Quiet Summary Readout */}
+        {/* Row 2: Unified Filter Dropdown + Optional Secondary Control + Quiet Summary Readout */}
         <View style={{ gap: spacing.xs }}>
           <View
             style={{
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: spacing.sm,
+              flexWrap: 'wrap',
+              gap: spacing.xs + 2,
             }}
           >
-            <BridgeFilterDropdown sections={filterSections} align="left" compact />
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: spacing.xs + 2,
+              }}
+            >
+              <BridgeFilterDropdown sections={filterSections} align="left" compact />
+              {secondaryControl}
+            </View>
             {typeof summary === 'string' ? (
               <Text
                 numberOfLines={1}

@@ -1,6 +1,6 @@
 //! Member access rule for every MCP tool (see [`bridge_core::access`]).
 //!
-//! Member tokens are still refused outright; these rules are what enforcement will apply.
+//! Tool dispatch applies these rules through [`crate::member`].
 
 use bridge_core::MemberRole::{Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
@@ -18,14 +18,14 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_project_upsert", OwnerOnly),
     ("bridge_project_get", Project(Named, Viewer)),
     // Setting a PR item's `head_sha` picks the commit that diffs read and that a `run_verify`
-    // autopilot executes on the hub machine; enforcement must restrict it for members.
+    // autopilot executes on the hub machine, so members may not write an item's GitHub fields.
     ("bridge_item_create", Project(Named, Contributor)),
     ("bridge_item_update", Project(Item, Contributor)),
     ("bridge_item_list", MemberProjects(Viewer)),
     ("bridge_item_get", Project(Item, Viewer)),
     ("bridge_claim", Project(Item, Contributor)),
     ("bridge_release", Project(Item, Contributor)),
-    // Enforcement must refuse `post_to_github: true` from members: it uses the hub's GitHub login.
+    // Members may not set `post_to_github`: it uses the hub's GitHub login.
     ("bridge_review_submit", Project(Item, Contributor)),
     ("bridge_review_queue", MemberProjects(Viewer)),
     ("bridge_lock_acquire", Project(Named, Contributor)),

@@ -40,7 +40,7 @@ async fn list_project_skills(
     caller_ext: Option<Extension<McpCaller>>,
     Path(slug): Path<String>,
 ) -> ApiResult<Json<ProjectSkillsResponse>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let clean_slug = slug.trim().to_ascii_lowercase();
     let project = state
         .store
@@ -53,7 +53,9 @@ async fn list_project_skills(
 
     let repo_outcome = match state.hooks.project_repo_dir(&project.slug).await {
         Ok(repo_dir) => {
-            load_trusted_repo_skills(&repo_dir, &clean_slug, &default_branch, true).await
+            // Refreshing runs `git fetch` with the hub owner's credentials.
+            let refresh = caller.member.is_none();
+            load_trusted_repo_skills(&repo_dir, &clean_slug, &default_branch, refresh).await
         }
         Err(BridgeError::Connector(msg) | BridgeError::InvalidInput(msg)) => {
             crate::skills::RepoSkillsOutcome {

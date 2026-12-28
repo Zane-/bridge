@@ -487,6 +487,7 @@ mod tests {
             agent_id: id.to_string(),
             role,
             model: None,
+            member: None,
             dispatched: true,
             dispatched_profile: Some(bridge_core::PermissionProfile::WorktreeEdit),
             dispatched_run_id: None,

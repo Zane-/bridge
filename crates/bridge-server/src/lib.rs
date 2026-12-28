@@ -12,6 +12,7 @@ pub mod error;
 pub mod hooks;
 pub mod http;
 pub mod item_diff;
+mod member_gate;
 pub mod push;
 pub mod releases;
 pub mod review_summary;

@@ -32,7 +32,7 @@ export interface MessageRowProps {
   inlineApprovalMode?: InlineApprovalMode | null;
   onJumpToApprovalSeq?: (seq: number) => void;
   onQuote: (msg: Message) => void;
-  onReply: (msg: Message) => void;
+  onReply?: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
 }
 
@@ -273,12 +273,15 @@ function MessageRowInner({
   onTogglePin,
 }: MessageRowProps) {
   const { colors } = useAppTheme();
-  const { copyText } = useBridgeMedia();
+  const { caller, copyText } = useBridgeMedia();
   const isVerifiedAdmin = item.author_role === 'admin';
   const isVerifiedAgent = item.author_role === 'agent';
+  const isOwnMessage = Boolean(
+    caller?.agent_id && item.author_id.toLowerCase() === caller.agent_id.toLowerCase(),
+  );
 
   const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
-  const handleReply = useCallback(() => onReply(item), [onReply, item]);
+  const handleReply = useCallback(() => onReply?.(item), [onReply, item]);
   const handleTogglePin = useCallback(() => onTogglePin(item), [onTogglePin, item]);
   const handleCopyLink = useCallback(() => {
     void copyText(formatMessageDeepLink(item), `Copied link to #${item.seq}`);
@@ -359,7 +362,7 @@ function MessageRowInner({
             pinned={Boolean(item.pinned)}
             pinBusy={pinBusy}
             onQuote={handleQuote}
-            onReply={handleReply}
+            onReply={!isOwnMessage && onReply ? handleReply : undefined}
             onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
           />
@@ -435,7 +438,7 @@ function MessageRowInner({
             pinned={Boolean(item.pinned)}
             pinBusy={pinBusy}
             onQuote={handleQuote}
-            onReply={handleReply}
+            onReply={!isOwnMessage && onReply ? handleReply : undefined}
             onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
           />

@@ -1116,6 +1116,17 @@ impl std::fmt::Debug for CreatedToken {
     }
 }
 
+/// What joining with an invite code created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedeemedInvite {
+    /// The new member.
+    pub member: crate::Member,
+    /// Their role on the invite's project.
+    pub membership: crate::ProjectMembership,
+    /// Their sign-in token. The plaintext cannot be read back later.
+    pub token: CreatedToken,
+}
+
 /// Input for [`BridgeStore::update_notification_prefs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateNotificationPreferences {
@@ -1199,6 +1210,14 @@ pub trait BridgeStore: Send + Sync {
 
     /// Lists all known agents with computed `online` status.
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>>;
+
+    /// Lists the hub owner's agents: [`BridgeStore::list_agents`] without members' handles.
+    ///
+    /// The hub picks from these when it chooses whom to wake, because anyone who joins can
+    /// register an agent with any model.
+    async fn list_owner_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        self.list_agents().await
+    }
 
     // --- Work items ---
 
@@ -2193,7 +2212,17 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Returns the invite for a code, unless it is unknown, expired or revoked.
+    /// Creates a member from an unused invite code, with the invite's role on its project and a
+    /// sign-in token for the chosen handle. The code then stops working. Nothing is written if
+    /// any part fails, so a refused handle leaves the invite usable.
+    async fn redeem_invite(&self, input: crate::RedeemInvite) -> BridgeResult<RedeemedInvite> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "redeem_invite is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Returns the invite for a code, unless it is unknown, used, expired or revoked.
     async fn find_active_invite(&self, code: &str) -> BridgeResult<Option<crate::ProjectInvite>> {
         let _ = code;
         Ok(None)

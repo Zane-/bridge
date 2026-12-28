@@ -1025,7 +1025,7 @@ async fn select_round_mentions(
     {
         return Vec::new();
     }
-    let agents = state.store.list_agents().await.unwrap_or_default();
+    let agents = state.store.list_owner_agents().await.unwrap_or_default();
     let agent_settings = state
         .store
         .list_agent_dispatch_settings()

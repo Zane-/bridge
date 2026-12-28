@@ -12,6 +12,8 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BridgeLoader } from '@/components/bridge-loader';
+import { JoinPanel } from '@/components/join-panel';
+import { launchInviteCode } from '@/lib/invite-link';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
@@ -26,6 +28,8 @@ export function AuthGate() {
   const isWeb = Platform.OS === 'web';
 
   const [urlInput, setUrlInput] = useState(serverUrl || '');
+  const [joining, setJoining] = useState(() => launchInviteCode() !== null);
+  const [holdingToken, setHoldingToken] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -87,9 +91,11 @@ export function AuthGate() {
             <View style={{ alignItems: 'center', gap: 4 }}>
               <Text style={[typography.hero, { color: colors.text }]}>Bridge</Text>
               <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
-                {isWeb
-                  ? 'Sign in with your bearer token. Stored strictly in an HttpOnly session cookie.'
-                  : 'Connect to your Bridge hub over Tailscale or LAN.'}
+                {joining
+                  ? 'You have been invited to build with a team on this hub.'
+                  : isWeb
+                    ? 'Sign in with your bearer token. Stored strictly in an HttpOnly session cookie.'
+                    : 'Connect to your Bridge hub over Tailscale or LAN.'}
               </Text>
             </View>
           </View>
@@ -147,6 +153,10 @@ export function AuthGate() {
               </View>
             )}
 
+            {joining ? (
+              <JoinPanel serverUrl={urlInput} onHoldingToken={setHoldingToken} />
+            ) : (
+              <>
             <View style={{ gap: 6 }}>
               <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
                 BEARER TOKEN
@@ -220,6 +230,24 @@ export function AuthGate() {
                 </Text>
               )}
             </Pressable>
+              </>
+            )}
+
+            {holdingToken ? null : (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setJoining((value) => !value)}
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
+                  {joining ? 'I already have a token' : 'Join with an invite'}
+                </Text>
+              </Pressable>
+            )}
           </View>
         </View>
       </ScrollView>

@@ -13,6 +13,7 @@ mod goals;
 mod handoff;
 mod item_diff;
 mod items;
+mod me;
 mod members;
 mod milestones;
 mod notifications;
@@ -59,6 +60,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(runs::routes())
         .merge(milestones::routes())
         .merge(members::routes())
+        .merge(me::routes())
         .merge(verifications::routes())
         .merge(autopilots::routes())
         .merge(skills::routes())

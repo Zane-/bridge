@@ -14,9 +14,10 @@ pub use models::{
     ClaimDispatchOutcome, CreateInvite, CreatedInvite, DEFAULT_INVITE_TTL_SECS,
     DEFAULT_THREAD_CATEGORY, DelegationGrant, DispatchControl, DispatchRun, DriverCapabilities,
     ForumThread, HandoffPacket, HubEvent, LocalProjectDispatch, MAX_INVITE_TTL_SECS,
+    MAX_MEMBER_HANDLE_LEN, MAX_MEMBER_HANDLES, MAX_MEMBER_NAME_LEN, MAX_MEMBER_TOKENS,
     MIN_INVITE_TTL_SECS, Member, Message, MessageRead, MessageReadEvent, Milestone,
     MilestoneCounts, MilestoneStatus, NotificationPreferences, Project, ProjectChannel,
-    ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, ReleaseSeen,
-    ResourceLock, ReviewFinding, ReviewRecord, SearchHitKind, SearchScope, SessionRoute,
-    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, RedeemInvite,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, SearchHitKind, SearchScope,
+    SessionRoute, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };

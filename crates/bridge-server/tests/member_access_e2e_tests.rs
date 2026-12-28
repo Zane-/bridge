@@ -571,6 +571,8 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         ),
         ("bridge_post", json!(["beta", "general", "hi"])),
         ("bridge_register", json!({ "display_name": "owner-bot" })),
+        // A member's own name is their choice, so it must not reach mention matching either.
+        ("bridge_register", json!({ "display_name": "Sam Doe" })),
         ("bridge_project_get", json!({ "slug": "beta" })),
         (
             "bridge_goal_link",
@@ -621,7 +623,7 @@ async fn a_member_works_in_their_project_and_loses_it_with_the_role() -> Result<
     let session = hub.server.mcp_initialize(&hub.sam).await?;
     let channel = format!("item:{}", hub.alpha.item);
     for (name, arguments) in [
-        ("bridge_register", json!({ "display_name": "Sam Doe" })),
+        ("bridge_register", json!({})),
         ("bridge_claim", json!({ "item_id": hub.alpha.item })),
         (
             "bridge_post",

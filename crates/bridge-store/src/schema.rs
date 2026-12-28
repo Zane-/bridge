@@ -233,7 +233,9 @@ CREATE TABLE IF NOT EXISTS project_invites (
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    redeemed_at TEXT,
+    redeemed_member_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_project_invites_project
@@ -710,8 +712,134 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_project_settings_columns(conn)?;
     ensure_token_columns(conn)?;
     ensure_goal_checkin_columns(conn)?;
+    ensure_invite_columns(conn)?;
     ensure_search_fts(conn)?;
+    ensure_shared_projects(conn)?;
     Ok(())
+}
+
+/// Ensures `project_invites` tables written before codes could be redeemed record who used them.
+fn ensure_invite_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "project_invites")?;
+    for column in ["redeemed_at", "redeemed_member_id"] {
+        if !columns.contains(column) {
+            conn.execute(
+                &format!("ALTER TABLE project_invites ADD COLUMN {column} TEXT"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err("add project_invites column", &err))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remembers the places used by projects that have had a member, marks every project using one of
+/// them as shared, and clears the origin of what the hub had already posted there. Safe to run again.
+const MARK_SHARED_SQL: &str = "
+INSERT INTO shared_places (place)
+SELECT DISTINCT place FROM project_places
+WHERE project_slug IN (SELECT project_slug FROM shared_projects WHERE had_member = 1)
+  AND place NOT IN (SELECT place FROM shared_places);
+
+INSERT INTO shared_projects (project_slug, had_member)
+SELECT DISTINCT project_slug, 0 FROM project_places
+WHERE place IN (SELECT place FROM shared_places)
+  AND project_slug NOT IN (SELECT project_slug FROM shared_projects);
+
+UPDATE messages SET origin_json = NULL
+WHERE source = 'system' AND origin_json IS NOT NULL
+  AND LOWER(project_slug) IN (SELECT project_slug FROM shared_projects);
+";
+
+/// Keeps track of which projects a member could have had a hand in, so that removing them or
+/// repointing a project doesn't forget it. Slugs are kept in lowercase.
+///
+/// A project's places are its repository (the hub's default when it names none) and the absolute
+/// checkout paths in its `codepaths`. Checkouts named only in `dispatch.toml` aren't seen here.
+fn ensure_shared_projects(conn: &Connection) -> BridgeResult<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS shared_projects (
+            project_slug TEXT PRIMARY KEY NOT NULL,
+            had_member INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS shared_places (place TEXT PRIMARY KEY NOT NULL);
+        CREATE TABLE IF NOT EXISTS hub_default_repo (repo TEXT NOT NULL);
+
+        CREATE VIEW IF NOT EXISTS project_places (project_slug, place) AS
+        SELECT LOWER(slug), 'repo:' || LOWER(repo) FROM (
+            SELECT slug, COALESCE(
+                NULLIF(TRIM(repo, char(32, 9, 10, 11, 12, 13)), ''),
+                (SELECT repo FROM hub_default_repo)
+            ) AS repo
+            FROM projects
+        ) WHERE repo IS NOT NULL
+        UNION ALL
+        SELECT LOWER(p.slug),
+            'path:' || LOWER(RTRIM(TRIM(path.value, char(32, 9, 10, 11, 12, 13)), '/'))
+        FROM projects AS p, json_each(p.codepaths_json) AS path
+        WHERE TRIM(path.value, char(32, 9, 10, 11, 12, 13)) LIKE '/%';
+
+        CREATE TRIGGER IF NOT EXISTS shared_on_membership AFTER INSERT ON project_memberships BEGIN
+            INSERT INTO shared_projects (project_slug, had_member)
+            SELECT LOWER(new.project_slug), 1
+            WHERE LOWER(new.project_slug) NOT IN (SELECT project_slug FROM shared_projects);
+            UPDATE shared_projects SET had_member = 1
+            WHERE project_slug = LOWER(new.project_slug);
+            {MARK_SHARED_SQL}
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS shared_on_project AFTER INSERT ON projects BEGIN
+            {MARK_SHARED_SQL}
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS shared_on_places AFTER UPDATE OF repo, codepaths_json ON projects
+        WHEN old.repo IS NOT new.repo OR old.codepaths_json IS NOT new.codepaths_json BEGIN
+            {MARK_SHARED_SQL}
+        END;
+
+        {BACKFILL_SHARED_SQL}
+        {MARK_SHARED_SQL}"
+    ))
+    .map_err(|err| map_sqlite_err("record shared projects", &err))
+}
+
+/// Projects that show a member has been there, including members removed before this was recorded.
+const BACKFILL_SHARED_SQL: &str = "
+WITH member_handles AS (
+    SELECT LOWER(agent_id) AS handle FROM api_tokens WHERE member_id IS NOT NULL
+),
+had AS (
+    SELECT LOWER(project_slug) AS slug FROM project_memberships
+    UNION SELECT LOWER(project_slug) FROM delegated_branches
+    UNION SELECT LOWER(project_slug) FROM dispatch_runs
+        WHERE json_array_length(origin_json, '$.member_ids') > 0
+    UNION SELECT LOWER(project_slug) FROM messages
+        WHERE LOWER(author_id) IN (SELECT handle FROM member_handles)
+    UNION SELECT LOWER(project_slug) FROM work_items
+        WHERE LOWER(author_id) IN (SELECT handle FROM member_handles)
+    UNION SELECT LOWER(project_slug) FROM forum_threads
+        WHERE LOWER(author_id) IN (SELECT handle FROM member_handles)
+)
+INSERT INTO shared_projects (project_slug, had_member)
+SELECT slug, 1 FROM had WHERE true
+ON CONFLICT (project_slug) DO UPDATE SET had_member = 1;
+";
+
+/// Records the repository that projects naming none are synced with (`--github-repo`).
+pub(crate) fn set_default_repo(conn: &mut Connection, repo: Option<&str>) -> BridgeResult<()> {
+    let tx = conn
+        .transaction()
+        .map_err(|err| map_sqlite_err("begin set_default_repo tx", &err))?;
+    tx.execute("DELETE FROM hub_default_repo", [])
+        .map_err(|err| map_sqlite_err("clear default repo", &err))?;
+    if let Some(repo) = repo.map(str::trim).filter(|r| !r.is_empty()) {
+        tx.execute("INSERT INTO hub_default_repo (repo) VALUES (?1)", [repo])
+            .map_err(|err| map_sqlite_err("record default repo", &err))?;
+    }
+    tx.execute_batch(MARK_SHARED_SQL)
+        .map_err(|err| map_sqlite_err("mark shared projects", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_default_repo tx", &err))
 }
 
 /// Ensures `goals` gains `checkin_reset_round` and `goal_checkins` gains `decision_applied_at`.

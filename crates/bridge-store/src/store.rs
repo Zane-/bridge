@@ -17,10 +17,10 @@ use bridge_core::{
     HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
     MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
     Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite,
-    ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
-    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
-    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
+    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode,
+    StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
     UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
     UpdateThread, UpsertProject, WorkItem, WorkQueueHandout, WorkQueueShift, is_expired,
     now_rfc3339, now_utc, rfc3339_after_secs_from,
@@ -117,6 +117,16 @@ impl SqliteStore {
             .map_err(|err| map_sqlite_err("open in-memory sqlite db", &err))?;
         debug!("opened in-memory sqlite bridge store");
         Self::from_connection(conn)
+    }
+
+    /// Records the repository that projects naming none are synced with, so that hub messages in
+    /// them are treated as sharing it.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::Storage`] if the write fails.
+    pub async fn set_default_repo(&self, repo: Option<String>) -> BridgeResult<()> {
+        self.with_conn(move |conn| schema::set_default_repo(conn, repo.as_deref()))
+            .await
     }
 
     /// Persists a message, then runs the live side effects of a new one.
@@ -299,6 +309,11 @@ impl BridgeStore for SqliteStore {
 
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
         self.with_conn(|conn| projects::list_agents(conn)).await
+    }
+
+    async fn list_owner_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        self.with_conn(|conn| projects::list_owner_agents(conn))
+            .await
     }
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
@@ -1638,6 +1653,11 @@ impl BridgeStore for SqliteStore {
     async fn revoke_invite(&self, invite_id: &str) -> BridgeResult<ProjectInvite> {
         let invite_id = invite_id.to_string();
         self.with_conn(move |conn| invites::revoke_invite(conn, &invite_id))
+            .await
+    }
+
+    async fn redeem_invite(&self, input: RedeemInvite) -> BridgeResult<RedeemedInvite> {
+        self.with_conn(move |conn| invites::redeem_invite(conn, &input))
             .await
     }
 

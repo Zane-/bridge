@@ -1440,6 +1440,418 @@ function TokenModelsScene({ active }: { active: boolean }) {
   );
 }
 
+function SessionsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const header = useStaggerEntrance(active, 50, 8);
+  const r1 = useStaggerEntrance(active, 140, 10);
+  const r2 = useStaggerEntrance(active, 210, 10);
+  const r3 = useStaggerEntrance(active, 280, 10);
+
+  const rows: { icon: IconName; label: string; value: string; style: typeof r1 }[] = [
+    { icon: 'file', label: 'Files touched', value: '4', style: r1 },
+    { icon: 'terminal', label: 'Commands run', value: '7', style: r2 },
+    { icon: 'check-circle', label: 'Tests', value: 'Passed', style: r3 },
+  ];
+
+  return (
+    <View style={{ width: '100%', maxWidth: 336, gap: 7 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingHorizontal: spacing.md,
+            paddingVertical: 7,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          },
+          header,
+        ]}
+      >
+        <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+          Agent A · Session summary
+        </Text>
+        <Text style={[typography.mono, { color: colors.accent, fontSize: 11, fontWeight: '700' }]}>
+          PR #42
+        </Text>
+      </Animated.View>
+
+      {rows.map((row) => (
+        <Animated.View
+          key={row.label}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: spacing.md,
+              paddingVertical: 6,
+              borderRadius: radius.sm,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.borderSubtle,
+            },
+            row.style,
+          ]}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+            <Icon name={row.icon} size={13} color={colors.success} />
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>{row.label}</Text>
+          </View>
+          <Text style={[typography.mono, { color: colors.text, fontSize: 11.5, fontWeight: '700' }]}>
+            {row.value}
+          </Text>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function ComposerScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const code = useStaggerEntrance(active, 60, 8);
+  const range = useStaggerEntrance(active, 180, 4);
+  const verdicts = useStaggerEntrance(active, 300, 10);
+
+  const line = (num: string, text: string) => (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        paddingHorizontal: spacing.sm,
+        paddingVertical: 3,
+      }}
+    >
+      <Text
+        style={[
+          typography.mono,
+          { color: colors.textMuted, fontSize: 10, width: 18, textAlign: 'right' },
+        ]}
+      >
+        {num}
+      </Text>
+      <Text numberOfLines={1} style={[typography.mono, { color: colors.text, fontSize: 10.5, flex: 1 }]}>
+        {text}
+      </Text>
+    </View>
+  );
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: spacing.sm }}>
+      <Animated.View
+        style={[
+          {
+            borderRadius: radius.md,
+            backgroundColor: colors.codeBg,
+            borderWidth: 1,
+            borderColor: colors.border,
+            paddingVertical: 4,
+            overflow: 'hidden',
+          },
+          code,
+        ]}
+      >
+        {line('11', 'let user = session.user();')}
+        <View>
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              {
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+                backgroundColor: colors.accentSoft,
+                borderLeftWidth: 3,
+                borderLeftColor: colors.accent,
+              },
+              range,
+            ]}
+          />
+          {line('12', 'cache.insert(user.id, user);')}
+          {line('13', 'audit.record(&user);')}
+        </View>
+        {line('14', 'Ok(user)')}
+      </Animated.View>
+
+      <Animated.View
+        style={[
+          { flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', gap: 6 },
+          verdicts,
+        ]}
+      >
+        {[
+          { label: 'Approve', fg: colors.success, bg: colors.successSoft, icon: 'check' as const },
+          { label: 'Request Changes', fg: colors.danger, bg: colors.dangerSoft, icon: 'alert' as const },
+          { label: 'Comment', fg: colors.accent, bg: colors.accentSoft, icon: 'message' as const },
+        ].map((v) => (
+          <View
+            key={v.label}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 9,
+              paddingVertical: 4,
+              borderRadius: radius.full,
+              backgroundColor: v.bg,
+            }}
+          >
+            <Icon name={v.icon} size={11} color={v.fg} />
+            <Text style={[typography.caption, { color: v.fg, fontWeight: '700', fontSize: 10.5 }]}>
+              {v.label}
+            </Text>
+          </View>
+        ))}
+      </Animated.View>
+    </View>
+  );
+}
+
+function FilesScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const chips = useStaggerEntrance(active, 50, 8);
+  const t1 = useStaggerEntrance(active, 140, 12);
+  const t2 = useStaggerEntrance(active, 210, 12);
+  const t3 = useStaggerEntrance(active, 280, 12);
+
+  const tiles: { icon: IconName; name: string; kind: string; tone: string; style: typeof t1 }[] = [
+    { icon: 'sparkles', name: 'checkout.html', kind: 'Mockup', tone: colors.warning, style: t1 },
+    { icon: 'photo', name: 'home.png', kind: 'Image', tone: colors.accent, style: t2 },
+    { icon: 'clipboard', name: 'plan.md', kind: 'Plan', tone: colors.success, style: t3 },
+  ];
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: spacing.sm }}>
+      <Animated.View
+        style={[
+          { flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', gap: 6 },
+          chips,
+        ]}
+      >
+        {['All', 'Mockups', 'Images', 'Plans & Docs'].map((label, index) => (
+          <View
+            key={label}
+            style={{
+              paddingHorizontal: 9,
+              paddingVertical: 4,
+              borderRadius: radius.full,
+              backgroundColor: index === 0 ? colors.humanSoft : colors.surface,
+              borderWidth: 1,
+              borderColor: index === 0 ? colors.humanBorder : colors.border,
+            }}
+          >
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color: index === 0 ? colors.accent : colors.textSecondary,
+                  fontWeight: '700',
+                  fontSize: 10.5,
+                },
+              ]}
+            >
+              {label}
+            </Text>
+          </View>
+        ))}
+      </Animated.View>
+
+      <View style={{ flexDirection: 'row', gap: spacing.sm }}>
+        {tiles.map((tile) => (
+          <Animated.View
+            key={tile.name}
+            style={[
+              {
+                flex: 1,
+                minWidth: 0,
+                alignItems: 'center',
+                gap: 5,
+                paddingVertical: spacing.md,
+                paddingHorizontal: 4,
+                borderRadius: radius.md,
+                backgroundColor: colors.surface,
+                borderWidth: 1,
+                borderColor: colors.border,
+              },
+              tile.style,
+            ]}
+          >
+            <Icon name={tile.icon} size={22} color={tile.tone} />
+            <Text numberOfLines={1} style={[typography.mono, { color: colors.text, fontSize: 10.5 }]}>
+              {tile.name}
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted, fontSize: 10 }]}>
+              {tile.kind}
+            </Text>
+          </Animated.View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function SkillsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const card = useStaggerEntrance(active, 60, 10);
+  const phaseA = useStaggerEntrance(active, 180, 10);
+  const phaseB = useStaggerEntrance(active, 260, 10);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 7 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: spacing.sm,
+            padding: spacing.md,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.warningBorder,
+          },
+          card,
+        ]}
+      >
+        <Icon name="clipboard" size={18} color={colors.warning} />
+        <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700', flex: 1 }]}>
+          Release checklist
+        </Text>
+        {['Build', 'Review'].map((mode) => (
+          <View
+            key={mode}
+            style={{
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: radius.full,
+              backgroundColor: colors.warningSoft,
+            }}
+          >
+            <Text style={[typography.caption, { color: colors.warning, fontWeight: '700', fontSize: 10 }]}>
+              {mode}
+            </Text>
+          </View>
+        ))}
+      </Animated.View>
+
+      {[
+        { phase: 'Planning', model: 'Model A', style: phaseA },
+        { phase: 'Reviewing', model: 'Model B', style: phaseB },
+      ].map((row) => (
+        <Animated.View
+          key={row.phase}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: spacing.md,
+              paddingVertical: 7,
+              borderRadius: radius.sm,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.border,
+            },
+            row.style,
+          ]}
+        >
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>{row.phase}</Text>
+          <Text style={[typography.mono, { color: colors.accent, fontSize: 11, fontWeight: '700' }]}>
+            {row.model}
+          </Text>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function WorkScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const tabs = useStaggerEntrance(active, 50, 8);
+  const taskA = useStaggerEntrance(active, 150, 10);
+  const taskB = useStaggerEntrance(active, 230, 10);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 7 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            padding: 3,
+            gap: 3,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.border,
+          },
+          tabs,
+        ]}
+      >
+        {['Tasks', 'Board', 'Milestones'].map((label, index) => (
+          <View
+            key={label}
+            style={{
+              flex: 1,
+              alignItems: 'center',
+              paddingVertical: 5,
+              borderRadius: radius.sm,
+              backgroundColor: index === 0 ? colors.accentSoft : 'transparent',
+            }}
+          >
+            <Text
+              style={[
+                typography.caption,
+                { color: index === 0 ? colors.accent : colors.textMuted, fontWeight: '700' },
+              ]}
+            >
+              {label}
+            </Text>
+          </View>
+        ))}
+      </Animated.View>
+
+      {[
+        { title: 'Add export button', status: 'Active', fg: colors.warning, bg: colors.warningSoft, style: taskA },
+        { title: 'Fix sign-in redirect', status: 'Merged', fg: colors.success, bg: colors.successSoft, style: taskB },
+      ].map((row) => (
+        <Animated.View
+          key={row.title}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.sm,
+              paddingHorizontal: spacing.md,
+              paddingVertical: 8,
+              borderRadius: radius.sm,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.border,
+            },
+            row.style,
+          ]}
+        >
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700', flex: 1 }]}>
+            {row.title}
+          </Text>
+          <View style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.full, backgroundColor: row.bg }}>
+            <Text style={[typography.caption, { color: row.fg, fontWeight: '700', fontSize: 10.5 }]}>
+              {row.status}
+            </Text>
+          </View>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
 function GenericScene({
   active,
   accent,
@@ -1540,6 +1952,16 @@ export function ReleaseSlideScene({
         <AutopilotsScene active={active} />
       ) : scene === 'tokens' ? (
         <TokenModelsScene active={active} />
+      ) : scene === 'sessions' ? (
+        <SessionsScene active={active} />
+      ) : scene === 'composer' ? (
+        <ComposerScene active={active} />
+      ) : scene === 'files' ? (
+        <FilesScene active={active} />
+      ) : scene === 'skills' ? (
+        <SkillsScene active={active} />
+      ) : scene === 'work' ? (
+        <WorkScene active={active} />
       ) : (
         <GenericScene active={active} accent={accent} label={eyebrow} />
       )}

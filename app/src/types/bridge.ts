@@ -1002,6 +1002,11 @@ export type ReleaseScene =
   | 'verify'
   | 'autopilots'
   | 'tokens'
+  | 'sessions'
+  | 'composer'
+  | 'files'
+  | 'skills'
+  | 'work'
   | 'generic';
 
 export interface ReleaseHighlight {

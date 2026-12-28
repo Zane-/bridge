@@ -157,13 +157,12 @@ pub(crate) async fn handle_project_upsert(
     let args: ProjectUpsertArgs = parse_args(raw)?;
     let slug = require_non_empty("slug", &args.slug)?;
     let name = require_non_empty("name", &args.name)?;
-    let default_branch = match args.default_branch {
-        Some(branch) if !branch.trim().is_empty() => branch.trim().to_string(),
-        _ => "main".to_string(),
-    };
     let discord_webhook_url =
         authorize_and_validate_webhook(state, caller, &slug, args.discord_webhook_url).await?;
     let repo = authorize_project_repo(state.store.as_ref(), caller, &slug, args.repo).await?;
+    let default_branch =
+        authorize_project_default_branch(state.store.as_ref(), caller, &slug, args.default_branch)
+            .await?;
     let codepaths =
         authorize_project_codepaths(state.store.as_ref(), caller, &slug, args.codepaths).await?;
 
@@ -210,6 +209,44 @@ pub async fn authorize_project_repo(
     }
     let current = store.get_project(slug.trim()).await?.and_then(|p| p.repo);
     if current.as_deref().unwrap_or_default().trim() == requested.trim() {
+        // Not written back, so a concurrent admin change can't be undone by a stale value.
+        Ok(None)
+    } else {
+        Err(BridgeError::Forbidden)
+    }
+}
+
+/// Checks who may set `project.default_branch` and returns the value to store (`None` keeps the
+/// current branch on update, or falls back to `"main"` on create).
+///
+/// Trusted repository skills, new worktrees, and local diffs are anchored to `default_branch`, so
+/// only admins may change it (or create a project with a non-`"main"` default branch). Other
+/// callers may omit it, leave it blank, or send back the current value unchanged.
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] when a non-admin would change `default_branch`, or a store
+/// error.
+pub async fn authorize_project_default_branch(
+    store: &dyn BridgeStore,
+    caller: &McpCaller,
+    slug: &str,
+    requested: Option<String>,
+) -> BridgeResult<Option<String>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if caller.role == AgentRole::Admin {
+        return Ok(Some(trimmed.to_string()));
+    }
+    let current = store
+        .get_project(slug.trim())
+        .await?
+        .map_or_else(|| "main".to_string(), |p| p.default_branch);
+    if current.trim() == trimmed {
         // Not written back, so a concurrent admin change can't be undone by a stale value.
         Ok(None)
     } else {

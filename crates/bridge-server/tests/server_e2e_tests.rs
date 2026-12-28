@@ -834,6 +834,108 @@ async fn rest_project_codepaths_can_only_be_set_changed_reordered_or_cleared_by_
     }
 }
 
+#[tokio::test]
+async fn rest_project_default_branch_admin_only_and_preserved_when_omitted() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, agent) = srv
+        .mint_token("neon-agent", AgentRole::Agent)
+        .await
+        .unwrap();
+    let (_, admin) = srv
+        .mint_token("zane-admin", AgentRole::Admin)
+        .await
+        .unwrap();
+    let no_branch = json!({ "slug": "penny", "name": "Penny" });
+    let with_branch =
+        |branch: &str| json!({ "slug": "penny", "name": "Penny", "default_branch": branch });
+
+    // (token, body, expected status, stored default_branch; None while no project exists)
+    let steps = [
+        (&agent, with_branch("develop"), StatusCode::FORBIDDEN, None),
+        (
+            &agent,
+            no_branch.clone(),
+            StatusCode::OK,
+            Some(json!("main")),
+        ),
+        (
+            &agent,
+            with_branch("main"),
+            StatusCode::OK,
+            Some(json!("main")),
+        ),
+        (
+            &agent,
+            with_branch("bridge/neon-agent/evil"),
+            StatusCode::FORBIDDEN,
+            Some(json!("main")),
+        ),
+        (
+            &admin,
+            with_branch("develop"),
+            StatusCode::OK,
+            Some(json!("develop")),
+        ),
+        (
+            &agent,
+            with_branch("main"),
+            StatusCode::FORBIDDEN,
+            Some(json!("develop")),
+        ),
+        (
+            &agent,
+            with_branch("bridge/neon-agent/evil"),
+            StatusCode::FORBIDDEN,
+            Some(json!("develop")),
+        ),
+        (
+            &agent,
+            with_branch(" develop "),
+            StatusCode::OK,
+            Some(json!("develop")),
+        ),
+        (
+            &agent,
+            no_branch.clone(),
+            StatusCode::OK,
+            Some(json!("develop")),
+        ),
+        (&admin, no_branch, StatusCode::OK, Some(json!("develop"))),
+        (
+            &admin,
+            with_branch("release"),
+            StatusCode::OK,
+            Some(json!("release")),
+        ),
+    ];
+    for (idx, (token, body, status, stored)) in steps.into_iter().enumerate() {
+        assert_eq!(
+            srv.post_status("/api/projects", Some(token), body)
+                .await
+                .unwrap(),
+            status,
+            "step {idx}"
+        );
+        if let Some(branch) = stored {
+            let project = srv
+                .get_json("/api/projects/penny", Some(token))
+                .await
+                .unwrap();
+            assert_eq!(project["default_branch"], branch, "step {idx}");
+        } else {
+            assert_eq!(
+                srv.get_status("/api/projects/penny", Some(token))
+                    .await
+                    .unwrap(),
+                StatusCode::NOT_FOUND,
+                "step {idx}"
+            );
+        }
+    }
+}
+
 async fn login_with_session_cookie(srv: &TestServer, token: &str) -> anyhow::Result<String> {
     let login = srv
         .client

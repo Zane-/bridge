@@ -67,12 +67,24 @@ impl BridgeStore for InMemoryStore {
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {
         let mut g = self.lock();
         g.next_id += 1;
+        let existing_branch = g
+            .projects
+            .get(&input.slug)
+            .map(|p| p.default_branch.clone());
+        let default_branch = input
+            .default_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing_branch)
+            .unwrap_or_else(|| "main".to_string());
         let project = Project {
             id: format!("proj-{}", g.next_id),
             slug: input.slug.clone(),
             name: input.name,
             repo: input.repo,
-            default_branch: input.default_branch,
+            default_branch,
             goal: input.goal.unwrap_or_default(),
             codepaths: input.codepaths.unwrap_or_default(),
             conventions: input.conventions.unwrap_or_default(),

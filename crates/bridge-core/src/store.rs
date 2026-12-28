@@ -99,10 +99,6 @@ pub struct CreateAttachment {
     pub data: Vec<u8>,
 }
 
-fn default_branch() -> String {
-    "main".to_string()
-}
-
 /// Returns the channel name used for replies to a [`ForumThread`] (`"thread:<id>"`).
 #[must_use]
 pub fn thread_channel(thread_id: &str) -> String {
@@ -119,9 +115,10 @@ pub struct UpsertProject {
     /// Optional `owner/repo` slug for GitHub integration.
     #[serde(default)]
     pub repo: Option<String>,
-    /// Default git branch (defaults to `"main"`).
-    #[serde(default = "default_branch")]
-    pub default_branch: String,
+    /// Optional default git branch (new projects default to `"main"`; omitted updates keep the
+    /// stored branch).
+    #[serde(default)]
+    pub default_branch: Option<String>,
     /// Optional high-level project goal or mission statement.
     #[serde(default)]
     pub goal: Option<String>,

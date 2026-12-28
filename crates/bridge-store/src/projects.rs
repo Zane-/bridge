@@ -122,10 +122,16 @@ fn update_existing_project(
     existing: Project,
     slug: String,
     name: String,
-    default_branch: String,
     input: UpsertProject,
 ) -> BridgeResult<Project> {
     let repo = input.repo.or(existing.repo);
+    let default_branch = input
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(existing.default_branch);
     let goal = input.goal.unwrap_or(existing.goal);
     let codepaths = input.codepaths.unwrap_or(existing.codepaths);
     let conventions = input.conventions.unwrap_or(existing.conventions);
@@ -176,11 +182,17 @@ fn insert_new_project(
     conn: &Connection,
     slug: String,
     name: String,
-    default_branch: String,
     input: UpsertProject,
 ) -> BridgeResult<Project> {
     let id = Uuid::new_v4().to_string();
     let created_at = now_rfc3339();
+    let default_branch = input
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
     let goal = input.goal.unwrap_or_default();
     let codepaths = input.codepaths.unwrap_or_default();
     let conventions = input.conventions.unwrap_or_default();
@@ -232,23 +244,15 @@ fn insert_new_project(
 pub(crate) fn upsert_project(conn: &mut Connection, input: UpsertProject) -> BridgeResult<Project> {
     let slug = require_non_empty("slug", &input.slug)?.to_string();
     let name = require_non_empty("name", &input.name)?.to_string();
-    let default_branch = {
-        let trimmed = input.default_branch.trim();
-        if trimmed.is_empty() {
-            "main".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    };
 
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin upsert_project tx", &err))?;
 
     let project = if let Some(existing) = fetch_project_by_slug(&tx, &slug)? {
-        update_existing_project(&tx, existing, slug, name, default_branch, input)?
+        update_existing_project(&tx, existing, slug, name, input)?
     } else {
-        insert_new_project(&tx, slug, name, default_branch, input)?
+        insert_new_project(&tx, slug, name, input)?
     };
 
     tx.commit()

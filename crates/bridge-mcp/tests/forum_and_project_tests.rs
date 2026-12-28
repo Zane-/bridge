@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bridge_core::{
-    AgentRole, BridgeStore, CreateThread, MessageSource, PostMessage, thread_channel,
+    AgentRole, BridgeError, BridgeStore, CreateThread, MessageSource, PostMessage, UpsertProject,
+    thread_channel,
 };
-use bridge_mcp::{BridgeHooks, McpState};
+use bridge_mcp::{BridgeHooks, McpState, authorize_project_codepaths};
 use common::{MockStore, RecordingHooks, call_tool, make_caller, spawn_mcp_server};
 use serde_json::json;
 
@@ -404,6 +405,176 @@ async fn project_repo_can_only_be_set_changed_or_cleared_by_admins() {
             assert_eq!(body["code"], "forbidden", "step {idx}");
         }
     }
+}
+
+#[tokio::test]
+async fn project_codepaths_can_only_be_set_changed_reordered_or_cleared_by_admins() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (agent_addr, _h1) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("neon-mac", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let (admin_addr, _h2) =
+        spawn_mcp_server(state, Some(make_caller("zane-admin", AgentRole::Admin)))
+            .await
+            .unwrap();
+    let client = reqwest::Client::new();
+    let agent = format!("http://{agent_addr}");
+    let admin = format!("http://{admin_addr}");
+    let no_paths = json!({ "slug": "penny", "name": "Penny" });
+    let with_paths =
+        |paths: Vec<&str>| json!({ "slug": "penny", "name": "Penny", "codepaths": paths });
+    let initial = vec!["/srv/penny", "https://github.com/acme/penny"];
+
+    // (base URL, arguments, expected codepaths; None when the call must be forbidden)
+    let steps = [
+        (&agent, with_paths(vec!["/srv/penny"]), None),
+        (&agent, no_paths.clone(), Some(json!([]))),
+        (&agent, with_paths(vec![]), Some(json!([]))),
+        (&agent, with_paths(vec!["/srv/penny"]), None),
+        (&admin, with_paths(initial.clone()), Some(json!(initial))),
+        (&agent, with_paths(vec!["/srv/private"]), None),
+        (
+            &agent,
+            with_paths(vec!["https://github.com/acme/penny", "/srv/penny"]),
+            None,
+        ),
+        (
+            &agent,
+            with_paths(vec![
+                "/srv/penny",
+                "https://github.com/acme/penny",
+                "/srv/extra",
+            ]),
+            None,
+        ),
+        (&agent, with_paths(vec![]), None),
+        (
+            &agent,
+            with_paths(vec![" /srv/penny ", "https://github.com/acme/penny"]),
+            Some(json!(initial)),
+        ),
+        (&agent, no_paths, Some(json!(initial))),
+        (
+            &admin,
+            with_paths(vec!["/srv/other"]),
+            Some(json!(["/srv/other"])),
+        ),
+        (&admin, with_paths(vec![]), Some(json!([]))),
+    ];
+    for (idx, (base, args, expected)) in steps.into_iter().enumerate() {
+        let (is_err, body) = call_tool(&client, base, "bridge_project_upsert", args)
+            .await
+            .unwrap();
+        if let Some(paths) = expected {
+            assert!(!is_err, "step {idx}: {body}");
+            assert_eq!(body["codepaths"], paths, "step {idx}");
+        } else {
+            assert!(is_err, "step {idx}: {body}");
+            assert_eq!(body["code"], "forbidden", "step {idx}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn authorize_project_codepaths_enforces_admin_rbac_without_http() {
+    let store = MockStore::new();
+    let agent = make_caller("neon-mac", AgentRole::Agent);
+    let admin = make_caller("zane-admin", AgentRole::Admin);
+    let vec_of = |items: &[&str]| Some(items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+
+    // Non-admin creating a project may omit or pass an empty list, but not paths.
+    assert_eq!(
+        authorize_project_codepaths(&store, &agent, "penny", None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authorize_project_codepaths(&store, &agent, "penny", vec_of(&[]))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        authorize_project_codepaths(&store, &agent, "penny", vec_of(&["/srv/penny"])).await,
+        Err(BridgeError::Forbidden)
+    ));
+
+    // Admin sets initial codepaths.
+    let initial = vec_of(&["/srv/penny", "https://github.com/acme/penny"]).unwrap();
+    assert_eq!(
+        authorize_project_codepaths(&store, &admin, "penny", Some(initial.clone()))
+            .await
+            .unwrap(),
+        Some(initial.clone())
+    );
+    store
+        .upsert_project(UpsertProject {
+            slug: "penny".to_string(),
+            name: "Penny".to_string(),
+            repo: None,
+            default_branch: "main".to_string(),
+            goal: None,
+            codepaths: Some(initial.clone()),
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await
+        .unwrap();
+
+    // Non-admin may omit or echo the unchanged list (returns None so concurrent edits stick).
+    assert_eq!(
+        authorize_project_codepaths(&store, &agent, " penny ", None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authorize_project_codepaths(
+            &store,
+            &agent,
+            " penny ",
+            vec_of(&[" /srv/penny ", "https://github.com/acme/penny"])
+        )
+        .await
+        .unwrap(),
+        None
+    );
+
+    // Non-admin cannot replace, reorder, append, or clear.
+    for denied in [
+        vec_of(&["/srv/private"]),
+        vec_of(&["https://github.com/acme/penny", "/srv/penny"]),
+        vec_of(&["/srv/penny", "https://github.com/acme/penny", "/srv/extra"]),
+        vec_of(&[]),
+    ] {
+        assert!(
+            matches!(
+                authorize_project_codepaths(&store, &agent, "penny", denied).await,
+                Err(BridgeError::Forbidden)
+            ),
+            "expected Forbidden"
+        );
+    }
+
+    // Admin may replace or clear.
+    assert_eq!(
+        authorize_project_codepaths(&store, &admin, "penny", vec_of(&["/srv/other"]))
+            .await
+            .unwrap(),
+        vec_of(&["/srv/other"])
+    );
+    assert_eq!(
+        authorize_project_codepaths(&store, &admin, "penny", vec_of(&[]))
+            .await
+            .unwrap(),
+        vec_of(&[])
+    );
 }
 
 #[tokio::test]

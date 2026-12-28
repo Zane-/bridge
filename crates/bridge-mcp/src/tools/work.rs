@@ -164,6 +164,8 @@ pub(crate) async fn handle_project_upsert(
     let discord_webhook_url =
         authorize_and_validate_webhook(state, caller, &slug, args.discord_webhook_url).await?;
     let repo = authorize_project_repo(state.store.as_ref(), caller, &slug, args.repo).await?;
+    let codepaths =
+        authorize_project_codepaths(state.store.as_ref(), caller, &slug, args.codepaths).await?;
 
     let mut project = state
         .store
@@ -173,7 +175,7 @@ pub(crate) async fn handle_project_upsert(
             repo,
             default_branch,
             goal: args.goal,
-            codepaths: args.codepaths,
+            codepaths,
             conventions: args.conventions,
             discord_channel_id: args.discord_channel_id,
             discord_webhook_url,
@@ -208,6 +210,44 @@ pub async fn authorize_project_repo(
     }
     let current = store.get_project(slug.trim()).await?.and_then(|p| p.repo);
     if current.as_deref().unwrap_or_default().trim() == requested.trim() {
+        // Not written back, so a concurrent admin change can't be undone by a stale value.
+        Ok(None)
+    } else {
+        Err(BridgeError::Forbidden)
+    }
+}
+
+/// Checks who may set `project.codepaths` and returns the value to store (`None` keeps the current
+/// list).
+///
+/// When `dispatch.toml` omits `repo_path`, `project.codepaths` selects which local git checkout
+/// the hub reads and operates on, so only admins may set, change, reorder or clear it. Other
+/// callers may omit it or send back the current list unchanged.
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] when a non-admin would change `codepaths`, or a store error.
+pub async fn authorize_project_codepaths(
+    store: &dyn BridgeStore,
+    caller: &McpCaller,
+    slug: &str,
+    requested: Option<Vec<String>>,
+) -> BridgeResult<Option<Vec<String>>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    if caller.role == AgentRole::Admin {
+        return Ok(Some(requested));
+    }
+    let current = store
+        .get_project(slug.trim())
+        .await?
+        .map_or_default(|p| p.codepaths);
+    let unchanged = current.len() == requested.len()
+        && current
+            .iter()
+            .zip(requested.iter())
+            .all(|(a, b)| a.trim() == b.trim());
+    if unchanged {
         // Not written back, so a concurrent admin change can't be undone by a stale value.
         Ok(None)
     } else {

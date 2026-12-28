@@ -735,6 +735,105 @@ async fn rest_project_repo_can_only_be_set_changed_or_cleared_by_admins() {
     }
 }
 
+#[tokio::test]
+async fn rest_project_codepaths_can_only_be_set_changed_reordered_or_cleared_by_admins() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, agent) = srv
+        .mint_token("neon-agent", AgentRole::Agent)
+        .await
+        .unwrap();
+    let (_, admin) = srv
+        .mint_token("zane-admin", AgentRole::Admin)
+        .await
+        .unwrap();
+    let no_paths = json!({ "slug": "penny", "name": "Penny" });
+    let with_paths =
+        |paths: Vec<&str>| json!({ "slug": "penny", "name": "Penny", "codepaths": paths });
+    let initial = vec!["/srv/penny", "https://github.com/acme/penny"];
+
+    // (token, body, expected status, stored codepaths; None while no project exists)
+    let steps = [
+        (
+            &agent,
+            with_paths(vec!["/srv/penny"]),
+            StatusCode::FORBIDDEN,
+            None,
+        ),
+        (&agent, no_paths.clone(), StatusCode::OK, Some(json!([]))),
+        (&agent, with_paths(vec![]), StatusCode::OK, Some(json!([]))),
+        (
+            &agent,
+            with_paths(vec!["/srv/penny"]),
+            StatusCode::FORBIDDEN,
+            Some(json!([])),
+        ),
+        (
+            &admin,
+            with_paths(initial.clone()),
+            StatusCode::OK,
+            Some(json!(initial)),
+        ),
+        (
+            &agent,
+            with_paths(vec!["/srv/private"]),
+            StatusCode::FORBIDDEN,
+            Some(json!(initial)),
+        ),
+        (
+            &agent,
+            with_paths(vec!["https://github.com/acme/penny", "/srv/penny"]),
+            StatusCode::FORBIDDEN,
+            Some(json!(initial)),
+        ),
+        (
+            &agent,
+            with_paths(vec![]),
+            StatusCode::FORBIDDEN,
+            Some(json!(initial)),
+        ),
+        (
+            &agent,
+            with_paths(vec![" /srv/penny ", "https://github.com/acme/penny"]),
+            StatusCode::OK,
+            Some(json!(initial)),
+        ),
+        (&agent, no_paths, StatusCode::OK, Some(json!(initial))),
+        (
+            &admin,
+            with_paths(vec!["/srv/other"]),
+            StatusCode::OK,
+            Some(json!(["/srv/other"])),
+        ),
+        (&admin, with_paths(vec![]), StatusCode::OK, Some(json!([]))),
+    ];
+    for (idx, (token, body, status, stored)) in steps.into_iter().enumerate() {
+        assert_eq!(
+            srv.post_status("/api/projects", Some(token), body)
+                .await
+                .unwrap(),
+            status,
+            "step {idx}"
+        );
+        if let Some(paths) = stored {
+            let project = srv
+                .get_json("/api/projects/penny", Some(token))
+                .await
+                .unwrap();
+            assert_eq!(project["codepaths"], paths, "step {idx}");
+        } else {
+            assert_eq!(
+                srv.get_status("/api/projects/penny", Some(token))
+                    .await
+                    .unwrap(),
+                StatusCode::NOT_FOUND,
+                "step {idx}"
+            );
+        }
+    }
+}
+
 async fn login_with_session_cookie(srv: &TestServer, token: &str) -> anyhow::Result<String> {
     let login = srv
         .client

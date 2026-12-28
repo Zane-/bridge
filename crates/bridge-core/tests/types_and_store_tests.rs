@@ -268,6 +268,7 @@ fn domain_structs_and_hub_events_round_trip_json() {
         created_at: "2026-12-26T04:50:44.000Z".to_string(),
         revoked_at: None,
         model: None,
+        member_id: None,
     };
     assert_eq!(
         serde_json::from_str::<TokenRecord>(&serde_json::to_string(&token).unwrap()).unwrap(),
@@ -503,6 +504,7 @@ fn store_review_lock_message_and_token_dtos_round_trip() {
             created_at: "2026-12-26T04:50:44.000Z".to_string(),
             revoked_at: None,
             model: None,
+            member_id: None,
         },
         plaintext: "brg_abcdef0123456789abcdef0123456789abcdef01234567".to_string(),
     };
@@ -626,6 +628,7 @@ fn created_token_debug_redacts_plaintext_secret() {
             created_at: "2026-12-26T04:50:44.000Z".to_string(),
             revoked_at: None,
             model: None,
+            member_id: None,
         },
         plaintext: "brg_0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
     };

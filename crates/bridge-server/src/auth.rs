@@ -221,6 +221,7 @@ pub async fn create_session(
     }
 
     match state.store.authenticate_token(token).await {
+        Ok(Some(record)) if record.member_id.is_some() => member_access_disabled_response(),
         Ok(Some(record)) => {
             let cookie_str = build_session_cookie(token, SESSION_COOKIE_MAX_AGE_SECS, secure);
             let mut resp = (
@@ -285,6 +286,7 @@ pub async fn auth_middleware(
     };
 
     match state.store.authenticate_token(token).await {
+        Ok(Some(record)) if record.member_id.is_some() => member_access_disabled_response(),
         Ok(Some(record)) => {
             req.extensions_mut()
                 .insert(McpCaller::new(record.agent_id, record.role).with_model(record.model));
@@ -327,6 +329,19 @@ pub fn require_admin(caller: &McpCaller) -> Result<(), ApiError> {
     } else {
         Err(ApiError(BridgeError::Forbidden))
     }
+}
+
+/// Member tokens are refused everywhere until routes and tools declare which project role they
+/// need; the hub's global roles would otherwise give a member access to every project.
+fn member_access_disabled_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "member access is not enabled on this hub yet",
+            "code": "forbidden",
+        })),
+    )
+        .into_response()
 }
 
 fn unauthorized_response(message: &str) -> Response {

@@ -97,12 +97,12 @@ pub use types::{
     ApprovalState, AttachmentMeta, ChatSearchHit, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
     DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
     DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
-    ItemKind, ItemStatus, LocalProjectDispatch, Message, MessageRead, MessageReadEvent,
-    MessageSource, Milestone, MilestoneCounts, MilestoneStatus, NotificationPreferences,
-    PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel, ProjectDispatchSettings,
-    PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    ItemKind, ItemStatus, LocalProjectDispatch, Member, MemberRole, Message, MessageRead,
+    MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
+    NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectMembership, PushDevice, ReleaseSeen, ResourceLock,
+    ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute,
+    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };
 pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,

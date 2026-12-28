@@ -1,6 +1,13 @@
 import { Image } from 'expo-image';
 import * as Notifications from 'expo-notifications';
-import { DarkTheme, DefaultTheme, Stack, ThemeProvider, useRouter } from 'expo-router';
+import {
+  DarkTheme,
+  DefaultTheme,
+  Stack,
+  ThemeProvider,
+  usePathname,
+  useRouter,
+} from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useCallback, useEffect, useRef } from 'react';
@@ -15,7 +22,6 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { ComposerBubbleMenuProvider } from '@/components/composer-bubble-menu';
 import { FilesViewModal } from '@/components/files-view-modal';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
-import { RunInspectorModal } from '@/components/run-inspector-modal';
 import { SelectTextProvider } from '@/components/select-text-modal';
 import { ToastHost } from '@/components/toast-host';
 import { WhatsNewModal } from '@/components/whats-new-modal';
@@ -36,15 +42,42 @@ configureForegroundNotificationHandler();
 function AppNavigator() {
   const { colors, mode } = useAppTheme();
   const router = useRouter();
+  const pathname = usePathname();
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
   const {
     authPhase,
     activeProject,
     activeProjectSlug,
     selectProject,
     setActiveChannel,
+    inspectedRunId,
+    inspectedRunNonce,
+    closeRunInspector,
     openedFileAttachment,
     closeFileAttachment,
   } = useBridgeStore();
+
+  const prevPathnameRef = useRef(pathname);
+  useEffect(() => {
+    const prev = prevPathnameRef.current;
+    prevPathnameRef.current = pathname;
+    if (prev === '/run-inspector' && pathname !== '/run-inspector') {
+      closeRunInspector();
+    }
+  }, [closeRunInspector, pathname]);
+
+  const lastHandledRunNonceRef = useRef(inspectedRunNonce);
+  useEffect(() => {
+    if (inspectedRunNonce === lastHandledRunNonceRef.current) return;
+    lastHandledRunNonceRef.current = inspectedRunNonce;
+    if (!inspectedRunId) return;
+    if (pathnameRef.current === '/run-inspector') {
+      router.setParams({ id: inspectedRunId });
+    } else {
+      router.push(`/run-inspector?id=${encodeURIComponent(inspectedRunId)}` as never);
+    }
+  }, [inspectedRunId, inspectedRunNonce, router]);
 
   useEffect(() => {
     if (authPhase !== 'authenticated' || Platform.OS === 'web') return undefined;
@@ -172,12 +205,15 @@ function AppNavigator() {
               options={{ presentation: 'modal' }}
             />
             <Stack.Screen
+              name="run-inspector"
+              options={{ presentation: 'modal' }}
+            />
+            <Stack.Screen
               name="hub"
               options={{ presentation: 'modal' }}
             />
           </Stack>
           <QuickRefSheet />
-          <RunInspectorModal />
           <WhatsNewModal />
           <FilesViewModal
             visible={openedFileAttachment !== null}

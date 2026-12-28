@@ -135,6 +135,71 @@ async fn the_admin_lists_members_changes_roles_and_revokes_access() -> Result<()
 }
 
 #[tokio::test]
+async fn only_the_hub_admin_may_grant_work_on_the_owners_agents() -> Result<()> {
+    let server = server_with_project().await?;
+    let (_, owner_token) = server.mint_token("owner", AgentRole::Admin).await?;
+    let (_, agent_token) = server.mint_token("owner-bot", AgentRole::Agent).await?;
+    let owner = Some(owner_token.as_str());
+    let sam = server.store.create_member("Sam").await?;
+    server
+        .store
+        .set_project_membership(&sam.id, "alpha", MemberRole::Admin)
+        .await?;
+    let sams = server
+        .store
+        .create_member_token(
+            &sam.id,
+            CreateToken {
+                name: "Sam".to_string(),
+                agent_id: "sam".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?
+        .plaintext;
+    let list = "/api/projects/alpha/delegation";
+    let grant = format!("{list}/{}", sam.id);
+
+    // Neither the owner's agent nor a project Admin can grant it.
+    for token in [&agent_token, &sams] {
+        let refused = server
+            .client
+            .put(server.url(&grant))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+
+    let set = server
+        .client
+        .put(server.url(&grant))
+        .bearer_auth(&owner_token)
+        .send()
+        .await?;
+    assert_eq!(set.status(), StatusCode::OK);
+    let grants = server.get_json(list, owner).await?;
+    assert_eq!(grants[0]["member_id"], json!(sam.id));
+
+    assert_eq!(server.delete_status(&grant, owner).await?, StatusCode::OK);
+    assert_eq!(
+        server.delete_status(&grant, owner).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(server.get_json(list, owner).await?, json!([]));
+
+    let missing = server
+        .client
+        .put(server.url(&format!("/api/projects/nope/delegation/{}", sam.id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_the_hub_admin_may_manage_invites_and_members() -> Result<()> {
     let server = server_with_project().await?;
     let (_, agent_token) = server.mint_token("owner-bot", AgentRole::Agent).await?;

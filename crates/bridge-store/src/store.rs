@@ -12,10 +12,10 @@ use bridge_core::{
     ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
     CreateApproval, CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread,
     CreateToken, CreatedInvite, CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
-    DecideApproval, DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
-    ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member,
-    MemberRole, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
-    Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
+    DispatchRunFilter, ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
+    MAX_TYPING_TTL_SECS, Member, MemberRole, Message, MessageReadEvent, MessageSource, Milestone,
+    NotificationPreferences, Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
     ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
     RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
     ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
@@ -31,9 +31,9 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, dispatch, files, goal_checkins, goals, invites, items,
-    locks, members, messages, milestones, notifications, origin, projects, releases, reviews, runs,
-    schema, search, skills, threads, tokens, verifications,
+    approvals, attachments, autopilots, delegation, dispatch, files, goal_checkins, goals, invites,
+    items, locks, members, messages, milestones, notifications, origin, projects, releases,
+    reviews, runs, schema, search, skills, threads, tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -1498,6 +1498,35 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<CreatedToken> {
         let member_id = member_id.to_string();
         self.with_conn(move |conn| tokens::create_member_token(conn, &member_id, &input))
+            .await
+    }
+
+    async fn set_delegation_grant(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<DelegationGrant> {
+        let (member_id, slug) = (member_id.to_string(), project_slug.to_string());
+        self.with_conn(move |conn| delegation::set_grant(conn, &member_id, &slug))
+            .await
+    }
+
+    async fn remove_delegation_grant(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<bool> {
+        let (member_id, slug) = (member_id.to_string(), project_slug.to_string());
+        self.with_conn(move |conn| delegation::remove_grant(conn, &member_id, &slug))
+            .await
+    }
+
+    async fn list_delegation_grants(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<DelegationGrant>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| delegation::list_grants(conn, &slug))
             .await
     }
 

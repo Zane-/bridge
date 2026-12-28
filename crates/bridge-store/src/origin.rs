@@ -8,20 +8,32 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::helpers::{decode_json, encode_json, map_sqlite_err};
 
-/// The person a handle belongs to: the member holding it, otherwise the hub owner. Revoked tokens
-/// count, because a member's handle stays theirs.
-fn person_of(conn: &Connection, handle: &str) -> BridgeResult<Origin> {
-    let member: Option<String> = conn
-        .query_row(
-            "SELECT member_id FROM api_tokens
-             WHERE LOWER(agent_id) = LOWER(?1) AND member_id IS NOT NULL
-             LIMIT 1",
-            params![handle],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|err| map_sqlite_err("look up handle owner", &err))?;
-    Ok(member.map_or_else(Origin::owner, Origin::member))
+/// The member holding a handle; `None` means it is the hub owner's. Revoked tokens count, because
+/// a member's handle stays theirs.
+pub(crate) fn member_of(conn: &Connection, handle: &str) -> BridgeResult<Option<String>> {
+    conn.query_row(
+        "SELECT member_id FROM api_tokens
+         WHERE LOWER(agent_id) = LOWER(?1) AND member_id IS NOT NULL
+         LIMIT 1",
+        params![handle],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("look up handle owner", &err))
+}
+
+/// What a session serving `origin` says as `handle`: a member's agent adds its member. The owner's
+/// agents add nobody, so a member's request stays theirs when it is passed back.
+fn carried_by(
+    conn: &Connection,
+    handle: &str,
+    origin: Option<Origin>,
+) -> BridgeResult<Option<Origin>> {
+    let member = member_of(conn, handle)?;
+    Ok(origin.map(|origin| match member {
+        Some(member) => origin.through_member(member),
+        None => origin,
+    }))
 }
 
 /// The `origin_json` column value; `NULL` stands for an unrecorded origin.
@@ -90,8 +102,8 @@ fn of_active_runs(conn: &Connection, agent_id: &str) -> BridgeResult<Option<Orig
 /// The origin to record on a new message.
 ///
 /// A dispatched session speaks for whoever started the turn it is serving, and never for more
-/// than the person who owns its handle. Hub-generated and externally mirrored messages have no
-/// person behind them that the hub can verify.
+/// than the person who owns its handle. A direct post is from that person. Hub-generated and
+/// externally mirrored messages have no person behind them that the hub can verify.
 pub(crate) fn for_new_message(
     conn: &Connection,
     author_id: &str,
@@ -104,22 +116,25 @@ pub(crate) fn for_new_message(
         }
         (_, Some(run_id)) => of_run(conn, run_id, author_id)?,
         (MessageSource::Dispatched, None) => of_active_runs(conn, author_id)?,
-        (MessageSource::Web | MessageSource::Mcp, None) => Some(Origin::owner()),
+        (MessageSource::Web | MessageSource::Mcp, None) => {
+            let person = member_of(conn, author_id)?.map_or_else(Origin::owner, Origin::member);
+            return Ok(Some(person));
+        }
     };
-    Ok(Origin::least(Some(person_of(conn, author_id)?), session))
+    carried_by(conn, author_id, session)
 }
 
-/// The origin to record on a claimed run: the least of every message that triggered it, limited
-/// to the person who owns the agent.
+/// The origin to record on a claimed run: the least of every message that triggered it, carried
+/// by the agent's own person.
 pub(crate) fn for_claim(
     conn: &Connection,
     agent_id: &str,
     trigger_seq: i64,
     coalesced_seqs: &[i64],
 ) -> BridgeResult<Option<Origin>> {
-    let mut least = Some(person_of(conn, agent_id)?);
-    for &seq in std::iter::once(&trigger_seq).chain(coalesced_seqs) {
+    let mut least = of_message(conn, trigger_seq)?;
+    for &seq in coalesced_seqs {
         least = Origin::least(least, of_message(conn, seq)?);
     }
-    Ok(least)
+    carried_by(conn, agent_id, least)
 }

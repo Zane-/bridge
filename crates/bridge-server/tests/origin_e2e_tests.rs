@@ -101,6 +101,11 @@ impl Hub {
         Origin::member(&self.sam_id)
     }
 
+    /// What a session that can't name its run is recorded as: either of the two may be behind it.
+    fn owner_and_sam(&self) -> Option<Origin> {
+        Origin::least(Some(Origin::owner()), Some(self.sams()))
+    }
+
     async fn origin(&self, seq: i64) -> Result<Option<Origin>> {
         Ok(self.server.store.message_origin(seq).await?)
     }
@@ -219,7 +224,7 @@ async fn origin_follows_a_turn_over_http_and_cannot_be_supplied() -> Result<()> 
         let unnamed = hub.post(&hub.opus, no_run).await?;
         assert_eq!(
             hub.origin(unnamed).await?,
-            Some(hub.sams()),
+            hub.owner_and_sam(),
             "run {no_run:?}"
         );
     }
@@ -272,7 +277,7 @@ async fn approval_cards_and_merge_audits_keep_the_sessions_run() -> Result<()> {
 
     let unnamed = hub.merge_card(None).await?;
     let seq = unnamed["message_seq"].as_i64().context("message_seq")?;
-    assert_eq!(hub.origin(seq).await?, Some(hub.sams()));
+    assert_eq!(hub.origin(seq).await?, hub.owner_and_sam());
     let run_id = Some(hub.owners_run_id());
     let card = hub.merge_card(run_id).await?;
     let seq = card["message_seq"].as_i64().context("message_seq")?;

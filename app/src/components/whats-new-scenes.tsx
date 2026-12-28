@@ -2110,28 +2110,32 @@ function GoalAutonomyScene({ active }: { active: boolean }) {
 function MembersScene({ active }: { active: boolean }) {
   const { colors } = useAppTheme();
   const cardA = useStaggerEntrance(active, 70, 12);
-  const cardB = useStaggerEntrance(active, 160, 12);
-  const cardC = useStaggerEntrance(active, 250, 12);
+  const cardB = useStaggerEntrance(active, 130, 12);
+  const cardC = useStaggerEntrance(active, 190, 12);
+  const cardD = useStaggerEntrance(active, 250, 12);
 
   const roles = [
     { name: 'Owner', scope: 'All controls', icon: 'shield' as IconName, fg: colors.accent, bg: colors.accentSoft, border: colors.accentBorder, style: cardA },
-    { name: 'Contributor', scope: 'Chat & work', icon: 'user' as IconName, fg: colors.success, bg: colors.successSoft, border: colors.successBorder, style: cardB },
-    { name: 'Viewer', scope: 'Read only', icon: 'lock' as IconName, fg: colors.textSecondary, bg: colors.neutralSoft, border: colors.border, style: cardC },
+    { name: 'Admin', scope: 'Approves cards', icon: 'check-circle' as IconName, fg: colors.warning, bg: colors.warningSoft, border: colors.warningBorder, style: cardB },
+    { name: 'Contributor', scope: 'Chat & work', icon: 'user' as IconName, fg: colors.success, bg: colors.successSoft, border: colors.successBorder, style: cardC },
+    { name: 'Viewer', scope: 'Read only', icon: 'lock' as IconName, fg: colors.textSecondary, bg: colors.neutralSoft, border: colors.border, style: cardD },
   ];
 
+  // Two per row: four abreast would truncate "Contributor" on a phone.
   return (
-    <View style={{ width: '100%', maxWidth: 340, flexDirection: 'row', gap: spacing.sm }}>
+    <View style={{ width: '100%', maxWidth: 340, flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
       {roles.map((role) => (
         <Animated.View
           key={role.name}
           style={[
             {
-              flex: 1,
+              flexBasis: '45%',
+              flexGrow: 1,
               minWidth: 0,
+              flexDirection: 'row',
               alignItems: 'center',
-              gap: 6,
-              paddingVertical: spacing.md,
-              paddingHorizontal: spacing.xs,
+              gap: spacing.sm,
+              padding: spacing.sm,
               borderRadius: radius.md,
               backgroundColor: colors.surface,
               borderWidth: 1,
@@ -2152,12 +2156,14 @@ function MembersScene({ active }: { active: boolean }) {
           >
             <Icon name={role.icon} size={17} color={role.fg} />
           </View>
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-            {role.name}
-          </Text>
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 10 }]}>
-            {role.scope}
-          </Text>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              {role.name}
+            </Text>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 10 }]}>
+              {role.scope}
+            </Text>
+          </View>
         </Animated.View>
       ))}
     </View>

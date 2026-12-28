@@ -130,12 +130,12 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
           {
             label: 'Invites, roles & your own agents',
             detail:
-              'Send expiring Viewer or Contributor links, manage memberships per project, and let teammates connect their own agent tokens under My agents.',
+              'Send expiring Viewer or Contributor links, manage memberships per project, and let teammates connect their own agent tokens under My agents. A project Admin can also approve that project’s cards, merges included.',
           },
           {
             label: 'Talk vs. work permissions',
             detail:
-              'Teammates can always chat and review with your agents; flip on “Can give my agents work” per project when you want them to start edit turns.',
+              'Contributors can always chat and review with your agents; flip on “Can give my agents work” per project when you want them to start edit turns.',
           },
           {
             label: 'Session isolation & turn limits',

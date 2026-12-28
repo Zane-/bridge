@@ -323,7 +323,8 @@ fn held_refusal(err: &BridgeError) -> ToolCallResult {
     match err {
         BridgeError::Forbidden => ToolCallResult::error_json(
             "forbidden",
-            "the hub owner did not start this turn, so it reaches only its own project",
+            "the hub owner did not start this turn, so it reaches only its own project, or none \
+             when the hub can't tell which run it is",
             None,
         ),
         other => ToolCallResult::from_bridge_error(other),

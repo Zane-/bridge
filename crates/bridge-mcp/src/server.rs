@@ -226,12 +226,9 @@ async fn handle_get(
     caller_ext: Option<Extension<McpCaller>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let caller = session_caller(&headers, caller_ext);
-    // A turn held to one project reads through tools, so its stream carries no events.
-    let silent = caller.dispatched
-        && !matches!(
-            state.store.session_projects(caller.session()).await,
-            Ok(None)
-        );
+    // Dispatched sessions read through tools, which check every call. The stream can outlive the
+    // turn it was opened in, so it tells them nothing, not even how many events were skipped.
+    let silent = caller.dispatched;
     let member = caller.member.map(|member| member.member_id.clone());
     let store = Arc::clone(&state.store);
     let rx = state.store.subscribe();
@@ -242,9 +239,9 @@ async fn handle_get(
             let store = Arc::clone(&store);
             async move {
                 match item {
+                    _ if silent => Some(None),
                     Ok(hub_event) => {
                         let send = match &member {
-                            _ if silent => false,
                             Some(id) => member_receives(store.as_ref(), id, &hub_event).await?,
                             None => true,
                         };

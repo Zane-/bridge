@@ -370,14 +370,18 @@ async fn reached_projects(
 /// returns through [`crate::reach`].
 ///
 /// # Errors
-/// Returns [`BridgeError::Forbidden`] when the request reaches outside `projects`, or a store
-/// error.
+/// Returns [`BridgeError::Forbidden`] when the request reaches outside `projects` or `projects` is
+/// empty, or a store error.
 pub async fn authorize_held_turn(
     store: &dyn BridgeStore,
     projects: &BTreeSet<String>,
     access: MemberAccess,
     fields: &[(String, Value)],
 ) -> BridgeResult<()> {
+    // Lists that name no project would pass the checks below and still show the agent roster.
+    if projects.is_empty() {
+        return Err(BridgeError::Forbidden);
+    }
     // A match on the hub-wide dedup key returns the other message, whichever project holds it.
     if fields
         .iter()
@@ -389,9 +393,10 @@ pub async fn authorize_held_turn(
         MemberAccess::Project(from, _) => from,
         _ => ProjectFrom::Named,
     };
+    let is_list = matches!(access, MemberAccess::MemberProjects(_));
     let named: Vec<_> = fields
         .iter()
-        .filter(|(key, value)| !is_no_milestone(key, value))
+        .filter(|(key, value)| !(is_list && is_no_milestone(key, value)))
         .cloned()
         .collect();
     let (reached, anchored) = reached_projects(store, from, &named).await?;

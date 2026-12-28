@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use bridge_core::{
     AgentRole, CreateToken, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
@@ -316,5 +318,113 @@ async fn a_session_that_cannot_name_its_run_is_held_by_every_run_it_might_be() -
     claim(&hub, "sam", "secret", "channel:elsewhere", TALK).await?;
     let either = call_dispatched(&hub, (None, TALK), "bridge_project_get", penny).await?;
     assert!(forbidden(&either), "{}", either.1);
+
+    // Reaching nothing closes the lists too: `bridge_who` would still show every agent.
+    for run_id in [Some("not-a-run"), None] {
+        for (name, args) in [
+            ("bridge_who", json!({})),
+            ("bridge_read", json!({})),
+            ("bridge_item_list", json!({})),
+            ("bridge_wait", json!({ "timeout_secs": 1 })),
+        ] {
+            let outcome = call_dispatched(&hub, (run_id, TALK), name, args).await?;
+            assert!(forbidden(&outcome), "{name} {run_id:?}: {}", outcome.1);
+        }
+    }
+    Ok(())
+}
+
+/// Posts to a channel that no claim posts to.
+async fn say(hub: &Hub, project: &str, body: &str) -> Result<()> {
+    hub.srv
+        .store
+        .post_message(PostMessage {
+            project_slug: project.to_string(),
+            channel: "watched".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: body.to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wait_is_held_once_a_members_turn_starts() -> Result<()> {
+    let hub = hub().await?;
+    claim(&hub, "zane", "penny", "channel:owner", TALK).await?;
+
+    let wait = call_dispatched(
+        &hub,
+        (None, TALK),
+        "bridge_wait",
+        json!({ "channel": "watched", "timeout_secs": 20 }),
+    );
+    let events = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        claim(&hub, "sam", "penny", "channel:general", TALK).await?;
+        say(&hub, "secret", "hidden words").await?;
+        say(&hub, "penny", "open words").await
+    };
+    let (woken, posted) = tokio::join!(wait, events);
+    posted?;
+    let (is_error, body) = woken?;
+    assert!(!is_error, "{body}");
+    let text = body.to_string();
+    assert!(
+        text.contains("open words") && !text.contains("hidden words"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dispatched_wait_never_makes_the_dispatcher_stand_down() -> Result<()> {
+    let hub = hub().await?;
+    let run = claim(&hub, "sam", "penny", "channel:general", TALK).await?;
+    let args = json!({ "timeout_secs": 1 });
+
+    // A finished wait stays listed for its grace period, so it would still show here.
+    let session = (Some(run.as_str()), TALK);
+    let (is_error, body) = call_dispatched(&hub, session, "bridge_wait", args.clone()).await?;
+    assert!(!is_error, "{body}");
+    let waiters = hub.srv.store.list_active_waiters(Some("opus-mac")).await?;
+    assert!(waiters.is_empty(), "{waiters:?}");
+
+    // The agent's own session still counts.
+    hub.srv
+        .mcp_tool_call(&hub.opus, &hub.opus_sid, 1, "bridge_wait", args)
+        .await?;
+    let waiters = hub.srv.store.list_active_waiters(Some("opus-mac")).await?;
+    assert_eq!(waiters.len(), 1, "{waiters:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dispatched_sessions_event_stream_stays_silent() -> Result<()> {
+    let hub = hub().await?;
+    // Opened during the owner's turn, when the session could reach every project.
+    claim(&hub, "zane", "penny", "channel:owner", TALK).await?;
+    let mut dispatched = hub
+        .srv
+        .client
+        .get(hub.srv.url("/mcp"))
+        .bearer_auth(&hub.opus)
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .send()
+        .await?;
+    assert_eq!(dispatched.status(), StatusCode::OK);
+    let mut own = hub.srv.open_sse("/mcp", &hub.opus).await?;
+
+    claim(&hub, "sam", "penny", "channel:general", TALK).await?;
+    say(&hub, "secret", "hidden words").await?;
+    // Once the agent's own stream has it, the dispatched one has had its chance.
+    TestServer::read_sse_until(&mut own, &["hidden words"], Duration::from_secs(10)).await?;
+    let sent = tokio::time::timeout(Duration::from_millis(500), dispatched.chunk()).await;
+    assert!(sent.is_err(), "{sent:?}");
     Ok(())
 }

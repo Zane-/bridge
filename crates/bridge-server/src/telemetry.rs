@@ -10,14 +10,14 @@
 use std::collections::BTreeMap;
 
 use bridge_core::{
-    ActiveWaiter, AgentPresence, DispatchRun, DispatchRunState, ItemStatus, Message, ModelFamily,
-    ResourceLock, ReviewRecord, SessionRoute, SessionState, TypingIndicator, WorkItem,
+    ActiveWaiter, AgentPresence, DispatchRun, DispatchRunState, ItemKind, ItemStatus, Message,
+    ModelFamily, ResourceLock, ReviewRecord, SessionRoute, SessionState, TypingIndicator, WorkItem,
     format_timestamp, is_expired, known_model_family, parse_timestamp,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::review_summary::{MarkState, ReviewSummary};
+use crate::review_summary::{MarkState, ReviewBucket, ReviewSummary};
 
 /// Maximum silence window (seconds) before a working run, working route, or held lease
 /// degrades from `working` to `silent` (`stale = true`).
@@ -205,11 +205,20 @@ fn count_pending_reviews_for_agent(
     };
     items
         .iter()
-        .filter(|item| !matches!(item.status, ItemStatus::Merged | ItemStatus::Closed))
         .filter(|item| {
             let Some(summary) = summaries.get(&item.id) else {
                 return false;
             };
+            // Owed only when there is something to review now: a PR out of draft, or another
+            // item put in review, whose next move belongs to a reviewer. Every unreviewed item
+            // has a `Waiting` mark, including backlog tasks and designs.
+            let submitted = item.kind == ItemKind::Pr || item.status == ItemStatus::InReview;
+            if !submitted
+                || summary.is_draft
+                || summary.review_bucket != ReviewBucket::NeedsReviewer
+            {
+                return false;
+            }
             let mark = if slot == "neon" {
                 &summary.review_marks.neon
             } else {
@@ -601,6 +610,7 @@ mod tests {
     use jiff::SignedDuration;
 
     use super::*;
+    use crate::review_summary::compute_review_summary;
 
     fn sample_agent(id: &str, model: &str, last_seen: Timestamp) -> AgentPresence {
         AgentPresence {
@@ -766,6 +776,69 @@ mod tests {
         assert_eq!(results[2].state, DerivedAgentState::Listening);
         assert!(results[2].listening);
         assert!(!results[2].stale);
+    }
+
+    #[test]
+    fn reviews_owed_counts_only_work_that_is_waiting_for_a_reviewer() {
+        let now = parse_timestamp("2026-12-26T22:00:00Z").unwrap();
+        let item = |id: &str, kind, status, head_sha: Option<&str>| WorkItem {
+            id: id.to_string(),
+            project_slug: "bridge".to_string(),
+            external_id: None,
+            title: id.to_string(),
+            kind,
+            status,
+            priority: bridge_core::Priority::P2,
+            description: String::new(),
+            author_id: "opus-mac".to_string(),
+            author_model: Some("claude-opus-4-6".to_string()),
+            assignee_id: None,
+            claimed_at: None,
+            lease_expires_at: None,
+            lease_note: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: head_sha.map(ToString::to_string),
+            checks_status: None,
+            is_draft: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            created_at: format_timestamp(now),
+            updated_at: format_timestamp(now),
+        };
+        let sha = Some("1111111111111111111111111111111111111111");
+        let mut draft = item("draft-pr", ItemKind::Pr, ItemStatus::InReview, sha);
+        draft.is_draft = true;
+        let items = [
+            item("open-pr", ItemKind::Pr, ItemStatus::InReview, sha),
+            item("task-in-review", ItemKind::Task, ItemStatus::InReview, None),
+            draft,
+            item("wip-pr", ItemKind::Pr, ItemStatus::InProgress, sha),
+            item(
+                "sent-back-pr",
+                ItemKind::Pr,
+                ItemStatus::ChangesRequested,
+                sha,
+            ),
+            item("merged-pr", ItemKind::Pr, ItemStatus::Merged, sha),
+            item("backlog-task", ItemKind::Task, ItemStatus::Backlog, None),
+            item("ready-design", ItemKind::Design, ItemStatus::Ready, None),
+            item("blocked-task", ItemKind::Task, ItemStatus::Blocked, None),
+        ];
+        let summaries = items
+            .iter()
+            .map(|it| (it.id.clone(), compute_review_summary(it, &[])))
+            .collect();
+
+        let neon = sample_agent("neon-mac", "gemini-3-pro", now);
+        assert_eq!(
+            count_pending_reviews_for_agent(&neon, &items, &summaries),
+            2
+        );
     }
 
     #[test]

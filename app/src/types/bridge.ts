@@ -437,6 +437,12 @@ export interface DelegationGrant {
   created_at: string;
 }
 
+export interface MyProjectWorkGrants {
+  project_slug: string;
+  /** `id` is a member ID, or `owner` for the hub owner, who has no `display_name`. */
+  people: { id: string; display_name: string | null; allowed: boolean }[];
+}
+
 export interface InvitePreview {
   project_slug: string;
   project_name: string;

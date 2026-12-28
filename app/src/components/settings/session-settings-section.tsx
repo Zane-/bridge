@@ -9,6 +9,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import { MyAgentsCard } from './my-agents-card';
 import { SettingsSectionCard } from './settings-primitives';
 import { TokensSettingsCard } from './tokens-settings-card';
+import { WorkGrantsCard } from './work-grants-card';
 
 export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => void }) {
   const { colors } = useAppTheme();
@@ -116,7 +117,14 @@ export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => voi
         ) : null}
       </SettingsSectionCard>
 
-      {caller?.role === 'admin' ? <TokensSettingsCard /> : <MyAgentsCard />}
+      {caller?.role === 'admin' ? (
+        <TokensSettingsCard />
+      ) : (
+        <>
+          <MyAgentsCard />
+          <WorkGrantsCard />
+        </>
+      )}
     </View>
   );
 }

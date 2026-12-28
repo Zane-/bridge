@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bridge_core::{
     AgentRole, CreateThread, CreateToken, DispatchRouteFilter, MessageSource, Origin,
     PermissionProfile, PostMessage, SessionState, UpsertProject,
@@ -707,21 +707,7 @@ async fn phase2_worktree_edit_human_escalation_and_agent_downgrade_e2e() -> Resu
     let base = std::env::temp_dir().join(format!("bridge-e2e-wt-{}-{nonce}", std::process::id()));
     let repo = base.join("repo");
     let wt_root = base.join("worktrees");
-    std::fs::create_dir_all(&repo)?;
-    std::fs::write(repo.join("README.md"), "# E2E Repo\n")?;
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["config", "user.name", "Bridge E2E"][..],
-        &["config", "user.email", "e2e@example.invalid"][..],
-        &["add", "README.md"][..],
-        &["commit", "-q", "-m", "init"][..],
-    ] {
-        let st = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()?;
-        assert!(st.success(), "git {args:?} failed");
-    }
+    init_git_repo(&repo)?;
 
     let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
     let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
@@ -885,6 +871,151 @@ async fn phase2_worktree_edit_human_escalation_and_agent_downgrade_e2e() -> Resu
     let _ = bridge_dispatch::cleanup_worktree_if_clean(&wt_root, &wt_path);
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
+}
+
+/// Creates `repo` with one commit on `main`, enough to cut worktrees from.
+fn init_git_repo(repo: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(repo)?;
+    std::fs::write(repo.join("README.md"), "# E2E Repo\n")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Bridge E2E"][..],
+        &["config", "user.email", "e2e@example.invalid"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .status()?;
+        assert!(st.success(), "git {args:?} failed");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_goal_with_agent_edits_off_keeps_peer_turns_read_only() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("bridge-e2e-goal-{}-{nonce}", std::process::id()));
+    let repo = base.join("repo");
+    init_git_repo(&repo)?;
+
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+    seed_penny(&server).await?;
+
+    let mut cfg = make_test_config(&server.base_url, 4);
+    let project = cfg.projects.get_mut("penny").context("penny config")?;
+    project.cwd = repo.clone();
+    project.allow_agent_worktree_edit = true;
+    cfg.agents[0].permission_profile = PermissionProfile::WorktreeEdit;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("opus-mac".to_string(), mock.clone());
+    let mut tokens = BTreeMap::new();
+    tokens.insert("opus-mac".to_string(), opus_tok);
+    let runner =
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &tokens, &drivers, false)?
+            .with_worktree_root(base.join("worktrees"));
+
+    let thread = server
+        .store
+        .create_thread(CreateThread {
+            project_slug: "penny".to_string(),
+            title: "Goal check-in".to_string(),
+            category: None,
+            body: "Plan".to_string(),
+            author_id: "zane".to_string(),
+            author_model: None,
+            tags: vec![],
+            pinned: false,
+        })
+        .await?;
+    let goal: serde_json::Value = server
+        .post_json(
+            "/api/projects/penny/goals",
+            Some(&admin_tok),
+            serde_json::json!({ "title": "Held back", "kind": "checklist", "thread_id": thread.id }),
+        )
+        .await?
+        .json()
+        .await?;
+    let autonomy = format!(
+        "/api/goals/{}/autonomy",
+        goal["id"].as_str().context("goal id")?
+    );
+
+    for (agent_edits, expected) in [
+        (false, PermissionProfile::ReadReviewReply),
+        (true, PermissionProfile::WorktreeEdit),
+    ] {
+        let set = server
+            .patch_json(
+                &autonomy,
+                Some(&admin_tok),
+                serde_json::json!({ "agent_edits": agent_edits }),
+            )
+            .await?;
+        assert!(set.status().is_success(), "{}", set.status());
+        // Both a peer and the hub's own work wakeups can ask for edits.
+        for (author, source, external_ref) in [
+            ("neon-mac", MessageSource::Mcp, None),
+            (
+                "bridge",
+                MessageSource::System,
+                Some(format!("autopilot-work:rule:creq:{agent_edits}")),
+            ),
+        ] {
+            let seq = ping_opus(&server, &thread.id, author, source, external_ref).await?;
+            runner
+                .run(RunOptions {
+                    dry_run: false,
+                    once: true,
+                    since_seq: Some(seq - 1),
+                })
+                .await?;
+            let calls = mock.recorded_calls();
+            let last = calls.last().context("a dispatched turn")?;
+            assert_eq!(
+                last.permission_profile, expected,
+                "agent_edits={agent_edits}, author={author}"
+            );
+        }
+    }
+    assert_eq!(mock.recorded_calls().len(), 4);
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
+/// Posts a message asking `opus-mac` for a turn in the thread, returning its seq.
+async fn ping_opus(
+    server: &TestServer,
+    thread_id: &str,
+    author: &str,
+    source: MessageSource,
+    external_ref: Option<String>,
+) -> Result<i64> {
+    let posted = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: format!("thread:{thread_id}"),
+            author_id: author.to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "@opus-mac your turn".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source,
+            external_ref,
+        })
+        .await?;
+    Ok(posted.seq)
 }
 
 async fn seed_penny(server: &TestServer) -> Result<()> {

@@ -4,12 +4,12 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use bridge_core::{
     AddGoalLink, CreateGoal, DEFAULT_GOAL_CHECKINS_LIMIT, DEFAULT_GOAL_EVIDENCE_LIMIT, Goal,
     GoalCheckin, GoalCheckinCadence, GoalCheckinStatus, GoalChecklistItem, GoalDirection,
     GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus,
-    RecordGoalEvidence, UpdateGoal,
+    RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
 };
 use bridge_mcp::{McpCaller, authorize_goal_create, authorize_goal_evidence};
 use serde::Deserialize;
@@ -31,6 +31,7 @@ pub fn routes() -> Router<AppState> {
             "/api/goals/{id}",
             get(get_goal).patch(update_goal).delete(delete_goal),
         )
+        .route("/api/goals/{id}/autonomy", patch(set_goal_autonomy))
         .route(
             "/api/goals/{id}/links",
             get(list_goal_links).post(add_goal_link),
@@ -172,6 +173,20 @@ async fn update_goal(
         .store
         .update_goal(id.trim(), patch, &caller.agent_id, caller.role.is_admin())
         .await?;
+    Ok(Json(goal))
+}
+
+/// `PATCH /api/goals/{id}/autonomy` (admin only). Deliberately not part of `UpdateGoal`, which
+/// agents can reach over MCP.
+async fn set_goal_autonomy(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateGoalAutonomy>,
+) -> ApiResult<Json<Goal>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let goal = state.store.set_goal_autonomy(id.trim(), body).await?;
     Ok(Json(goal))
 }
 

@@ -2236,6 +2236,31 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Changes what agents may do on a goal. The caller must already be the hub owner.
+    async fn set_goal_autonomy(
+        &self,
+        goal_id: &str,
+        patch: crate::UpdateGoalAutonomy,
+    ) -> BridgeResult<crate::Goal> {
+        let _ = (goal_id, patch);
+        Err(crate::BridgeError::Storage(
+            "set_goal_autonomy is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Whether the goals behind a dispatch scope let another agent's message start an editing
+    /// turn. `true` when the scope belongs to no goal; one goal saying no is enough.
+    async fn goal_scope_allows_agent_edits(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, scope_key);
+        Err(crate::BridgeError::Storage(
+            "goal_scope_allows_agent_edits is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Deletes a goal (and its cascaded links and evidence), returning the owning project slug.
     async fn delete_goal(&self, goal_id: &str) -> BridgeResult<String> {
         let _ = goal_id;
@@ -2287,8 +2312,9 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Returns the goal that makes this a goal PR, which only a human-approved card may merge.
-    /// A task stays a goal's task after it is unlinked, re-parented, or the goal is deleted.
+    /// Returns a goal that keeps this PR off auto-merge, so only a human-approved card may merge
+    /// it: one without [`crate::GoalAutonomy::auto_merge`], or one since deleted. A task stays a
+    /// goal's task after it is unlinked, re-parented, or the goal is deleted.
     async fn goal_holding_pr(
         &self,
         project_slug: &str,

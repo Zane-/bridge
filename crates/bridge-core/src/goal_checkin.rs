@@ -781,6 +781,7 @@ mod tests {
             checkin_cadence: GoalCheckinCadence::Every6h,
             stop_after_flat_checkins: 3,
             thread_id: None,
+            autonomy: crate::goal::GoalAutonomy::default(),
             created_by: "zane".to_string(),
             created_at: String::new(),
             updated_at: String::new(),

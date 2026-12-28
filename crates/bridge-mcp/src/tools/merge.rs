@@ -19,8 +19,9 @@
 //! (see [`check_verification_gate`]). The same live-PR checks
 //! and SHA-pinned merge apply, and a `[PR Auto-Merged]` audit is posted to `#merges`.
 //!
-//! Goal PRs never auto-merge: if a task tied to the PR, or its parent, was ever linked to a
-//! goal, only the card path works (see `BridgeStore::goal_holding_pr`).
+//! Goal PRs need a card unless the hub owner turned auto-merge on for the goal: if a task tied to
+//! the PR, or its parent, was ever linked to a goal without it, or to a goal since deleted, only
+//! the card path works (see `BridgeStore::goal_holding_pr`).
 
 use std::collections::BTreeMap;
 
@@ -448,12 +449,12 @@ async fn auto_merge_project(
     Ok((project, settings.verify_suites.unwrap_or_default()))
 }
 
-/// Goal PRs are the human's call, whatever the project's auto-merge setting.
+/// Goal PRs are the human's call unless they opted the goal into auto-merge.
 async fn refuse_goal_pr(state: &McpState, project: &str, pr_number: u64) -> BridgeResult<()> {
     match state.store.goal_holding_pr(project, pr_number).await? {
         None => Ok(()),
         Some(goal_id) => Err(BridgeError::Conflict(format!(
-            "auto-merge: PR #{pr_number} is for goal '{goal_id}', and goal PRs never auto-merge; raise a merge_pr approval card and pass its approval_id"
+            "auto-merge: PR #{pr_number} is for goal '{goal_id}', which does not allow auto-merge; raise a merge_pr approval card and pass its approval_id"
         ))),
     }
 }

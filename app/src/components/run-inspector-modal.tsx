@@ -728,6 +728,7 @@ export function RunInspectorModal() {
       visible={Boolean(inspectedRunId)}
       animationType="slide"
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
+      allowSwipeDismissal={Platform.OS === 'ios'}
       onRequestClose={closeRunInspector}
     >
       <View

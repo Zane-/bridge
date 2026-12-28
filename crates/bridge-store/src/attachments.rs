@@ -142,10 +142,11 @@ pub(crate) fn create_attachment(
         is_image,
         url,
         created_at,
+        archived_at: None,
     })
 }
 
-pub(crate) fn get_attachment(conn: &Connection, id: &str) -> BridgeResult<StoredAttachment> {
+fn validate_attachment_id(id: &str) -> BridgeResult<&str> {
     let trimmed = id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 64
@@ -155,10 +156,15 @@ pub(crate) fn get_attachment(conn: &Connection, id: &str) -> BridgeResult<Stored
     {
         return Err(BridgeError::NotFound(format!("attachment {id}")));
     }
+    Ok(trimmed)
+}
+
+pub(crate) fn get_attachment(conn: &Connection, id: &str) -> BridgeResult<StoredAttachment> {
+    let trimmed = validate_attachment_id(id)?;
 
     let found = conn
         .query_row(
-            "SELECT id, project_slug, uploader_id, filename, content_type, size_bytes, data, created_at
+            "SELECT id, project_slug, uploader_id, filename, content_type, size_bytes, data, created_at, archived_at
              FROM attachments WHERE id = ?1",
             params![trimmed],
             |row| {
@@ -170,6 +176,7 @@ pub(crate) fn get_attachment(conn: &Connection, id: &str) -> BridgeResult<Stored
                 let size_i64: i64 = row.get(5)?;
                 let data: Vec<u8> = row.get(6)?;
                 let created_at: String = row.get(7)?;
+                let archived_at: Option<String> = row.get(8)?;
                 Ok((
                     id,
                     project_slug,
@@ -179,14 +186,24 @@ pub(crate) fn get_attachment(conn: &Connection, id: &str) -> BridgeResult<Stored
                     size_i64,
                     data,
                     created_at,
+                    archived_at,
                 ))
             },
         )
         .optional()
         .map_err(|err| map_sqlite_err("query attachment", &err))?;
 
-    let Some((id, project_slug, uploader_id, filename, content_type, size_i64, data, created_at)) =
-        found
+    let Some((
+        id,
+        project_slug,
+        uploader_id,
+        filename,
+        content_type,
+        size_i64,
+        data,
+        created_at,
+        archived_at,
+    )) = found
     else {
         return Err(BridgeError::NotFound(format!("attachment {trimmed}")));
     };
@@ -206,7 +223,97 @@ pub(crate) fn get_attachment(conn: &Connection, id: &str) -> BridgeResult<Stored
             is_image,
             url,
             created_at,
+            archived_at,
         },
         data,
     })
+}
+
+pub(crate) fn set_attachment_archived(
+    conn: &mut Connection,
+    id: &str,
+    archived: bool,
+) -> BridgeResult<AttachmentMeta> {
+    let trimmed = validate_attachment_id(id)?;
+    let archived_at = archived.then(now_rfc3339);
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_attachment_archived tx", &err))?;
+
+    let updated = tx
+        .execute(
+            "UPDATE attachments SET archived_at = ?1 WHERE id = ?2",
+            params![archived_at, trimmed],
+        )
+        .map_err(|err| map_sqlite_err("update attachment archived_at", &err))?;
+    if updated == 0 {
+        return Err(BridgeError::NotFound(format!("attachment {trimmed}")));
+    }
+
+    let found = tx
+        .query_row(
+            "SELECT id, project_slug, uploader_id, filename, content_type, size_bytes, created_at, archived_at
+             FROM attachments WHERE id = ?1",
+            params![trimmed],
+            |row| {
+                let id: String = row.get(0)?;
+                let project_slug: String = row.get(1)?;
+                let uploader_id: String = row.get(2)?;
+                let filename: String = row.get(3)?;
+                let content_type: String = row.get(4)?;
+                let size_i64: i64 = row.get(5)?;
+                let created_at: String = row.get(6)?;
+                let archived_at: Option<String> = row.get(7)?;
+                Ok((
+                    id,
+                    project_slug,
+                    uploader_id,
+                    filename,
+                    content_type,
+                    size_i64,
+                    created_at,
+                    archived_at,
+                ))
+            },
+        )
+        .map_err(|err| map_sqlite_err("read updated attachment meta", &err))?;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_attachment_archived tx", &err))?;
+
+    let (id, project_slug, uploader_id, filename, content_type, size_i64, created_at, archived_at) =
+        found;
+    let size_bytes = u64::try_from(size_i64).unwrap_or(0);
+    let is_image = is_safe_inline_image(&content_type);
+    let url = format!("/api/attachments/{id}");
+
+    Ok(AttachmentMeta {
+        id,
+        project_slug,
+        uploader_id,
+        filename,
+        content_type,
+        size_bytes,
+        is_image,
+        url,
+        created_at,
+        archived_at,
+    })
+}
+
+pub(crate) fn delete_attachment(conn: &mut Connection, id: &str) -> BridgeResult<()> {
+    let trimmed = validate_attachment_id(id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin delete_attachment tx", &err))?;
+    let deleted = tx
+        .execute("DELETE FROM attachments WHERE id = ?1", params![trimmed])
+        .map_err(|err| map_sqlite_err("delete attachment", &err))?;
+    if deleted == 0 {
+        return Err(BridgeError::NotFound(format!("attachment {trimmed}")));
+    }
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit delete_attachment tx", &err))?;
+    Ok(())
 }

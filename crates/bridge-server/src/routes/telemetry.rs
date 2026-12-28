@@ -13,7 +13,9 @@ use bridge_mcp::{McpCaller, reach};
 use serde::Serialize;
 
 use crate::error::ApiResult;
-use crate::review_summary::{ReviewSummary, compute_review_summary};
+use crate::review_summary::{
+    ReviewSummary, compute_review_summary_with_dependency_state, has_open_dependency_blocker,
+};
 use crate::routes::workspace::ProjectQuery;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
@@ -46,10 +48,16 @@ pub(crate) fn compute_review_summaries_map(
             .or_default()
             .push(review.clone());
     }
+    let status_by_id: BTreeMap<&str, bridge_core::ItemStatus> =
+        items.iter().map(|it| (it.id.as_str(), it.status)).collect();
     let mut summaries = BTreeMap::new();
     for item in items {
         let item_reviews = by_item.get(item.id.as_str()).map_or(&[][..], Vec::as_slice);
-        summaries.insert(item.id.clone(), compute_review_summary(item, item_reviews));
+        let has_open_dep = has_open_dependency_blocker(item, &status_by_id);
+        summaries.insert(
+            item.id.clone(),
+            compute_review_summary_with_dependency_state(item, item_reviews, has_open_dep),
+        );
     }
     summaries
 }

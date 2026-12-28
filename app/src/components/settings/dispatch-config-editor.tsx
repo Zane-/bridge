@@ -449,57 +449,13 @@ export function DispatchConfigEditorSection() {
         ) : null}
       </SettingsSectionCard>
 
-      {/* Snippet Toolbar + Raw TOML Editor */}
+      {/* Reference & Raw TOML Preview (editing shortcuts live inside the popout editor modal) */}
       <SettingsSectionCard>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={{ gap: spacing.xs, alignItems: 'center' }}
         >
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => appendSnippet(PROJECT_SNIPPET, 'project')}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingHorizontal: spacing.sm + 2,
-              paddingVertical: 6,
-              borderRadius: radius.sm,
-              backgroundColor: colors.surfaceRaised,
-              borderWidth: 1,
-              borderColor: colors.border,
-              opacity: pressed ? 0.75 : 1,
-            })}
-          >
-            <Icon name="plus" size={12} color={colors.accent} />
-            <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-              Project Block
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => appendSnippet(AGENT_SNIPPET, 'agent')}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingHorizontal: spacing.sm + 2,
-              paddingVertical: 6,
-              borderRadius: radius.sm,
-              backgroundColor: colors.surfaceRaised,
-              borderWidth: 1,
-              borderColor: colors.border,
-              opacity: pressed ? 0.75 : 1,
-            })}
-          >
-            <Icon name="plus" size={12} color={colors.accent} />
-            <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-              Agent Block
-            </Text>
-          </Pressable>
-
           <Pressable
             accessibilityRole="button"
             onPress={() => setShowReference((prev) => !prev)}

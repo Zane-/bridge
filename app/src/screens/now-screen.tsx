@@ -1,7 +1,8 @@
 import { useRouter } from 'expo-router';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
+  ScrollView,
   Text,
   useWindowDimensions,
   View,
@@ -17,25 +18,26 @@ import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import {
+  buildItemStatusMap,
   classifyModel,
   formatDurationRemaining,
   formatRelativeTime,
   formatStatusLabel,
+  itemNeedsOperator,
   PRIORITY_ORDER,
   shortSha,
 } from '@/lib/format';
-import {
-  isRecentlyCompletedRun,
-  summarizeRecentRunOutcomes,
-} from '@/lib/run-lifecycle';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   AgentTelemetry,
   DerivedAgentState,
+  DispatchRun,
   SessionRoute,
-  WorkItem,
 } from '@/types/bridge';
+
+type ActivityTab = 'needs_you' | 'sessions';
+type SessionFilter = 'all' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
 
 function telemetryMeta(state: DerivedAgentState): {
   label: string;
@@ -68,19 +70,49 @@ function formatScopeLabel(scopeKey: string): string {
   return scopeKey;
 }
 
-function statusTone(status: WorkItem['status']): BadgeTone {
-  switch (status) {
-    case 'approved':
-    case 'merged':
-      return 'success';
-    case 'changes_requested':
-    case 'blocked':
-      return 'danger';
-    case 'in_review':
+function matchesSessionFilter(run: DispatchRun, filter: SessionFilter): boolean {
+  switch (filter) {
+    case 'all':
+      return true;
     case 'in_progress':
-      return 'warning';
+      return isRunActive(run.state);
+    case 'completed':
+      return run.state === 'succeeded';
+    case 'failed':
+      return run.state === 'failed' || run.state === 'timed_out';
+    case 'cancelled':
+      return run.state === 'cancelled' || run.state === 'retired';
+  }
+}
+
+function emptySessionMessage(filter: SessionFilter): { title: string; subtitle: string } {
+  switch (filter) {
+    case 'in_progress':
+      return {
+        title: 'No sessions in progress',
+        subtitle: 'Mention an agent or assign a task to start a new session.',
+      };
+    case 'completed':
+      return {
+        title: 'No completed sessions yet',
+        subtitle: 'Finished agent sessions will appear here.',
+      };
+    case 'failed':
+      return {
+        title: 'No failed sessions',
+        subtitle: 'Sessions that fail or time out show up here for inspection.',
+      };
+    case 'cancelled':
+      return {
+        title: 'No cancelled sessions',
+        subtitle: 'Cancelled or retired sessions appear here.',
+      };
+    case 'all':
     default:
-      return 'neutral';
+      return {
+        title: 'No agent sessions yet',
+        subtitle: 'Sessions appear here as agents pick up mentions, reviews, and tasks.',
+      };
   }
 }
 
@@ -114,39 +146,18 @@ export function NowScreen() {
     copyText,
     showToast,
   } = useBridgeStore();
+
+  const [activeTab, setActiveTab] = useState<ActivityTab>('needs_you');
+  const [sessionFilter, setSessionFilter] = useState<SessionFilter>('all');
   const [togglingPause, setTogglingPause] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
-  const [showRecentRuns, setShowRecentRuns] = useState(false);
 
   useEffect(() => {
     void listRuns({
       project: activeProject?.slug,
-      limit: 12,
+      limit: 40,
     }).catch(() => {});
   }, [activeProject?.slug, listRuns]);
-
-  const projectRuns = useMemo(() => {
-    return activeRuns.filter(
-      (r) => !activeProject?.slug || r.project_slug === activeProject.slug,
-    );
-  }, [activeProject?.slug, activeRuns]);
-
-  const liveActiveRuns = useMemo(
-    () => projectRuns.filter((r) => isRunActive(r.state)),
-    [projectRuns],
-  );
-  const recentCompletedRuns = useMemo(
-    () => projectRuns.filter((r) => !isRunActive(r.state)).slice(0, 8),
-    [projectRuns],
-  );
-  const justFinishedRuns = useMemo(() => {
-    const nowMs = Date.now();
-    return recentCompletedRuns.filter((r) => isRecentlyCompletedRun(r, nowMs)).slice(0, 2);
-  }, [recentCompletedRuns]);
-  const recentOutcomes = useMemo(
-    () => summarizeRecentRunOutcomes(recentCompletedRuns),
-    [recentCompletedRuns],
-  );
 
   // Refresh server-derived telemetry every 30s so silent agents decay visibly even with zero new SSE traffic.
   useEffect(() => {
@@ -156,40 +167,53 @@ export function NowScreen() {
     return () => clearInterval(timer);
   }, [refreshAgentTelemetry]);
 
+  const handleRefresh = useCallback(async () => {
+    await Promise.all([
+      refreshAll(),
+      listRuns({ project: activeProject?.slug, limit: 40 }).catch(() => {}),
+    ]);
+  }, [activeProject?.slug, listRuns, refreshAll]);
+
+  const projectSessions = useMemo(() => {
+    return activeRuns.filter(
+      (r) => !activeProject?.slug || r.project_slug === activeProject.slug,
+    );
+  }, [activeProject?.slug, activeRuns]);
+
+  const inProgressSessions = useMemo(
+    () => projectSessions.filter((r) => isRunActive(r.state)),
+    [projectSessions],
+  );
+  const completedSessions = useMemo(
+    () => projectSessions.filter((r) => r.state === 'succeeded'),
+    [projectSessions],
+  );
+  const failedSessions = useMemo(
+    () => projectSessions.filter((r) => r.state === 'failed' || r.state === 'timed_out'),
+    [projectSessions],
+  );
+  const cancelledSessions = useMemo(
+    () => projectSessions.filter((r) => r.state === 'cancelled' || r.state === 'retired'),
+    [projectSessions],
+  );
+
+  const filteredSessions = useMemo(
+    () => projectSessions.filter((r) => matchesSessionFilter(r, sessionFilter)),
+    [projectSessions, sessionFilter],
+  );
+
+  const itemStatusById = useMemo(() => buildItemStatusMap(items), [items]);
+
   const needsYouItems = useMemo(() => {
     return items
-      .filter((item) => {
-        if (item.status === 'merged' || item.status === 'closed') return false;
-        const summary = reviewSummaries[item.id];
-        return item.status === 'blocked' || summary?.review_bucket === 'needs_zane';
-      })
+      .filter((item) => itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById))
       .sort((a, b) => {
         const pa = PRIORITY_ORDER[a.priority] ?? 9;
         const pb = PRIORITY_ORDER[b.priority] ?? 9;
         if (pa !== pb) return pa - pb;
         return b.updated_at.localeCompare(a.updated_at);
       });
-  }, [items, reviewSummaries]);
-
-  const runningItems = useMemo(() => {
-    return items
-      .filter(
-        (item) =>
-          item.status === 'in_progress' ||
-          (Boolean(item.assignee_id) &&
-            item.status !== 'merged' &&
-            item.status !== 'closed' &&
-            item.status !== 'approved'),
-      )
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-  }, [items]);
-
-  const finishedRecently = useMemo(() => {
-    return items
-      .filter((item) => item.status === 'approved' || item.status === 'merged' || item.status === 'closed')
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      .slice(0, 8);
-  }, [items]);
+  }, [itemStatusById, items, reviewSummaries]);
 
   const liveTelemetry: AgentTelemetry[] = useMemo(() => {
     if (agentTelemetry.length > 0) return agentTelemetry;
@@ -265,7 +289,7 @@ export function NowScreen() {
 
   const heroSubtitle =
     totalNeedsYou === 0
-      ? `${activeAgentCount} active${staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · ${runningItems.length} in flight${activeProject ? ` in ${activeProject.name}` : ''}`
+      ? `${activeAgentCount} active${staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · ${inProgressSessions.length} ${inProgressSessions.length === 1 ? 'session' : 'sessions'} in progress${activeProject ? ` in ${activeProject.name}` : ''}`
       : totalPendingApprovals > 0 && needsYouItems.length > 0
         ? `${totalPendingApprovals} pending ${totalPendingApprovals === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} blocked ${needsYouItems.length === 1 ? 'item' : 'items'}.`
         : totalPendingApprovals > 0
@@ -322,763 +346,895 @@ export function NowScreen() {
     }
   };
 
+  const sessionFilterChips = useMemo<
+    Array<{ key: SessionFilter; label: string; count: number }>
+  >(() => {
+    const list: Array<{ key: SessionFilter; label: string; count: number }> = [
+      { key: 'all', label: 'All', count: projectSessions.length },
+      { key: 'in_progress', label: 'In Progress', count: inProgressSessions.length },
+      { key: 'completed', label: 'Completed', count: completedSessions.length },
+      { key: 'failed', label: 'Failed', count: failedSessions.length },
+    ];
+    if (cancelledSessions.length > 0 || sessionFilter === 'cancelled') {
+      list.push({ key: 'cancelled', label: 'Cancelled', count: cancelledSessions.length });
+    }
+    return list;
+  }, [
+    cancelledSessions.length,
+    completedSessions.length,
+    failedSessions.length,
+    inProgressSessions.length,
+    projectSessions.length,
+    sessionFilter,
+  ]);
+
+  const emptySession = emptySessionMessage(sessionFilter);
+
   return (
-    <BridgeRefreshScrollView
-      contentInsetAdjustmentBehavior="automatic"
-      refreshing={loading}
-      onRefresh={() => refreshAll()}
-      style={{ flex: 1, backgroundColor: colors.canvas }}
-      contentContainerStyle={{
-        padding: spacing.lg,
-        paddingBottom: spacing.xxl + 24,
-        gap: spacing.xl,
-        maxWidth: 1120,
-        width: '100%',
-        alignSelf: 'center',
-      }}
-    >
-      {/* Hero Answer: Does anything need me? */}
+    <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      {/* Top Segmented Tab Switcher: Needs You | Sessions */}
       <View
         style={{
           backgroundColor: colors.surface,
-          borderRadius: radius.lg,
-          borderCurve: 'continuous',
-          borderWidth: 1,
-          borderColor: totalNeedsYou > 0 ? colors.warningBorder : colors.border,
-          padding: spacing.xl,
-          gap: spacing.sm,
-          boxShadow: colors.shadowCard,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+          paddingHorizontal: spacing.lg,
+          paddingVertical: spacing.sm,
         }}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-          <Icon
-            name={totalNeedsYou > 0 ? 'alert' : 'check-circle'}
-            size={22}
-            color={totalNeedsYou > 0 ? colors.warning : colors.success}
-          />
-          <Text style={[typography.hero, { color: colors.text, flexShrink: 1 }]}>
-            {heroTitle}
-          </Text>
-        </View>
-        <Text style={[typography.body, { color: colors.textSecondary }]}>{heroSubtitle}</Text>
-
-        {pendingApprovals.length > 0 ? (
-          <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-            {pendingApprovals.map((apr) => (
-              <ApprovalCard key={apr.id} approval={apr} />
-            ))}
-          </View>
-        ) : null}
-
-        {otherProjectPendingApprovals.length > 0 ? (
-          <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-            <Text style={[typography.sectionTitle, { color: colors.warning }]}>
-              Waiting in other projects
-            </Text>
-            {otherProjectPendingApprovals.map((apr) => {
-              const projName =
-                projects.find((p) => p.slug === apr.project_slug)?.name || apr.project_slug;
+        <View
+          style={{
+            maxWidth: 1120,
+            width: '100%',
+            alignSelf: 'center',
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: isDesktop ? 'space-between' : 'center',
+            gap: spacing.md,
+          }}
+        >
+          <View
+            accessibilityRole="tablist"
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              backgroundColor: colors.surfaceMuted,
+              borderRadius: isDesktop ? radius.full : radius.md,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: 3,
+              gap: 3,
+              flex: isDesktop ? undefined : 1,
+              width: isDesktop ? 320 : '100%',
+            }}
+          >
+            {(
+              [
+                {
+                  key: 'needs_you' as const,
+                  label: 'Needs You',
+                  count: totalNeedsYou,
+                  tone: totalNeedsYou > 0 ? 'warning' : 'neutral',
+                },
+                {
+                  key: 'sessions' as const,
+                  label: 'Sessions',
+                  count: inProgressSessions.length,
+                  tone: inProgressSessions.length > 0 ? 'accent' : 'neutral',
+                },
+              ] as const
+            ).map((tab) => {
+              const selected = activeTab === tab.key;
               return (
-                <View key={apr.id} style={{ gap: 6 }}>
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: spacing.xs,
-                    }}
+                <Pressable
+                  key={tab.key}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected }}
+                  onPress={() => setActiveTab(tab.key)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: 7,
+                    borderRadius: isDesktop ? radius.full : radius.sm,
+                    backgroundColor: selected ? colors.surface : 'transparent',
+                    borderWidth: selected ? 1 : 0,
+                    borderColor: selected ? colors.border : 'transparent',
+                    opacity: pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      typography.subhead,
+                      {
+                        color: selected ? colors.text : colors.textMuted,
+                        fontWeight: selected ? '700' : '600',
+                      },
+                    ]}
                   >
-                    <Badge label={projName} tone="warning" icon="code-branch" />
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => void selectProject(apr.project_slug)}
-                      style={({ pressed }) => ({
-                        paddingHorizontal: spacing.sm,
-                        paddingVertical: 3,
+                    {tab.label}
+                  </Text>
+                  {tab.count > 0 ? (
+                    <View
+                      style={{
+                        minWidth: 20,
+                        height: 18,
+                        paddingHorizontal: 6,
                         borderRadius: radius.full,
-                        backgroundColor: colors.surfaceRaised,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        backgroundColor:
+                          tab.tone === 'warning'
+                            ? colors.warningSoft
+                            : tab.tone === 'accent'
+                              ? colors.accentSoft
+                              : colors.surfaceRaised,
                         borderWidth: 1,
-                        borderColor: colors.border,
-                        opacity: pressed ? 0.75 : 1,
-                      })}
+                        borderColor:
+                          tab.tone === 'warning'
+                            ? colors.warningBorder
+                            : tab.tone === 'accent'
+                              ? colors.accentBorder
+                              : colors.borderSubtle,
+                      }}
                     >
-                      <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                        {`Switch to ${projName}`}
-                      </Text>
-                    </Pressable>
-                  </View>
-                  <ApprovalCard approval={apr} />
-                </View>
-              );
-            })}
-          </View>
-        ) : null}
-
-        {needsYouItems.length > 0 ? (
-          <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-            {needsYouItems.map((item) => {
-              const summary = reviewSummaries[item.id];
-              return (
-                <Pressable
-                  key={item.id}
-                  accessibilityRole="button"
-                  onPress={() => router.push(`/item/${encodeURIComponent(item.id)}`)}
-                  style={({ pressed }) => ({
-                    backgroundColor: colors.surfaceRaised,
-                    borderRadius: radius.md,
-                    borderCurve: 'continuous',
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    padding: spacing.md,
-                    gap: spacing.sm,
-                    opacity: pressed ? 0.78 : 1,
-                  })}
-                >
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: spacing.sm,
-                    }}
-                  >
-                    <Text
-                      numberOfLines={2}
-                      style={[typography.headline, { color: colors.text, flex: 1 }]}
-                    >
-                      {item.pr_number ? (
-                        <Text style={[typography.mono, { color: colors.accent }]}>
-                          {`#${item.pr_number} `}
-                        </Text>
-                      ) : item.external_id ? (
-                        <Text style={[typography.mono, { color: colors.accent }]}>
-                          {`${item.external_id} `}
-                        </Text>
-                      ) : null}
-                      {item.title}
-                    </Text>
-                    <Badge
-                      label={summary?.review_status || formatStatusLabel(item.status)}
-                      tone={item.status === 'blocked' ? 'danger' : 'warning'}
-                      icon="alert"
-                    />
-                  </View>
-
-                  {summary ? <ReviewMarksRow marks={summary.review_marks} /> : null}
-
-                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      {item.assignee_id ? `Assigned to ${item.assignee_id}` : `By ${item.author_id}`}
-                      {` · ${formatRelativeTime(item.updated_at)}`}
-                    </Text>
-                    {item.head_sha ? (
-                      <Pressable
-                        onPress={(e) => {
-                          e.stopPropagation();
-                          void copyText(item.head_sha!, `Copied ${shortSha(item.head_sha, 8)}`);
-                        }}
+                      <Text
+                        style={[
+                          typography.caption,
+                          typography.tabular,
+                          {
+                            fontSize: 11,
+                            fontWeight: '700',
+                            color:
+                              tab.tone === 'warning'
+                                ? colors.warning
+                                : tab.tone === 'accent'
+                                  ? colors.accent
+                                  : colors.textSecondary,
+                          },
+                        ]}
                       >
-                        <Text style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
-                          {shortSha(item.head_sha, 8)}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
-
-        {needsInputRoutes.length > 0 ? (
-          <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-            {needsInputRoutes.map((route) => {
-              const agent = findAgent(route.agent_id);
-              const navigable =
-                route.scope_key.startsWith('thread:') || route.scope_key.startsWith('item:');
-              const canReset =
-                isAdmin ||
-                (caller?.agent_id &&
-                  caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
-              return (
-                <Pressable
-                  key={route.id}
-                  disabled={!navigable}
-                  onPress={() => openRouteTarget(route)}
-                  style={({ pressed }) => ({
-                    backgroundColor: colors.surfaceRaised,
-                    borderRadius: radius.md,
-                    borderCurve: 'continuous',
-                    borderWidth: 1,
-                    borderColor: colors.warningBorder,
-                    padding: spacing.md,
-                    gap: spacing.xs,
-                    opacity: pressed ? 0.78 : 1,
-                  })}
-                >
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: spacing.xs,
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 140 }}>
-                      <Avatar
-                        name={agent?.display_name || route.agent_id}
-                        agentId={route.agent_id}
-                        avatarUrl={agent?.avatar_url}
-                        size={24}
-                      />
-                      <Text numberOfLines={1} style={[typography.headline, { color: colors.text, flex: 1 }]}>
-                        {scopeTitleForRoute(route)}
+                        {tab.count}
                       </Text>
                     </View>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
-                      <Badge label="Needs input" tone="warning" icon="alert" />
-                      {canReset ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={resettingRouteId === route.id}
-                          onPress={(e) => {
-                            e.stopPropagation();
-                            void handleResetRoute(route);
-                          }}
-                          style={({ pressed }) => ({
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 4,
-                            borderRadius: radius.sm,
-                            borderWidth: 1,
-                            borderColor: colors.border,
-                            backgroundColor: pressed ? colors.surface : colors.canvas,
-                            opacity: resettingRouteId === route.id ? 0.5 : 1,
-                          })}
-                        >
-                          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                            Resume
-                          </Text>
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  </View>
-                  {route.last_error ? (
-                    <Text numberOfLines={2} style={[typography.caption, { color: colors.warning }]}>
-                      {route.last_error}
-                    </Text>
                   ) : null}
                 </Pressable>
               );
             })}
           </View>
-        ) : null}
+
+          {isDesktop ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+              {dispatchControl.paused ? <Badge label="Paused" tone="warning" /> : null}
+              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                {`${activeAgentCount} active · ${inProgressSessions.length} ${inProgressSessions.length === 1 ? 'session' : 'sessions'} in progress`}
+              </Text>
+            </View>
+          ) : null}
+        </View>
       </View>
 
-      {/* Live & Recent Agent Runs */}
-      {liveActiveRuns.length > 0 || recentCompletedRuns.length > 0 ? (
-        <View style={{ gap: spacing.sm }}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-              <Icon name="terminal" size={14} color={colors.accent} />
-              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                {liveActiveRuns.length > 0 ? 'Live Agent Runs' : 'Recent Agent Runs'}
-              </Text>
-              {liveActiveRuns.length > 0 ? (
-                <Badge label={`${liveActiveRuns.length} active`} tone="accent" />
-              ) : null}
-              {recentOutcomes.succeeded > 0 ? (
-                <Badge label={`${recentOutcomes.succeeded} done`} tone="success" />
-              ) : null}
-              {recentOutcomes.failed + recentOutcomes.timedOut > 0 ? (
-                <Badge
-                  label={`${recentOutcomes.failed + recentOutcomes.timedOut} failed`}
-                  tone="danger"
+      <BridgeRefreshScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        refreshing={loading}
+        onRefresh={() => handleRefresh()}
+        style={{ flex: 1, backgroundColor: colors.canvas }}
+        contentContainerStyle={{
+          padding: spacing.lg,
+          paddingBottom: spacing.xxl + 24,
+          gap: spacing.lg,
+          maxWidth: 1120,
+          width: '100%',
+          alignSelf: 'center',
+        }}
+      >
+        {activeTab === 'needs_you' ? (
+          <>
+            {/* Hero Answer: Does anything need you? */}
+            <View
+              style={{
+                backgroundColor: colors.surface,
+                borderRadius: radius.lg,
+                borderCurve: 'continuous',
+                borderWidth: 1,
+                borderColor: totalNeedsYou > 0 ? colors.warningBorder : colors.border,
+                padding: spacing.xl,
+                gap: spacing.sm,
+                boxShadow: colors.shadowCard,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                <Icon
+                  name={totalNeedsYou > 0 ? 'alert' : 'check-circle'}
+                  size={22}
+                  color={totalNeedsYou > 0 ? colors.warning : colors.success}
                 />
+                <Text style={[typography.hero, { color: colors.text, flexShrink: 1 }]}>
+                  {heroTitle}
+                </Text>
+              </View>
+              <Text style={[typography.body, { color: colors.textSecondary }]}>
+                {heroSubtitle}
+              </Text>
+
+              {totalNeedsYou === 0 ? (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginTop: spacing.xs }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setActiveTab('sessions')}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: 8,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.accentSoft,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      opacity: pressed ? 0.78 : 1,
+                    })}
+                  >
+                    <Icon name="terminal" size={13} color={colors.accent} />
+                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                      {inProgressSessions.length > 0
+                        ? `View ${inProgressSessions.length} active ${inProgressSessions.length === 1 ? 'session' : 'sessions'}`
+                        : 'View Sessions'}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
+              {pendingApprovals.length > 0 ? (
+                <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+                  {pendingApprovals.map((apr) => (
+                    <ApprovalCard key={apr.id} approval={apr} />
+                  ))}
+                </View>
+              ) : null}
+
+              {otherProjectPendingApprovals.length > 0 ? (
+                <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+                  <Text style={[typography.sectionTitle, { color: colors.warning }]}>
+                    Waiting in other projects
+                  </Text>
+                  {otherProjectPendingApprovals.map((apr) => {
+                    const projName =
+                      projects.find((p) => p.slug === apr.project_slug)?.name || apr.project_slug;
+                    return (
+                      <View key={apr.id} style={{ gap: 6 }}>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: spacing.xs,
+                          }}
+                        >
+                          <Badge label={projName} tone="warning" icon="code-branch" />
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => void selectProject(apr.project_slug)}
+                            style={({ pressed }) => ({
+                              paddingHorizontal: spacing.sm,
+                              paddingVertical: 3,
+                              borderRadius: radius.full,
+                              backgroundColor: colors.surfaceRaised,
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                              opacity: pressed ? 0.75 : 1,
+                            })}
+                          >
+                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                              {`Switch to ${projName}`}
+                            </Text>
+                          </Pressable>
+                        </View>
+                        <ApprovalCard approval={apr} />
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {needsYouItems.length > 0 ? (
+                <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+                  {needsYouItems.map((item) => {
+                    const summary = reviewSummaries[item.id];
+                    return (
+                      <Pressable
+                        key={item.id}
+                        accessibilityRole="button"
+                        onPress={() => router.push(`/item/${encodeURIComponent(item.id)}`)}
+                        style={({ pressed }) => ({
+                          backgroundColor: colors.surfaceRaised,
+                          borderRadius: radius.md,
+                          borderCurve: 'continuous',
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          padding: spacing.md,
+                          gap: spacing.sm,
+                          opacity: pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'flex-start',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: spacing.sm,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={2}
+                            style={[typography.headline, { color: colors.text, flex: 1, minWidth: 160 }]}
+                          >
+                            {item.pr_number ? (
+                              <Text style={[typography.mono, { color: colors.accent }]}>
+                                {`#${item.pr_number} `}
+                              </Text>
+                            ) : item.external_id ? (
+                              <Text style={[typography.mono, { color: colors.accent }]}>
+                                {`${item.external_id} `}
+                              </Text>
+                            ) : null}
+                            {item.title}
+                          </Text>
+                          <Badge
+                            label={summary?.review_status || formatStatusLabel(item.status)}
+                            tone={item.status === 'blocked' ? 'danger' : 'warning'}
+                            icon="alert"
+                          />
+                        </View>
+
+                        {summary ? <ReviewMarksRow marks={summary.review_marks} /> : null}
+
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
+                          <Text style={[typography.caption, { color: colors.textMuted, flex: 1 }]}>
+                            {item.assignee_id ? `Assigned to ${item.assignee_id}` : `By ${item.author_id}`}
+                            {` · ${formatRelativeTime(item.updated_at)}`}
+                          </Text>
+                          {item.head_sha ? (
+                            <Pressable
+                              onPress={(e) => {
+                                e.stopPropagation();
+                                void copyText(item.head_sha!, `Copied ${shortSha(item.head_sha, 8)}`);
+                              }}
+                            >
+                              <Text style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
+                                {shortSha(item.head_sha, 8)}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {needsInputRoutes.length > 0 ? (
+                <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+                  {needsInputRoutes.map((route) => {
+                    const agent = findAgent(route.agent_id);
+                    const navigable =
+                      route.scope_key.startsWith('thread:') || route.scope_key.startsWith('item:');
+                    const canReset =
+                      isAdmin ||
+                      (caller?.agent_id &&
+                        caller.agent_id.toLowerCase() === route.agent_id.toLowerCase());
+                    return (
+                      <Pressable
+                        key={route.id}
+                        disabled={!navigable}
+                        onPress={() => openRouteTarget(route)}
+                        style={({ pressed }) => ({
+                          backgroundColor: colors.surfaceRaised,
+                          borderRadius: radius.md,
+                          borderCurve: 'continuous',
+                          borderWidth: 1,
+                          borderColor: colors.warningBorder,
+                          padding: spacing.md,
+                          gap: spacing.xs,
+                          opacity: pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: spacing.xs,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 140 }}>
+                            <Avatar
+                              name={agent?.display_name || route.agent_id}
+                              agentId={route.agent_id}
+                              avatarUrl={agent?.avatar_url}
+                              size={24}
+                            />
+                            <Text numberOfLines={1} style={[typography.headline, { color: colors.text, flex: 1 }]}>
+                              {scopeTitleForRoute(route)}
+                            </Text>
+                          </View>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
+                            <Badge label="Needs input" tone="warning" icon="alert" />
+                            {canReset ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                disabled={resettingRouteId === route.id}
+                                onPress={(e) => {
+                                  e.stopPropagation();
+                                  void handleResetRoute(route);
+                                }}
+                                style={({ pressed }) => ({
+                                  paddingHorizontal: spacing.sm,
+                                  paddingVertical: 4,
+                                  borderRadius: radius.sm,
+                                  borderWidth: 1,
+                                  borderColor: colors.border,
+                                  backgroundColor: pressed ? colors.surface : colors.canvas,
+                                  opacity: resettingRouteId === route.id ? 0.5 : 1,
+                                })}
+                              >
+                                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                                  Resume
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        </View>
+                        {route.last_error ? (
+                          <Text numberOfLines={2} style={[typography.caption, { color: colors.warning }]}>
+                            {route.last_error}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
               ) : null}
             </View>
 
-            {recentCompletedRuns.length > 0 && liveActiveRuns.length > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setShowRecentRuns((v) => !v)}
-                style={{ paddingHorizontal: spacing.xs, paddingVertical: 2 }}
+            {/* Active Cooperative Locks (if any) */}
+            {locks.length > 0 ? (
+              <View
+                style={{
+                  backgroundColor: colors.surface,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.warningBorder,
+                  padding: spacing.md,
+                  gap: spacing.sm,
+                }}
               >
-                <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                  {showRecentRuns
-                    ? 'Hide recent'
-                    : `Show all ${recentCompletedRuns.length} recent`}
+                <Text style={[typography.sectionTitle, { color: colors.warning }]}>
+                  Active Locks
                 </Text>
-              </Pressable>
-            ) : null}
-          </View>
-
-          <ConflictRadarCard activeRuns={liveActiveRuns} />
-
-          <View style={{ gap: spacing.sm }}>
-            {liveActiveRuns.map((run) => (
-              <LiveRunCard key={run.id} run={run} />
-            ))}
-            {liveActiveRuns.length > 0 && !showRecentRuns && justFinishedRuns.length > 0 ? (
-              <View style={{ gap: spacing.xs }}>
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: colors.textMuted, fontWeight: '700', marginTop: 2 },
-                  ]}
-                >
-                  Just finished
-                </Text>
-                {justFinishedRuns.map((run) => (
-                  <LiveRunCard key={run.id} run={run} compact />
+                {locks.map((lk) => (
+                  <View
+                    key={`${lk.project_slug}:${lk.resource}`}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+                      <Icon name="lock" size={14} color={colors.warning} />
+                      <Text numberOfLines={1} style={[typography.mono, { color: colors.text, flexShrink: 1 }]}>
+                        {lk.resource}
+                      </Text>
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>
+                        {`by ${lk.holder_id}`}
+                      </Text>
+                    </View>
+                    <Text style={[typography.caption, typography.tabular, { color: colors.warning }]}>
+                      {formatDurationRemaining(lk.expires_at)}
+                    </Text>
+                  </View>
                 ))}
               </View>
             ) : null}
-            {liveActiveRuns.length === 0 || showRecentRuns ? (
-              <View style={{ gap: spacing.xs }}>
-                {liveActiveRuns.length > 0 ? (
-                  <Text
-                    style={[
-                      typography.caption,
-                      { color: colors.textMuted, fontWeight: '700', marginTop: 2 },
-                    ]}
-                  >
-                    Recent runs
+          </>
+        ) : (
+          <>
+            {/* Agent Status Horizontal Strip */}
+            <View style={{ gap: spacing.sm }}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: spacing.sm,
+                }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                  <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                    Agent Status
                   </Text>
-                ) : null}
-                {recentCompletedRuns
-                  .slice(0, liveActiveRuns.length === 0 ? 4 : 8)
-                  .map((run) => (
-                    <LiveRunCard key={run.id} run={run} compact />
-                  ))}
-              </View>
-            ) : null}
-          </View>
-        </View>
-      ) : null}
-
-      {/* Responsive 2-column grid on desktop, crisp stacked sections on mobile */}
-      <View
-        style={{
-          flexDirection: isDesktop ? 'row' : 'column',
-          alignItems: 'flex-start',
-          gap: spacing.xl,
-        }}
-      >
-        {/* Section 2: What's running now */}
-        <View style={{ flex: 1, width: '100%', gap: spacing.md }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm, flexWrap: 'wrap' }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-              <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-                Live agent status
-              </Text>
-              {dispatchControl.paused ? <Badge label="Paused" tone="warning" /> : null}
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                {activeAgentCount} active{staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''} · {runningItems.length} in flight
-              </Text>
-              {isAdmin ? (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={togglingPause}
-                  onPress={() => void handleTogglePause()}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: spacing.sm,
-                    paddingVertical: 3,
-                    borderRadius: radius.sm,
-                    borderWidth: 1,
-                    borderColor: dispatchControl.paused ? colors.accent : colors.border,
-                    backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
-                    opacity: togglingPause ? 0.5 : 1,
-                  })}
-                >
-                  <Text
-                    style={[
-                      typography.caption,
-                      {
-                        color: dispatchControl.paused ? colors.accent : colors.textSecondary,
-                        fontWeight: '600',
-                      },
-                    ]}
-                  >
-                    {dispatchControl.paused ? 'Resume' : 'Pause'}
+                  {dispatchControl.paused ? <Badge label="Paused" tone="warning" /> : null}
+                </View>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                  <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                    {`${activeAgentCount} active${staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''}`}
                   </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          </View>
-
-          {/* Event-backed Live Agent Telemetry Strip */}
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: staleAgentCount > 0 ? colors.warningBorder : colors.border,
-              overflow: 'hidden',
-            }}
-          >
-            {liveTelemetry.length === 0 ? (
-              <View style={{ padding: spacing.lg }}>
-                <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  No agents registered yet.
-                </Text>
-              </View>
-            ) : (
-              liveTelemetry.map((agent, idx) => {
-                const modelInfo = classifyModel(agent.model, agent.agent_id);
-                const meta = telemetryMeta(agent.state);
-                return (
-                  <View
-                    key={agent.agent_id}
-                    style={{
-                      paddingHorizontal: spacing.lg,
-                      paddingVertical: spacing.md,
-                      borderTopWidth: idx === 0 ? 0 : 1,
-                      borderTopColor: colors.borderSubtle,
-                      gap: spacing.xs,
-                      backgroundColor: agent.stale ? colors.warningSoft : 'transparent',
-                    }}
-                  >
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: spacing.md,
-                      }}
+                  {isAdmin ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={togglingPause}
+                      onPress={() => void handleTogglePause()}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: spacing.sm,
+                        paddingVertical: 4,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: dispatchControl.paused ? colors.accent : colors.border,
+                        backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                        opacity: togglingPause ? 0.5 : 1,
+                      })}
                     >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
-                        <Avatar
-                          name={agent.display_name || agent.agent_id}
-                          agentId={agent.agent_id}
-                          avatarUrl={agent.avatar_url}
-                          size={36}
-                          online={meta.onlineDot}
-                        />
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-                            <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
-                              {agent.display_name || agent.agent_id}
-                            </Text>
-                            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                              {modelInfo.label}
-                            </Text>
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: dispatchControl.paused ? colors.accent : colors.textSecondary,
+                            fontWeight: '600',
+                          },
+                        ]}
+                      >
+                        {dispatchControl.paused ? 'Resume' : 'Pause'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+
+              {liveTelemetry.length === 0 ? (
+                <View
+                  style={{
+                    backgroundColor: colors.surface,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    padding: spacing.lg,
+                  }}
+                >
+                  <Text style={[typography.subhead, { color: colors.textMuted }]}>
+                    No agents registered yet.
+                  </Text>
+                </View>
+              ) : (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: spacing.sm, paddingRight: spacing.xs }}
+                >
+                  {liveTelemetry.map((agent) => {
+                    const modelInfo = classifyModel(agent.model, agent.agent_id);
+                    const meta = telemetryMeta(agent.state);
+                    return (
+                      <View
+                        key={agent.agent_id}
+                        style={{
+                          width: isDesktop ? 312 : 272,
+                          flexShrink: 0,
+                          backgroundColor: agent.stale ? colors.warningSoft : colors.surface,
+                          borderRadius: radius.md,
+                          borderCurve: 'continuous',
+                          borderWidth: 1,
+                          borderColor: agent.stale ? colors.warningBorder : colors.border,
+                          padding: spacing.md,
+                          gap: spacing.xs,
+                          justifyContent: 'space-between',
+                        }}
+                      >
+                        <View style={{ gap: spacing.xs }}>
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: spacing.sm,
+                            }}
+                          >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+                              <Avatar
+                                name={agent.display_name || agent.agent_id}
+                                agentId={agent.agent_id}
+                                avatarUrl={agent.avatar_url}
+                                size={32}
+                                online={meta.onlineDot}
+                              />
+                              <View style={{ flex: 1, minWidth: 0 }}>
+                                <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
+                                  {agent.display_name || agent.agent_id}
+                                </Text>
+                                <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                                  {modelInfo.label}
+                                </Text>
+                              </View>
+                            </View>
+                            <Badge label={meta.label} tone={meta.tone} icon={meta.icon} />
                           </View>
+
                           <Text
                             numberOfLines={2}
                             style={[
                               typography.caption,
-                              { color: agent.stale ? colors.warning : colors.textSecondary },
+                              {
+                                color: agent.stale ? colors.warning : colors.textSecondary,
+                                lineHeight: 16,
+                                minHeight: 32,
+                              },
                             ]}
                           >
                             {agent.reason}
                           </Text>
                         </View>
-                      </View>
-                      <Badge label={meta.label} tone={meta.tone} icon={meta.icon} />
-                    </View>
 
-                    {/* Event provenance + live queue/lease pills */}
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: spacing.xs,
-                        paddingLeft: 48,
-                      }}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                        {agent.review_queue_count > 0 ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => router.push('/reviews')}
-                            style={({ pressed }) => ({
-                              paddingHorizontal: 8,
-                              paddingVertical: 2,
-                              borderRadius: radius.full,
-                              backgroundColor: colors.warningSoft,
-                              borderWidth: 1,
-                              borderColor: colors.warningBorder,
-                              opacity: pressed ? 0.75 : 1,
-                            })}
-                          >
-                            <Text style={[typography.caption, { color: colors.warning, fontWeight: '700', fontSize: 11 }]}>
-                              {`${agent.review_queue_count} ${agent.review_queue_count === 1 ? 'review' : 'reviews'} owed`}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        {agent.claimed_items > 0 ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => router.push('/board')}
-                            style={({ pressed }) => ({
-                              paddingHorizontal: 8,
-                              paddingVertical: 2,
-                              borderRadius: radius.full,
-                              backgroundColor: colors.accentSoft,
-                              borderWidth: 1,
-                              borderColor: colors.accentBorder,
-                              opacity: pressed ? 0.75 : 1,
-                            })}
-                          >
-                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600', fontSize: 11 }]}>
-                              {`${agent.claimed_items} claimed`}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        {agent.held_locks > 0 ? (
-                          <View
-                            style={{
-                              paddingHorizontal: 8,
-                              paddingVertical: 2,
-                              borderRadius: radius.full,
-                              backgroundColor: agent.stale ? colors.dangerSoft : colors.neutralSoft,
-                              borderWidth: 1,
-                              borderColor: agent.stale ? colors.dangerBorder : colors.neutralBorder,
-                            }}
-                          >
-                            <Text
-                              style={[
-                                typography.caption,
-                                {
-                                  color: agent.stale ? colors.danger : colors.textSecondary,
-                                  fontWeight: '600',
-                                  fontSize: 11,
-                                },
-                              ]}
-                            >
-                              {`${agent.held_locks} ${agent.held_locks === 1 ? 'lock' : 'locks'}`}
-                            </Text>
+                        <View style={{ gap: 6 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
+                            {agent.review_queue_count > 0 ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => router.push('/reviews')}
+                                style={({ pressed }) => ({
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                  borderRadius: radius.full,
+                                  backgroundColor: colors.warningSoft,
+                                  borderWidth: 1,
+                                  borderColor: colors.warningBorder,
+                                  opacity: pressed ? 0.75 : 1,
+                                })}
+                              >
+                                <Text style={[typography.caption, { color: colors.warning, fontWeight: '700', fontSize: 11 }]}>
+                                  {`${agent.review_queue_count} ${agent.review_queue_count === 1 ? 'review' : 'reviews'} owed`}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            {agent.claimed_items > 0 ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => router.push('/board')}
+                                style={({ pressed }) => ({
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                  borderRadius: radius.full,
+                                  backgroundColor: colors.accentSoft,
+                                  borderWidth: 1,
+                                  borderColor: colors.accentBorder,
+                                  opacity: pressed ? 0.75 : 1,
+                                })}
+                              >
+                                <Text style={[typography.caption, { color: colors.accent, fontWeight: '600', fontSize: 11 }]}>
+                                  {`${agent.claimed_items} claimed`}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            {agent.held_locks > 0 ? (
+                              <View
+                                style={{
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                  borderRadius: radius.full,
+                                  backgroundColor: agent.stale ? colors.dangerSoft : colors.neutralSoft,
+                                  borderWidth: 1,
+                                  borderColor: agent.stale ? colors.dangerBorder : colors.neutralBorder,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    typography.caption,
+                                    {
+                                      color: agent.stale ? colors.danger : colors.textSecondary,
+                                      fontWeight: '600',
+                                      fontSize: 11,
+                                    },
+                                  ]}
+                                >
+                                  {`${agent.held_locks} ${agent.held_locks === 1 ? 'lock' : 'locks'}`}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {agent.running_runs > 0 ? (
+                              <View
+                                style={{
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                  borderRadius: radius.full,
+                                  backgroundColor: agent.stale ? colors.warningSoft : colors.accentSoft,
+                                  borderWidth: 1,
+                                  borderColor: agent.stale ? colors.warningBorder : colors.accentBorder,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    typography.caption,
+                                    {
+                                      color: agent.stale ? colors.warning : colors.accent,
+                                      fontWeight: '600',
+                                      fontSize: 11,
+                                    },
+                                  ]}
+                                >
+                                  {`${agent.running_runs} ${agent.running_runs === 1 ? 'session' : 'sessions'}`}
+                                </Text>
+                              </View>
+                            ) : null}
                           </View>
-                        ) : null}
-                        {agent.running_runs > 0 ? (
-                          <View
-                            style={{
-                              paddingHorizontal: 8,
-                              paddingVertical: 2,
-                              borderRadius: radius.full,
-                              backgroundColor: agent.stale ? colors.warningSoft : colors.accentSoft,
-                              borderWidth: 1,
-                              borderColor: agent.stale ? colors.warningBorder : colors.accentBorder,
-                            }}
-                          >
-                            <Text
-                              style={[
-                                typography.caption,
-                                {
-                                  color: agent.stale ? colors.warning : colors.accent,
-                                  fontWeight: '600',
-                                  fontSize: 11,
-                                },
-                              ]}
-                            >
-                              {`${agent.running_runs} ${agent.running_runs === 1 ? 'run' : 'runs'}`}
-                            </Text>
-                          </View>
-                        ) : null}
+
+                          {agent.last_event_at ? (
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                              <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                                {`${agent.last_event_kind} · `}
+                              </Text>
+                              <RelativeTime
+                                iso={agent.last_event_at}
+                                style={[typography.caption, typography.tabular, { color: colors.textMuted, fontSize: 11 }]}
+                              />
+                            </View>
+                          ) : null}
+                        </View>
                       </View>
-
-                      {agent.last_event_at ? (
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                          <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-                            {`${agent.last_event_kind} · `}
-                          </Text>
-                          <RelativeTime
-                            iso={agent.last_event_at}
-                            style={[typography.caption, typography.tabular, { color: colors.textMuted, fontSize: 11 }]}
-                          />
-                        </View>
-                      ) : null}
-                    </View>
-                  </View>
-                );
-              })
-            )}
-          </View>
-
-          {/* Active Claims / In-Progress Items */}
-          {runningItems.length > 0 ? (
-            <View
-              style={{
-                backgroundColor: colors.surface,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                borderWidth: 1,
-                borderColor: colors.border,
-                overflow: 'hidden',
-              }}
-            >
-              {runningItems.map((item, idx) => {
-                const holder = findAgent(item.assignee_id);
-                const leaseLeft = formatDurationRemaining(item.lease_expires_at);
-                return (
-                  <Pressable
-                    key={item.id}
-                    accessibilityRole="button"
-                    onPress={() => router.push(`/item/${encodeURIComponent(item.id)}`)}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: spacing.lg,
-                      paddingVertical: spacing.md,
-                      borderTopWidth: idx === 0 ? 0 : 1,
-                      borderTopColor: colors.borderSubtle,
-                      backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
-                      gap: spacing.xs,
-                    })}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}>
-                      <Text numberOfLines={2} style={[typography.headline, { color: colors.text, flex: 1 }]}>
-                        {item.pr_number ? (
-                          <Text style={[typography.mono, { color: colors.accent }]}>
-                            {`#${item.pr_number} `}
-                          </Text>
-                        ) : null}
-                        {item.title}
-                      </Text>
-                      <Icon name="chevron-right" size={16} color={colors.textMuted} />
-                    </View>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.sm }}>
-                      {item.assignee_id ? (
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <Avatar
-                            name={holder?.display_name || item.assignee_id}
-                            agentId={item.assignee_id}
-                            avatarUrl={holder?.avatar_url}
-                            size={20}
-                          />
-                          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                            {holder?.display_name || item.assignee_id}
-                          </Text>
-                        </View>
-                      ) : null}
-                      <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                        {leaseLeft ? `lease ${leaseLeft}` : `updated ${formatRelativeTime(item.updated_at)}`}
-                      </Text>
-                    </View>
-                    {item.lease_note ? (
-                      <Text numberOfLines={2} style={[typography.subhead, { color: colors.textSecondary }]}>
-                        {item.lease_note}
-                      </Text>
-                    ) : null}
-                  </Pressable>
-                );
-              })}
+                    );
+                  })}
+                </ScrollView>
+              )}
             </View>
-          ) : null}
 
-          {/* Active Cooperative Locks (if any) */}
-          {locks.length > 0 ? (
-            <View
-              style={{
-                backgroundColor: colors.surface,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                borderWidth: 1,
-                borderColor: colors.warningBorder,
-                padding: spacing.md,
-                gap: spacing.sm,
-              }}
-            >
-              <Text style={[typography.sectionTitle, { color: colors.warning }]}>Active Locks</Text>
-              {locks.map((lk) => (
-                <View
-                  key={`${lk.project_slug}:${lk.resource}`}
-                  style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm }}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1 }}>
-                    <Icon name="lock" size={14} color={colors.warning} />
-                    <Text style={[typography.mono, { color: colors.text }]}>{lk.resource}</Text>
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      {`by ${lk.holder_id}`}
-                    </Text>
-                  </View>
-                  <Text style={[typography.caption, typography.tabular, { color: colors.warning }]}>
-                    {formatDurationRemaining(lk.expires_at)}
+            {/* File-Overlap Radar for active sessions */}
+            <ConflictRadarCard activeRuns={inProgressSessions} />
+
+            {/* Agent Sessions List with Status Filters */}
+            <View style={{ gap: spacing.sm }}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: spacing.sm,
+                }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                  <Icon name="terminal" size={14} color={colors.accent} />
+                  <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                    Sessions
                   </Text>
                 </View>
-              ))}
-            </View>
-          ) : null}
-        </View>
-
-        {/* Section 3: Finished recently */}
-        <View style={{ flex: 1, width: '100%', gap: spacing.md }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-              Finished recently
-            </Text>
-            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-              {finishedRecently.length}
-            </Text>
-          </View>
-
-          <View
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.border,
-              overflow: 'hidden',
-            }}
-          >
-            {finishedRecently.length === 0 ? (
-              <View style={{ padding: spacing.lg }}>
-                <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  Recently approved and merged items will appear here.
+                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                  {sessionFilter === 'all'
+                    ? `${projectSessions.length} ${projectSessions.length === 1 ? 'session' : 'sessions'}`
+                    : `${filteredSessions.length} of ${projectSessions.length}`}
                 </Text>
               </View>
-            ) : (
-              finishedRecently.map((item, idx) => (
-                <Pressable
-                  key={item.id}
-                  accessibilityRole="button"
-                  onPress={() => router.push(`/item/${encodeURIComponent(item.id)}`)}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: spacing.lg,
-                    paddingVertical: spacing.md,
-                    borderTopWidth: idx === 0 ? 0 : 1,
-                    borderTopColor: colors.borderSubtle,
-                    backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: spacing.xs, paddingBottom: 2 }}
+              >
+                {sessionFilterChips.map((chip) => {
+                  const selected = sessionFilter === chip.key;
+                  return (
+                    <Pressable
+                      key={chip.key}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected }}
+                      onPress={() => setSessionFilter(chip.key)}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: 6,
+                        borderRadius: radius.full,
+                        borderWidth: 1,
+                        backgroundColor: selected ? colors.accentSoft : colors.surface,
+                        borderColor: selected ? colors.accentBorder : colors.border,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: selected ? colors.accent : colors.textSecondary,
+                            fontWeight: selected ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        {chip.label}
+                      </Text>
+                      <Text
+                        style={[
+                          typography.caption,
+                          typography.tabular,
+                          {
+                            color: selected ? colors.accent : colors.textMuted,
+                            fontWeight: '600',
+                            fontSize: 11,
+                          },
+                        ]}
+                      >
+                        {chip.count}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+
+              {filteredSessions.length === 0 ? (
+                <View
+                  style={{
+                    backgroundColor: colors.surface,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    padding: spacing.xl,
+                    alignItems: 'center',
                     gap: spacing.xs,
-                  })}
+                  }}
                 >
-                  <View style={{ flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: spacing.sm }}>
-                    <Text numberOfLines={2} style={[typography.headline, { color: colors.text, flex: 1 }]}>
-                      {item.pr_number ? (
-                        <Text style={[typography.mono, { color: colors.accent }]}>
-                          {`#${item.pr_number} `}
-                        </Text>
-                      ) : null}
-                      {item.title}
-                    </Text>
-                    <Badge
-                      label={formatStatusLabel(item.status)}
-                      tone={statusTone(item.status)}
-                      icon={item.status === 'approved' || item.status === 'merged' ? 'check' : undefined}
-                    />
-                  </View>
-                  <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                    {`${item.author_id} · ${formatRelativeTime(item.updated_at)}`}
+                  <Icon name="terminal" size={24} color={colors.textMuted} />
+                  <Text style={[typography.headline, { color: colors.text }]}>
+                    {emptySession.title}
                   </Text>
-                </Pressable>
-              ))
-            )}
-          </View>
-        </View>
-      </View>
-    </BridgeRefreshScrollView>
+                  <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center' }]}>
+                    {emptySession.subtitle}
+                  </Text>
+                  {sessionFilter !== 'all' && projectSessions.length > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setSessionFilter('all')}
+                      style={({ pressed }) => ({
+                        marginTop: spacing.xs,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: 6,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.accentSoft,
+                        borderWidth: 1,
+                        borderColor: colors.accentBorder,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                        Show all sessions
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : (
+                <View style={{ gap: spacing.sm }}>
+                  {filteredSessions.map((session) => (
+                    <LiveRunCard
+                      key={session.id}
+                      run={session}
+                      compact={!isRunActive(session.state)}
+                    />
+                  ))}
+                </View>
+              )}
+            </View>
+          </>
+        )}
+      </BridgeRefreshScrollView>
+    </View>
   );
 }

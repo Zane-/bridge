@@ -8,7 +8,7 @@
 
 use bridge_core::{
     AgentRole, BridgeResult, ItemStatus, MessageSource, PostMessage, SYSTEM_AUTHOR_ID,
-    WAKEUP_EXTERNAL_REF_PREFIX, WorkItem,
+    WAKEUP_EXTERNAL_REF_PREFIX, WorkItem, now_rfc3339,
 };
 use rusqlite::{Connection, params};
 
@@ -111,18 +111,35 @@ fn wakeup_body(owner: &str, dependent: &WorkItem, blocker: &WorkItem) -> String 
 }
 
 /// Posts one `[Unblocked]` wakeup for every open dependent that `blocker` was the last open
-/// blocker of. Must run inside the same write transaction that resolved `blocker`.
+/// blocker of, and transitions `Blocked` (non-`external_readonly`) dependents back to `Ready` so
+/// they immediately re-enter the queue without flashing as operator-blocked. Must run inside the
+/// same write transaction that resolved `blocker`.
 pub(crate) fn wake_unblocked_dependents(
     tx: &Connection,
     blocker: &WorkItem,
-) -> BridgeResult<Vec<PostedMessageOutcome>> {
+) -> BridgeResult<(Vec<WorkItem>, Vec<PostedMessageOutcome>)> {
     if !resolves_blockers(blocker.status) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
+    let mut unblocked_items = Vec::new();
     let mut posted = Vec::new();
-    for dependent in dependents_of(tx, blocker)? {
+    for mut dependent in dependents_of(tx, blocker)? {
         if resolves_blockers(dependent.status) || !all_blockers_resolved(tx, &dependent)? {
             continue;
+        }
+        if dependent.status == ItemStatus::Blocked && !dependent.external_readonly {
+            dependent.status = ItemStatus::Ready;
+            dependent.updated_at = now_rfc3339();
+            tx.execute(
+                "UPDATE work_items SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![
+                    dependent.status.as_str(),
+                    dependent.updated_at,
+                    dependent.id
+                ],
+            )
+            .map_err(|err| map_sqlite_err("unblock dependent work item", &err))?;
+            unblocked_items.push(dependent.clone());
         }
         let Some(owner) = wakeup_owner(&dependent) else {
             continue;
@@ -148,5 +165,5 @@ pub(crate) fn wake_unblocked_dependents(
             posted.push(outcome);
         }
     }
-    Ok(posted)
+    Ok((unblocked_items, posted))
 }

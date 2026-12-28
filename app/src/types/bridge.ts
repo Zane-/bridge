@@ -328,6 +328,7 @@ export interface ProjectFile {
   kind: FileKind;
   uploader_id: string;
   created_at: string;
+  archived_at?: string | null;
   refs: FileRef[];
 }
 
@@ -335,6 +336,7 @@ export interface ProjectFilesResponse {
   files: ProjectFile[];
   total: number;
   counts: Partial<Record<FileKind, number>>;
+  archived_total?: number;
 }
 
 export interface GitHubBridgeStatus {

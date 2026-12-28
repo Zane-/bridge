@@ -48,7 +48,9 @@ export type IconName =
   | 'settings'
   | 'edit'
   | 'broadcast'
-  | 'theme-system';
+  | 'theme-system'
+  | 'archive'
+  | 'trash';
 
 export interface IconProps {
   name: IconName;
@@ -105,6 +107,8 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   edit: { default: 'pencil' },
   broadcast: { default: 'dot.radiowaves.left.and.right' },
   'theme-system': { default: 'circle.lefthalf.filled' },
+  archive: { default: 'archivebox', filled: 'archivebox.fill' },
+  trash: { default: 'trash', filled: 'trash.fill' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

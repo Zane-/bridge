@@ -752,9 +752,10 @@ export function ChatSearchInlineBar({
               typography.subhead,
               {
                 flex: 1,
+                alignSelf: 'stretch',
                 minWidth: 0,
                 color: colors.text,
-                paddingVertical: 6,
+                paddingVertical: 0,
               },
             ]}
           />
@@ -921,9 +922,10 @@ export function ChatSearchPaletteModal({
                 typography.body,
                 {
                   flex: 1,
+                  alignSelf: 'stretch',
                   minWidth: 0,
                   color: colors.text,
-                  paddingVertical: 4,
+                  paddingVertical: 0,
                 },
               ]}
             />

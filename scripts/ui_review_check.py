@@ -76,6 +76,21 @@ def check_badge_and_container_wrapping(errors: list[str]) -> None:
         if "flexShrink: 1" not in text:
             errors.append("badge.tsx: Badge container and label must set flexShrink: 1 so pills shrink inside narrow cards")
 
+    item_detail = APP_SRC / "screens" / "item-detail-screen.tsx"
+    if item_detail.exists():
+        text = item_detail.read_text()
+        if "BLOCKED BY" in text:
+            idx = text.find("BLOCKED BY")
+            snippet = text[idx : idx + 1000]
+            if "maxWidth: '100%'" not in snippet and 'maxWidth: "100%"' not in snippet:
+                errors.append(
+                    "item-detail-screen.tsx: BLOCKED BY pill must set maxWidth: '100%' so long blocker titles wrap inside their card"
+                )
+            if "flexShrink: 1" not in snippet:
+                errors.append(
+                    "item-detail-screen.tsx: BLOCKED BY pill and label must set flexShrink: 1 so long blocker titles never overflow"
+                )
+
     # Guard against the Yoga flexbox overflow trap: a horizontal space-between row without
     # `flexWrap: 'wrap'` containing a wrapping badge group without `flex: 1` / `flexShrink: 1`.
     for path in sorted(APP_SRC.rglob("*.tsx")):
@@ -120,6 +135,10 @@ def check_text_input_vertical_centering(errors: list[str]) -> None:
             errors.append("bridge-text-input.tsx: inner single-line RNTextInput must reset paddingVertical: 0")
         if "textAlignVertical: 'center'" not in text and 'textAlignVertical: "center"' not in text:
             errors.append("bridge-text-input.tsx: inner single-line RNTextInput must set textAlignVertical: 'center'")
+        if 'key="singleline"' not in text and "key='singleline'" not in text:
+            errors.append("bridge-text-input.tsx: single-line RNTextInput must set key='singleline' to avoid iOS Fabric multiline view recycling")
+        if "useIosOverlayPlaceholder" not in text:
+            errors.append("bridge-text-input.tsx: must keep iOS overlay placeholder to prevent UITextField vertical shift and descender clipping")
 
     if not helper.exists():
         errors.append("Missing TextInput style splitter: app/src/lib/text-input-style.ts")

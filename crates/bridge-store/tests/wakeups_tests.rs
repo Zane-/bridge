@@ -234,3 +234,44 @@ async fn mentions_in_titles_are_defanged_and_wakeup_refs_are_reserved() {
         wake.mentions
     );
 }
+
+#[tokio::test]
+async fn blocked_dependent_auto_transitions_to_ready_when_last_blocker_resolves() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut events = store.subscribe();
+
+    let upstream = store
+        .create_item(task("Daily report", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+    let mut middle_input = task("Health watchdog", "opus-mac", vec![upstream.id.clone()]);
+    middle_input.status = Some(ItemStatus::Blocked);
+    let middle = store.create_item(middle_input).await.unwrap();
+
+    let mut leaf_input = task("Work queue", "opus-mac", vec![middle.id.clone()]);
+    leaf_input.status = Some(ItemStatus::Blocked);
+    let leaf = store.create_item(leaf_input).await.unwrap();
+
+    // Resolving `upstream` automatically unblocks `middle` (Blocked -> Ready) while `leaf` stays
+    // Blocked because `middle` is still open.
+    set_status(&store, &upstream, ItemStatus::Merged).await;
+
+    let refreshed_middle = store.get_item(&middle.id).await.unwrap().unwrap();
+    let refreshed_leaf = store.get_item(&leaf.id).await.unwrap().unwrap();
+    assert_eq!(refreshed_middle.status, ItemStatus::Ready);
+    assert_eq!(refreshed_leaf.status, ItemStatus::Blocked);
+
+    let mut saw_middle_updated = false;
+    while let Ok(ev) = events.try_recv() {
+        if let HubEvent::ItemUpdated(it) = ev
+            && it.id == middle.id
+            && it.status == ItemStatus::Ready
+        {
+            saw_middle_updated = true;
+        }
+    }
+    assert!(
+        saw_middle_updated,
+        "unblocked dependent must emit ItemUpdated(Ready)"
+    );
+}

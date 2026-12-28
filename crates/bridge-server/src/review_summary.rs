@@ -319,6 +319,7 @@ struct GateContext<'a> {
     is_pr: bool,
     is_draft: bool,
     status: ItemStatus,
+    has_open_dependency: bool,
     head_sha: Option<&'a str>,
     last_reviewed_sha: Option<&'a str>,
     head_review: HeadReviewState,
@@ -334,6 +335,9 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
         return ("Closed".to_string(), ReviewBucket::Ready);
     }
     if ctx.status == ItemStatus::Blocked {
+        if ctx.has_open_dependency {
+            return ("Waiting on dependencies".to_string(), ReviewBucket::Running);
+        }
         return ("Needs Zane".to_string(), ReviewBucket::NeedsZane);
     }
     if ctx.head_sha.is_none() {
@@ -392,7 +396,11 @@ fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<Str
 
     let mut blockers = Vec::new();
     if ctx.status == ItemStatus::Blocked {
-        blockers.push("Blocked — requires operator decision".to_string());
+        if ctx.has_open_dependency {
+            blockers.push("Waiting on open upstream dependency".to_string());
+        } else {
+            blockers.push("Blocked — requires operator decision".to_string());
+        }
     }
     if ctx.is_draft {
         blockers.push("PR is still a draft".to_string());
@@ -462,7 +470,11 @@ fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<Str
     let next_actor = if merge_gate_passed {
         Some("Merge ready".to_string())
     } else if ctx.status == ItemStatus::Blocked {
-        Some("Zane".to_string())
+        if ctx.has_open_dependency {
+            Some("Upstream".to_string())
+        } else {
+            Some("Zane".to_string())
+        }
     } else if is_changes
         || ctx.checks_state == MarkState::Failed
         || (ctx.status == ItemStatus::ChangesRequested && !is_approved)
@@ -546,9 +558,35 @@ fn evaluate_head_reviews(
     (head_review, last_reviewed_sha)
 }
 
+/// Returns `true` when `item` lists at least one `blocked_by` upstream item whose status is still
+/// open (neither `Merged` nor `Closed`). Dependency-blocked tasks are part of a normal task chain
+/// and should NOT be escalated as `Needs Zane` / `Needs You`.
+#[must_use]
+pub fn has_open_dependency_blocker(
+    item: &WorkItem,
+    status_by_id: &BTreeMap<&str, ItemStatus>,
+) -> bool {
+    item.blocked_by.iter().any(|bid| {
+        status_by_id
+            .get(bid.as_str())
+            .is_some_and(|st| !matches!(st, ItemStatus::Merged | ItemStatus::Closed))
+    })
+}
+
 /// Computes the exact-`head_sha` plain-English review outcome, sort bucket, and fixed marks.
 #[must_use]
 pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> ReviewSummary {
+    compute_review_summary_with_dependency_state(item, reviews, false)
+}
+
+/// Computes the exact-`head_sha` review summary while distinguishing tasks waiting on open
+/// upstream `blocked_by` dependencies from items genuinely blocked on operator input (`Needs Zane`).
+#[must_use]
+pub fn compute_review_summary_with_dependency_state(
+    item: &WorkItem,
+    reviews: &[ReviewRecord],
+    has_open_dependency: bool,
+) -> ReviewSummary {
     let author_slot = classify_slot(item.author_model.as_deref(), &item.author_id);
     let head_sha = item
         .head_sha
@@ -584,6 +622,7 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
         is_pr,
         is_draft,
         status: item.status,
+        has_open_dependency,
         head_sha,
         last_reviewed_sha: last_reviewed_sha.as_deref(),
         head_review,
@@ -612,6 +651,8 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use bridge_core::{ItemKind, ItemStatus, Priority, ReviewRecord, ReviewVerdict, WorkItem};
 
     use super::{MarkState, ReviewBucket, compute_review_summary};
@@ -995,5 +1036,40 @@ mod tests {
         );
         assert_eq!(drifted.next_actor.as_deref(), Some("Neon"));
         assert!(drifted.gate_blockers.iter().any(|b| b.contains("99998888")));
+    }
+
+    #[test]
+    fn dependency_blocked_items_never_classify_as_needs_zane() {
+        use super::{compute_review_summary_with_dependency_state, has_open_dependency_blocker};
+
+        let mut upstream = sample_pr("opus-mac", "claude-opus-5-6", ItemStatus::InProgress);
+        upstream.id = "item-upstream".to_string();
+
+        let mut downstream = sample_pr("opus-mac", "claude-opus-5-6", ItemStatus::Blocked);
+        downstream.id = "item-downstream".to_string();
+        downstream.blocked_by = vec![upstream.id.clone()];
+
+        let open_map = BTreeMap::from([
+            (upstream.id.as_str(), ItemStatus::InProgress),
+            (downstream.id.as_str(), ItemStatus::Blocked),
+        ]);
+        assert!(has_open_dependency_blocker(&downstream, &open_map));
+
+        let dep_summary = compute_review_summary_with_dependency_state(&downstream, &[], true);
+        assert_eq!(dep_summary.review_status, "Waiting on dependencies");
+        assert_eq!(dep_summary.review_bucket, ReviewBucket::Running);
+        assert_eq!(dep_summary.next_actor.as_deref(), Some("Upstream"));
+
+        // Once the upstream blocker is merged, an explicitly blocked item DOES need operator input.
+        let merged_map = BTreeMap::from([
+            (upstream.id.as_str(), ItemStatus::Merged),
+            (downstream.id.as_str(), ItemStatus::Blocked),
+        ]);
+        assert!(!has_open_dependency_blocker(&downstream, &merged_map));
+
+        let op_summary = compute_review_summary_with_dependency_state(&downstream, &[], false);
+        assert_eq!(op_summary.review_status, "Needs Zane");
+        assert_eq!(op_summary.review_bucket, ReviewBucket::NeedsZane);
+        assert_eq!(op_summary.next_actor.as_deref(), Some("Zane"));
     }
 }

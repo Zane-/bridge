@@ -1773,6 +1773,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                                 flexDirection: 'row',
                                 alignItems: 'center',
                                 gap: 5,
+                                maxWidth: '100%',
+                                flexShrink: 1,
                                 paddingHorizontal: spacing.sm,
                                 paddingVertical: 5,
                                 borderRadius: radius.sm,
@@ -1782,7 +1784,12 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                               }}
                             >
                               <Icon name="alert" size={12} color={colors.danger} />
-                              <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                              <Text
+                                style={[
+                                  typography.caption,
+                                  { color: colors.danger, fontWeight: '600', flexShrink: 1 },
+                                ]}
+                              >
                                 {b.title}
                               </Text>
                             </Pressable>

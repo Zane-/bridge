@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ApprovalCard } from '@/components/approval-card';
 import { Badge } from '@/components/badge';
 import { Icon } from '@/components/icon';
-import { formatRelativeTime } from '@/lib/format';
+import { buildItemStatusMap, formatRelativeTime, itemNeedsOperator } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
@@ -43,14 +43,12 @@ export function NotificationBellButton() {
     [approvals, projectSlug],
   );
 
+  const itemStatusById = useMemo(() => buildItemStatusMap(items), [items]);
+
   const needsYouItems = useMemo(
     () =>
-      items.filter((item) => {
-        if (item.status === 'merged' || item.status === 'closed') return false;
-        const summary = reviewSummaries[item.id];
-        return item.status === 'blocked' || summary?.review_bucket === 'needs_zane';
-      }),
-    [items, reviewSummaries],
+      items.filter((item) => itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById)),
+    [items, reviewSummaries, itemStatusById],
   );
 
   const needsInputRoutes = useMemo(

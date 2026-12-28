@@ -31,7 +31,7 @@ const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
 type PrimaryHref = '/' | '/chat' | '/reviews' | '/board';
 
 const PRIMARY_TABS: { key: string; href: PrimaryHref; label: string; icon: IconName }[] = [
-  { key: 'now', href: '/', label: 'Now', icon: 'now' },
+  { key: 'now', href: '/', label: 'Activity', icon: 'now' },
   { key: 'chat', href: '/chat', label: 'Chat', icon: 'chat' },
   { key: 'reviews', href: '/reviews', label: 'Reviews', icon: 'reviews' },
   { key: 'board', href: '/board', label: 'Work', icon: 'board' },

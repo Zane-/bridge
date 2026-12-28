@@ -37,7 +37,8 @@ const APPROVAL_SOURCES: &str = "
     WHERE project_slug = ?1 AND details LIKE '%/api/attachments/%'
     ORDER BY created_at, id";
 
-const METADATA_COLUMNS: &str = "id, uploader_id, filename, content_type, size_bytes, created_at";
+const METADATA_COLUMNS: &str =
+    "id, uploader_id, filename, content_type, size_bytes, created_at, archived_at";
 
 fn read_sources(conn: &Connection, sql: &str, project: &str) -> BridgeResult<Vec<Source>> {
     let mut stmt = conn
@@ -114,6 +115,7 @@ fn row_to_file(row: &Row<'_>) -> rusqlite::Result<(ProjectFile, i64)> {
         content_type,
         size_bytes: 0,
         created_at: row.get(5)?,
+        archived_at: row.get(6)?,
         refs: Vec::new(),
     };
     Ok((file, row.get(4)?))
@@ -208,11 +210,17 @@ pub(crate) fn list_project_files(
         });
     }
 
+    let archived_total = files.iter().filter(|f| f.archived_at.is_some()).count();
     let mut counts = BTreeMap::new();
     for file in &files {
-        *counts.entry(file.kind).or_insert(0) += 1;
+        if file.archived_at.is_none() {
+            *counts.entry(file.kind).or_insert(0) += 1;
+        }
     }
-    if let Some(kind) = query.kind {
+    files.retain(|f| f.archived_at.is_some() == query.archived);
+    if !query.archived
+        && let Some(kind) = query.kind
+    {
         files.retain(|f| f.kind == kind);
     }
     files.sort_by(|a, b| {
@@ -243,5 +251,6 @@ pub(crate) fn list_project_files(
         files: page,
         total,
         counts,
+        archived_total,
     })
 }

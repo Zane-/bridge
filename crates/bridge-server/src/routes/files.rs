@@ -26,6 +26,8 @@ struct FilesParams {
     limit: Option<usize>,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    archived: bool,
 }
 
 async fn list_project_files(
@@ -52,6 +54,7 @@ async fn list_project_files(
             limit: params.limit,
             offset: params.offset,
             same_project_only: caller.member.is_some(),
+            archived: params.archived,
         })
         .await?;
     Ok(Json(files))

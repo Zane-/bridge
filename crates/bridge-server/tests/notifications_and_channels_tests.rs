@@ -16,7 +16,8 @@ use bridge_core::{
 use bridge_server::AuthConfig;
 use bridge_server::push::{
     PushCategory, build_apns_jwt, classify_approval_push, classify_item_transition_push,
-    classify_message_push, classify_session_transition_push, redact_device_token,
+    classify_item_transition_push_with_dependency_state, classify_message_push,
+    classify_session_transition_push, redact_device_token,
 };
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -184,13 +185,25 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
             .is_none()
     );
 
-    // Explicitly blocked items still fire a NeedsYou push.
+    // Explicitly blocked items without open upstream dependencies still fire a NeedsYou push.
     let mut blocked_item = item.clone();
     blocked_item.status = ItemStatus::Blocked;
     let blocked_push =
         classify_item_transition_push(&blocked_item, Some(ItemStatus::InReview), &prefs, Some(1))
             .expect("blocked push");
     assert_eq!(blocked_push.category, PushCategory::NeedsYou);
+
+    // Dependency-blocked items waiting on open upstream tasks must NOT wake the human.
+    assert!(
+        classify_item_transition_push_with_dependency_state(
+            &blocked_item,
+            Some(ItemStatus::InReview),
+            &prefs,
+            Some(1),
+            true,
+        )
+        .is_none()
+    );
 
     // Session route transitioning into NeedsInput fires NeedsYou once.
     let route = SessionRoute {

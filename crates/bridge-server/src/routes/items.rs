@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
-use crate::review_summary::{ReviewSummary, compute_review_summary};
+use crate::review_summary::{ReviewSummary, compute_review_summary_with_dependency_state};
 use crate::routes::{clean_opt, extract_caller, resolve_actor, resolve_self_actor};
 use crate::state::AppState;
 
@@ -400,7 +400,18 @@ pub async fn get_review_queue(
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let reviews = state.store.list_reviews(&item.id).await?;
-        let summary = compute_review_summary(&item, &reviews);
+        let mut has_open_dep = false;
+        if item.status == ItemStatus::Blocked && !item.blocked_by.is_empty() {
+            for bid in &item.blocked_by {
+                if let Some(blocker) = state.store.get_item(bid).await?
+                    && !matches!(blocker.status, ItemStatus::Merged | ItemStatus::Closed)
+                {
+                    has_open_dep = true;
+                    break;
+                }
+            }
+        }
+        let summary = compute_review_summary_with_dependency_state(&item, &reviews, has_open_dep);
         entries.push(ReviewQueueEntry { item, summary });
     }
 

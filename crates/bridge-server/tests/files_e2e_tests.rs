@@ -218,3 +218,128 @@ async fn files_index_scopes_filters_and_pages() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn files_archive_restore_and_permanent_delete_enforce_rbac() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, zane) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, neon) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let (_, opus) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (_, viewer) = server.mint_token("viewer", AgentRole::ReadOnly).await?;
+    server.seed_penny_project(&zane).await?;
+
+    let f1 = upload(&server, &neon, "penny", "draft-mockup.html").await?;
+    let f2 = upload(&server, &neon, "penny", "notes.md").await?;
+
+    // Active listing starts with both files and archived_total = 0.
+    let initial = server
+        .get_json("/api/projects/penny/files", Some(&zane))
+        .await?;
+    assert_eq!(names(&initial), ["draft-mockup.html", "notes.md"]);
+    assert_eq!(initial["archived_total"], 0);
+
+    // Read-only viewer cannot archive or delete.
+    assert_eq!(
+        server
+            .patch_status(
+                &format!("/api/attachments/{f1}"),
+                Some(&viewer),
+                json!({ "archived": true }),
+            )
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .delete(&format!("/api/attachments/{f1}"), Some(&viewer))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Archiving hides the file from active listing and surfaces it under archived=true.
+    let archived_resp = server
+        .patch_json(
+            &format!("/api/attachments/{f1}"),
+            Some(&zane),
+            json!({ "archived": true }),
+        )
+        .await?;
+    assert_eq!(archived_resp.status(), StatusCode::OK);
+    let archived_meta: Value = archived_resp.json().await?;
+    assert!(archived_meta["archived_at"].as_str().is_some());
+
+    let active_after = server
+        .get_json("/api/projects/penny/files", Some(&zane))
+        .await?;
+    assert_eq!(names(&active_after), ["notes.md"]);
+    assert_eq!(active_after["archived_total"], 1);
+    assert_eq!(active_after["counts"], json!({ "document": 1 }));
+
+    let archived_list = server
+        .get_json("/api/projects/penny/files?archived=true", Some(&zane))
+        .await?;
+    assert_eq!(names(&archived_list), ["draft-mockup.html"]);
+    assert_eq!(archived_list["total"], 1);
+    assert_eq!(archived_list["archived_total"], 1);
+    assert!(archived_list["files"][0]["archived_at"].as_str().is_some());
+
+    // Restoring moves the file right back into the active index.
+    let restored_resp = server
+        .patch_json(
+            &format!("/api/attachments/{f1}"),
+            Some(&neon),
+            json!({ "archived": false }),
+        )
+        .await?;
+    assert_eq!(restored_resp.status(), StatusCode::OK);
+    let restored_meta: Value = restored_resp.json().await?;
+    assert!(restored_meta["archived_at"].is_null());
+
+    let active_restored = server
+        .get_json("/api/projects/penny/files", Some(&zane))
+        .await?;
+    assert_eq!(names(&active_restored), ["draft-mockup.html", "notes.md"]);
+    assert_eq!(active_restored["archived_total"], 0);
+
+    // Another non-admin agent cannot permanently delete neon's upload.
+    assert_eq!(
+        server
+            .delete(&format!("/api/attachments/{f1}"), Some(&opus))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Uploader can permanently delete their own file.
+    assert_eq!(
+        server
+            .delete(&format!("/api/attachments/{f1}"), Some(&neon))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        server
+            .get_status(&format!("/api/attachments/{f1}"), Some(&zane))
+            .await?,
+        StatusCode::NOT_FOUND
+    );
+
+    // Admin can permanently delete another agent's file.
+    assert_eq!(
+        server
+            .delete(&format!("/api/attachments/{f2}"), Some(&zane))
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let empty_after = server
+        .get_json("/api/projects/penny/files", Some(&zane))
+        .await?;
+    assert_eq!(names(&empty_after), Vec::<&str>::new());
+    assert_eq!(empty_after["total"], 0);
+    assert_eq!(empty_after["archived_total"], 0);
+    Ok(())
+}

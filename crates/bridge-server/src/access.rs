@@ -103,6 +103,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Without a project the upload goes to "default", so a member has to name theirs.
     (Method::POST, "/api/attachments", Project(Named, Contributor)),
     (Method::GET, "/api/attachments/{id}", Project(Attachment, Viewer)),
+    (Method::PATCH, "/api/attachments/{id}", Project(Attachment, Contributor)),
+    (Method::DELETE, "/api/attachments/{id}", Project(Attachment, Contributor)),
 
     // Notification settings
     (Method::GET, "/api/notifications/prefs", OwnData),

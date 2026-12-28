@@ -1,9 +1,11 @@
-import React, { useCallback, useMemo, useRef } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Platform,
   Pressable,
   StyleSheet,
+  Text,
   TextInput as RNTextInput,
+  View,
   type TextInputProps,
   type TextStyle,
   type ViewStyle,
@@ -38,16 +40,37 @@ const INNER_SINGLE_LINE_RESET: TextStyle = {
 /**
  * Vertically-centered drop-in replacement for React Native `<TextInput>`.
  *
- * - **Single-line (`!multiline`):** Splits box/padding/border/height styles onto an outer
- *   `justifyContent: 'center'` `<Pressable>` (forwarding taps anywhere inside the field to
- *   `focus()`), strips `lineHeight`, and resets inner `<RNTextInput>` vertical insets to `0` so
- *   placeholders and typed text stay dead-centered on iOS Fabric, Android, and Web.
+ * - **Single-line (`!multiline`):**
+ *   1. Splits box/padding/border/height styles onto an outer `justifyContent: 'center'`
+ *      `<Pressable>` (forwarding taps anywhere inside the field to `focus()`).
+ *   2. Strips `lineHeight` and resets inner `<RNTextInput>` vertical insets to `0` with a
+ *      descender-safe `minHeight` and dedicated `key="singleline"` so iOS Fabric never recycles a
+ *      multiline `UITextView`/`NSParagraphStyle` into a single-line field.
+ *   3. On iOS, renders the placeholder as a crisp `pointerEvents="none"` `<Text>` overlay centered
+ *      inside the same wrapper so `UITextField`'s `placeholderRectForBounds` downward shift never
+ *      misaligns placeholders against leading glyphs or clips descenders (`y`, `g`, `p`, `q`).
  * - **Multiline (`multiline`):** Preserves native multiline scrolling and `lineHeight` with
  *   `textAlignVertical: 'top'`.
  */
 export const BridgeTextInput = React.forwardRef<BridgeTextInputRef, BridgeTextInputProps>(
-  function BridgeTextInput({ multiline, style, editable = true, ...rest }, forwardedRef) {
+  function BridgeTextInput(
+    {
+      multiline,
+      style,
+      editable = true,
+      value,
+      defaultValue,
+      onChangeText,
+      onChange,
+      placeholder,
+      placeholderTextColor,
+      accessibilityLabel,
+      ...rest
+    },
+    forwardedRef,
+  ) {
     const innerRef = useRef<BridgeTextInputRef | null>(null);
+    const [uncontrolledText, setUncontrolledText] = useState(() => defaultValue ?? '');
 
     const setRefs = useCallback(
       (node: BridgeTextInputRef | null) => {
@@ -59,6 +82,26 @@ export const BridgeTextInput = React.forwardRef<BridgeTextInputRef, BridgeTextIn
         }
       },
       [forwardedRef],
+    );
+
+    const handleChangeText = useCallback(
+      (nextText: string) => {
+        if (value === undefined) {
+          setUncontrolledText(nextText);
+        }
+        onChangeText?.(nextText);
+      },
+      [value, onChangeText],
+    );
+
+    const handleChange = useCallback(
+      (ev: Parameters<NonNullable<TextInputProps['onChange']>>[0]) => {
+        if (value === undefined) {
+          setUncontrolledText(ev.nativeEvent.text ?? '');
+        }
+        onChange?.(ev);
+      },
+      [value, onChange],
     );
 
     const flatStyle = useMemo(
@@ -74,9 +117,17 @@ export const BridgeTextInput = React.forwardRef<BridgeTextInputRef, BridgeTextIn
     if (multiline) {
       return (
         <RNTextInput
+          key="multiline"
           ref={setRefs}
           multiline
           editable={editable}
+          value={value}
+          defaultValue={defaultValue}
+          onChangeText={onChangeText}
+          onChange={onChange}
+          placeholder={placeholder}
+          placeholderTextColor={placeholderTextColor}
+          accessibilityLabel={accessibilityLabel}
           {...rest}
           style={[{ textAlignVertical: 'top' }, style]}
         />
@@ -92,6 +143,13 @@ export const BridgeTextInput = React.forwardRef<BridgeTextInputRef, BridgeTextIn
         : null),
     };
 
+    const resolvedTextStyle = textStyle as TextStyle;
+    const fontSize = typeof resolvedTextStyle.fontSize === 'number' ? resolvedTextStyle.fontSize : 14;
+    const innerMinHeight = Math.ceil(fontSize * 1.45);
+    const currentText = value !== undefined ? value : uncontrolledText;
+    const useIosOverlayPlaceholder = Platform.OS === 'ios' && Boolean(placeholder);
+    const showOverlayPlaceholder = useIosOverlayPlaceholder && currentText.length === 0;
+
     return (
       <Pressable
         accessible={false}
@@ -99,12 +157,46 @@ export const BridgeTextInput = React.forwardRef<BridgeTextInputRef, BridgeTextIn
         onPress={() => innerRef.current?.focus()}
         style={outerStyle}
       >
-        <RNTextInput
-          ref={setRefs}
-          editable={editable}
-          {...rest}
-          style={[textStyle as TextStyle, INNER_SINGLE_LINE_RESET, WEB_NO_OUTLINE]}
-        />
+        <View style={{ width: '100%', justifyContent: 'center' }}>
+          {showOverlayPlaceholder ? (
+            <Text
+              pointerEvents="none"
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[
+                resolvedTextStyle,
+                {
+                  position: 'absolute',
+                  left: 0,
+                  right: 0,
+                  color: placeholderTextColor ?? resolvedTextStyle.color,
+                  includeFontPadding: false,
+                },
+              ]}
+            >
+              {placeholder}
+            </Text>
+          ) : null}
+          <RNTextInput
+            key="singleline"
+            ref={setRefs}
+            editable={editable}
+            value={value}
+            defaultValue={defaultValue}
+            onChangeText={handleChangeText}
+            onChange={onChange ? handleChange : undefined}
+            placeholder={useIosOverlayPlaceholder ? undefined : placeholder}
+            placeholderTextColor={placeholderTextColor}
+            accessibilityLabel={accessibilityLabel ?? placeholder}
+            {...rest}
+            style={[
+              resolvedTextStyle,
+              INNER_SINGLE_LINE_RESET,
+              { minHeight: innerMinHeight },
+              WEB_NO_OUTLINE,
+            ]}
+          />
+        </View>
       </Pressable>
     );
   },

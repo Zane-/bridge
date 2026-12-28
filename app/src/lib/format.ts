@@ -14,7 +14,9 @@ import type {
   MessageSource,
   Priority,
   ReviewBucket,
+  ReviewSummary,
   ReviewVerdict,
+  WorkItem,
 } from '@/types/bridge';
 
 export const STATUS_LABELS: Record<ItemStatus, string> = {
@@ -61,6 +63,50 @@ export const BUCKET_ORDER: Record<ReviewBucket, number> = {
   running: 3,
   ready: 4,
 };
+
+export function isItemResolved(status: ItemStatus): boolean {
+  return status === 'merged' || status === 'closed';
+}
+
+export function buildItemStatusMap(items: readonly WorkItem[]): Map<string, ItemStatus> {
+  const map = new Map<string, ItemStatus>();
+  for (const item of items) {
+    map.set(item.id, item.status);
+  }
+  return map;
+}
+
+export function countOpenDependencyBlockers(
+  item: WorkItem,
+  statusById: ReadonlyMap<string, ItemStatus>,
+): number {
+  if (!item.blocked_by?.length) return 0;
+  let count = 0;
+  for (const bid of item.blocked_by) {
+    const status = statusById.get(bid);
+    if (status && !isItemResolved(status)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Returns `true` only when a work item genuinely needs operator attention.
+ * Tasks with `status === 'blocked'` that are waiting on an open upstream `blocked_by` task
+ * belong to a normal dependency chain and MUST NOT be flagged as "Needs You" / "Needs Zane".
+ */
+export function itemNeedsOperator(
+  item: WorkItem,
+  summary: ReviewSummary | undefined,
+  statusById: ReadonlyMap<string, ItemStatus>,
+): boolean {
+  if (isItemResolved(item.status)) return false;
+  if (item.status === 'blocked') {
+    return countOpenDependencyBlockers(item, statusById) === 0;
+  }
+  return summary?.review_bucket === 'needs_zane';
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';

@@ -119,7 +119,12 @@ pub fn api_router() -> Router<AppState> {
                 attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES,
             )),
         )
-        .route("/api/attachments/{id}", get(attachments::get_attachment))
+        .route(
+            "/api/attachments/{id}",
+            get(attachments::get_attachment)
+                .patch(attachments::update_attachment)
+                .delete(attachments::delete_attachment),
+        )
         .route(
             "/api/threads",
             get(board::list_threads).post(board::create_thread),

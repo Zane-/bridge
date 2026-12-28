@@ -568,6 +568,7 @@ async fn item_release_enforcement_and_status_transition() {
                 agent_id: "agent-b".to_string(),
                 next_status: Some(ItemStatus::Ready),
                 force: false,
+                actor: None,
             })
             .await,
         Err(BridgeError::Forbidden)
@@ -580,6 +581,7 @@ async fn item_release_enforcement_and_status_transition() {
             agent_id: "agent-a".to_string(),
             next_status: Some(ItemStatus::InReview),
             force: false,
+            actor: None,
         })
         .await
         .expect("release");
@@ -607,6 +609,7 @@ async fn item_release_enforcement_and_status_transition() {
             agent_id: "admin-1".to_string(),
             next_status: None,
             force: true,
+            actor: None,
         })
         .await
         .expect("force release");

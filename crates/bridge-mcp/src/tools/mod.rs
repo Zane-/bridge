@@ -260,7 +260,7 @@ pub(crate) async fn dispatch_tool(
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
         "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
-        "bridge_item_update" => work::handle_item_update(state, raw_args).await,
+        "bridge_item_update" => work::handle_item_update(state, caller, raw_args).await,
         "bridge_item_list" => work::handle_item_list(state, caller, raw_args).await,
         "bridge_item_get" => work::handle_item_get(state, raw_args).await,
         "bridge_claim" => work::handle_claim(state, caller, raw_args).await,

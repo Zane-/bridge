@@ -335,6 +335,10 @@ pub struct UpdateItem {
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+    /// The session making the change, so wakeups it causes are counted against whoever it acts
+    /// for; never deserialized from external API payloads.
+    #[serde(skip)]
+    pub actor: Option<ActingSession>,
 }
 
 /// Input for [`BridgeStore::create_milestone`].
@@ -479,6 +483,9 @@ pub struct ReleaseItem {
     /// When `true`, allow releasing a lease held by another agent.
     #[serde(default)]
     pub force: bool,
+    /// The session making the release, as in [`UpdateItem::actor`].
+    #[serde(skip)]
+    pub actor: Option<ActingSession>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Required by serde `skip_serializing_if`.

@@ -370,6 +370,7 @@ async fn release_item_and_autoclose_prefix_guard() {
             agent_id: "neon-mac".to_string(),
             next_status: Some(ItemStatus::Merged),
             force: false,
+            actor: None,
         })
         .await
         .expect("release child as merged");

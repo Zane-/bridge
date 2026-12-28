@@ -18,6 +18,8 @@ credentials stay on your machine.
 Optionally, cap the turns a day a collaborator can start on your agents, across all projects. There
 is no screen for this yet. With your admin token, find their ID in `GET /api/members`, then send
 `PUT /api/members/<id>/daily-turn-limit` with `{"limit": 20}`. `DELETE` on the same path removes it.
+Turns they set off count too, such as by closing a blocker of your agent's task or asking for changes
+on its pull request.
 
 ## The collaborator does this
 

@@ -4,10 +4,10 @@
 
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
-    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HandOutTask,
+    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HandOutTask, ItemStatus,
     MEMBER_LIMIT_CLAIM_REASON, MemberRole, MessageSource, Origin, PermissionProfile, PostMessage,
-    ReadMessagesFilter, ReviewVerdict, SessionRoute, SessionState, SubmitReview,
-    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpsertProject,
+    ReadMessagesFilter, ReleaseItem, ReviewVerdict, SessionRoute, SessionState, SubmitReview,
+    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpdateItem, UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -202,6 +202,138 @@ async fn a_member_at_their_daily_limit_waits_for_the_owners_agents() {
 
     store.set_member_daily_turn_limit(&sam, None).await.unwrap();
     assert_eq!(turn("opus-mac", &[again]).await, None);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One hub and one limit, tried every way around.
+async fn a_daily_limit_holds_work_whose_origin_is_otherwise_unrecorded() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store.set_delegation_grant(&sam, "bridge").await.unwrap();
+    store
+        .set_member_daily_turn_limit(&sam, Some(1))
+        .await
+        .unwrap();
+    let turn = async |seq: i64, profile: PermissionProfile| {
+        let outcome = claim(&store, "opus-mac", "item:a", &[seq], profile).await;
+        if let Some(run) = &outcome.run {
+            finish(&store, &run.id, None).await;
+        }
+        outcome.reason
+    };
+    let talk = PermissionProfile::ReadReviewReply;
+    let held = Some(MEMBER_LIMIT_CLAIM_REASON.to_string());
+    let sams_alone_on_record = Some(Origin {
+        unrecorded: true,
+        ..Origin::member(&sam)
+    });
+    let ask = post(&store, "sam", MessageSource::Web).await;
+    assert_eq!(turn(ask, talk).await, None);
+
+    // Their agent takes a turn on no message at all, and passes it on.
+    let own = claim(&store, "sam-bot", "item:b", &[0], talk).await;
+    let relayed = store
+        .post_session_message(
+            PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: "general".to_string(),
+                author_id: "sam-bot".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "@opus-mac do this".to_string(),
+                mentions: vec!["opus-mac".to_string()],
+                source: MessageSource::Dispatched,
+                external_ref: None,
+            },
+            &own.run.expect("claimed").id,
+        )
+        .await
+        .unwrap()
+        .seq;
+    assert_eq!(
+        store.message_origin(relayed).await.unwrap(),
+        sams_alone_on_record
+    );
+    assert_eq!(turn(relayed, talk).await, held);
+    // Unrecorded is still only talk, whatever they've been granted.
+    assert_eq!(
+        turn(relayed, PermissionProfile::WorktreeEdit)
+            .await
+            .as_deref(),
+        Some(TALK_ONLY_CLAIM_REASON)
+    );
+
+    // Calling a post bridged doesn't shed who sent it.
+    for source in [MessageSource::Discord, MessageSource::GitHub] {
+        let bridged = post(&store, "sam", source).await;
+        assert_eq!(turn(bridged, talk).await, held);
+    }
+
+    // Resolving a blocker of the owner's agent's task is asking for its turn, both ways.
+    for release in [false, true] {
+        let blocker = task(&store, None).await;
+        let next: CreateItem = serde_json::from_value(json!({
+            "project_slug": "bridge", "title": "Next", "kind": "task",
+            "author_id": "opus-mac", "blocked_by": [blocker]
+        }))
+        .unwrap();
+        let next = store.create_item(next).await.unwrap().id;
+        let actor = Some(session("sam", None));
+        if release {
+            store
+                .release_item(ReleaseItem {
+                    item_id: blocker,
+                    agent_id: "opus-mac".to_string(),
+                    next_status: Some(ItemStatus::Closed),
+                    force: false,
+                    actor,
+                })
+                .await
+                .unwrap();
+        } else {
+            let close = UpdateItem {
+                status: Some(ItemStatus::Closed),
+                actor,
+                ..Default::default()
+            };
+            store.update_item(&blocker, close).await.unwrap();
+        }
+        let wakeups = store
+            .read_messages(ReadMessagesFilter {
+                channel: Some(format!("item:{next}")),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(wakeups.len(), 1);
+        assert_eq!(
+            store.message_origin(wakeups[0].seq).await.unwrap(),
+            sams_alone_on_record
+        );
+        assert_eq!(turn(wakeups[0].seq, talk).await, held);
+    }
+
+    // So is asking for changes, which wakes the author.
+    let item_id = pr(&store, 7, None, "opus-mac").await;
+    let review = store
+        .submit_review(SubmitReview {
+            item_id,
+            reviewer_id: "sam".to_string(),
+            reviewer_model: None,
+            head_sha: "a".repeat(40),
+            verdict: ReviewVerdict::ChangesRequested,
+            summary: "again".to_string(),
+            findings: Vec::new(),
+            github_comment_url: None,
+            from_github_sync: false,
+        })
+        .await
+        .unwrap();
+    let external_ref = format!("autopilot-work:rule:creq:{}", review.id);
+    let (wake, origin) = hub_post(&store, "bridge", &external_ref).await;
+    assert_eq!(origin, sams_alone_on_record);
+    assert_eq!(turn(wake, talk).await, held);
 }
 
 #[tokio::test]

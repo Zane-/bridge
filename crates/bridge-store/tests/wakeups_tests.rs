@@ -151,6 +151,7 @@ async fn release_with_closed_status_wakes_author_of_unclaimed_dependent() {
             agent_id: "opus-mac".to_string(),
             next_status: Some(ItemStatus::Closed),
             force: false,
+            actor: None,
         })
         .await
         .unwrap();

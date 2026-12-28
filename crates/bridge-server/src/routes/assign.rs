@@ -88,6 +88,7 @@ pub async fn assign_item(
                     .unwrap_or_else(|| caller.agent_id.clone()),
                 next_status: None,
                 force: true,
+                actor: None,
             })
             .await?;
         return Ok(Json(AssignItemResponse {

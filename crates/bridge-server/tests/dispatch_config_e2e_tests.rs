@@ -223,3 +223,137 @@ async fn dispatch_config_enforces_optimistic_lock_and_hot_reloads() -> Result<()
     let _ = std::fs::remove_dir_all(&f.dir);
     Ok(())
 }
+
+fn leftover_temp_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect()
+}
+
+#[tokio::test]
+async fn dispatch_config_serializes_concurrent_optimistic_lock_saves() -> Result<()> {
+    let f = setup_fixture().await?;
+    let doc: Value = f
+        .server
+        .get_json("/api/dispatch/config", Some(&f.admin_tok))
+        .await?;
+    let sha1 = doc["sha256"].as_str().unwrap().to_string();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for idx in 0..8u64 {
+        let client = f.server.client.clone();
+        let url = format!("{}/api/dispatch/config", f.server.base_url);
+        let token = f.admin_tok.clone();
+        let expected_sha = sha1.clone();
+        let content = f.initial_toml.replace(
+            "poll_interval_secs = 5",
+            &format!("poll_interval_secs = {}", 10 + idx),
+        );
+        tasks.spawn(async move {
+            let resp = client
+                .put(url)
+                .bearer_auth(token)
+                .json(&json!({
+                    "content": content,
+                    "expected_sha256": expected_sha,
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            (status, body)
+        });
+    }
+
+    let mut winners = Vec::new();
+    let mut conflicts = 0usize;
+    while let Some(joined) = tasks.join_next().await {
+        let (status, body) = joined?;
+        match status {
+            StatusCode::OK => winners.push(serde_json::from_str::<Value>(&body)?),
+            StatusCode::CONFLICT => conflicts += 1,
+            other => anyhow::bail!("unexpected status {other}: {body}"),
+        }
+    }
+
+    assert_eq!(winners.len(), 1);
+    assert_eq!(conflicts, 7);
+
+    let winner = &winners[0];
+    let winner_content = winner["content"].as_str().unwrap();
+    let winner_poll = winner["validation"]["summary"]["poll_interval_secs"]
+        .as_u64()
+        .unwrap();
+    let disk_content = std::fs::read_to_string(f.dir.join("dispatch.toml"))?;
+    assert_eq!(disk_content, winner_content);
+    assert_eq!(f.reloader.current_config().poll_interval_secs, winner_poll);
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("dispatch.toml.bak"))?,
+        f.initial_toml
+    );
+    assert_eq!(leftover_temp_files(&f.dir), Vec::<String>::new());
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_config_serializes_concurrent_force_saves() -> Result<()> {
+    let f = setup_fixture().await?;
+    let candidates: Vec<String> = (0..6u64)
+        .map(|idx| {
+            f.initial_toml.replace(
+                "poll_interval_secs = 5",
+                &format!("poll_interval_secs = {}", 20 + idx),
+            )
+        })
+        .collect();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for content in candidates.clone() {
+        let client = f.server.client.clone();
+        let url = format!("{}/api/dispatch/config", f.server.base_url);
+        let token = f.admin_tok.clone();
+        tasks.spawn(async move {
+            let resp = client
+                .put(url)
+                .bearer_auth(token)
+                .json(&json!({
+                    "content": content,
+                    "force": true,
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            (status, body)
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        let (status, body) = joined?;
+        assert_eq!(status, StatusCode::OK, "unexpected response body: {body}");
+    }
+
+    let disk_content = std::fs::read_to_string(f.dir.join("dispatch.toml"))?;
+    assert!(
+        candidates
+            .iter()
+            .any(|candidate| candidate == &disk_content),
+        "final dispatch.toml did not match any complete candidate"
+    );
+    let disk_cfg = DispatchConfig::from_toml_str(&disk_content)?;
+    assert_eq!(
+        f.reloader.current_config().poll_interval_secs,
+        disk_cfg.poll_interval_secs
+    );
+    assert_eq!(leftover_temp_files(&f.dir), Vec::<String>::new());
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+    Ok(())
+}

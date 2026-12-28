@@ -3,11 +3,13 @@
 //! Security boundary:
 //! - Every endpoint requires [`require_admin`]; agents (`AgentRole::Agent`) receive `403 Forbidden`.
 //! - Writes are capped at 128 KiB, schema-validated via [`DispatchConfig::from_toml_str`],
-//!   token-verified when `enabled = true`, guarded by optimistic SHA-256 concurrency checking,
-//!   backed up to `<path>.bak`, and atomically renamed with `0600` permissions on Unix.
+//!   token-verified when `enabled = true`, serialized behind an in-process mutex for the
+//!   optimistic SHA-256 check, write, and reload sequence, backed up to `<path>.bak`, and
+//!   atomically renamed from a per-request `0600` temp file on Unix.
 //! - Token file contents are never read back into any API response or error payload.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Json;
 use axum::extract::{Extension, State};
@@ -16,6 +18,7 @@ use bridge_dispatch::{ConfigError, DispatchConfig, starter_config_toml, validate
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
 
 use crate::auth::require_admin;
 use crate::cli::default_dispatch_config_path;
@@ -25,6 +28,9 @@ use crate::routes::extract_caller;
 use crate::state::AppState;
 
 const MAX_DISPATCH_TOML_BYTES: usize = 128 * 1024;
+
+/// Serializes read-check-write-reload updates to `dispatch.toml` within this hub process.
+static DISPATCH_CONFIG_SAVE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Parsed per-project summary returned alongside TOML validation results.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -165,6 +171,8 @@ pub async fn save_dispatch_config(
     let caller = extract_caller(caller_ext)?;
     require_admin(&caller)?;
     check_size_limit(&body.content)?;
+
+    let _save_guard = DISPATCH_CONFIG_SAVE_LOCK.lock().await;
 
     let path = resolve_config_path(&state);
     let starter = starter_config_toml();
@@ -506,19 +514,12 @@ fn write_toml_atomically(path: &Path, content: &str) -> ApiResult<()> {
         backup_name.push(".bak");
         let backup_path = path.with_file_name(backup_name);
         if let Ok(prev) = std::fs::read(path) {
-            let _ = write_file_secure(&backup_path, &prev);
+            let _ = write_file_secure(&backup_path, &prev, false);
         }
     }
 
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or("dispatch.toml"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    write_file_secure(&tmp_path, content.as_bytes()).map_err(|err| {
+    let tmp_path = temp_path_for(path);
+    write_file_secure(&tmp_path, content.as_bytes(), true).map_err(|err| {
         ApiError(BridgeError::Storage(format!(
             "failed to stage '{}': {err}",
             tmp_path.display()
@@ -534,17 +535,149 @@ fn write_toml_atomically(path: &Path, content: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn write_file_secure(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn temp_path_for(path: &Path) -> PathBuf {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}.{}",
+        path.file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("dispatch.toml"),
+        std::process::id(),
+        nanos,
+        seq
+    );
+    path.with_file_name(tmp_name)
+}
+
+fn write_file_secure(path: &Path, bytes: &[u8], create_new: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    if create_new {
+        opts.create_new(true).write(true);
+    } else {
+        opts.create(true).write(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        if create_new {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(err);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-dispatch-cfg-unit-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn temp_path_for_returns_unique_sibling_names() {
+        let path = Path::new("/tmp/bridge/dispatch.toml");
+        let names: BTreeSet<PathBuf> = (0..16).map(|_| temp_path_for(path)).collect();
+        assert_eq!(names.len(), 16);
+        let prefix = format!(".dispatch.toml.tmp.{}.", std::process::id());
+        for candidate in names {
+            assert_eq!(candidate.parent(), path.parent());
+            let name = candidate.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(&prefix), "unexpected temp name: {name}");
+        }
+    }
+
+    #[test]
+    fn write_toml_atomically_handles_concurrent_writers_without_temp_collisions() {
+        let dir = unique_test_dir("concurrent");
+        let target = dir.join("dispatch.toml");
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let payloads: Vec<String> = (0..workers)
+            .map(|i| {
+                format!(
+                    "enabled = false\npoll_interval_secs = {}\n# {}\n",
+                    10 + i,
+                    "x".repeat(4096)
+                )
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = payloads
+                .iter()
+                .map(|payload| {
+                    let barrier = Arc::clone(&barrier);
+                    let target = target.clone();
+                    let payload = payload.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        write_toml_atomically(&target, &payload)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert!(handle.join().unwrap().is_ok());
+            }
+        });
+
+        let final_content = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            payloads.iter().any(|p| p == &final_content),
+            "final file did not match any complete payload"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "expected owner-only permissions, got {mode:o}"
+            );
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_secure_refuses_to_overwrite_existing_temp_file() {
+        let dir = unique_test_dir("create-new");
+        let staged = dir.join(".dispatch.toml.tmp.existing");
+        std::fs::write(&staged, "keep-me").unwrap();
+
+        let err = write_file_secure(&staged, b"clobber", true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "keep-me");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

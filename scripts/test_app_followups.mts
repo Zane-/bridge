@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { resolveDiffStaleness } from '../app/src/lib/diff-anchors.ts';
+import {
+  reconcileItemHeadContext,
+  resolveDiffStaleness,
+} from '../app/src/lib/diff-anchors.ts';
 import {
   formatFileRefLabel,
   isPdfFile,
@@ -182,4 +185,70 @@ test('resolveDiffStaleness flags head mismatch even when server diff.stale is fa
       latestHeadSha: null,
     },
   );
+});
+
+test('reconcileItemHeadContext preserves stale-diff info on head advance and clears drafts across null item transitions', () => {
+  // Initial load sets context without clearing anything
+  const init = reconcileItemHeadContext({}, 'pr-1', 'aaaa1111');
+  assert.deepEqual(init, {
+    nextContext: { itemId: 'pr-1', headSha: 'aaaa1111' },
+    itemChanged: false,
+    headChangedOnSameItem: false,
+    clearDrafts: false,
+    clearDiffStaleInfo: false,
+  });
+
+  // Same-item head advance: child PrDiffViewer effect sets stale/targetMismatch first,
+  // then parent ItemDetailScreen effect runs — parent clears drafts but must NOT clear diffStaleInfo.
+  const childDiffStaleness = resolveDiffStaleness(
+    { item_id: 'pr-1', head_sha: 'aaaa1111', stale: false, current_head_sha: null },
+    'pr-1',
+    'bbbb2222',
+  );
+  assert.equal(childDiffStaleness.stale, true);
+  assert.equal(childDiffStaleness.headMismatch, true);
+
+  let diffStaleInfo: { stale: boolean; targetMismatch: boolean } | null = {
+    stale: childDiffStaleness.stale,
+    targetMismatch: childDiffStaleness.headMismatch,
+  };
+  const headAdvance = reconcileItemHeadContext(init.nextContext, 'pr-1', 'bbbb2222');
+  assert.equal(headAdvance.headChangedOnSameItem, true);
+  assert.equal(headAdvance.clearDrafts, true);
+  assert.equal(headAdvance.clearDiffStaleInfo, false);
+  if (headAdvance.clearDiffStaleInfo) {
+    diffStaleInfo = null;
+  }
+  assert.deepEqual(diffStaleInfo, { stale: true, targetMismatch: true });
+
+  // Transient null item preserves last non-null context
+  const acrossNull = reconcileItemHeadContext(headAdvance.nextContext, undefined, undefined);
+  assert.deepEqual(acrossNull, {
+    nextContext: { itemId: 'pr-1', headSha: 'bbbb2222' },
+    itemChanged: false,
+    headChangedOnSameItem: false,
+    clearDrafts: false,
+    clearDiffStaleInfo: false,
+  });
+
+  // Switching to another item after null clears BOTH drafts and diffStaleInfo
+  const nextItem = reconcileItemHeadContext(acrossNull.nextContext, 'pr-2', 'cccc3333');
+  assert.deepEqual(nextItem, {
+    nextContext: { itemId: 'pr-2', headSha: 'cccc3333' },
+    itemChanged: true,
+    headChangedOnSameItem: false,
+    clearDrafts: true,
+    clearDiffStaleInfo: true,
+  });
+
+  // Same-item head advance across a transient null item clears drafts without clobbering diffStaleInfo
+  const nullAgain = reconcileItemHeadContext(nextItem.nextContext, undefined, undefined);
+  const sameItemNewHead = reconcileItemHeadContext(nullAgain.nextContext, 'pr-2', 'dddd4444');
+  assert.deepEqual(sameItemNewHead, {
+    nextContext: { itemId: 'pr-2', headSha: 'dddd4444' },
+    itemChanged: false,
+    headChangedOnSameItem: true,
+    clearDrafts: true,
+    clearDiffStaleInfo: false,
+  });
 });

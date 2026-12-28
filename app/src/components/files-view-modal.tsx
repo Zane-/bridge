@@ -288,8 +288,10 @@ function AuthenticatedFileModal({
 
   const handleWebOpenPdf = () => {
     if (Platform.OS !== 'web' || !initialWebBlobUrl) return;
-    const opened = window.open(initialWebBlobUrl, '_blank', 'noopener,noreferrer');
-    if (!opened) {
+    const opened = window.open(initialWebBlobUrl, '_blank');
+    if (opened) {
+      opened.opener = null;
+    } else {
       onToast('Popup blocked by browser — use Download instead', 'warning');
     }
   };
@@ -324,27 +326,36 @@ function AuthenticatedFileModal({
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     downloadAbortRef.current = controller;
     setDownloading(true);
+    let downloaded: File | null = null;
     try {
       const safeId = sanitizeCacheSegment(item.id);
       const safeName = sanitizeDownloadFilename(item.filename);
       const destDir = new Directory(Paths.cache, 'bridge-files', safeId);
       destDir.create({ intermediates: true, idempotent: true });
       const destFile = new File(destDir, safeName);
-      const downloaded = await File.downloadFileAsync(url, destFile, {
+      downloaded = await File.downloadFileAsync(url, destFile, {
         headers: authHeaders,
         idempotent: true,
         signal: controller?.signal,
       });
       if (controller?.signal.aborted) return;
       setLocalFileUri(downloaded.uri);
-      await openLocalFile(downloaded);
     } catch (err) {
       if (controller?.signal.aborted || isAbortError(err)) return;
       setNativeError(err instanceof Error ? err.message : 'Could not download file');
+      return;
     } finally {
       if (downloadAbortRef.current === controller) {
         downloadAbortRef.current = null;
         setDownloading(false);
+      }
+    }
+
+    if (downloaded) {
+      try {
+        await openLocalFile(downloaded);
+      } catch (err) {
+        setNativeError(err instanceof Error ? err.message : 'Could not open file');
       }
     }
   };

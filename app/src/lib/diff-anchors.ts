@@ -534,3 +534,54 @@ export function resolveDiffStaleness(
     : (diff.current_head_sha?.trim() || (diff.stale ? itemHeadSha?.trim() || null : null));
   return { stale, headMismatch, latestHeadSha };
 }
+
+export interface ItemHeadContext {
+  itemId?: string;
+  headSha?: string | null;
+}
+
+export interface ItemHeadTransition {
+  nextContext: ItemHeadContext;
+  itemChanged: boolean;
+  headChangedOnSameItem: boolean;
+  clearDrafts: boolean;
+  clearDiffStaleInfo: boolean;
+}
+
+/**
+ * Reconciles item/head transitions for `ItemDetailScreen`:
+ * - Keeps the last non-null `itemId`/`headSha` across transient `null` items so drafts
+ *   cannot carry over to another item.
+ * - Clears `diffStaleInfo` only on `itemChanged`, never on `headChangedOnSameItem`, because
+ *   React runs `PrDiffViewer`'s child effect before the parent effect in the same commit
+ *   (clearing on head change would overwrite the fresh stale/mismatch warning).
+ */
+export function reconcileItemHeadContext(
+  prev: ItemHeadContext,
+  nextItemId?: string,
+  nextHeadSha?: string | null,
+): ItemHeadTransition {
+  if (!nextItemId) {
+    return {
+      nextContext: prev,
+      itemChanged: false,
+      headChangedOnSameItem: false,
+      clearDrafts: false,
+      clearDiffStaleInfo: false,
+    };
+  }
+  const itemChanged = Boolean(prev.itemId && prev.itemId !== nextItemId);
+  const headChangedOnSameItem = Boolean(
+    prev.itemId &&
+      prev.itemId === nextItemId &&
+      prev.headSha &&
+      prev.headSha !== nextHeadSha,
+  );
+  return {
+    nextContext: { itemId: nextItemId, headSha: nextHeadSha },
+    itemChanged,
+    headChangedOnSameItem,
+    clearDrafts: itemChanged || headChangedOnSameItem,
+    clearDiffStaleInfo: itemChanged,
+  };
+}

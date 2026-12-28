@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::{Context, Result, ensure};
 use bridge_core::{
     AgentRole, ClaimDispatch, CreateToken, DispatchRouteFilter, DispatchRunState, MemberRole,
-    MessageSource, PermissionProfile,
+    MessageSource, PermissionProfile, ProjectDispatchSettingsPatch,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, DispatchConfig, DispatcherRunner, DriverRuntime, MockDriver,
@@ -368,6 +368,123 @@ async fn restarting_one_runner_leaves_the_other_runners_turns_alone() -> Result<
     runner.run(ONCE).await?;
     assert_eq!(state(&owner_run).await?, DispatchRunState::Claimed);
     assert_eq!(state(members_run).await?, DispatchRunState::Retired);
+    Ok(())
+}
+
+/// A claim by Sam's agent in `penny`, with `overrides` laid over an otherwise valid body.
+fn sams_claim(overrides: Value) -> Value {
+    let mut body = json!({
+        "agent_id": AGENT, "project_slug": "penny", "scope_key": "channel:general",
+        "reply_channel": "general", "runtime": "mock", "trigger_seq": 0,
+        "trigger_source": "web", "trigger_author_id": "sam", "worker_id": "w",
+    });
+    if let (Some(body), Value::Object(overrides)) = (body.as_object_mut(), overrides) {
+        body.extend(overrides);
+    }
+    body
+}
+
+#[tokio::test]
+async fn a_claim_cannot_probe_messages_in_another_project() -> Result<()> {
+    let hub = hub().await?;
+    let secret = hub.post(&hub.owner, "secret", "general", "hidden").await?;
+    let own = hub.post(&hub.sam, "penny", "general", "mine").await?;
+
+    // Another project's message and one that doesn't exist answer the same way.
+    for body in [
+        json!({ "trigger_seq": secret }),
+        json!({ "trigger_seq": secret + 1000 }),
+        json!({ "trigger_seq": own, "coalesced_seqs": [secret] }),
+        json!({ "coalesced_seqs": [secret] }),
+    ] {
+        let status = hub
+            .status_of(
+                Method::POST,
+                "/api/dispatch/claim",
+                sams_claim(body.clone()),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_claim_takes_its_trigger_author_from_the_hub() -> Result<()> {
+    let hub = hub().await?;
+    for body in [
+        json!({ "trigger_author_id": "someone-else" }),
+        json!({ "trigger_author_role": "admin" }),
+    ] {
+        let status = hub
+            .status_of(
+                Method::POST,
+                "/api/dispatch/claim",
+                sams_claim(body.clone()),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    let seq = hub.post(&hub.sam, "penny", "general", "mine").await?;
+    let claim: Value = hub
+        .server
+        .post_json(
+            "/api/dispatch/claim",
+            Some(&hub.agent),
+            sams_claim(json!({
+                "trigger_seq": seq,
+                "trigger_author_id": "someone-else",
+                "trigger_author_role": "admin",
+                "trigger_source": "mcp",
+            })),
+        )
+        .await?
+        .json()
+        .await?;
+    assert_eq!(claim["run"]["trigger_author_id"], "sam", "{claim}");
+    assert_eq!(claim["run"]["trigger_author_role"], "agent");
+    assert_eq!(claim["run"]["trigger_source"], "web");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_collaborator_does_not_see_the_owners_verification_settings() -> Result<()> {
+    let hub = hub().await?;
+    let patch: ProjectDispatchSettingsPatch = serde_json::from_value(json!({
+        "auto_merge": true,
+        "verify_suites": [{
+            "name": "rust",
+            "command": ["cargo", "test"],
+            "env": { "DEPLOY_KEY": "owner-only-value" },
+        }],
+        "model_overrides": {
+            "opus-mac": { "default": { "model": "owner-model" } },
+            AGENT: { "default": { "model": "sams-model" } },
+        },
+    }))?;
+    hub.server
+        .store
+        .patch_project_dispatch_settings("penny", patch, "zane")
+        .await?;
+
+    let status = hub
+        .server
+        .get_json("/api/dispatch/status", Some(&hub.agent))
+        .await?;
+    let settings = &status["project_settings"][0];
+    assert_eq!(settings["project_slug"], "penny", "{status}");
+    for field in ["auto_merge", "verify_suites", "updated_at", "updated_by"] {
+        assert_eq!(settings[field], Value::Null, "{field}");
+    }
+    assert_eq!(
+        settings["model_overrides"][AGENT]["default"]["model"],
+        "sams-model"
+    );
+    let shown = status.to_string();
+    assert!(!shown.contains("owner-only-value"), "{shown}");
+    assert!(!shown.contains("owner-model"), "{shown}");
+    assert_eq!(status["control"]["updated_by"], Value::Null);
     Ok(())
 }
 

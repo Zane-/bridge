@@ -1271,6 +1271,7 @@ impl DispatcherRunner {
             &scope.scope_key,
             human_triggered,
             from_operator,
+            collaborator,
             policy,
         )
         .await;
@@ -1386,6 +1387,7 @@ impl DispatcherRunner {
 }
 
 /// Whether the turn `msg` triggers gets a `worktree_edit` session.
+#[allow(clippy::too_many_arguments)]
 async fn turn_may_edit(
     hub: &HubClient,
     agent: &AgentRuntimeHandle,
@@ -1393,9 +1395,14 @@ async fn turn_may_edit(
     scope_key: &str,
     human_triggered: bool,
     from_operator: bool,
+    collaborator: bool,
     policy: &EffectiveProjectPolicy,
 ) -> bool {
     if message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only() {
+        return false;
+    }
+    // Admin is the hub owner, who can only talk to a member's agents.
+    if collaborator && !from_operator && msg.author_role == Some(AgentRole::Admin) {
         return false;
     }
     let configured = agent.config.permission_profile;
@@ -1908,6 +1915,7 @@ async fn narrow_permissions(
             &trigger.scope.scope_key,
             trigger.human_triggered,
             trigger.from_operator,
+            trigger.collaborator,
             policy,
         )
         .await;

@@ -9,8 +9,8 @@ use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchModelCatalogResponse,
     DispatchRouteFilter, DispatchRun, DispatchRunState, MemberRole, MessageSource,
-    PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunUsage,
-    SessionRoute, SessionState, UpdateDispatchRunWorkspace, normalize_model_overrides,
+    PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ReadMessagesFilter,
+    RunUsage, SessionRoute, SessionState, UpdateDispatchRunWorkspace, normalize_model_overrides,
     validate_model_overrides_against_catalog,
 };
 use bridge_mcp::McpCaller;
@@ -58,6 +58,35 @@ fn is_own(own: Option<&BTreeSet<String>>, agent_id: &str) -> bool {
     own.is_none_or(|own| own.contains(&agent_id.to_ascii_lowercase()))
 }
 
+/// What a member's runner reads from a project's settings. Verification commands and their
+/// environment, auto-merge, who edited the row and other agents' models stay with the owner.
+/// Every field is listed, so a new one has to be decided here.
+fn member_project_settings(
+    own: Option<&BTreeSet<String>>,
+    settings: ProjectDispatchSettings,
+) -> ProjectDispatchSettings {
+    ProjectDispatchSettings {
+        project_slug: settings.project_slug,
+        enabled: settings.enabled,
+        allow_agent_worktree_edit: settings.allow_agent_worktree_edit,
+        max_permission_profile: settings.max_permission_profile,
+        allowed_agents: settings.allowed_agents,
+        lead_agent: settings.lead_agent,
+        model_overrides: settings
+            .model_overrides
+            .map(|mut overrides| {
+                overrides.retain(|agent, _| is_own(own, agent));
+                overrides
+            })
+            .filter(|overrides| !overrides.is_empty()),
+        auto_merge: None,
+        verify_suites: None,
+        updated_at: None,
+        updated_by: None,
+        local: None,
+    }
+}
+
 /// `GET /api/dispatch/status`
 ///
 /// A member sees their own agents only, the settings that apply to them, and their own cursor.
@@ -72,6 +101,8 @@ pub async fn get_dispatch_status(
     let own = member_agents(&state, &caller).await?;
     let mut control = state.store.get_dispatch_control().await?;
     if own.is_some() {
+        control.updated_at = String::new();
+        control.updated_by = None;
         control.cursor_seq = state.store.get_runner_cursor(&caller.agent_id).await?;
     }
     let mut waiters = state.store.list_active_waiters(agent_id.as_deref()).await?;
@@ -101,6 +132,10 @@ pub async fn get_dispatch_status(
         recent_runs.retain(|r| is_own(own, &r.agent_id) && reach.includes(&r.project_slug));
         agent_settings.retain(|s| is_own(own, &s.agent_id));
         project_settings.retain(|s| reach.includes(&s.project_slug));
+        project_settings = project_settings
+            .into_iter()
+            .map(|s| member_project_settings(own, s))
+            .collect();
     } else {
         // The baseline is read from the owner's `dispatch.toml`, so only the owner gets it.
         project_settings = state.dispatch_baseline.annotate(project_settings);
@@ -423,16 +458,53 @@ pub struct ClaimDispatchRequest {
     pub streams_events: bool,
 }
 
+/// Replaces what a member's runner says about its trigger with what the hub recorded. The author
+/// lands on the run and holds that handle hub-wide, so it can't be free text. With no message,
+/// only the member's own handles may be named.
+async fn verify_member_trigger(
+    state: &AppState,
+    own: &BTreeSet<String>,
+    body: &mut ClaimDispatchRequest,
+) -> ApiResult<()> {
+    if body.trigger_seq == 0 {
+        if !is_own(Some(own), body.trigger_author_id.trim())
+            || body.trigger_author_role == Some(AgentRole::Admin)
+        {
+            return Err(ApiError(BridgeError::Forbidden));
+        }
+        return Ok(());
+    }
+    let message = state
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some(body.project_slug.clone()),
+            since: Some(body.trigger_seq.saturating_sub(1)),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await?
+        .into_iter()
+        .find(|message| message.seq == body.trigger_seq)
+        .ok_or(ApiError(BridgeError::Forbidden))?;
+    body.trigger_author_id = message.author_id;
+    body.trigger_author_role = message.author_role;
+    body.trigger_source = message.source;
+    Ok(())
+}
+
 /// `POST /api/dispatch/claim`
 pub async fn claim_dispatch(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
-    Json(body): Json<ClaimDispatchRequest>,
+    Json(mut body): Json<ClaimDispatchRequest>,
 ) -> ApiResult<Json<ClaimDispatchOutcome>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     if !body.agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
         return Err(ApiError(BridgeError::Forbidden));
+    }
+    if let Some(own) = member_agents(&state, &caller).await? {
+        verify_member_trigger(&state, &own, &mut body).await?;
     }
     let outcome = state
         .store

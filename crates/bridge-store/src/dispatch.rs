@@ -1153,6 +1153,7 @@ pub(crate) fn claim_dispatch(
     let origin = crate::origin::for_claim(
         &tx,
         &claim.agent_id,
+        &claim.project_slug,
         claim.trigger_seq,
         &input.coalesced_seqs,
     )?;

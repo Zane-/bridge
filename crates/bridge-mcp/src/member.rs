@@ -130,7 +130,7 @@ const fn referenced_row(key: &str) -> Option<Row> {
     match key.as_bytes() {
         b"item_id" | b"parent_id" | b"blocked_by" => Some(Row::Item),
         b"thread_id" => Some(Row::Thread),
-        b"seq" | b"seqs" => Some(Row::Message),
+        b"seq" | b"seqs" | b"trigger_seq" | b"coalesced_seqs" => Some(Row::Message),
         b"attachment_id" => Some(Row::Attachment),
         b"approval_id" => Some(Row::Approval),
         b"milestone_id" => Some(Row::Milestone),
@@ -200,6 +200,11 @@ fn is_no_milestone(key: &str, value: &Value) -> bool {
         && value
             .as_str()
             .is_some_and(|text| text.trim().eq_ignore_ascii_case("none"))
+}
+
+/// A dispatch claim that no message triggered sends `trigger_seq: 0`, so there it names no row.
+fn is_no_trigger(key: &str, value: &Value) -> bool {
+    key == "trigger_seq" && value.as_i64() == Some(0)
 }
 
 /// Refuses values a member may not send, whichever project they are working in.
@@ -340,7 +345,9 @@ async fn reached_projects(
                 });
                 (row, is_anchor)
             };
-            let Some(row) = row else { continue };
+            let Some(row) = row.filter(|_| !is_no_trigger(key, value)) else {
+                continue;
+            };
             let values = match value {
                 Value::Array(many) => many.iter().collect(),
                 one => vec![one],

@@ -528,6 +528,7 @@ fn to_hook_state(state: PrMergeState) -> PullRequestState {
         is_draft: state.is_draft,
         head_sha: state.head_sha,
         task_refs: state.task_refs,
+        head_branch: state.head_branch,
     }
 }
 

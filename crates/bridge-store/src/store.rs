@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence, AgentRunStats,
-    ApprovalFilter, ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore,
-    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
+    AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
+    AgentRunStats, ApprovalFilter, ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult,
+    BridgeStore, ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
@@ -1744,6 +1744,59 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<Option<String>> {
         let project_slug = project_slug.to_string();
         self.with_conn(move |conn| goals::goal_holding_pr(conn, &project_slug, pr_number))
+            .await
+    }
+
+    async fn is_acting_for_others(&self, session: ActingSession) -> BridgeResult<bool> {
+        self.with_conn(move |conn| delegation::for_others(conn, &session))
+            .await
+    }
+
+    async fn note_delegated_branch(
+        &self,
+        project_slug: &str,
+        branch: &str,
+        session: ActingSession,
+    ) -> BridgeResult<()> {
+        let (slug, branch) = (project_slug.to_string(), branch.to_string());
+        self.with_conn(move |conn| delegation::note_branch(conn, &slug, &branch, &session))
+            .await
+    }
+
+    async fn note_delegated_review(
+        &self,
+        item_id: &str,
+        head_sha: &str,
+        reviewer_id: &str,
+        session: ActingSession,
+    ) -> BridgeResult<()> {
+        let (item_id, head_sha) = (item_id.to_string(), head_sha.to_string());
+        let reviewer_id = reviewer_id.to_string();
+        self.with_conn(move |conn| {
+            delegation::note_review(conn, &item_id, &head_sha, &reviewer_id, &session)
+        })
+        .await
+    }
+
+    async fn disqualified_approvers(
+        &self,
+        item_id: &str,
+        head_sha: &str,
+    ) -> BridgeResult<Vec<String>> {
+        let (item_id, head_sha) = (item_id.to_string(), head_sha.to_string());
+        self.with_conn(move |conn| delegation::disqualified_approvers(conn, &item_id, &head_sha))
+            .await
+    }
+
+    async fn is_delegated_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        head_branch: &str,
+    ) -> BridgeResult<bool> {
+        let slug = project_slug.to_string();
+        let branch = head_branch.to_string();
+        self.with_conn(move |conn| delegation::delegated_pr(conn, &slug, pr_number, &branch))
             .await
     }
 

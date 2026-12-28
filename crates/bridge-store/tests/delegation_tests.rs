@@ -3,11 +3,12 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use bridge_core::{
-    AgentRole, BridgeStore, ClaimDispatch, ClaimDispatchOutcome, CreateToken, DelegationGrant,
-    MemberRole, MessageSource, PermissionProfile, PostMessage, TALK_ONLY_CLAIM_REASON,
-    UpdateDispatchRunWorkspace, UpsertProject,
+    ActingSession, AgentRole, BridgeStore, ClaimDispatch, ClaimDispatchOutcome, CreateItem,
+    CreateToken, DelegationGrant, MemberRole, MessageSource, PermissionProfile, PostMessage,
+    ReviewVerdict, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpsertProject,
 };
 use bridge_store::SqliteStore;
+use serde_json::json;
 
 async fn project(store: &SqliteStore) {
     store
@@ -70,6 +71,17 @@ async fn claim(
     seqs: &[i64],
     profile: PermissionProfile,
 ) -> ClaimDispatchOutcome {
+    claim_on(store, agent, scope, seqs, profile, None).await
+}
+
+async fn claim_on(
+    store: &SqliteStore,
+    agent: &str,
+    scope: &str,
+    seqs: &[i64],
+    profile: PermissionProfile,
+    branch: Option<&str>,
+) -> ClaimDispatchOutcome {
     let (first, rest) = seqs.split_first().expect("a trigger");
     store
         .claim_dispatch(ClaimDispatch {
@@ -79,7 +91,7 @@ async fn claim(
             reply_channel: "general".to_string(),
             runtime: "mock".to_string(),
             cwd: "/tmp".to_string(),
-            worktree_branch: None,
+            worktree_branch: branch.map(ToString::to_string),
             permission_profile: profile,
             preassigned_session_id: None,
             trigger_seq: *first,
@@ -232,6 +244,190 @@ async fn nobody_on_record_is_talk_once_there_are_members() {
     project(&store).await;
     join(&store, "sam", MemberRole::Contributor).await;
     assert!(!works(&store, "opus-mac", "a", &["bridge"]).await);
+}
+
+/// Adds PR `number` on `branch`, authored by `author`, and returns its item ID.
+async fn pr(store: &SqliteStore, number: u64, branch: Option<&str>, author: &str) -> String {
+    let item: CreateItem = serde_json::from_value(json!({
+        "project_slug": "bridge", "title": "PR", "kind": "pr", "author_id": author,
+        "pr_number": number, "branch": branch
+    }))
+    .unwrap();
+    store.create_item(item).await.unwrap().id
+}
+
+/// Adds a task, optionally under `parent_id`, and returns its ID.
+async fn task(store: &SqliteStore, parent_id: Option<&str>) -> String {
+    let item: CreateItem = serde_json::from_value(json!({
+        "project_slug": "bridge", "title": "Task", "kind": "task", "author_id": "opus-mac",
+        "parent_id": parent_id
+    }))
+    .unwrap();
+    store.create_item(item).await.unwrap().id
+}
+
+/// Whether PR `number`, live on `bridge/opus-mac/<name>`, is delegated work.
+async fn delegated(store: &SqliteStore, number: u64, name: &str) -> bool {
+    let branch = format!("bridge/opus-mac/{name}");
+    store
+        .is_delegated_pr("bridge", number, &branch)
+        .await
+        .unwrap()
+}
+
+fn session(agent_id: &str, run_id: Option<String>) -> ActingSession {
+    ActingSession {
+        agent_id: agent_id.to_string(),
+        dispatched: run_id.is_some(),
+        run_id,
+    }
+}
+
+/// An edit run for `opus-mac` that `author` started, on the given scope and worktree branch.
+async fn edit_run(store: &SqliteStore, author: &str, scope: &str, branch: Option<&str>) -> String {
+    let seq = post(store, author, MessageSource::Web).await;
+    let outcome = claim_on(
+        store,
+        "opus-mac",
+        scope,
+        &[seq],
+        PermissionProfile::WorktreeEdit,
+        branch,
+    )
+    .await;
+    outcome.run.expect("claimed").id
+}
+
+#[tokio::test]
+async fn a_hub_without_members_has_no_delegated_work() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    pr(&store, 1, None, "sam-bot").await;
+    assert!(!delegated(&store, 1, "one").await);
+}
+
+#[tokio::test]
+async fn a_pr_is_delegated_when_a_member_is_behind_any_of_its_work() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store.set_delegation_grant(&sam, "bridge").await.unwrap();
+
+    pr(&store, 1, Some("bridge/opus-mac/one"), "opus-mac").await;
+    pr(&store, 2, Some("bridge/opus-mac/two"), "opus-mac").await;
+    let third = pr(&store, 3, Some("bridge/opus-mac/three"), "opus-mac").await;
+    pr(&store, 4, Some("bridge/opus-mac/four"), "opus-mac").await;
+    pr(&store, 5, Some("bridge/opus-mac/five"), "sam-bot").await;
+    // The work item names a clean branch, whatever the PR is really on.
+    pr(&store, 6, Some("bridge/opus-mac/one"), "opus-mac").await;
+
+    // The owner's own work stays free to auto-merge.
+    edit_run(&store, "zane", "channel:a", Some("bridge/opus-mac/one")).await;
+    assert!(!delegated(&store, 1, "one").await);
+
+    // A member's run on the branch, or on the task's own scope.
+    edit_run(&store, "sam", "channel:b", Some("bridge/opus-mac/two")).await;
+    assert!(delegated(&store, 2, "two").await);
+    edit_run(&store, "sam", &format!("item:{third}"), None).await;
+    assert!(delegated(&store, 3, "three").await);
+
+    // A branch a member's turn pushes, having run somewhere else.
+    let owners = edit_run(&store, "zane", "channel:c", None).await;
+    store
+        .note_delegated_branch(
+            "bridge",
+            "bridge/opus-mac/four",
+            session("opus-mac", Some(owners)),
+        )
+        .await
+        .unwrap();
+    assert!(!delegated(&store, 4, "four").await);
+    let sams = edit_run(&store, "sam", "channel:d", None).await;
+    store
+        .note_delegated_branch(
+            "bridge",
+            "bridge/opus-mac/four",
+            session("opus-mac", Some(sams)),
+        )
+        .await
+        .unwrap();
+    assert!(delegated(&store, 4, "four").await);
+
+    // A member's agent's PR.
+    assert!(delegated(&store, 5, "five").await);
+    // The live branch decides, and a PR without one can't be checked.
+    assert!(delegated(&store, 6, "two").await);
+    assert!(store.is_delegated_pr("bridge", 1, "").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_members_run_on_a_parent_task_holds_its_prs() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store.set_delegation_grant(&sam, "bridge").await.unwrap();
+
+    // PR 1's own item sits under one task; PR 2 only names a subtask of another.
+    let first = task(&store, None).await;
+    let item: CreateItem = serde_json::from_value(json!({
+        "project_slug": "bridge", "title": "PR", "kind": "pr", "author_id": "opus-mac",
+        "pr_number": 1, "parent_id": first
+    }))
+    .unwrap();
+    store.create_item(item).await.unwrap();
+    let second = task(&store, None).await;
+    let subtask = task(&store, Some(&second)).await;
+    pr(&store, 2, Some("bridge/opus-mac/two"), "opus-mac").await;
+    store
+        .record_pr_task_refs("bridge", 2, &[subtask])
+        .await
+        .unwrap();
+    assert!(!delegated(&store, 1, "one").await);
+    assert!(!delegated(&store, 2, "two").await);
+
+    edit_run(&store, "sam", &format!("item:{first}"), None).await;
+    assert!(delegated(&store, 1, "one").await);
+    edit_run(&store, "sam", &format!("item:{second}"), None).await;
+    assert!(delegated(&store, 2, "two").await);
+}
+
+#[tokio::test]
+async fn approvals_from_members_or_their_turns_are_set_aside() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store.set_delegation_grant(&sam, "bridge").await.unwrap();
+    let item_id = pr(&store, 1, Some("bridge/opus-mac/one"), "opus-mac").await;
+    let sams = edit_run(&store, "sam", "channel:a", None).await;
+
+    store
+        .note_delegated_review(&item_id, "ABC", "Neon-Mac", session("opus-mac", Some(sams)))
+        .await
+        .unwrap();
+    store
+        .note_delegated_review(&item_id, "abc", "gem-mac", session("gem-mac", None))
+        .await
+        .unwrap();
+    for reviewer_id in ["sam-bot", "gem-mac"] {
+        store
+            .submit_review(SubmitReview {
+                item_id: item_id.clone(),
+                reviewer_id: reviewer_id.to_string(),
+                reviewer_model: None,
+                head_sha: "abc".to_string(),
+                verdict: ReviewVerdict::Approved,
+                summary: "lgtm".to_string(),
+                findings: Vec::new(),
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut set_aside = store.disqualified_approvers(&item_id, "abc").await.unwrap();
+    set_aside.sort();
+    assert_eq!(set_aside, ["neon-mac", "sam-bot"]);
 }
 
 #[tokio::test]

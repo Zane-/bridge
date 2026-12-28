@@ -84,25 +84,7 @@ async fn handle_post(
     caller_ext: Option<Extension<McpCaller>>,
     body: Bytes,
 ) -> Response {
-    let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
-    caller.dispatched = headers.contains_key(DISPATCHED_SESSION_HEADER);
-    caller.dispatched_profile = if caller.dispatched {
-        let parsed = headers
-            .get(DISPATCHED_PROFILE_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<PermissionProfile>().ok())
-            .unwrap_or(PermissionProfile::ReadReviewReply);
-        Some(parsed)
-    } else {
-        None
-    };
-    caller.dispatched_run_id = headers
-        .get(DISPATCHED_RUN_HEADER)
-        .filter(|_| caller.dispatched)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
+    let caller = session_caller(&headers, caller_ext);
     let incoming_session = headers
         .get(MCP_SESSION_HEADER_LOWER)
         .and_then(|val| val.to_str().ok())
@@ -214,13 +196,40 @@ fn notification(method: &str, params: &impl serde::Serialize) -> Event {
     Event::default().data(serde_json::to_string(&body).unwrap_or_default())
 }
 
+/// The caller behind a request, with what its headers say about a dispatched session.
+fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>) -> McpCaller {
+    let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+    caller.dispatched = headers.contains_key(DISPATCHED_SESSION_HEADER);
+    caller.dispatched_profile = if caller.dispatched {
+        let parsed = headers
+            .get(DISPATCHED_PROFILE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<PermissionProfile>().ok())
+            .unwrap_or(PermissionProfile::ReadReviewReply);
+        Some(parsed)
+    } else {
+        None
+    };
+    caller.dispatched_run_id = headers
+        .get(DISPATCHED_RUN_HEADER)
+        .filter(|_| caller.dispatched)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    caller
+}
+
 async fn handle_get(
     State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
     caller_ext: Option<Extension<McpCaller>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let member = caller_ext
-        .and_then(|Extension(caller)| caller.member)
-        .map(|member| member.member_id.clone());
+    let caller = session_caller(&headers, caller_ext);
+    // Dispatched sessions read through tools, which check every call. The stream can outlive the
+    // turn it was opened in, so it tells them nothing, not even how many events were skipped.
+    let silent = caller.dispatched;
+    let member = caller.member.map(|member| member.member_id.clone());
     let store = Arc::clone(&state.store);
     let rx = state.store.subscribe();
     // `None` ends the stream and `Some(None)` skips one event.
@@ -230,6 +239,7 @@ async fn handle_get(
             let store = Arc::clone(&store);
             async move {
                 match item {
+                    _ if silent => Some(None),
                     Ok(hub_event) => {
                         let send = match &member {
                             Some(id) => member_receives(store.as_ref(), id, &hub_event).await?,

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod daily_report;
 pub mod error;
 pub mod goal_checkins;
+pub mod health_watchdog;
 pub mod hooks;
 pub mod http;
 pub mod item_diff;

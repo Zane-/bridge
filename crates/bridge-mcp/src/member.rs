@@ -363,6 +363,56 @@ async fn reached_projects(
     Ok((projects, anchored))
 }
 
+/// Holds a turn the hub owner didn't start to `projects`. Unlike a member's request, it keeps the
+/// agent's own permissions there.
+///
+/// A list or stream rule checks only what the request names; its handler has to filter what it
+/// returns through [`crate::reach`].
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] when the request reaches outside `projects` or `projects` is
+/// empty, or a store error.
+pub async fn authorize_held_turn(
+    store: &dyn BridgeStore,
+    projects: &BTreeSet<String>,
+    access: MemberAccess,
+    fields: &[(String, Value)],
+) -> BridgeResult<()> {
+    // Lists that name no project would pass the checks below and still show the agent roster.
+    if projects.is_empty() {
+        return Err(BridgeError::Forbidden);
+    }
+    // A match on the hub-wide dedup key returns the other message, whichever project holds it.
+    if fields
+        .iter()
+        .any(|(key, value)| key == "external_ref" && !is_blank(value))
+    {
+        return Err(BridgeError::Forbidden);
+    }
+    let from = match access {
+        MemberAccess::Project(from, _) => from,
+        _ => ProjectFrom::Named,
+    };
+    let is_list = matches!(access, MemberAccess::MemberProjects(_));
+    let named: Vec<_> = fields
+        .iter()
+        .filter(|(key, value)| !(is_list && is_no_milestone(key, value)))
+        .cloned()
+        .collect();
+    let (reached, anchored) = reached_projects(store, from, &named).await?;
+    let allowed = match access {
+        MemberAccess::OwnData | MemberAccess::MemberProjects(_) => true,
+        MemberAccess::Project(..) => anchored,
+        // The git, merge and verify tools: each has to say which project, one way or another.
+        MemberAccess::OwnerOnly => !reached.is_empty(),
+    };
+    if allowed && reached.iter().all(|project| projects.contains(project)) {
+        Ok(())
+    } else {
+        Err(BridgeError::Forbidden)
+    }
+}
+
 /// Lets a member's request through only if `access` opens it to them.
 ///
 /// `handle` is the token's agent handle and `locked` lists fields this operation may not set.

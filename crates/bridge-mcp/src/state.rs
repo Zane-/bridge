@@ -38,6 +38,9 @@ pub struct McpCaller {
     /// Set when the token belongs to a member rather than the hub owner; limits the caller to
     /// what the member access rules open.
     pub member: Option<Arc<MemberScope>>,
+    /// Set for a dispatched session serving a turn the hub owner didn't start: the only projects
+    /// it may reach.
+    pub held_to: Option<Arc<BTreeSet<String>>>,
 }
 
 impl McpCaller {
@@ -52,6 +55,7 @@ impl McpCaller {
             dispatched_run_id: None,
             model: None,
             member: None,
+            held_to: None,
         }
     }
 
@@ -76,9 +80,14 @@ impl McpCaller {
     /// of a member.
     #[must_use]
     pub fn reach(&self, needed: MemberRole) -> ProjectReach {
-        self.member
+        let reach = self
+            .member
             .as_ref()
-            .map_or(ProjectReach::All, |member| member.reach(needed))
+            .map_or(ProjectReach::All, |member| member.reach(needed));
+        match &self.held_to {
+            Some(projects) => reach.held_to(projects),
+            None => reach,
+        }
     }
 
     /// The transport to record on a message this caller causes.
@@ -123,6 +132,7 @@ impl Default for McpCaller {
             dispatched_run_id: None,
             model: None,
             member: None,
+            held_to: None,
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Deterministic in-memory `BridgeStore` for hermetic `bridge-mcp` tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -165,6 +165,13 @@ impl BridgeStore for MockStore {
     // The mock has no members, so nothing is ever delegated.
     async fn is_acting_for_others(&self, _session: ActingSession) -> BridgeResult<bool> {
         Ok(false)
+    }
+
+    async fn session_projects(
+        &self,
+        _session: ActingSession,
+    ) -> BridgeResult<Option<BTreeSet<String>>> {
+        Ok(None)
     }
 
     async fn note_delegated_branch(

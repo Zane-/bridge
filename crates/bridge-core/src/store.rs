@@ -42,6 +42,10 @@ pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
 /// post it, so nobody can take a day's ref and block that report.
 pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
 
+/// Prefix for health watchdog alerts: `health-alert:<kind>:<subject>:<episode>`. Only the hub may
+/// post it, so nobody can take an episode's ref and silence that alert.
+pub const HEALTH_ALERT_EXTERNAL_REF_PREFIX: &str = "health-alert:";
+
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
 pub fn thread_op_external_ref(thread_id: &str) -> String {
@@ -2436,6 +2440,18 @@ pub trait BridgeStore: Send + Sync {
         let _ = session;
         Err(crate::BridgeError::Storage(
             "is_acting_for_others is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// The projects a dispatched session is held to because the hub owner didn't start its turn,
+    /// or `None` when it may reach every project.
+    async fn session_projects(
+        &self,
+        session: ActingSession,
+    ) -> BridgeResult<Option<std::collections::BTreeSet<String>>> {
+        let _ = session;
+        Err(crate::BridgeError::Storage(
+            "session_projects is not implemented for this store".to_string(),
         ))
     }
 

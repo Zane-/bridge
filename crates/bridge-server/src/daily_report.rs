@@ -1,5 +1,6 @@
 //! Daily report: once a day the hub writes, for each project with news, a markdown file of what
-//! merged, what is waiting, what stalled, what needs the owner and what each agent did.
+//! merged, what is waiting, what stalled, what needs the owner, what the health watchdog sees wrong
+//! and what each agent did.
 //!
 //! The hub builds it from its own records, so it arrives even when every agent is capped or signed
 //! out. The file is an attachment, so it stays in the project's Files, and a `System` message in
@@ -21,6 +22,8 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan, civil};
 use tokio::sync::watch;
 use tracing::{info, warn};
+
+use crate::health_watchdog::find_problems;
 
 /// Local hour the report is due when none is configured.
 pub const DEFAULT_DAILY_REPORT_HOUR: i8 = 7;
@@ -204,7 +207,7 @@ async fn publish_report(
 }
 
 /// Handles of the hub owner: live admin tokens that belong to no member.
-async fn owner_handles(store: &dyn BridgeStore) -> BridgeResult<Vec<String>> {
+pub(crate) async fn owner_handles(store: &dyn BridgeStore) -> BridgeResult<Vec<String>> {
     let handles: BTreeSet<String> = store
         .list_tokens()
         .await?
@@ -251,6 +254,12 @@ async fn build_report(
         .await?
         .iter()
         .any(|m| m.role == MemberRole::Viewer);
+    let health: Vec<String> = find_problems(store, now)
+        .await?
+        .into_iter()
+        .filter(|p| p.project_slug == project.slug)
+        .map(|p| p.text)
+        .collect();
     let activity = if has_viewers {
         None
     } else {
@@ -263,6 +272,7 @@ async fn build_report(
 
     let quiet = activity.as_ref().is_none_or(Vec::is_empty)
         && approvals.is_empty()
+        && health.is_empty()
         && !items.iter().any(|i| in_window(&i.updated_at));
     if quiet {
         return Ok(None);
@@ -276,6 +286,7 @@ async fn build_report(
         window,
         now,
         &approvals,
+        &health,
         activity.as_deref(),
     )))
 }
@@ -331,6 +342,7 @@ impl<'a> Sections<'a> {
         window: &Window,
         now: Timestamp,
         approvals: &[ApprovalRequest],
+        health: &[String],
         activity: Option<&[AgentActivity]>,
     ) -> Report {
         let mut md = format!(
@@ -359,6 +371,7 @@ impl<'a> Sections<'a> {
             )
             .collect();
         section(&mut md, "Needs you", &needs_you);
+        section(&mut md, "Health", health);
         section(&mut md, "Merged", &item_lines(&self.merged));
         section(&mut md, "Tasks finished", &item_lines(&self.finished));
         section(&mut md, "Waiting on review", &item_lines(&self.in_review));
@@ -390,6 +403,9 @@ impl<'a> Sections<'a> {
             self.in_review.len(),
             needs_you.len()
         );
+        if !health.is_empty() {
+            let _ = write!(summary, " · {}", count(health.len(), "health problem"));
+        }
         if activity.is_some() {
             let turns = usize::try_from(turns).unwrap_or(usize::MAX);
             let _ = write!(
@@ -413,7 +429,7 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn item_line(item: &WorkItem) -> String {
+pub(crate) fn item_line(item: &WorkItem) -> String {
     let short_id: String = item.id.chars().take(8).collect();
     let pr = item
         .pr_number

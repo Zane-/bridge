@@ -228,8 +228,17 @@ async fn origin_follows_a_turn_over_http_and_cannot_be_supplied() -> Result<()> 
             "run {no_run:?}"
         );
     }
-    let borrowed = hub.post(&hub.neon, Some(hub.owners_run_id())).await?;
-    assert_eq!(hub.origin(borrowed).await?, None);
+    // Another agent's run leaves the hub no project to hold the session to, so nothing is posted.
+    let arguments = json!({ "project_slug": "penny", "channel": "general", "body": "reply" });
+    let (failed, error) = hub
+        .try_call(
+            &hub.neon,
+            Some(hub.owners_run_id()),
+            "bridge_post",
+            arguments,
+        )
+        .await?;
+    assert!(failed && error["code"] == "forbidden", "{error}");
 
     let relayed = claim(&hub.server, &hub.neon, "neon-mac", "b", relay).await?;
     assert_eq!(relayed["origin"], sams_run);

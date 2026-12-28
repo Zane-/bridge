@@ -16,6 +16,7 @@ import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { GoalsView } from '@/components/goals-view';
 import { Icon } from '@/components/icon';
+import { LiquidGlassSegmentBar } from '@/components/liquid-glass-segment-bar';
 import { MilestoneEditorModal } from '@/components/milestone-editor-modal';
 import { RoadmapView } from '@/components/roadmap-view';
 import { TasksView } from '@/components/tasks-view';
@@ -121,6 +122,16 @@ export function BoardScreen() {
     );
     return firstNonEmpty?.key ?? BOARD_SEGMENTS[0].key;
   }, [projectItems]);
+
+  const boardSegments = useMemo(
+    () =>
+      BOARD_SEGMENTS.map((seg) => ({
+        key: seg.key,
+        label: seg.label,
+        count: projectItems.filter((i) => seg.statuses.includes(i.status)).length,
+      })),
+    [projectItems],
+  );
 
   const selectedSegment = manualSegment ?? defaultSegment;
   const canWrite = caller?.role !== 'read_only';
@@ -619,63 +630,11 @@ export function BoardScreen() {
           {modeSwitcher}
         </View>
         {viewMode === 'board' ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{
-            paddingHorizontal: spacing.lg,
-            paddingRight: 20,
-            paddingVertical: spacing.sm,
-            gap: spacing.sm,
-          }}
-        >
-          {BOARD_SEGMENTS.map((seg) => {
-            const count = projectItems.filter((i) => seg.statuses.includes(i.status)).length;
-            const active = seg.key === activeDef.key;
-            return (
-              <Pressable
-                key={seg.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => setManualSegment(seg.key)}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  minHeight: 36,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  flexShrink: 0,
-                  backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Text
-                  style={[
-                    typography.subhead,
-                    {
-                      color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '600' : '500',
-                    },
-                  ]}
-                >
-                  {seg.label}
-                </Text>
-                <Text
-                  style={[
-                    typography.caption,
-                    typography.tabular,
-                    { color: active ? colors.accent : colors.textMuted, fontWeight: '600' },
-                  ]}
-                >
-                  {count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+          <LiquidGlassSegmentBar
+            segments={boardSegments}
+            activeKey={activeDef.key}
+            onSelect={setManualSegment}
+          />
         ) : null}
       </View>
 

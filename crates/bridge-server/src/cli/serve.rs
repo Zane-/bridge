@@ -255,6 +255,15 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         }));
     }
 
+    if !args.no_daily_report {
+        let report_store = Arc::clone(&store_dyn);
+        let report_rx = shutdown_rx.clone();
+        let hour = args.daily_report_hour;
+        bridge_handles.push(tokio::spawn(async move {
+            crate::daily_report::run_daily_report_worker(report_store, hour, report_rx).await;
+        }));
+    }
+
     {
         let gc_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {

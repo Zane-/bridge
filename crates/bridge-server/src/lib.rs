@@ -8,6 +8,7 @@ pub mod auth;
 mod autopilot_health;
 pub mod autopilots;
 pub mod cli;
+pub mod daily_report;
 pub mod error;
 pub mod goal_checkins;
 pub mod hooks;

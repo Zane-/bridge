@@ -306,6 +306,21 @@ pub struct RunEventInput {
     pub data: RunEventData,
 }
 
+/// One agent's runs in a project over a time window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActivity {
+    /// Agent handle.
+    pub agent_id: String,
+    /// Turns started.
+    pub turns: u64,
+    /// Turns that failed or timed out.
+    pub failed: u64,
+    /// Total reported cost.
+    pub cost_usd: UsdCost,
+    /// Error of the latest failed turn that recorded one.
+    pub last_error: Option<String>,
+}
+
 /// Seven-day (or custom window) per-agent run aggregate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRunStats {

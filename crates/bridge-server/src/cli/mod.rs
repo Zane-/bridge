@@ -161,6 +161,7 @@ pub enum Commands {
 
 /// Arguments for `bridge serve`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line switches
 pub struct ServeArgs {
     /// Optional TOML configuration file path (CLI flags override file values).
     #[arg(long)]
@@ -202,6 +203,13 @@ pub struct ServeArgs {
     /// Disable the embedded auto-routing session dispatcher even when `dispatch.toml` is enabled.
     #[arg(long)]
     pub no_dispatch: bool,
+    /// Hour of the day, in the hub's local time, when each project's daily report is due.
+    #[arg(long, default_value_t = crate::daily_report::DEFAULT_DAILY_REPORT_HOUR,
+          value_parser = clap::value_parser!(i8).range(0..=23))]
+    pub daily_report_hour: i8,
+    /// Do not publish daily reports.
+    #[arg(long)]
+    pub no_daily_report: bool,
 }
 
 impl Default for ServeArgs {
@@ -220,6 +228,8 @@ impl Default for ServeArgs {
             default_project: None,
             dispatch_config: None,
             no_dispatch: false,
+            daily_report_hour: crate::daily_report::DEFAULT_DAILY_REPORT_HOUR,
+            no_daily_report: false,
         }
     }
 }

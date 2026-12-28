@@ -79,8 +79,19 @@ export function computeLoaderGeometry(pixelSize: number, grid: BridgeLoaderGrid)
   cellSize: number;
   cellRadius: number;
 } {
-  const gap = pixelSize <= 15 ? 1.5 : pixelSize <= 20 ? 2 : Math.max(2.5, Math.round(pixelSize * 0.085));
-  const cellSize = Math.max(2, (pixelSize - gap * (grid - 1)) / grid);
-  const cellRadius = Math.max(1, Number((cellSize * 0.28).toFixed(2)));
+  const gap =
+    pixelSize <= 15
+      ? 1
+      : pixelSize <= 24
+        ? 2
+        : Math.max(2, Math.round(pixelSize * 0.085));
+  const rawCell = (pixelSize - gap * (grid - 1)) / grid;
+  // Snap cell size and corner radius to whole points so iOS Core Animation renders crisp
+  // pixel-aligned cells at 2x/3x Retina without fractional subpixel softening.
+  const cellSize = Math.max(
+    2,
+    pixelSize >= 18 ? Math.floor(rawCell) : Number(rawCell.toFixed(2)),
+  );
+  const cellRadius = Math.max(1, Math.round(cellSize * 0.25));
   return { gap, cellSize, cellRadius };
 }

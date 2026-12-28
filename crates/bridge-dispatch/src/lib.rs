@@ -54,8 +54,8 @@ pub use router::{
 pub use run_stream::{claude_stream_events, final_usage};
 pub use runner::{
     AgentMessageProgress, DispatchReloader, DispatchStats, DispatcherRunner, ReloadOutcome,
-    RunOptions, classify_agent_message_progress, has_fresh_custom_typing, post_ack_typing_status,
-    validate_token_files,
+    RunOptions, classify_agent_message_progress, effective_agent_config, has_fresh_custom_typing,
+    post_ack_typing_status, validate_token_files,
 };
 pub use worktree::{
     WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,

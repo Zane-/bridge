@@ -51,7 +51,7 @@ fn granted(conn: &Connection, member_id: &str, project_slug: &str) -> BridgeResu
 }
 
 /// Whether the hub has ever had a member. Without one there is nobody to restrict.
-fn has_members(conn: &Connection) -> BridgeResult<bool> {
+pub(crate) fn has_members(conn: &Connection) -> BridgeResult<bool> {
     exists(
         conn,
         "SELECT 1 FROM api_tokens WHERE member_id IS NOT NULL",

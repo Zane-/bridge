@@ -53,6 +53,7 @@ import type {
   CreateGithubRepoProjectResponse,
   DecideApprovalInput,
   DispatchControl,
+  WorkQueueStatus,
   DispatchRun,
   DispatchRunState,
   ForumThread,
@@ -218,6 +219,9 @@ interface BridgeStoreValue {
     payload: CreateGithubRepoProjectInput,
   ) => Promise<CreateGithubRepoProjectResponse>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
+  getWorkQueue: () => Promise<WorkQueueStatus>;
+  /** Starts a shift that stops at `stopAt`, or ends the running one when it is null. */
+  setWorkQueueShift: (stopAt: string | null) => Promise<WorkQueueStatus>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
   updateAgentDispatchSettings: (
     agentId: string,
@@ -2362,6 +2366,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
+  const getWorkQueueAction = useCallback(() => api.getWorkQueue(), [api]);
+
+  const setWorkQueueShiftAction = useCallback(
+    (stopAt: string | null) => (stopAt ? api.startWorkQueue(stopAt) : api.stopWorkQueue()),
+    [api],
+  );
+
   const resetSessionRouteAction = useCallback(
     async (routeId: string) => {
       const updated = await api.resetSessionRoute(routeId);
@@ -2979,6 +2990,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       getGithubRepoOptions: getGithubRepoOptionsAction,
       createProjectWithGithubRepo: createProjectWithGithubRepoAction,
       setDispatchPaused: setDispatchPausedAction,
+      getWorkQueue: getWorkQueueAction,
+      setWorkQueueShift: setWorkQueueShiftAction,
       resetSessionRoute: resetSessionRouteAction,
       updateAgentDispatchSettings: updateAgentDispatchSettingsAction,
       updateProjectDispatchSettings: updateProjectDispatchSettingsAction,
@@ -3104,6 +3117,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       getGithubRepoOptionsAction,
       createProjectWithGithubRepoAction,
       setDispatchPausedAction,
+      getWorkQueueAction,
+      setWorkQueueShiftAction,
       resetSessionRouteAction,
       updateAgentDispatchSettingsAction,
       updateProjectDispatchSettingsAction,

@@ -31,5 +31,6 @@ mod threads;
 mod tokens;
 mod verifications;
 mod wakeups;
+mod work_queue;
 
 pub use store::{EVENT_CHANNEL_CAPACITY, SqliteStore};

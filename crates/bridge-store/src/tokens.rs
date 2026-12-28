@@ -26,7 +26,7 @@ const RESERVED_HANDLES: [&str; 4] = [
 /// Every column that records who did something, or whom something belongs to, by handle.
 ///
 /// A handle found in any of them is taken: its next holder would inherit that history.
-const HANDLE_COLUMNS: [(&str, &str); 37] = [
+const HANDLE_COLUMNS: [(&str, &str); 39] = [
     ("agents", "agent_id"),
     ("api_tokens", "agent_id"),
     ("approvals", "decided_by"),
@@ -64,6 +64,8 @@ const HANDLE_COLUMNS: [(&str, &str); 37] = [
     ("verification_runs", "requested_by"),
     ("work_items", "assignee_id"),
     ("work_items", "author_id"),
+    ("work_queue_handouts", "agent_id"),
+    ("work_queue_shift", "started_by"),
 ];
 
 fn row_to_token(row: &Row<'_>) -> BridgeResult<TokenRecord> {

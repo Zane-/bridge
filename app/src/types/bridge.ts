@@ -413,6 +413,20 @@ export interface DispatchControl {
   updated_by?: string | null;
 }
 
+export interface WorkQueueStatus {
+  /** The running shift, or null once it has reached its stop time. */
+  shift: { id: string; stop_at: string; started_at: string; started_by: string } | null;
+  /** Why nothing can be handed out on this hub. */
+  blocked: string | null;
+  handouts: {
+    id: string;
+    shift_id: string;
+    item_id: string;
+    agent_id: string;
+    state: 'open' | 'finished' | 'returned';
+  }[];
+}
+
 export interface AgentDispatchSettings {
   agent_id: string;
   enabled?: boolean | null;

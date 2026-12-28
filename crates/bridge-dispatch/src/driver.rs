@@ -1612,14 +1612,45 @@ pub async fn execute_command_spec_with_hooks(
     };
 
     if !status.success() {
-        let excerpt: String = stderr.trim().chars().take(600).collect();
         return Err(DriverError::NonZeroExit {
             code: status.code(),
-            stderr: excerpt,
+            stderr: failure_detail(&stdout, &stderr),
         });
     }
 
     Ok(stdout)
+}
+
+/// Why a process failed. The CLIs report refused sign-ins and rate limits on stdout, often with a
+/// silent stderr.
+fn failure_detail(stdout: &str, stderr: &str) -> String {
+    let reported = stdout_error(stdout).map(|e| bridge_core::redact_secrets(&e));
+    let detail = [reported.as_deref(), Some(stderr.trim())]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    detail.chars().take(600).collect()
+}
+
+/// The error a CLI put in its JSON output: a Claude `result` marked `is_error`, or a top-level
+/// `error` string.
+fn stdout_error(stdout: &str) -> Option<String> {
+    let message = |json: &str| -> Option<String> {
+        let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+        let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+        let failed = value.get("is_error").and_then(serde_json::Value::as_bool) == Some(true);
+        let text = if failed {
+            field("result").or_else(|| field("subtype"))
+        } else {
+            field("error")
+        };
+        text.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    message(stdout).or_else(|| stdout.lines().rev().find_map(message))
 }
 
 #[cfg(test)]
@@ -1637,6 +1668,31 @@ mod mcp_config_tests {
 
         let unnamed = build_bridge_only_mcp_json_for_profile("http://127.0.0.1:7777", "t", profile);
         assert!(!unnamed.contains(DISPATCHED_RUN_HEADER), "{unnamed}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exit_error_tests {
+    use super::{CommandSpec, DriverError, execute_command_spec};
+
+    #[tokio::test]
+    async fn a_failed_exit_keeps_the_error_printed_on_stdout() {
+        let result = r#"{"type":"result","is_error":true,"result":"Please run /login"}"#;
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".to_string(),
+                format!("printf '%s\\n' '{result}'; echo noise >&2; exit 1"),
+            ],
+            cwd: std::env::temp_dir(),
+            stdin_prompt: String::new(),
+        };
+        let err = execute_command_spec(&spec, 30).await.err();
+        assert!(
+            matches!(&err, Some(DriverError::NonZeroExit { stderr, .. })
+                if stderr == "Please run /login\nnoise"),
+            "{err:?}"
+        );
     }
 }
 

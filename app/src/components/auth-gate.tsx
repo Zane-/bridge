@@ -28,7 +28,7 @@ export function AuthGate() {
   const isWeb = Platform.OS === 'web';
 
   const [urlInput, setUrlInput] = useState(serverUrl || '');
-  const [joining, setJoining] = useState(launchInviteCode !== null);
+  const [joining, setJoining] = useState(() => launchInviteCode() !== null);
   const [holdingToken, setHoldingToken] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
   const [submitting, setSubmitting] = useState(false);

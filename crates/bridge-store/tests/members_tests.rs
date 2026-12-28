@@ -1,8 +1,8 @@
 //! Integration tests for collaborators: project roles, token ownership and revocation.
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeStore, CreateToken, MAX_MEMBER_TOKENS, MemberRole, RegisterAgent,
-    UpsertProject,
+    AgentRole, BridgeError, BridgeStore, CreateToken, MAX_MEMBER_HANDLES, MAX_MEMBER_TOKENS,
+    MemberRole, RegisterAgent, UpsertProject,
 };
 use bridge_store::SqliteStore;
 
@@ -116,6 +116,32 @@ async fn a_member_holds_a_capped_number_of_active_tokens() {
         .create_member_token(&sam.id, token_input("sam", AgentRole::Agent))
         .await
         .expect("a revoked token frees its place");
+}
+
+#[tokio::test]
+async fn revoking_tokens_does_not_let_a_member_claim_handles_without_limit() {
+    let store = store_with_projects(&["alpha"]).await.expect("store");
+    let sam = store.create_member("Sam").await.expect("member");
+    for n in 0..MAX_MEMBER_HANDLES {
+        let created = store
+            .create_member_token(&sam.id, token_input(&format!("sam-{n}"), AgentRole::Agent))
+            .await
+            .expect("under the limit");
+        store
+            .revoke_token(&created.record.id)
+            .await
+            .expect("revoke");
+    }
+    assert!(matches!(
+        store
+            .create_member_token(&sam.id, token_input("one-more", AgentRole::Agent))
+            .await,
+        Err(BridgeError::Conflict(_))
+    ));
+    store
+        .create_member_token(&sam.id, token_input("sam-0", AgentRole::Agent))
+        .await
+        .expect("a handle they already hold");
 }
 
 #[tokio::test]

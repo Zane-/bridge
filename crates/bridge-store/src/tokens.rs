@@ -2,8 +2,9 @@
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CreateToken, CreatedToken, DEV_NO_AUTH_AGENT_ID,
-    GITHUB_AUTHOR_ID, MAX_MEMBER_TOKENS, SYSTEM_AUTHOR_ID, TokenRecord, generate_token, hash_token,
-    normalize_token_model, now_rfc3339, resolve_mentions_against_agents, verify_token_hash,
+    GITHUB_AUTHOR_ID, MAX_MEMBER_HANDLES, MAX_MEMBER_TOKENS, SYSTEM_AUTHOR_ID, TokenRecord,
+    generate_token, hash_token, normalize_token_model, now_rfc3339,
+    resolve_mentions_against_agents, verify_token_hash,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
@@ -194,8 +195,24 @@ pub(crate) fn write_member_token(
         "SELECT 1 FROM api_tokens WHERE LOWER(agent_id) = LOWER(?1) AND member_id = ?2",
         &[agent_id, member_id],
     )?;
-    if !already_theirs && handle_in_use(conn, agent_id)? {
-        return Err(handle_taken(agent_id));
+    if !already_theirs {
+        // Revoking a token does not free its handle, so without a limit one member could mint and
+        // revoke their way through every name on the hub.
+        let claimed: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT LOWER(agent_id)) FROM api_tokens WHERE member_id = ?1",
+                params![member_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_err("count member handles", &err))?;
+        if usize::try_from(claimed).map_or(true, |count| count >= MAX_MEMBER_HANDLES) {
+            return Err(BridgeError::Conflict(format!(
+                "a member can claim at most {MAX_MEMBER_HANDLES} handles; reuse one of yours"
+            )));
+        }
+        if handle_in_use(conn, agent_id)? {
+            return Err(handle_taken(agent_id));
+        }
     }
 
     insert_token(conn, input, Some(member_id))

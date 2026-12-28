@@ -32,7 +32,7 @@ export function JoinPanel({
   const isWeb = Platform.OS === 'web';
   const target = isWeb ? undefined : serverUrl.trim().replace(/\/+$/, '');
 
-  const [codeInput, setCodeInput] = useState(launchInviteCode ?? '');
+  const [codeInput, setCodeInput] = useState(() => launchInviteCode() ?? '');
   const [preview, setPreview] = useState<InvitePreview | null>(null);
   const [handle, setHandle] = useState('');
   const [name, setName] = useState('');
@@ -61,7 +61,7 @@ export function JoinPanel({
   // A link already carries the code, so show what it offers without another tap.
   const checkedLaunchCode = useRef(false);
   useEffect(() => {
-    const code = launchInviteCode;
+    const code = launchInviteCode();
     if (!code || checkedLaunchCode.current) return;
     checkedLaunchCode.current = true;
     void run(async () => setPreview(await api.previewInvite(code, target)));

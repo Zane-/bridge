@@ -892,6 +892,8 @@ pub const MAX_MEMBER_HANDLE_LEN: usize = 32;
 pub const MAX_MEMBER_NAME_LEN: usize = 60;
 /// Most bearer tokens a member may have active at once, counting their sign-in token.
 pub const MAX_MEMBER_TOKENS: usize = 10;
+/// Most handles a member may ever claim. A claimed handle stays taken after its token is revoked.
+pub const MAX_MEMBER_HANDLES: usize = 20;
 
 /// Input for a new [`ProjectInvite`].
 #[derive(Debug, Clone, PartialEq, Eq)]

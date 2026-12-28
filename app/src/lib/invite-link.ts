@@ -7,16 +7,23 @@ const CODE_PATTERN = /bri_[0-9a-f]{48}/i;
 
 /** Accepts a bare code or a whole invite link. */
 export function extractInviteCode(input: string): string {
-  return CODE_PATTERN.exec(input)?.[0] ?? input.trim();
+  // Codes are issued in lowercase and matched exactly.
+  return CODE_PATTERN.exec(input)?.[0].toLowerCase() ?? input.trim();
 }
 
-/** The code from the link that opened the web app, read once before anything rewrites the URL. */
-export const launchInviteCode: string | null =
+// Read once, before anything rewrites the URL.
+let launchCode: string | null =
   Platform.OS === 'web' && typeof window !== 'undefined'
-    ? (CODE_PATTERN.exec(window.location.hash)?.[0] ?? null)
+    ? (CODE_PATTERN.exec(window.location.hash)?.[0].toLowerCase() ?? null)
     : null;
 
+/** The code from the link that opened the web app, until it has been used. */
+export function launchInviteCode(): string | null {
+  return launchCode;
+}
+
 export function clearLaunchInvite(): void {
+  launchCode = null;
   if (Platform.OS !== 'web' || typeof window === 'undefined') return;
   if (!CODE_PATTERN.test(window.location.hash)) return;
   window.history.replaceState(null, '', window.location.pathname + window.location.search);

@@ -1,8 +1,9 @@
 import { Image } from 'expo-image';
-import React, { useMemo, useState } from 'react';
-import { Text, View } from 'react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Platform, Text, View } from 'react-native';
 
 import { getInitials, sanitizeHttpUrl } from '@/lib/format';
+import { useOptionalBridgeMedia } from '@/state/bridge-store';
 import { useAppTheme } from '@/theme';
 
 const LOCAL_NEON = require('@/assets/images/neon.png');
@@ -30,6 +31,30 @@ function getLocalFallbackAsset(name: string, agentId?: string | null): number | 
   return null;
 }
 
+function resolveAvatarUri(raw: string | null | undefined, serverUrl: string): {
+  uri: string;
+  needsHubAuth: boolean;
+} | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  if (
+    (trimmed.startsWith('/api/profiles/') || trimmed.startsWith('/api/attachments/')) &&
+    !trimmed.includes('..') &&
+    !trimmed.startsWith('//')
+  ) {
+    const base = serverUrl.trim().replace(/\/+$/, '');
+    return {
+      uri: base ? `${base}${trimmed}` : trimmed,
+      needsHubAuth: true,
+    };
+  }
+  const safeExternal = sanitizeHttpUrl(trimmed);
+  if (safeExternal) {
+    return { uri: safeExternal, needsHubAuth: false };
+  }
+  return null;
+}
+
 export const Avatar = React.memo(function Avatar({
   name,
   agentId,
@@ -40,17 +65,47 @@ export const Avatar = React.memo(function Avatar({
   isAdmin = false,
 }: AvatarProps) {
   const { colors } = useAppTheme();
+  const media = useOptionalBridgeMedia();
   const [imgFailed, setImgFailed] = useState(false);
 
-  const remoteUrl = !imgFailed ? sanitizeHttpUrl(avatarUrl) : null;
+  const idLower = agentId?.trim().toLowerCase() ?? '';
+  const profileAvatarUrl = useMemo(() => {
+    if (avatarUrl) return avatarUrl;
+    if (!idLower || !media) return null;
+    const fromMembers = media.humanMembersById.get(idLower)?.avatar_url;
+    if (fromMembers) return fromMembers;
+    if (media.caller?.agent_id?.toLowerCase() === idLower && media.caller.avatar_url) {
+      return media.caller.avatar_url;
+    }
+    return null;
+  }, [avatarUrl, idLower, media]);
+
+  const resolvedRemote = useMemo(
+    () => resolveAvatarUri(profileAvatarUrl, media?.serverUrl ?? ''),
+    [profileAvatarUrl, media?.serverUrl],
+  );
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedRemote?.uri]);
+
+  const activeRemote = !imgFailed ? resolvedRemote : null;
   const localAsset = getLocalFallbackAsset(name, agentId);
   const initials = getInitials(name || agentId || '?');
   const dotSize = Math.max(8, Math.round(size * 0.28));
 
-  const source = useMemo(
-    () => (remoteUrl ? { uri: remoteUrl } : localAsset),
-    [remoteUrl, localAsset],
-  );
+  const source = useMemo(() => {
+    if (activeRemote) {
+      if (activeRemote.needsHubAuth && Platform.OS !== 'web' && media?.authToken) {
+        return {
+          uri: activeRemote.uri,
+          headers: { Authorization: `Bearer ${media.authToken}` },
+        };
+      }
+      return { uri: activeRemote.uri };
+    }
+    return localAsset;
+  }, [activeRemote, localAsset, media?.authToken]);
 
   return (
     <View
@@ -77,7 +132,7 @@ export const Avatar = React.memo(function Avatar({
           }}
           contentFit="cover"
           onError={() => {
-            if (remoteUrl) setImgFailed(true);
+            if (activeRemote) setImgFailed(true);
           }}
         />
       ) : (

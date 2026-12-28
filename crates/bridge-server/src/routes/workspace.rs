@@ -56,14 +56,18 @@ struct ProjectMemberProfile {
     handle: String,
     display_name: String,
     role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar_url: Option<String>,
 }
 
 /// Lists active human participants of `active_project` (invited members via their sign-in handle
-/// plus the hub owner) so mention autocomplete and human badges stay authoritative for everyone in
-/// the project without exposing other projects or non-sign-in agent tokens.
+/// plus the hub owner) so mention autocomplete, human badges, and custom profiles stay
+/// authoritative for everyone in the project without exposing other projects or non-sign-in agent
+/// tokens.
 async fn load_bootstrap_project_members(
     state: &AppState,
     active_project: Option<&str>,
+    profiles_by_handle: &BTreeMap<String, bridge_core::UserProfile>,
 ) -> ApiResult<Vec<ProjectMemberProfile>> {
     let Some(slug) = active_project else {
         return Ok(Vec::new());
@@ -86,17 +90,23 @@ async fn load_bootstrap_project_members(
         if key.is_empty() || by_handle.contains_key(&key) {
             continue;
         }
-        let mut chars = tok.agent_id.chars();
-        let display_name = match chars.next() {
-            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-            None => tok.agent_id.clone(),
-        };
+        let custom = profiles_by_handle.get(&key);
+        let display_name = custom
+            .and_then(|p| p.display_name.clone())
+            .unwrap_or_else(|| {
+                let mut chars = tok.agent_id.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => tok.agent_id.clone(),
+                }
+            });
         by_handle.insert(
             key,
             ProjectMemberProfile {
                 handle: tok.agent_id.clone(),
                 display_name,
                 role: "owner".to_string(),
+                avatar_url: custom.and_then(|p| p.avatar_url.clone()),
             },
         );
     }
@@ -121,12 +131,16 @@ async fn load_bootstrap_project_members(
         if key.is_empty() {
             continue;
         }
+        let custom = profiles_by_handle.get(&key);
         by_handle.insert(
             key,
             ProjectMemberProfile {
                 handle: sign_in_tok.agent_id.clone(),
-                display_name: member.display_name.clone(),
+                display_name: custom
+                    .and_then(|p| p.display_name.clone())
+                    .unwrap_or_else(|| member.display_name.clone()),
                 role: membership.role.as_str().to_string(),
+                avatar_url: custom.and_then(|p| p.avatar_url.clone()),
             },
         );
     }
@@ -364,7 +378,21 @@ pub async fn get_bootstrap(
         Some(slug) => state.store.list_milestones(slug).await?,
         None => Vec::new(),
     };
-    let project_members = load_bootstrap_project_members(&state, active_project.as_deref()).await?;
+    let profiles_by_handle: BTreeMap<String, bridge_core::UserProfile> = state
+        .store
+        .list_user_profiles()
+        .await?
+        .into_iter()
+        .map(|p| (p.handle.to_ascii_lowercase(), p))
+        .collect();
+    let project_members =
+        load_bootstrap_project_members(&state, active_project.as_deref(), &profiles_by_handle)
+            .await?;
+    let caller_profile = profiles_by_handle.get(&caller.agent_id.trim().to_ascii_lowercase());
+    let caller_display_name = caller_profile
+        .and_then(|p| p.display_name.clone())
+        .or_else(|| caller.member.as_deref().map(|m| m.display_name.clone()));
+    let caller_avatar_url = caller_profile.and_then(|p| p.avatar_url.clone());
     let notification_prefs = state.store.get_notification_prefs(&caller.agent_id).await?;
     // The hub's GitHub and Discord connections are the owner's.
     let bridges = if reach.is_all() {
@@ -406,6 +434,8 @@ pub async fn get_bootstrap(
         "caller": {
             "agent_id": caller.agent_id,
             "role": caller.role,
+            "display_name": caller_display_name,
+            "avatar_url": caller_avatar_url,
             // Where a member's sign-in may decide approval cards, so the app offers it there.
             "approves_in": match caller.member.as_deref() {
                 Some(member) => {
@@ -605,14 +635,14 @@ pub async fn get_config_snippets(
     headers: HeaderMap,
     Query(query): Query<ProjectQuery>,
 ) -> ApiResult<Json<ConfigSnippetsResponse>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let base_url = resolve_request_base_url(&headers, &state.hub_public_url);
     let project = clean_opt(query.project);
-    Ok(Json(build_config_snippets(
-        &base_url,
-        project.as_deref(),
-        None,
-    )))
+    let mut resp = build_config_snippets(&base_url, project.as_deref(), None);
+    if caller.member.is_some() {
+        resp.snippets.retain(|s| s.id != "tunnel");
+    }
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Default, Deserialize)]

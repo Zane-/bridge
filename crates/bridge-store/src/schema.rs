@@ -706,6 +706,15 @@ CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_round
 CREATE INDEX IF NOT EXISTS idx_goal_checkins_pending_run
     ON goal_checkins (verification_run_id)
     WHERE status = 'awaiting_measurement';
+
+CREATE TABLE IF NOT EXISTS user_profiles (
+    handle TEXT PRIMARY KEY NOT NULL,
+    display_name TEXT,
+    avatar_content_type TEXT,
+    avatar_data BLOB,
+    avatar_version TEXT,
+    updated_at TEXT NOT NULL
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

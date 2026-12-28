@@ -88,7 +88,9 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMyProfileInput,
   UpsertProjectInput,
+  UserProfile,
   VerificationRun,
   WorkItem,
 } from '@/types/bridge';
@@ -180,6 +182,7 @@ interface BridgeStoreValue {
     content_type?: string;
     data_base64: string;
   }) => Promise<AttachmentMeta>;
+  updateMyProfile: (payload: UpdateMyProfileInput) => Promise<UserProfile>;
   createThread: (payload: {
     title: string;
     body: string;
@@ -462,6 +465,7 @@ function mergeProjectMembers(
       handle: m.handle.trim(),
       display_name: m.display_name.trim() || prev?.display_name || m.handle.trim(),
       role: m.role || prev?.role || 'contributor',
+      avatar_url: m.avatar_url !== undefined ? m.avatar_url : (prev?.avatar_url ?? null),
     });
   }
   return Array.from(byHandle.values()).sort(
@@ -1474,6 +1478,43 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           }
           break;
         }
+        case 'user_profile_updated': {
+          const profile = event.data;
+          if (!profile?.handle) return;
+          const key = profile.handle.trim().toLowerCase();
+          setCaller((prev) => {
+            if (!prev || prev.agent_id.trim().toLowerCase() !== key) return prev;
+            const nextDisplay = profile.display_name ?? null;
+            const nextAvatar = profile.avatar_url ?? null;
+            if (
+              (prev.display_name ?? null) === nextDisplay &&
+              (prev.avatar_url ?? null) === nextAvatar
+            ) {
+              return prev;
+            }
+            const next = { ...prev, display_name: nextDisplay, avatar_url: nextAvatar };
+            callerRef.current = next;
+            return next;
+          });
+          setProjectMembers((prev) => {
+            let found = false;
+            const next = prev.map((m) => {
+              if (m.handle.trim().toLowerCase() !== key) return m;
+              found = true;
+              const fallbackName =
+                m.handle.length > 0
+                  ? `${m.handle.charAt(0).toUpperCase()}${m.handle.slice(1)}`
+                  : m.handle;
+              return {
+                ...m,
+                display_name: profile.display_name?.trim() || fallbackName,
+                avatar_url: profile.avatar_url ?? null,
+              };
+            });
+            return found ? next : prev;
+          });
+          break;
+        }
       }
     },
     [api, refreshReviewSummaries],
@@ -1952,6 +1993,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       });
     },
     [api, projects],
+  );
+
+  const updateMyProfileAction = useCallback(
+    async (payload: UpdateMyProfileInput): Promise<UserProfile> => {
+      const updated = await api.updateMyProfile(payload);
+      applyHubEvent({ type: 'user_profile_updated', data: updated });
+      showToast('Profile updated', 'success');
+      return updated;
+    },
+    [api, applyHubEvent, showToast],
   );
 
   const createThread = useCallback(
@@ -3045,6 +3096,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       ackMessages,
       setTyping,
       uploadAttachment,
+      updateMyProfile: updateMyProfileAction,
       createThread,
       createChannel: createChannelAction,
       refreshNotificationSettings,
@@ -3175,6 +3227,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       ackMessages,
       setTyping,
       uploadAttachment,
+      updateMyProfileAction,
       createThread,
       createChannelAction,
       refreshNotificationSettings,
@@ -3403,6 +3456,10 @@ export function useAllRunEvents(): Record<string, RunEvent[]> {
     throw new Error('useAllRunEvents must be used inside BridgeStoreProvider');
   }
   return ctx.runEventsByRunId;
+}
+
+export function useOptionalBridgeMedia(): BridgeMediaValue | null {
+  return useContext(BridgeMediaContext);
 }
 
 export function useBridgeMedia(): BridgeMediaValue {

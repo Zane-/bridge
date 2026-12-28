@@ -3,13 +3,14 @@
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Extension, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
 use bridge_core::{
     AgentRole, BridgeError, CreateToken, DISPATCHED_SESSION_HEADER, HUB_OWNER_GRANTEE,
-    MAX_MEMBER_HANDLE_LEN, MemberRole, MemberWorkGrant, TokenRecord,
+    MAX_MEMBER_HANDLE_LEN, MAX_PROFILE_AVATAR_BYTES, MemberRole, MemberWorkGrant, TokenRecord,
+    UpsertUserProfile, UserProfile,
 };
 use bridge_mcp::{McpCaller, MemberScope};
 use serde::{Deserialize, Serialize};
@@ -17,12 +18,21 @@ use serde_json::{Value, json};
 
 use crate::auth::{extract_bearer_token, extract_session_cookie_from_headers};
 use crate::error::{ApiError, ApiResult};
+use crate::routes::attachments::decode_base64_payload;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
+
+/// Maximum JSON request body for `PATCH /api/me/profile` (4 MiB for up to 2 MiB base64 avatar).
+pub(crate) const MAX_PROFILE_AVATAR_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/me", get(get_me))
+        .route(
+            "/api/me/profile",
+            patch(update_my_profile).layer(DefaultBodyLimit::max(MAX_PROFILE_AVATAR_BODY_BYTES)),
+        )
+        .route("/api/profiles/{handle}/avatar", get(get_profile_avatar))
         .route("/api/me/agents", post(create_agent_token))
         .route("/api/me/agents/{id}", delete(revoke_agent_token))
         .route("/api/me/work-grants", get(list_work_grants))
@@ -81,11 +91,17 @@ async fn get_me(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
+    let profile = state.store.get_user_profile(&caller.agent_id).await?;
+    let display_name = profile
+        .as_ref()
+        .and_then(|p| p.display_name.clone())
+        .or_else(|| caller.member.as_deref().map(|m| m.display_name.clone()));
+    let avatar_url = profile.and_then(|p| p.avatar_url);
     let member = match caller.member.as_deref() {
         None => None,
         Some(scope) => Some(json!({
             "id": scope.member_id,
-            "display_name": scope.display_name,
+            "display_name": display_name.clone().unwrap_or_else(|| scope.display_name.clone()),
             "projects": state
                 .store
                 .list_project_memberships(Some(&scope.member_id), None)
@@ -96,9 +112,117 @@ async fn get_me(
     Ok(Json(json!({
         "agent_id": caller.agent_id,
         "role": caller.role,
+        "display_name": display_name,
+        "avatar_url": avatar_url,
         "current_token_id": current_token_id(&state, &headers).await?,
         "member": member,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateMyProfileRequest {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    avatar_base64: Option<String>,
+    #[serde(default)]
+    remove_avatar: Option<bool>,
+}
+
+/// `PATCH /api/me/profile` updates the signed-in person's own display name and/or avatar.
+///
+/// Works for both the hub owner (admin) and invited members signed in with their own token;
+/// dispatched sessions and minted agent tokens are rejected.
+async fn update_my_profile(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateMyProfileRequest>,
+) -> ApiResult<Json<UserProfile>> {
+    let caller = extract_caller(caller_ext)?;
+    if headers.contains_key(DISPATCHED_SESSION_HEADER) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let member_id = if let Some(scope) = caller.member.as_deref() {
+        if !made_with_sign_in_token(&state, &scope.member_id, &headers).await? {
+            return Err(ApiError(BridgeError::Forbidden));
+        }
+        Some(scope.member_id.as_str())
+    } else {
+        if caller.role != AgentRole::Admin {
+            return Err(ApiError(BridgeError::Forbidden));
+        }
+        None
+    };
+
+    let display_name = body.display_name.map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+
+    let avatar = if body.remove_avatar == Some(true) {
+        Some(None)
+    } else if let Some(raw_b64) = body.avatar_base64 {
+        let (_mime, bytes) = decode_base64_payload(&raw_b64, MAX_PROFILE_AVATAR_BYTES)?;
+        Some(Some(bytes))
+    } else {
+        None
+    };
+
+    let updated = state
+        .store
+        .upsert_user_profile(
+            &caller.agent_id,
+            member_id,
+            UpsertUserProfile {
+                display_name,
+                avatar,
+            },
+        )
+        .await?;
+    Ok(Json(updated))
+}
+
+/// `GET /api/profiles/{handle}/avatar` streams the stored raster avatar for a human user.
+async fn get_profile_avatar(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(handle): Path<String>,
+) -> ApiResult<Response> {
+    let caller = extract_caller(caller_ext)?;
+    if let Some(scope) = caller.member.as_deref()
+        && !scope.sees_handle(state.store.as_ref(), &handle).await?
+    {
+        return Err(ApiError::not_found(format!("avatar for '{handle}'")));
+    }
+
+    let Some(stored) = state.store.get_user_avatar(&handle).await? else {
+        return Err(ApiError::not_found(format!("avatar for '{handle}'")));
+    };
+
+    let mut resp = Response::new(axum::body::Body::from(stored.data));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    let content_type = HeaderValue::from_str(&stored.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok(resp.into_response())
 }
 
 #[derive(Debug, Deserialize)]

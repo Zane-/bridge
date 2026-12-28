@@ -281,13 +281,17 @@ function MessageRowInner({
     Boolean(humanMember) ||
     (item.source === 'web' && !agentsById.has(authorLower));
   const isVerifiedAgent = !isVerifiedHuman && item.author_role === 'agent';
-  const resolvedDisplayName =
-    displayName.toLowerCase() === authorLower && humanMember?.display_name
-      ? humanMember.display_name
-      : displayName;
   const isOwnMessage = Boolean(
     caller?.agent_id && authorLower === caller.agent_id.toLowerCase(),
   );
+  const resolvedDisplayName =
+    humanMember?.display_name ||
+    (isOwnMessage && caller?.display_name ? caller.display_name : displayName);
+  const resolvedAvatarUrl =
+    avatarUrl ||
+    humanMember?.avatar_url ||
+    (isOwnMessage ? caller?.avatar_url : null) ||
+    null;
 
   const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
   const handleReply = useCallback(() => onReply?.(item), [onReply, item]);
@@ -338,7 +342,7 @@ function MessageRowInner({
             <Avatar
               name={resolvedDisplayName}
               agentId={item.author_id}
-              avatarUrl={avatarUrl}
+              avatarUrl={resolvedAvatarUrl}
               size={28}
               isAdmin={isVerifiedHuman}
             />
@@ -404,7 +408,7 @@ function MessageRowInner({
       <Avatar
         name={resolvedDisplayName}
         agentId={item.author_id}
-        avatarUrl={avatarUrl}
+        avatarUrl={resolvedAvatarUrl}
         size={36}
         online={online}
         isAdmin={isVerifiedHuman}

@@ -116,7 +116,7 @@ pub use store::{
     RegisterPushDevice, ReleaseItem, ReleaseLock, ReviewQueueFilter, SYSTEM_AUTHOR_ID, SetTyping,
     SubmitReview, TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter,
     UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
-    UpdateThread, UpsertProject, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel,
+    UpdateThread, UpsertProject, UpsertUserProfile, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel,
     thread_op_external_ref, validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
@@ -133,13 +133,14 @@ pub use types::{
     DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread,
     HUB_OWNER_GRANTEE, HandoffPacket, HubEvent, ItemKind, ItemStatus, LocalProjectDispatch,
     MAX_INVITE_TTL_SECS, MAX_MEMBER_HANDLE_LEN, MAX_MEMBER_HANDLES, MAX_MEMBER_NAME_LEN,
-    MAX_MEMBER_TOKENS, MIN_INVITE_TTL_SECS, Member, MemberRole, MemberWorkGrant, Message,
-    MessageRead, MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
-    NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
-    ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, RedeemInvite,
-    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind,
-    SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord,
-    TypingIndicator, WorkItem,
+    MAX_MEMBER_TOKENS, MAX_PROFILE_AVATAR_BYTES, MAX_PROFILE_DISPLAY_NAME_LEN, MIN_INVITE_TTL_SECS,
+    Member, MemberRole, MemberWorkGrant, Message, MessageRead, MessageReadEvent, MessageSource,
+    Milestone, MilestoneCounts, MilestoneStatus, NotificationPreferences, PermissionProfile,
+    PrMergeMethod, Priority, Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite,
+    ProjectMembership, PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding,
+    ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState,
+    StoredAttachment, StoredUserAvatar, ThreadFollow, TokenRecord, TypingIndicator, UserProfile,
+    WorkItem,
 };
 pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,

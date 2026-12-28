@@ -297,3 +297,174 @@ async fn members_connect_their_own_agents_and_revoke_only_their_own_tokens() -> 
     );
     Ok(())
 }
+
+const TINY_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+async fn patch_profile_ok(server: &TestServer, token: Option<&str>, body: Value) -> Result<Value> {
+    let resp = server.patch_json("/api/me/profile", token, body).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    Ok(resp.json().await?)
+}
+
+#[tokio::test]
+async fn owner_and_members_can_customize_profile_name_and_avatar() -> Result<()> {
+    let (server, owner_tok) = server_with_projects().await?;
+    let owner = Some(owner_tok.as_str());
+    let kai = join(
+        &server,
+        &invite(&server, &owner_tok, "contributor").await?,
+        "kai",
+    )
+    .await?;
+    let beta_invite = server
+        .post_expect_json(
+            "/api/projects/beta/invites",
+            owner,
+            json!({ "role": "contributor" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let outsider = join(
+        &server,
+        beta_invite["code"].as_str().unwrap_or_default(),
+        "pat",
+    )
+    .await?;
+
+    let owner_profile = patch_profile_ok(
+        &server,
+        owner,
+        json!({ "display_name": "Zane B", "avatar_base64": TINY_PNG_DATA_URI }),
+    )
+    .await?;
+    let owner_avatar_url = owner_profile["avatar_url"].as_str().expect("owner avatar");
+    assert_eq!(owner_profile["display_name"], "Zane B");
+    assert!(owner_avatar_url.starts_with("/api/profiles/owner/avatar?v="));
+
+    let kai_profile = patch_profile_ok(
+        &server,
+        Some(&kai),
+        json!({ "display_name": "Kai Millner", "avatar_base64": TINY_PNG_DATA_URI }),
+    )
+    .await?;
+    let kai_avatar_url = kai_profile["avatar_url"].as_str().expect("kai avatar");
+    assert_eq!(kai_profile["display_name"], "Kai Millner");
+    assert!(kai_avatar_url.starts_with("/api/profiles/kai/avatar?v="));
+
+    // Bootstrap reflects profiles, avatars respect project isolation, and Web posts use custom name.
+    let boot = server
+        .get_json("/api/bootstrap?project=alpha", Some(&kai))
+        .await?;
+    assert_eq!(boot["caller"]["display_name"], "Kai Millner");
+    assert_eq!(boot["caller"]["avatar_url"], kai_avatar_url);
+    let owner_entry = boot["project_members"]
+        .as_array()
+        .expect("project_members")
+        .iter()
+        .find(|m| m["handle"] == "owner")
+        .expect("owner entry");
+    assert_eq!(owner_entry["display_name"], "Zane B");
+    assert_eq!(owner_entry["avatar_url"], owner_avatar_url);
+
+    let avatar_resp = server.get(kai_avatar_url, owner).await?;
+    assert_eq!(avatar_resp.status(), StatusCode::OK);
+    assert_eq!(
+        avatar_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        server.get_status(owner_avatar_url, Some(&kai)).await?,
+        StatusCode::OK
+    );
+    assert_eq!(
+        server.get_status(kai_avatar_url, Some(&outsider)).await?,
+        StatusCode::NOT_FOUND
+    );
+
+    let posted = server
+        .post_expect_json(
+            "/api/messages",
+            owner,
+            json!({ "project_slug": "alpha", "channel": "general", "body": "hello", "source": "web" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(posted["author_display"], "Zane B");
+
+    let cleared = patch_profile_ok(&server, owner, json!({ "remove_avatar": true })).await?;
+    assert!(cleared.get("avatar_url").is_none() || cleared["avatar_url"].is_null());
+    assert_eq!(
+        server.get_status(owner_avatar_url, owner).await?,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_update_rejects_svg_and_minted_agent_tokens() -> Result<()> {
+    let (server, owner_tok) = server_with_projects().await?;
+    let kai = join(
+        &server,
+        &invite(&server, &owner_tok, "contributor").await?,
+        "kai",
+    )
+    .await?;
+
+    let svg_b64 = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=";
+    assert_eq!(
+        server
+            .patch_status(
+                "/api/me/profile",
+                Some(&kai),
+                json!({ "avatar_base64": svg_b64 }),
+            )
+            .await?,
+        StatusCode::BAD_REQUEST
+    );
+    let created = server
+        .post_expect_json(
+            "/api/me/agents",
+            Some(&kai),
+            json!({ "handle": "kai-agent" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(
+        server
+            .patch_status(
+                "/api/me/profile",
+                created["token"].as_str(),
+                json!({ "display_name": "Hijacked" }),
+            )
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_receive_client_config_snippets_without_tunnel() -> Result<()> {
+    let (server, owner_tok) = server_with_projects().await?;
+    let kai = join(
+        &server,
+        &invite(&server, &owner_tok, "contributor").await?,
+        "kai",
+    )
+    .await?;
+    let snippets = server
+        .get_json("/api/config-snippets?project=alpha", Some(&kai))
+        .await?;
+    let ids: Vec<&str> = snippets["snippets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"claude-code"));
+    assert!(ids.contains(&"antigravity"));
+    assert!(!ids.contains(&"tunnel"));
+    Ok(())
+}

@@ -710,6 +710,8 @@ pub enum HubEvent {
     },
     /// Global dispatcher pause/resume control changed.
     DispatchControlUpdated(DispatchControl),
+    /// A human user updated their display name or avatar.
+    UserProfileUpdated(UserProfile),
 }
 
 impl HubEvent {
@@ -738,6 +740,7 @@ impl HubEvent {
             Self::GoalDeleted { .. } => "goal_deleted",
             Self::GoalEvidenceRecorded { .. } => "goal_evidence_recorded",
             Self::DispatchControlUpdated(_) => "dispatch_control_updated",
+            Self::UserProfileUpdated(_) => "user_profile_updated",
         }
     }
 
@@ -762,9 +765,10 @@ impl HubEvent {
             Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
             Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
-            Self::ReviewSubmitted(_) | Self::AgentUpdated(_) | Self::DispatchControlUpdated(_) => {
-                None
-            }
+            Self::ReviewSubmitted(_)
+            | Self::AgentUpdated(_)
+            | Self::DispatchControlUpdated(_)
+            | Self::UserProfileUpdated(_) => None,
         }
     }
 }
@@ -810,6 +814,40 @@ pub struct Member {
     /// Turns a day this person may start on the hub owner's agents; `None` means no limit.
     #[serde(default)]
     pub daily_turn_limit: Option<u32>,
+}
+
+/// Maximum character length for a customized user display name.
+pub const MAX_PROFILE_DISPLAY_NAME_LEN: usize = 64;
+
+/// Maximum decoded size (2 MiB) for a customized user avatar image.
+pub const MAX_PROFILE_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Customizable display profile for a human participant (hub owner or invited member).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    /// Normalized lowercase handle (`agent_id`).
+    pub handle: String,
+    /// Custom display name, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Relative avatar endpoint URL (with cache-busting query), when an avatar is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// RFC 3339 UTC timestamp of the last profile update.
+    pub updated_at: String,
+}
+
+/// Raw avatar bytes and validated MIME type for a user profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredUserAvatar {
+    /// Normalized lowercase handle (`agent_id`).
+    pub handle: String,
+    /// Validated raster image MIME type (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    pub content_type: String,
+    /// Image payload bytes.
+    pub data: Vec<u8>,
+    /// RFC 3339 UTC timestamp of the last update.
+    pub updated_at: String,
 }
 
 /// A member's role on one project.

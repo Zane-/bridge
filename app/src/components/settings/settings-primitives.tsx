@@ -53,9 +53,17 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     id: 'agents',
     category: 'workspace',
     title: 'Agents Roster',
-    subtitle: 'Live event-backed agent telemetry, models, and active workload',
+    subtitle: 'Live agent telemetry, onboarding guide, and workload',
     icon: 'hub',
     iconTone: 'success',
+  },
+  {
+    id: 'mcp',
+    category: 'workspace',
+    title: 'Agent Setup',
+    subtitle: 'Mint agent tokens, copy a one-paste setup prompt, or grab MCP configs',
+    icon: 'terminal',
+    iconTone: 'warning',
   },
   {
     id: 'notifications',
@@ -72,14 +80,6 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     subtitle: 'Light, dark, or system theme',
     icon: 'theme-system',
     iconTone: 'accent',
-  },
-  {
-    id: 'mcp',
-    category: 'developer',
-    title: 'MCP Config',
-    subtitle: 'Ready-to-paste client configs for Claude Code, Antigravity, and Codex',
-    icon: 'terminal',
-    iconTone: 'warning',
   },
   {
     id: 'dispatch-config',

@@ -1192,6 +1192,15 @@ impl std::fmt::Debug for RegisterPushDevice {
     }
 }
 
+/// Partial update payload for a human user's display profile (display name and/or avatar image).
+#[derive(Debug, Clone, Default)]
+pub struct UpsertUserProfile {
+    /// `Some(Some(name))` sets a custom display name, `Some(None)` clears it, `None` leaves unchanged.
+    pub display_name: Option<Option<String>>,
+    /// `Some(Some(bytes))` sets a new avatar image (MIME sniffed from magic bytes), `Some(None)` clears it, `None` leaves unchanged.
+    pub avatar: Option<Option<Vec<u8>>>,
+}
+
 /// Persistent state and event bus contract for Bridge.
 #[async_trait]
 pub trait BridgeStore: Send + Sync {
@@ -2883,6 +2892,39 @@ pub trait BridgeStore: Send + Sync {
         let _ = (checkin_id, thread_id, message_seq, decision_id);
         Err(crate::BridgeError::Storage(
             "attach_goal_checkin_message is not implemented for this store".to_string(),
+        ))
+    }
+
+    // --- User profiles ---
+
+    /// Fetches a human user's customized profile by handle (case-insensitive), if any.
+    async fn get_user_profile(&self, handle: &str) -> BridgeResult<Option<crate::UserProfile>> {
+        let _ = handle;
+        Ok(None)
+    }
+
+    /// Lists all customized user profiles.
+    async fn list_user_profiles(&self) -> BridgeResult<Vec<crate::UserProfile>> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches raw avatar image bytes for a user handle (case-insensitive), if stored.
+    async fn get_user_avatar(&self, handle: &str) -> BridgeResult<Option<crate::StoredUserAvatar>> {
+        let _ = handle;
+        Ok(None)
+    }
+
+    /// Updates a human user's customized display name and/or avatar, syncing `members.display_name`
+    /// when `member_id` is present, and broadcasts [`HubEvent::UserProfileUpdated`].
+    async fn upsert_user_profile(
+        &self,
+        handle: &str,
+        member_id: Option<&str>,
+        input: UpsertUserProfile,
+    ) -> BridgeResult<crate::UserProfile> {
+        let _ = (handle, member_id, input);
+        Err(crate::BridgeError::Storage(
+            "upsert_user_profile is not implemented for this store".to_string(),
         ))
     }
 

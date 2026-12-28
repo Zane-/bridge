@@ -33,6 +33,8 @@ pub enum ProjectFrom {
     Autopilot,
     /// The dispatch run's row.
     Run,
+    /// The dispatch session route's row.
+    Route,
     /// The verification run's row.
     Verification,
     /// The item, thread or channel a handoff packet is built from.

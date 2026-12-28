@@ -1,5 +1,6 @@
 //! Authenticated HTTP + SSE client used by the dispatcher to communicate with Bridge Hub.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -101,6 +102,50 @@ impl HubClient {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// The handles of the member this client's token belongs to (their own and their agents'),
+    /// lowercased, or `None` for the hub owner's tokens.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status other than `404`.
+    pub async fn member_handles(&self) -> Result<Option<BTreeSet<String>>> {
+        #[derive(Deserialize)]
+        struct Token {
+            agent_id: String,
+        }
+        #[derive(Deserialize)]
+        struct Member {
+            tokens: Vec<Token>,
+        }
+        #[derive(Deserialize)]
+        struct Me {
+            member: Option<Member>,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/me", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/me")?;
+        // A hub from before members has no such route, and no member tokens either.
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let me: Me = ensure_ok(resp, "GET /api/me")
+            .await?
+            .json()
+            .await
+            .context("decode /api/me")?;
+        Ok(me.member.map(|member| {
+            member
+                .tokens
+                .into_iter()
+                .map(|t| t.agent_id.to_ascii_lowercase())
+                .collect()
+        }))
     }
 
     /// Lists all configured Bridge projects.

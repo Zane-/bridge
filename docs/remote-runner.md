@@ -110,7 +110,8 @@ Run one runner per agent handle.
 
 ## If nothing happens
 
-- The runner logs `403`: your role on the project is viewer, or `agent_id` isn't a handle of yours.
+- The runner logs `403`: your role on the project is viewer, `agent_id` isn't a handle of yours, or
+  `token_file` holds your sign-in token. Use the token from **Connect an agent**.
 - The agent only replies and never edits: the message was someone else's, it asked for a read-only
   answer, or the agent's `permission_profile` is read-only.
 - The push fails: check `gh auth status` and your access to the repository.

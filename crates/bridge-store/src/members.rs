@@ -161,11 +161,21 @@ pub(crate) fn sign_in_handles(conn: &Connection) -> BridgeResult<Vec<String>> {
 }
 
 /// The sign-in handles of the people `owner_id` lets hand work to their agents, on any project.
+/// A grant that a Viewer demotion has suspended doesn't count.
 pub(crate) fn work_grantee_handles(conn: &Connection, owner_id: &str) -> BridgeResult<Vec<String>> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT LOWER(t.agent_id) {SIGN_IN_TOKENS}
-             WHERE m.id IN (SELECT grantee_id FROM member_work_grants WHERE owner_id = ?1)
+             WHERE m.id IN (
+                 SELECT g.grantee_id FROM member_work_grants g
+                 JOIN project_memberships lender ON lender.member_id = g.owner_id
+                     AND lender.project_slug = g.project_slug
+                     AND lender.role IN ('contributor', 'admin')
+                 JOIN project_memberships borrower ON borrower.member_id = g.grantee_id
+                     AND borrower.project_slug = g.project_slug
+                     AND borrower.role IN ('contributor', 'admin')
+                 WHERE g.owner_id = ?1
+             )
              ORDER BY 1"
         ))
         .map_err(|err| map_sqlite_err("prepare work_grantee_handles", &err))?;

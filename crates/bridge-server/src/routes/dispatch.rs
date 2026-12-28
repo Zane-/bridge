@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::HeaderMap;
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchModelCatalogResponse,
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
+use crate::routes::me::made_with_sign_in_token;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
 
@@ -505,14 +507,23 @@ async fn verify_member_trigger(
 }
 
 /// `POST /api/dispatch/claim`
+///
+/// Refuses a member's sign-in token. A claimed turn's session holds the runner's token, and only
+/// the sign-in token can give other people work on the member's agents.
 pub async fn claim_dispatch(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
     Json(mut body): Json<ClaimDispatchRequest>,
 ) -> ApiResult<Json<ClaimDispatchOutcome>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     if !body.agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    if let Some(member) = caller.member.as_deref()
+        && made_with_sign_in_token(&state, &member.member_id, &headers).await?
+    {
         return Err(ApiError(BridgeError::Forbidden));
     }
     if let Some(own) = member_agents(&state, &caller).await? {

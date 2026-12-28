@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use bridge_core::{
-    AgentRole, BridgeError, CreateToken, HUB_OWNER_GRANTEE, MAX_MEMBER_HANDLE_LEN, MemberRole,
-    MemberWorkGrant, TokenRecord,
+    AgentRole, BridgeError, CreateToken, DISPATCHED_SESSION_HEADER, HUB_OWNER_GRANTEE,
+    MAX_MEMBER_HANDLE_LEN, MemberRole, MemberWorkGrant, TokenRecord,
 };
 use bridge_mcp::{McpCaller, MemberScope};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,18 @@ async fn current_token_id(state: &AppState, headers: &HeaderMap) -> ApiResult<Op
         .authenticate_token(token)
         .await?
         .map(|record| record.id))
+}
+
+/// Whether this request was made with the token the member got from their invite, as opposed to
+/// one they made for an agent.
+pub(crate) async fn made_with_sign_in_token(
+    state: &AppState,
+    member_id: &str,
+    headers: &HeaderMap,
+) -> ApiResult<bool> {
+    let current = current_token_id(state, headers).await?;
+    let sign_in = state.store.member_sign_in_token_id(member_id).await?;
+    Ok(current.is_some() && current == sign_in)
 }
 
 /// `GET /api/me`. `member` is `null` for the hub owner's own tokens.
@@ -151,19 +163,17 @@ async fn revoke_agent_token(
 }
 
 /// The caller as a member signed in as themselves. A grant opens their machine to someone else, so
-/// the tokens they made for their agents don't count.
+/// the tokens they made for their agents don't count, and nor does a dispatched session.
 async fn require_signed_in<'a>(
     state: &AppState,
     caller: &'a McpCaller,
     headers: &HeaderMap,
 ) -> ApiResult<&'a MemberScope> {
     let scope = require_member(caller)?;
-    let current = current_token_id(state, headers).await?;
-    let sign_in = state
-        .store
-        .member_sign_in_token_id(&scope.member_id)
-        .await?;
-    if caller.dispatched || current.is_none() || current != sign_in {
+    // Only `/mcp` fills in `McpCaller::dispatched`, so REST reads the header.
+    if headers.contains_key(DISPATCHED_SESSION_HEADER)
+        || !made_with_sign_in_token(state, &scope.member_id, headers).await?
+    {
         return Err(ApiError(BridgeError::Forbidden));
     }
     Ok(scope)

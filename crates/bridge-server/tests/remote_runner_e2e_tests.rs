@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use bridge_core::{
-    AgentRole, ClaimDispatch, CreateInvite, CreateToken, DispatchRouteFilter, DispatchRunState,
-    MemberRole, MessageSource, PermissionProfile, ProjectDispatchSettingsPatch, RedeemInvite,
-    RedeemedInvite,
+    AgentRole, ClaimDispatch, CreateInvite, CreateToken, DISPATCHED_SESSION_HEADER,
+    DispatchRouteFilter, DispatchRunState, MemberRole, MessageSource, PermissionProfile,
+    ProjectDispatchSettingsPatch, RedeemInvite, RedeemedInvite,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, DispatchConfig, DispatcherRunner, DriverRuntime, MockDriver,
@@ -577,6 +577,63 @@ async fn a_collaborator_lets_the_owner_and_a_teammate_hand_their_agent_work() ->
         grant(Method::DELETE, signed_in, &lee.member.id).await?,
         StatusCode::NOT_FOUND
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dispatched_session_cannot_reach_a_members_work_grants() -> Result<()> {
+    let hub = hub().await?;
+    let kim = join_kim(&hub).await?;
+    let signed_in = kim.token.plaintext.as_str();
+    // An agent under Kim's own handle, so that only the token differs.
+    let agent = hub
+        .server
+        .store
+        .create_member_token(
+            &kim.member.id,
+            CreateToken {
+                name: "kim agent".to_string(),
+                agent_id: "kim".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?
+        .plaintext;
+
+    let grant = async |token: &str, dispatched: bool| -> Result<StatusCode> {
+        let mut request = hub
+            .server
+            .client
+            .put(hub.server.url("/api/me/work-grants/penny/owner"))
+            .bearer_auth(token);
+        if dispatched {
+            request = request.header(DISPATCHED_SESSION_HEADER, "1");
+        }
+        Ok(request.send().await?.status())
+    };
+    assert_eq!(grant(&agent, false).await?, StatusCode::FORBIDDEN);
+    assert_eq!(grant(signed_in, true).await?, StatusCode::FORBIDDEN);
+    assert_eq!(grant(signed_in, false).await?, StatusCode::OK);
+
+    // No runner can start a session on the sign-in token.
+    let seq = hub
+        .post(signed_in, "penny", "general", "@kim hello")
+        .await?;
+    let claim = async |token: &str| -> Result<StatusCode> {
+        let body = json!({
+            "agent_id": "kim", "project_slug": "penny", "scope_key": "channel:general",
+            "reply_channel": "general", "runtime": "mock", "trigger_seq": seq,
+            "trigger_source": "web", "trigger_author_id": "kim", "worker_id": "kims-laptop",
+        });
+        let response = hub
+            .server
+            .post_json("/api/dispatch/claim", Some(token), body)
+            .await?;
+        Ok(response.status())
+    };
+    assert_eq!(claim(signed_in).await?, StatusCode::FORBIDDEN);
+    assert_eq!(claim(&agent).await?, StatusCode::OK);
     Ok(())
 }
 

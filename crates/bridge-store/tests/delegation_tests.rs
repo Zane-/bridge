@@ -4,11 +4,11 @@
 
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
-    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HUB_OWNER_GRANTEE, HandOutTask,
-    ItemStatus, MEMBER_LIMIT_CLAIM_REASON, MemberRole, MemberWorkGrant, MessageSource, Origin,
-    PermissionProfile, PostMessage, ReadMessagesFilter, ReleaseItem, ReviewVerdict, SessionRoute,
-    SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpdateItem,
-    UpsertProject,
+    CompleteDispatchRun, CreateInvite, CreateItem, CreateToken, DelegationGrant, HUB_OWNER_GRANTEE,
+    HandOutTask, ItemStatus, MEMBER_LIMIT_CLAIM_REASON, MemberRole, MemberWorkGrant, MessageSource,
+    Origin, PermissionProfile, PostMessage, ReadMessagesFilter, RedeemInvite, ReleaseItem,
+    ReviewVerdict, SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON,
+    UpdateDispatchRunWorkspace, UpdateItem, UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -46,6 +46,31 @@ async fn join(store: &SqliteStore, handle: &str, role: MemberRole) -> String {
         .set_project_membership(&member.id, "bridge", role)
         .await
         .unwrap();
+    member.id
+}
+
+/// Joins as a person does, so the member has a sign-in handle, and gives them an agent.
+async fn join_by_invite(store: &SqliteStore, handle: &str) -> String {
+    let invite = CreateInvite {
+        project_slug: "bridge".to_string(),
+        role: MemberRole::Contributor,
+        created_by: "zane".to_string(),
+        expires_in_secs: None,
+    };
+    let code = store.create_invite(invite).await.unwrap().code;
+    let redeem = RedeemInvite {
+        code,
+        handle: handle.to_string(),
+        display_name: None,
+    };
+    let member = store.redeem_invite(redeem).await.unwrap().member;
+    let token = CreateToken {
+        name: format!("{handle}-bot"),
+        agent_id: format!("{handle}-bot"),
+        role: AgentRole::Agent,
+        model: None,
+    };
+    store.create_member_token(&member.id, token).await.unwrap();
     member.id
 }
 
@@ -798,7 +823,7 @@ async fn a_members_agents_take_work_from_whoever_the_member_allows() {
     let store = SqliteStore::open_in_memory().unwrap();
     project(&store).await;
     let sam = join(&store, "sam", MemberRole::Contributor).await;
-    let kim = join(&store, "kim", MemberRole::Contributor).await;
+    let kim = join_by_invite(&store, "kim").await;
     let lend = async |grantee: &str| {
         store
             .set_member_work_grant(&sam, grantee, "bridge")
@@ -842,6 +867,21 @@ async fn a_members_agents_take_work_from_whoever_the_member_allows() {
             .await
             .unwrap();
     };
+    let grantees = async || store.list_work_grantee_handles(&sam).await.unwrap();
+    assert_eq!(grantees().await, ["kim"]);
+    // Whichever side is demoted.
+    for member in [&sam, &kim] {
+        store
+            .set_project_membership(member, "bridge", MemberRole::Viewer)
+            .await
+            .unwrap();
+        assert_eq!(grantees().await, Vec::<String>::new());
+        store
+            .set_project_membership(member, "bridge", MemberRole::Contributor)
+            .await
+            .unwrap();
+        assert_eq!(grantees().await, ["kim"]);
+    }
     role(MemberRole::Viewer).await;
     assert!(!works(&store, "sam-bot", "k", &["kim"]).await);
     assert!(

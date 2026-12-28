@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use bridge_core::{
     AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
     DispatchRunState, HubEvent, Message, PermissionProfile, Project, RunEventData, RunEventInput,
-    SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc,
-    select_skills_for_mode,
+    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator,
+    UpdateDispatchRunWorkspace, now_rfc3339, now_utc, select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -1184,6 +1184,8 @@ fn make_poll_ticker(poll_secs: u64) -> tokio::time::Interval {
 enum TriggerOutcome {
     Done,
     Requeue,
+    /// The hub refused an edit session: the people behind this turn may only talk to the agent.
+    TalkOnly,
 }
 
 enum PermitWaitResult {
@@ -1264,8 +1266,8 @@ async fn run_scope_loop(
     requeue_tx: mpsc::UnboundedSender<i64>,
 ) {
     let mut current = Some(first_trigger);
-    while let Some(trigger) = current {
-        let outcome = execute_single_trigger(
+    while let Some(mut trigger) = current {
+        let mut outcome = execute_single_trigger(
             &agent,
             &trigger,
             &worker_id,
@@ -1275,6 +1277,20 @@ async fn run_scope_loop(
             &scope_map_key,
         )
         .await;
+        if outcome == TriggerOutcome::TalkOnly {
+            trigger.escalate_worktree = false;
+            trigger.allow_approval_gated_merge = false;
+            outcome = execute_single_trigger(
+                &agent,
+                &trigger,
+                &worker_id,
+                &cwd,
+                &worktree_root,
+                &scopes,
+                &scope_map_key,
+            )
+            .await;
+        }
 
         let mut guard = scopes.lock().await;
         if outcome == TriggerOutcome::Requeue {
@@ -1607,6 +1623,14 @@ async fn execute_single_trigger(
         }
     };
     if !outcome.claimed {
+        if outcome.reason.as_deref() == Some(TALK_ONLY_CLAIM_REASON) {
+            info!(
+                agent = %agent_id,
+                seq = trigger.message.seq,
+                "no work permission for this turn; running it read-only"
+            );
+            return TriggerOutcome::TalkOnly;
+        }
         let should_requeue = matches!(outcome.reason.as_deref(), Some("paused" | "route_working"));
         debug!(
             agent = %agent_id,

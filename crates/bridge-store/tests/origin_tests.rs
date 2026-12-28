@@ -24,6 +24,11 @@ async fn hub() -> (SqliteStore, String) {
     (store, sam.id)
 }
 
+/// Both the hub owner and a member.
+fn owner_and(member_id: &str) -> Origin {
+    Origin::least(Some(Origin::owner()), Some(Origin::member(member_id))).unwrap()
+}
+
 fn message(author: &str, source: MessageSource) -> PostMessage {
     PostMessage {
         project_slug: "bridge".to_string(),
@@ -153,7 +158,7 @@ async fn a_batch_takes_its_least_access() {
     let alone = claim(&store, "opus-mac", "a", latest, &[owner]).await;
     assert_eq!(alone.origin, Some(Origin::owner()));
     let with_member = claim(&store, "opus-mac", "b", owner, &[member]).await;
-    assert_eq!(with_member.origin, Some(Origin::member(sam)));
+    assert_eq!(with_member.origin, Some(owner_and(&sam)));
     let with_unrecorded = claim(&store, "neon-mac", "c", latest, &[member, system]).await;
     assert_eq!(with_unrecorded.origin, None);
     let missing = claim(&store, "neon-mac", "d", 9_999, &[]).await;
@@ -166,12 +171,12 @@ async fn a_members_agent_never_speaks_for_more_than_the_member() {
     let ask = post(&store, "zane", MessageSource::Web).await;
 
     let run = claim(&store, "sam-bot", "a", ask, &[]).await;
-    assert_eq!(run.origin, Some(Origin::member(&sam)));
+    assert_eq!(run.origin, Some(owner_and(&sam)));
     let reply = store
         .post_session_message(message("sam-bot", MessageSource::Dispatched), &run.id)
         .await
         .unwrap();
-    assert_eq!(origin(&store, reply.seq).await, Some(Origin::member(sam)));
+    assert_eq!(origin(&store, reply.seq).await, Some(owner_and(&sam)));
 }
 
 #[tokio::test]
@@ -192,7 +197,7 @@ async fn a_named_run_is_exact_and_an_unnamed_one_takes_the_least_active() {
     assert_eq!(origin(&store, named.seq).await, Some(Origin::owner()));
 
     let unnamed = post(&store, "opus-mac", MessageSource::Dispatched).await;
-    assert_eq!(origin(&store, unnamed).await, Some(Origin::member(sam)));
+    assert_eq!(origin(&store, unnamed).await, Some(owner_and(&sam)));
 
     // Another agent's run says nothing about this session.
     let borrowed = store

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    AgentRole, CreateThread, CreateToken, DispatchRouteFilter, MessageSource, Origin,
+    AgentRole, CreateThread, CreateToken, DispatchRouteFilter, MemberRole, MessageSource, Origin,
     PermissionProfile, PostMessage, SessionState, UpsertProject,
 };
 use bridge_dispatch::{
@@ -598,7 +598,111 @@ async fn a_coalesced_turn_is_recorded_with_everyone_in_the_batch() -> Result<()>
     };
     assert_eq!(runs.len(), 2);
     assert_eq!(origin_of(seqs[0]), Some(Origin::owner()));
-    assert_eq!(origin_of(seqs[2]), Some(Origin::member(sam.id)));
+    // Sam and the owner are both behind the batch.
+    assert_eq!(
+        origin_of(seqs[2]),
+        Origin::least(Some(Origin::owner()), Some(Origin::member(sam.id)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_member_without_a_work_grant_gets_a_talk_turn() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("bridge-e2e-talk-{}-{nonce}", std::process::id()));
+    let repo = base.join("repo");
+    let wt_root = base.join("worktrees");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::write(repo.join("README.md"), "# E2E Repo\n")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Bridge E2E"][..],
+        &["config", "user.email", "e2e@example.invalid"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()?;
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+    seed_penny(&server).await?;
+    let sam = server.store.create_member("Sam").await?;
+    server
+        .store
+        .set_project_membership(&sam.id, "penny", MemberRole::Contributor)
+        .await?;
+    server
+        .store
+        .create_member_token(
+            &sam.id,
+            CreateToken {
+                name: "Sam".to_string(),
+                agent_id: "sam".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+
+    let mut cfg = make_test_config(&server.base_url, 4);
+    let penny = cfg.projects.get_mut("penny").unwrap();
+    penny.cwd = repo;
+    // Without this a member's message would not ask for an edit session in the first place.
+    penny.allow_agent_worktree_edit = true;
+    cfg.agents[0].permission_profile = PermissionProfile::WorktreeEdit;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("opus-mac".to_string(), mock.clone());
+    let mut tokens = BTreeMap::new();
+    tokens.insert("opus-mac".to_string(), opus_tok);
+    let runner =
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &tokens, &drivers, false)?
+            .with_worktree_root(wt_root);
+
+    let ask = || PostMessage {
+        project_slug: "penny".to_string(),
+        channel: "general".to_string(),
+        author_id: "sam".to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Agent),
+        body: "@opus-mac fix the typo".to_string(),
+        mentions: vec!["opus-mac".to_string()],
+        source: MessageSource::Web,
+        external_ref: None,
+    };
+
+    for (granted, expected) in [
+        (false, PermissionProfile::ReadReviewReply),
+        (true, PermissionProfile::WorktreeEdit),
+    ] {
+        if granted {
+            server.store.set_delegation_grant(&sam.id, "penny").await?;
+        }
+        let seq = server.store.post_message(ask()).await?.seq;
+        runner
+            .run(RunOptions {
+                dry_run: false,
+                once: true,
+                since_seq: Some(seq - 1),
+            })
+            .await?;
+        let calls = mock.recorded_calls();
+        let last = calls.last().expect("the message got a reply turn");
+        assert_eq!(last.permission_profile, expected, "granted: {granted}");
+    }
+    assert_eq!(mock.recorded_calls().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
 

@@ -64,6 +64,22 @@ pub(crate) fn require_active_member(conn: &Connection, member_id: &str) -> Bridg
     Ok(member)
 }
 
+/// Returns a not-found error unless the project exists.
+pub(crate) fn require_project(conn: &Connection, slug: &str) -> BridgeResult<()> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE slug = ?1)",
+            params![slug],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check project", &err))?;
+    if exists {
+        Ok(())
+    } else {
+        Err(BridgeError::NotFound(format!("project '{slug}'")))
+    }
+}
+
 pub(crate) fn create_member(conn: &mut Connection, display_name: &str) -> BridgeResult<Member> {
     let member = Member {
         id: Uuid::new_v4().to_string(),
@@ -103,16 +119,7 @@ pub(crate) fn set_membership(
         .map_err(|err| map_sqlite_err("begin set_membership tx", &err))?;
 
     require_active_member(&tx, member_id)?;
-    let project_exists: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE slug = ?1)",
-            params![slug],
-            |row| row.get(0),
-        )
-        .map_err(|err| map_sqlite_err("check membership project", &err))?;
-    if !project_exists {
-        return Err(BridgeError::NotFound(format!("project '{slug}'")));
-    }
+    require_project(&tx, slug)?;
 
     tx.execute(
         "INSERT INTO project_memberships (member_id, project_slug, role, created_at, updated_at)

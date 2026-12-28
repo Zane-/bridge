@@ -204,6 +204,21 @@ CREATE TABLE IF NOT EXISTS project_memberships (
 CREATE INDEX IF NOT EXISTS idx_project_memberships_project
     ON project_memberships (project_slug);
 
+CREATE TABLE IF NOT EXISTS project_invites (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    role TEXT NOT NULL,
+    code_prefix TEXT NOT NULL,
+    code_hash TEXT NOT NULL UNIQUE,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_invites_project
+    ON project_invites (project_slug, created_at);
+
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

@@ -10,19 +10,19 @@ use bridge_core::{
     AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRunStats, ApprovalFilter,
     ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ChatSearchHit,
     ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
-    CreateApproval, CreateAttachment, CreateItem, CreateMilestone, CreateThread, CreateToken,
-    CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval,
-    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent,
-    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
-    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
-    Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
-    ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
-    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
-    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
-    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
-    UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
-    rfc3339_after_secs_from,
+    CreateApproval, CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread,
+    CreateToken, CreatedInvite, CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
+    DecideApproval, DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
+    ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member,
+    MemberRole, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
+    Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
+    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
+    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
+    SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -31,9 +31,9 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, dispatch, files, goals, items, locks, members, messages,
-    milestones, notifications, origin, projects, releases, reviews, runs, schema, search, skills,
-    threads, tokens, verifications,
+    approvals, attachments, autopilots, dispatch, files, goals, invites, items, locks, members,
+    messages, milestones, notifications, origin, projects, releases, reviews, runs, schema, search,
+    skills, threads, tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -1504,6 +1504,29 @@ impl BridgeStore for SqliteStore {
     async fn revoke_member(&self, member_id: &str) -> BridgeResult<Member> {
         let member_id = member_id.to_string();
         self.with_conn(move |conn| members::revoke_member(conn, &member_id))
+            .await
+    }
+
+    async fn create_invite(&self, input: CreateInvite) -> BridgeResult<CreatedInvite> {
+        self.with_conn(move |conn| invites::create_invite(conn, &input))
+            .await
+    }
+
+    async fn list_invites(&self, project_slug: &str) -> BridgeResult<Vec<ProjectInvite>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| invites::list_invites(conn, &slug))
+            .await
+    }
+
+    async fn revoke_invite(&self, invite_id: &str) -> BridgeResult<ProjectInvite> {
+        let invite_id = invite_id.to_string();
+        self.with_conn(move |conn| invites::revoke_invite(conn, &invite_id))
+            .await
+    }
+
+    async fn find_active_invite(&self, code: &str) -> BridgeResult<Option<ProjectInvite>> {
+        let code = code.to_string();
+        self.with_conn(move |conn| invites::find_active_invite(conn, &code))
             .await
     }
 

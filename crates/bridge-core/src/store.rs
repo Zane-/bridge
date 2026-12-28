@@ -2011,6 +2011,39 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    // --- Project invites ---
+
+    /// Creates an invite to one project, persisting only the hash and prefix of its code.
+    async fn create_invite(
+        &self,
+        input: crate::CreateInvite,
+    ) -> BridgeResult<crate::CreatedInvite> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_invite is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists a project's invites, including expired and revoked ones, newest first.
+    async fn list_invites(&self, project_slug: &str) -> BridgeResult<Vec<crate::ProjectInvite>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Revokes an invite. Repeating it keeps the first revocation time.
+    async fn revoke_invite(&self, invite_id: &str) -> BridgeResult<crate::ProjectInvite> {
+        let _ = invite_id;
+        Err(crate::BridgeError::Storage(
+            "revoke_invite is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Returns the invite for a code, unless it is unknown, expired or revoked.
+    async fn find_active_invite(&self, code: &str) -> BridgeResult<Option<crate::ProjectInvite>> {
+        let _ = code;
+        Ok(None)
+    }
+
     // --- Project autopilots ---
 
     /// Lists autopilot rules (scoped to `project_slug` when provided).

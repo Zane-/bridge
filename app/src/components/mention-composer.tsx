@@ -186,6 +186,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const { colors } = useAppTheme();
     const {
       agents,
+      projectMembers,
       messages,
       caller,
       uploadAttachment,
@@ -419,22 +420,37 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         });
       }
 
+      for (const member of projectMembers) {
+        const key = member.handle.trim().toLowerCase();
+        if (!key || key === 'bridge' || seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          handle: member.handle,
+          displayName:
+            member.display_name ||
+            member.handle.charAt(0).toUpperCase() + member.handle.slice(1),
+          subtitle: member.role === 'owner' ? 'Human · owner' : `Human · ${member.role}`,
+          kind: 'human',
+        });
+      }
+
       for (const msg of messages) {
         const key = msg.author_id.toLowerCase();
-        if (!key || seen.has(key)) continue;
+        if (!key || key === 'bridge' || seen.has(key)) continue;
         seen.add(key);
+        const isHuman = msg.author_role === 'admin' || msg.source === 'web';
         list.push({
           handle: msg.author_id,
           displayName:
             msg.author_display ||
             msg.author_id.charAt(0).toUpperCase() + msg.author_id.slice(1),
-          subtitle: msg.author_role === 'admin' ? 'Human' : 'Participant',
-          kind: msg.author_role === 'admin' ? 'human' : 'agent',
+          subtitle: isHuman ? 'Human' : 'Participant',
+          kind: isHuman ? 'human' : 'agent',
         });
       }
 
       return list;
-    }, [agents, caller, messages]);
+    }, [agents, caller, messages, projectMembers]);
 
     const optionByHandle = useMemo(() => {
       const map = new Map<string, MentionOption>();

@@ -273,11 +273,20 @@ function MessageRowInner({
   onTogglePin,
 }: MessageRowProps) {
   const { colors } = useAppTheme();
-  const { caller, copyText } = useBridgeMedia();
-  const isVerifiedAdmin = item.author_role === 'admin';
-  const isVerifiedAgent = item.author_role === 'agent';
+  const { caller, copyText, humanMembersById } = useBridgeMedia();
+  const authorLower = item.author_id.toLowerCase();
+  const humanMember = humanMembersById.get(authorLower);
+  const isVerifiedHuman =
+    item.author_role === 'admin' ||
+    Boolean(humanMember) ||
+    (item.source === 'web' && !agentsById.has(authorLower));
+  const isVerifiedAgent = !isVerifiedHuman && item.author_role === 'agent';
+  const resolvedDisplayName =
+    displayName.toLowerCase() === authorLower && humanMember?.display_name
+      ? humanMember.display_name
+      : displayName;
   const isOwnMessage = Boolean(
-    caller?.agent_id && item.author_id.toLowerCase() === caller.agent_id.toLowerCase(),
+    caller?.agent_id && authorLower === caller.agent_id.toLowerCase(),
   );
 
   const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
@@ -306,7 +315,7 @@ function MessageRowInner({
   if (variant === 'card') {
     const cardBg = highlighted
       ? colors.accentSoft
-      : isVerifiedAdmin
+      : isVerifiedHuman
         ? colors.humanSoft
         : colors.surface;
     return (
@@ -317,7 +326,7 @@ function MessageRowInner({
             backgroundColor: cardBg,
             borderColor: highlighted
               ? colors.accent
-              : isVerifiedAdmin
+              : isVerifiedHuman
                 ? colors.humanBorder
                 : colors.border,
             borderWidth: highlighted ? 1.5 : 1,
@@ -327,14 +336,14 @@ function MessageRowInner({
         <View style={styles.cardHeaderOuter}>
           <View style={styles.cardHeader}>
             <Avatar
-              name={displayName}
+              name={resolvedDisplayName}
               agentId={item.author_id}
               avatarUrl={avatarUrl}
               size={28}
-              isAdmin={isVerifiedAdmin}
+              isAdmin={isVerifiedHuman}
             />
-            <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
-            {isVerifiedAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+            <Text style={[typography.headline, { color: colors.text }]}>{resolvedDisplayName}</Text>
+            {isVerifiedHuman ? <Badge label="Human" tone="accent" icon="shield" /> : null}
             {item.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               {formatSourceLabel(item.source)}
@@ -346,7 +355,7 @@ function MessageRowInner({
             />
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <SelectTextIconButton text={item.body} title={`Select · ${displayName}`} />
+            <SelectTextIconButton text={item.body} title={`Select · ${resolvedDisplayName}`} />
             <CopyIconButton text={item.body} label="Copy message" />
           </View>
         </View>
@@ -373,7 +382,7 @@ function MessageRowInner({
 
   const rowBg = highlighted
     ? colors.accentSoft
-    : isVerifiedAdmin
+    : isVerifiedHuman
       ? colors.humanSoft
       : colors.canvas;
   return (
@@ -383,28 +392,28 @@ function MessageRowInner({
         {
           backgroundColor: highlighted
             ? colors.accentSoft
-            : isVerifiedAdmin
+            : isVerifiedHuman
               ? colors.humanSoft
               : 'transparent',
-          borderLeftWidth: highlighted || isVerifiedAdmin ? 3 : 0,
-          borderLeftColor: highlighted || isVerifiedAdmin ? colors.accent : 'transparent',
+          borderLeftWidth: highlighted || isVerifiedHuman ? 3 : 0,
+          borderLeftColor: highlighted || isVerifiedHuman ? colors.accent : 'transparent',
           borderBottomColor: colors.borderSubtle,
         },
       ]}
     >
       <Avatar
-        name={displayName}
+        name={resolvedDisplayName}
         agentId={item.author_id}
         avatarUrl={avatarUrl}
         size={36}
         online={online}
-        isAdmin={isVerifiedAdmin}
+        isAdmin={isVerifiedHuman}
       />
       <View style={styles.streamBody}>
         <View style={styles.metaRowOuter}>
           <View style={styles.metaRow}>
-            <Text style={[typography.headline, { color: colors.text }]}>{displayName}</Text>
-            {isVerifiedAdmin ? (
+            <Text style={[typography.headline, { color: colors.text }]}>{resolvedDisplayName}</Text>
+            {isVerifiedHuman ? (
               <Badge label="Human" tone="accent" icon="shield" />
             ) : isVerifiedAgent ? (
               <Badge label="Agent" tone="muted" />
@@ -420,7 +429,7 @@ function MessageRowInner({
             />
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <SelectTextIconButton text={item.body} title={`Select · ${displayName}`} />
+            <SelectTextIconButton text={item.body} title={`Select · ${resolvedDisplayName}`} />
             <CopyIconButton text={item.body} label="Copy message" />
           </View>
         </View>

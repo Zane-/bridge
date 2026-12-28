@@ -1034,9 +1034,16 @@ export interface AgentTelemetryResponse {
   agents: AgentTelemetry[];
 }
 
+export interface ProjectMemberProfile {
+  handle: string;
+  display_name: string;
+  role: string;
+}
+
 export interface BootstrapResponse {
   projects: Project[];
   active_project?: string | null;
+  project_members?: ProjectMemberProfile[];
   agents: AgentPresence[];
   items: WorkItem[];
   milestones?: Milestone[];

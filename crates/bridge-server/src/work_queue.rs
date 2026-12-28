@@ -336,6 +336,13 @@ async fn hand_out(
         .map(|r| r.scope_key)
         .collect();
     let project_settings = store.list_project_dispatch_settings().await?;
+    // Handed out but not started yet: each will take a turn from its goal's budget.
+    let mut waiting: Vec<String> = handouts
+        .iter()
+        .filter(|h| h.state == HandoutState::Open)
+        .map(|h| item_scope(&h.item_id))
+        .filter(|scope| !busy.contains(scope))
+        .collect();
 
     let ready = store
         .list_items(ItemFilter {
@@ -373,6 +380,9 @@ async fn hand_out(
         if !store
             .goal_scope_allows_agent_edits(&item.project_slug, &scope)
             .await?
+            || store
+                .goal_budget_spent(&item.project_slug, &scope, waiting.clone())
+                .await?
         {
             continue;
         }
@@ -387,6 +397,7 @@ async fn hand_out(
             worker.free -= 1;
             worker.handed += 1;
             handed += 1;
+            waiting.push(scope);
         }
     }
     Ok(handed)

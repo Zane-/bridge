@@ -10,9 +10,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun,
-    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, HubEvent, Message, PermissionProfile,
-    Project, RunEventData, RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc, select_skills_for_mode,
+    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
+    Message, PermissionProfile, Project, RunEventData, RunEventInput, SessionRoute, SessionState,
+    TALK_ONLY_CLAIM_REASON, TypingIndicator, UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON,
+    now_rfc3339, now_utc, select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -83,6 +84,22 @@ impl PendingTrigger {
         self.coalesced_seqs
             .iter()
             .fold(self.message.seq, |first, &seq| first.min(seq))
+    }
+
+    /// Folds an earlier trigger into this one, keeping its human priority and escalation. The hub
+    /// gives the turn the least access of everyone in the batch.
+    fn absorb(&mut self, earlier: Self) {
+        self.human_triggered |= earlier.human_triggered;
+        self.escalate_worktree |= earlier.escalate_worktree;
+        self.allow_approval_gated_merge |= earlier.allow_approval_gated_merge;
+        // Keep triage duty if any coalesced trigger was an @all the lead must triage.
+        if self.lead_roster.is_none() {
+            self.lead_roster = earlier.lead_roster;
+        }
+        let mut seqs = earlier.coalesced_seqs;
+        seqs.push(earlier.message.seq);
+        seqs.append(&mut self.coalesced_seqs);
+        self.coalesced_seqs = seqs;
     }
 }
 
@@ -1177,25 +1194,8 @@ impl DispatcherRunner {
                 return;
             }
             if entry.running {
-                // Preserve verified human priority & escalation when coalescing behind an in-flight turn.
-                let prev_human = entry.pending.as_ref().is_some_and(|p| p.human_triggered);
-                let prev_escalate = entry.pending.as_ref().is_some_and(|p| p.escalate_worktree);
-                let prev_merge = entry
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.allow_approval_gated_merge);
-                trigger.human_triggered |= prev_human;
-                trigger.escalate_worktree |= prev_escalate;
-                trigger.allow_approval_gated_merge |= prev_merge;
-                // Keep triage duty if any coalesced trigger was an @all the lead must triage.
-                if trigger.lead_roster.is_none() {
-                    trigger.lead_roster =
-                        entry.pending.as_ref().and_then(|p| p.lead_roster.clone());
-                }
-                // The hub gives the turn the least access of everyone in the batch.
                 if let Some(prev) = entry.pending.take() {
-                    trigger.coalesced_seqs = prev.coalesced_seqs;
-                    trigger.coalesced_seqs.push(prev.message.seq);
+                    trigger.absorb(prev);
                 }
                 entry.pending = Some(trigger);
                 None
@@ -1309,6 +1309,9 @@ enum TriggerOutcome {
     Requeue,
     /// The hub refused an edit session: the people behind this turn may only talk to the agent.
     TalkOnly,
+    /// The hub won't start the turn yet: a goal is out of turns, or another turn is editing the
+    /// same PR or item. It is retried in place.
+    Held,
 }
 
 enum PermitWaitResult {
@@ -1417,6 +1420,20 @@ async fn run_scope_loop(
                     &mut hold,
                 )
                 .await;
+            }
+            if outcome == TriggerOutcome::Held {
+                if !hold.wait().await {
+                    break TriggerOutcome::Requeue;
+                }
+                // Newer messages join the held turn, so one the owner sent isn't stuck behind it.
+                if let Some(state) = scopes.lock().await.get_mut(&scope_map_key)
+                    && let Some(mut newer) = state.pending.take()
+                {
+                    newer.absorb(trigger.clone());
+                    state.activate(&newer);
+                    trigger = newer;
+                }
+                continue;
             }
             if outcome == TriggerOutcome::Requeue && hold.held && hold.wait().await {
                 continue;
@@ -1865,6 +1882,21 @@ async fn execute_single_trigger(
                 "no work permission for this turn; running it read-only"
             );
             return TriggerOutcome::TalkOnly;
+        }
+        if let Some(reason @ (GOAL_BUDGET_CLAIM_REASON | WORK_BUSY_CLAIM_REASON)) =
+            outcome.reason.as_deref()
+        {
+            if !hold.held {
+                info!(
+                    agent = %agent_id,
+                    scope = %scope.scope_key,
+                    seq = trigger.message.seq,
+                    reason,
+                    "holding dispatch until the hub allows it"
+                );
+            }
+            hold.held = true;
+            return TriggerOutcome::Held;
         }
         let should_requeue = matches!(outcome.reason.as_deref(), Some("paused" | "route_working"));
         debug!(

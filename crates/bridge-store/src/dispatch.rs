@@ -4,14 +4,16 @@
 use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    UpdateDispatchRunWorkspace, UsdCost, now_rfc3339,
+    DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MessageSource, Origin, PermissionProfile,
+    ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState,
+    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsdCost, WORK_BUSY_CLAIM_REASON,
+    now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
 
+use crate::claim_guards;
 use crate::helpers::{
     decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64,
 };
@@ -1071,11 +1073,49 @@ fn acquire_route_slot(
     }
 }
 
+/// Why this turn may not start as asked, if anything. A refusal leaves the route untouched.
+fn refusal(
+    conn: &Connection,
+    claim: &NormalizedClaim,
+    coalesced_seqs: &[i64],
+    origin: Option<&Origin>,
+) -> BridgeResult<Option<&'static str>> {
+    let edits = claim.permission_profile == PermissionProfile::WorktreeEdit;
+    // Refused rather than silently downgraded, so the dispatcher prepares a talk workspace and a
+    // dispatcher that doesn't know the reason runs nothing.
+    if edits && !crate::delegation::may_work(conn, &claim.agent_id, &claim.project_slug, origin)? {
+        return Ok(Some(TALK_ONLY_CLAIM_REASON));
+    }
+    // Budgets bound unattended work: what the owner asks for runs, and still counts.
+    let mut seqs = coalesced_seqs.to_vec();
+    seqs.push(claim.trigger_seq);
+    if !claim_guards::owner_asked(conn, &seqs)?
+        && claim_guards::goal_budget_spent(conn, &claim.project_slug, &claim.scope_key, &[])?
+    {
+        return Ok(Some(GOAL_BUDGET_CLAIM_REASON));
+    }
+    if edits
+        && claim_guards::work_is_taken(
+            conn,
+            &claim.agent_id,
+            &claim.project_slug,
+            &claim.scope_key,
+            claim.trigger_seq,
+        )?
+    {
+        return Ok(Some(WORK_BUSY_CLAIM_REASON));
+    }
+    Ok(None)
+}
+
 /// Record-first atomic dispatch claim:
 /// 1. Rejects if global dispatcher is paused.
 /// 2. Upserts or loads the route for `(agent_id, project_slug, scope_key)` and refuses if already `working`.
 /// 3. Inserts the `dispatch_runs` claim row (protected by `UNIQUE(agent_id, trigger_seq)` when `trigger_seq > 0`).
 /// 4. Transitions the route to `working` (storing pre-assigned `session_id` if cold-starting or rotating).
+///
+/// Before touching the route it also refuses a turn that may not edit, whose goal has spent its
+/// daily turns, or whose PR or item another editing turn is on.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn claim_dispatch(
     conn: &mut Connection,
@@ -1126,16 +1166,12 @@ pub(crate) fn claim_dispatch(
         claim.trigger_seq,
         &input.coalesced_seqs,
     )?;
-    // Refused rather than silently downgraded, so the dispatcher prepares a talk workspace and a
-    // dispatcher that doesn't know the reason runs nothing.
-    if claim.permission_profile == PermissionProfile::WorktreeEdit
-        && !crate::delegation::may_work(&tx, &claim.agent_id, &claim.project_slug, origin.as_ref())?
-    {
+    if let Some(reason) = refusal(&tx, &claim, &input.coalesced_seqs, origin.as_ref())? {
         tx.commit()
-            .map_err(|err| map_sqlite_err("commit talk-only claim_dispatch tx", &err))?;
+            .map_err(|err| map_sqlite_err("commit refused claim_dispatch tx", &err))?;
         return Ok(ClaimDispatchOutcome {
             claimed: false,
-            reason: Some(TALK_ONLY_CLAIM_REASON.to_string()),
+            reason: Some(reason.to_string()),
             route: None,
             run: None,
         });

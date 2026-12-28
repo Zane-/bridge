@@ -1398,78 +1398,12 @@ fn opt(label: &str, description: &str, recommended: bool) -> ApprovalOptionInput
     })
 }
 
-/// Computes the unique dispatch scope keys attributed to `goal` (its dedicated check-in thread,
-/// linked threads, linked work items, their direct children, and `pr:<n>` scopes for linked or
-/// child items carrying a PR number).
-#[must_use]
-pub(crate) fn goal_scope_keys_with_items(goal: &Goal, project_items: &[WorkItem]) -> Vec<String> {
-    let mut keys = BTreeSet::new();
-    let mut linked_item_ids = BTreeSet::new();
-    if let Some(ref tid) = goal.thread_id
-        && !tid.trim().is_empty()
-    {
-        keys.insert(thread_channel(tid.trim()));
-    }
-    for link in &goal.links {
-        let tid = link.target_id.trim();
-        if tid.is_empty() {
-            continue;
-        }
-        match link.target_kind {
-            GoalLinkKind::Thread => {
-                keys.insert(thread_channel(tid));
-            }
-            GoalLinkKind::Item => {
-                keys.insert(format!("item:{tid}"));
-                linked_item_ids.insert(tid.to_string());
-            }
-            GoalLinkKind::Milestone => {}
-        }
-    }
-    if !linked_item_ids.is_empty() {
-        for item in project_items {
-            let matches = linked_item_ids.contains(&item.id)
-                || item
-                    .parent_id
-                    .as_deref()
-                    .is_some_and(|pid| linked_item_ids.contains(pid));
-            if !matches {
-                continue;
-            }
-            keys.insert(format!("item:{}", item.id));
-            if let Some(pr_num) = item.pr_number {
-                keys.insert(format!("pr:{pr_num}"));
-            }
-        }
-    }
-    keys.into_iter().collect()
-}
-
-/// Computes the direct dispatch scope keys attributed to `goal` without hydrating work items.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn goal_scope_keys(goal: &Goal) -> Vec<String> {
-    goal_scope_keys_with_items(goal, &[])
-}
-
 async fn compute_turns_used_today(state: &AppState, goal: &Goal) -> u32 {
-    let has_item_links = goal
-        .links
-        .iter()
-        .any(|l| l.target_kind == GoalLinkKind::Item);
-    let project_items = if has_item_links {
-        state
-            .store
-            .list_items(ItemFilter {
-                project_slug: Some(goal.project_slug.clone()),
-                ..Default::default()
-            })
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let scopes = goal_scope_keys_with_items(goal, &project_items);
+    let scopes = state
+        .store
+        .goal_scope_keys(&goal.id)
+        .await
+        .unwrap_or_default();
     if scopes.is_empty() {
         return 0;
     }
@@ -2088,95 +2022,6 @@ mod tests {
                 Some(&paused_proj)
             ),
             Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn goal_scope_keys_include_linked_pr_and_child_items() {
-        use bridge_core::{GoalLink, Priority};
-
-        let goal = Goal {
-            id: "g-1".into(),
-            project_slug: "bridge".into(),
-            title: "Speed".into(),
-            statement: String::new(),
-            kind: GoalKind::Numeric,
-            status: GoalStatus::Active,
-            metric_name: None,
-            metric_unit: None,
-            direction: Some(GoalDirection::Lower),
-            verify_suite: None,
-            baseline_value: None,
-            current_value: None,
-            target_value: Some(10.0),
-            checklist: Vec::new(),
-            daily_turn_budget: 5,
-            checkin_cadence: GoalCheckinCadence::Manual,
-            stop_after_flat_checkins: 3,
-            thread_id: Some("t-goal".into()),
-            autonomy: bridge_core::GoalAutonomy::default(),
-            created_by: "zane".into(),
-            created_at: String::new(),
-            updated_at: String::new(),
-            progress_pct: None,
-            uses_log_scale: false,
-            links: vec![GoalLink {
-                goal_id: "g-1".into(),
-                target_kind: GoalLinkKind::Item,
-                target_id: "parent-task".into(),
-                created_by: "zane".into(),
-                created_at: String::new(),
-            }],
-        };
-        let mk = |id: &str, parent: Option<&str>, pr: Option<u64>| WorkItem {
-            id: id.into(),
-            project_slug: "bridge".into(),
-            external_id: None,
-            title: id.into(),
-            kind: ItemKind::Task,
-            status: ItemStatus::InProgress,
-            priority: Priority::P1,
-            description: String::new(),
-            author_id: "neon-mac".into(),
-            author_model: None,
-            assignee_id: None,
-            claimed_at: None,
-            lease_expires_at: None,
-            lease_note: None,
-            pr_number: pr,
-            pr_url: None,
-            branch: None,
-            head_sha: None,
-            checks_status: None,
-            is_draft: false,
-            parent_id: parent.map(ToString::to_string),
-            blocked_by: Vec::new(),
-            acceptance_criteria: Vec::new(),
-            external_readonly: false,
-            milestone_id: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let items = vec![
-            mk("parent-task", None, Some(92)),
-            mk("child-pr", Some("parent-task"), Some(95)),
-            mk("child-task", Some("parent-task"), None),
-            mk("unrelated-pr", None, Some(99)),
-        ];
-        assert_eq!(
-            goal_scope_keys(&goal),
-            vec!["item:parent-task", "thread:t-goal"]
-        );
-        assert_eq!(
-            goal_scope_keys_with_items(&goal, &items),
-            vec![
-                "item:child-pr",
-                "item:child-task",
-                "item:parent-task",
-                "pr:92",
-                "pr:95",
-                "thread:t-goal",
-            ]
         );
     }
 

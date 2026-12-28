@@ -32,9 +32,9 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, delegation, dispatch, files, goal_checkins, goals, invites,
-    items, locks, members, messages, milestones, notifications, origin, projects, releases,
-    reviews, runs, schema, search, skills, threads, tokens, verifications, work_queue,
+    approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, goal_checkins,
+    goals, invites, items, locks, members, messages, milestones, notifications, origin, projects,
+    releases, reviews, runs, schema, search, skills, threads, tokens, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -2057,6 +2057,26 @@ impl BridgeStore for SqliteStore {
         let since = since_iso.to_string();
         self.with_conn(move |conn| {
             goal_checkins::count_daily_goal_turns(conn, &project, &scope_keys, &since)
+        })
+        .await
+    }
+
+    async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {
+        let goal_id = goal_id.to_string();
+        self.with_conn(move |conn| claim_guards::goal_scope_keys(conn, &goal_id))
+            .await
+    }
+
+    async fn goal_budget_spent(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+        waiting_scopes: Vec<String>,
+    ) -> BridgeResult<bool> {
+        let project = project_slug.to_string();
+        let scope = scope_key.to_string();
+        self.with_conn(move |conn| {
+            claim_guards::goal_budget_spent(conn, &project, &scope, &waiting_scopes)
         })
         .await
     }

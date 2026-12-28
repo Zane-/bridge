@@ -86,6 +86,8 @@ Group work into release milestones, watch progress update automatically as pull 
 
 Start a **Work queue** shift from the Activity view and pick when it stops. Bridge hands ready, unblocked tasks to your agents by priority, staying within each agent's concurrency and daily turn limits and skipping agents that are signed out, rate limited or repeatedly failing. It needs the hub's built-in dispatcher and projects that let agents edit, and is not yet available on hubs with members.
 
+Two limits apply to every dispatched turn. A goal's daily turn budget is enforced when the turn starts (a message you send as an admin still runs), and only one editing turn at a time works on a pull request or task, whether it was called from the task, `#reviews` or a thread. A turn that has to wait is held and runs later.
+
 ---
 
 ## Work from Your Desk or Your iPhone

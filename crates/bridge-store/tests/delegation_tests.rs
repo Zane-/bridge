@@ -4,10 +4,11 @@
 
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
-    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HandOutTask, ItemStatus,
-    MEMBER_LIMIT_CLAIM_REASON, MemberRole, MessageSource, Origin, PermissionProfile, PostMessage,
-    ReadMessagesFilter, ReleaseItem, ReviewVerdict, SessionRoute, SessionState, SubmitReview,
-    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpdateItem, UpsertProject,
+    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HUB_OWNER_GRANTEE, HandOutTask,
+    ItemStatus, MEMBER_LIMIT_CLAIM_REASON, MemberRole, MemberWorkGrant, MessageSource, Origin,
+    PermissionProfile, PostMessage, ReadMessagesFilter, ReleaseItem, ReviewVerdict, SessionRoute,
+    SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpdateItem,
+    UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -790,6 +791,87 @@ async fn grants_need_a_contributing_role_and_end_with_it() {
         Vec::<DelegationGrant>::new()
     );
     assert!(!works(&store, "opus-mac", "b", &["sam"]).await);
+}
+
+#[tokio::test]
+async fn a_members_agents_take_work_from_whoever_the_member_allows() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    let kim = join(&store, "kim", MemberRole::Contributor).await;
+    let lend = async |grantee: &str| {
+        store
+            .set_member_work_grant(&sam, grantee, "bridge")
+            .await
+            .unwrap();
+    };
+
+    assert!(works(&store, "sam-bot", "a", &["sam"]).await);
+    assert!(!works(&store, "sam-bot", "b", &["zane"]).await);
+    assert!(!works(&store, "sam-bot", "c", &["kim"]).await);
+
+    // Each grant is for one person, and everyone behind the work needs one.
+    lend(HUB_OWNER_GRANTEE).await;
+    assert!(works(&store, "sam-bot", "d", &["zane"]).await);
+    assert!(works(&store, "sam-bot", "e", &["zane", "sam"]).await);
+    assert!(!works(&store, "sam-bot", "f", &["zane", "kim"]).await);
+    lend(&kim).await;
+    assert!(works(&store, "sam-bot", "g", &["zane", "kim"]).await);
+    // Sam's grant says nothing about the hub owner's agents, or Kim's.
+    assert!(!works(&store, "opus-mac", "h", &["sam"]).await);
+    assert!(!works(&store, "kim-bot", "i", &["zane"]).await);
+
+    assert!(
+        store
+            .remove_member_work_grant(&sam, HUB_OWNER_GRANTEE, "bridge")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .remove_member_work_grant(&sam, HUB_OWNER_GRANTEE, "bridge")
+            .await
+            .unwrap()
+    );
+    assert!(!works(&store, "sam-bot", "j", &["zane"]).await);
+
+    // Demotion suspends a grant, and leaving the project removes it.
+    let role = async |role| {
+        store
+            .set_project_membership(&kim, "bridge", role)
+            .await
+            .unwrap();
+    };
+    role(MemberRole::Viewer).await;
+    assert!(!works(&store, "sam-bot", "k", &["kim"]).await);
+    assert!(
+        store
+            .set_member_work_grant(&sam, &kim, "bridge")
+            .await
+            .is_err()
+    );
+    store
+        .remove_project_membership(&kim, "bridge")
+        .await
+        .unwrap();
+    role(MemberRole::Contributor).await;
+    assert!(!works(&store, "sam-bot", "l", &["kim"]).await);
+
+    lend(&kim).await;
+    store.revoke_member(&kim).await.unwrap();
+    assert_eq!(
+        store.list_member_work_grants(&sam).await.unwrap(),
+        Vec::<MemberWorkGrant>::new()
+    );
+    for nobody in [sam.as_str(), kim.as_str(), "someone"] {
+        assert!(
+            store
+                .set_member_work_grant(&sam, nobody, "bridge")
+                .await
+                .is_err(),
+            "{nobody}"
+        );
+    }
 }
 
 async fn another_project(store: &SqliteStore, slug: &str, repo: Option<&str>) {

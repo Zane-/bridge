@@ -212,6 +212,16 @@ CREATE TABLE IF NOT EXISTS delegation_grants (
     PRIMARY KEY (member_id, project_slug)
 );
 
+-- Whom a member lets hand work to their own agents. `grantee_id` is a member ID, or `owner` for
+-- the hub owner.
+CREATE TABLE IF NOT EXISTS member_work_grants (
+    owner_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    grantee_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, project_slug, grantee_id)
+);
+
 CREATE TABLE IF NOT EXISTS delegated_branches (
     project_slug TEXT NOT NULL,
     branch TEXT NOT NULL,

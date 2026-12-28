@@ -300,6 +300,10 @@ async fn a_collaborators_runner_edits_in_their_own_checkout_for_their_own_messag
 
 /// Kim joins `penny` as a contributor through an invite, as a person does.
 async fn join_kim(hub: &Hub) -> Result<RedeemedInvite> {
+    join(hub, "kim").await
+}
+
+async fn join(hub: &Hub, handle: &str) -> Result<RedeemedInvite> {
     let store = &hub.server.store;
     let invite = store
         .create_invite(CreateInvite {
@@ -312,7 +316,7 @@ async fn join_kim(hub: &Hub) -> Result<RedeemedInvite> {
     Ok(store
         .redeem_invite(RedeemInvite {
             code: invite.code,
-            handle: "kim".to_string(),
+            handle: handle.to_string(),
             display_name: None,
         })
         .await?)
@@ -458,6 +462,129 @@ async fn the_hub_owner_can_only_talk_to_a_collaborators_agent() -> Result<()> {
         PermissionProfile::ReadReviewReply
     );
     Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One agent, lent and taken back.
+async fn a_collaborator_lets_the_owner_and_a_teammate_hand_their_agent_work() -> Result<()> {
+    let hub = hub().await?;
+    let base = Laptop::new()?;
+    let kim = join_kim(&hub).await?;
+    let lee = join(&hub, "lee").await?;
+    let bot = hub
+        .server
+        .store
+        .create_member_token(
+            &kim.member.id,
+            CreateToken {
+                name: "kim-bot".to_string(),
+                agent_id: "kim-bot".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?
+        .plaintext;
+    // One agent turn in a row trips the cap, so only messages counted as human keep getting through.
+    let (runner, mock) = runner_for(&hub, base.path(), "kim-bot", &bot, &bot, 1)?;
+    runner.run(ONCE).await?;
+
+    let grant = async |method: Method, token: &str, grantee: &str| -> Result<StatusCode> {
+        let path = format!("/api/me/work-grants/penny/{grantee}");
+        let response = hub
+            .server
+            .client
+            .request(method, hub.server.url(&path))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        Ok(response.status())
+    };
+    let ask = async |token: &str| -> Result<PermissionProfile> {
+        let before = mock.recorded_calls().len();
+        hub.post(token, "penny", "general", "@kim-bot fix the typo")
+            .await?;
+        runner.run(ONCE).await?;
+        let calls = mock.recorded_calls();
+        ensure!(calls.len() == before + 1, "expected one turn");
+        Ok(calls[before].permission_profile)
+    };
+    let (talk, work) = (
+        PermissionProfile::ReadReviewReply,
+        PermissionProfile::WorktreeEdit,
+    );
+    let signed_in = kim.token.plaintext.as_str();
+
+    // Kim's agent cannot widen who may use it, and the hub owner cannot do it for Kim.
+    assert_eq!(
+        grant(Method::PUT, &bot, "owner").await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        grant(Method::PUT, &hub.owner, "owner").await?,
+        StatusCode::BAD_REQUEST
+    );
+
+    assert_eq!(ask(&hub.owner).await?, talk, "no grant yet");
+    assert_eq!(
+        grant(Method::PUT, signed_in, "owner").await?,
+        StatusCode::OK
+    );
+    assert_eq!(ask(&hub.owner).await?, work);
+
+    assert_eq!(ask(&lee.token.plaintext).await?, talk, "no grant yet");
+    assert_eq!(
+        grant(Method::PUT, signed_in, &lee.member.id).await?,
+        StatusCode::OK
+    );
+    // Twice, because a teammate with a grant counts as a person.
+    assert_eq!(ask(&lee.token.plaintext).await?, work);
+    assert_eq!(ask(&lee.token.plaintext).await?, work);
+
+    let get = async |path: &str, token: &str| -> Result<Value> {
+        let response = hub
+            .server
+            .client
+            .get(hub.server.url(path))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        Ok(response.error_for_status()?.json().await?)
+    };
+    assert_eq!(
+        get("/api/me/work-grants", signed_in).await?,
+        json!([{
+            "project_slug": "penny",
+            "people": [
+                { "id": "owner", "display_name": null, "allowed": true },
+                // Sam was added without an invite, so is listed but not allowed.
+                { "id": hub_sam_id(&hub).await?, "display_name": "Sam Doe", "allowed": false },
+                { "id": lee.member.id, "display_name": "lee", "allowed": true },
+            ],
+        }])
+    );
+    assert_eq!(
+        get("/api/dispatch/status", &bot).await?["teammates"],
+        json!(["lee"])
+    );
+
+    assert_eq!(
+        grant(Method::DELETE, signed_in, &lee.member.id).await?,
+        StatusCode::OK
+    );
+    assert_eq!(ask(&lee.token.plaintext).await?, talk);
+    assert_eq!(
+        grant(Method::DELETE, signed_in, &lee.member.id).await?,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+/// The ID of the member [`hub`] starts with.
+async fn hub_sam_id(hub: &Hub) -> Result<String> {
+    let members = hub.server.store.list_members().await?;
+    let sam = members.iter().find(|m| m.display_name == "Sam Doe");
+    Ok(sam.context("Sam")?.id.clone())
 }
 
 #[tokio::test]

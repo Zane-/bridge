@@ -839,6 +839,22 @@ pub struct DelegationGrant {
     pub created_at: String,
 }
 
+/// The [`MemberWorkGrant::grantee_id`] that stands for the hub owner. No member ID is this.
+pub const HUB_OWNER_GRANTEE: &str = "owner";
+
+/// Permission a member gives someone to hand work to the member's own agents on one project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberWorkGrant {
+    /// Member whose agents may be handed work.
+    pub owner_id: String,
+    /// Member who may hand it over, or [`HUB_OWNER_GRANTEE`].
+    pub grantee_id: String,
+    /// Project the permission applies to.
+    pub project_slug: String,
+    /// RFC 3339 UTC timestamp when it was granted.
+    pub created_at: String,
+}
+
 /// An invitation to join one project with a given role. The invite code itself is never stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInvite {

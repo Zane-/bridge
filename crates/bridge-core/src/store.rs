@@ -2141,6 +2141,55 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Lets `grantee_id` (a member, or [`crate::HUB_OWNER_GRANTEE`]) hand work to the agents of
+    /// member `owner_id` on a project.
+    async fn set_member_work_grant(
+        &self,
+        owner_id: &str,
+        grantee_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<crate::MemberWorkGrant> {
+        let _ = (owner_id, grantee_id, project_slug);
+        Err(crate::BridgeError::Storage(
+            "set_member_work_grant is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Takes a member's grant back, returning `false` if there was none.
+    async fn remove_member_work_grant(
+        &self,
+        owner_id: &str,
+        grantee_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (owner_id, grantee_id, project_slug);
+        Err(crate::BridgeError::Storage(
+            "remove_member_work_grant is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists the grants a member has given on their own agents.
+    async fn list_member_work_grants(
+        &self,
+        owner_id: &str,
+    ) -> BridgeResult<Vec<crate::MemberWorkGrant>> {
+        let _ = owner_id;
+        Ok(Vec::new())
+    }
+
+    /// The lowercased sign-in handles of the members `owner_id` has given a grant, on any project.
+    async fn list_work_grantee_handles(&self, owner_id: &str) -> BridgeResult<Vec<String>> {
+        let _ = owner_id;
+        Ok(Vec::new())
+    }
+
+    /// The ID of the token a member signs in with, if they joined through an invite. Their other
+    /// tokens are their agents'.
+    async fn member_sign_in_token_id(&self, member_id: &str) -> BridgeResult<Option<String>> {
+        let _ = member_id;
+        Ok(None)
+    }
+
     /// Adds an active member to a project, or changes their role there.
     async fn set_project_membership(
         &self,

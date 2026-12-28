@@ -138,24 +138,52 @@ pub(crate) fn set_daily_turn_limit(
     })
 }
 
-/// See `BridgeStore::list_member_sign_in_handles`. Redeeming an invite mints the member's first
-/// token, so later ones, which are for their agents, don't count. Token rows are never deleted, so
-/// `rowid` gives the order they were minted in even if the clock stepped back.
+/// Each active member's sign-in token. Redeeming an invite mints the member's first token, so
+/// later ones, which are for their agents, don't count. Token rows are never deleted, so `rowid`
+/// gives the order they were minted in even if the clock stepped back.
+const SIGN_IN_TOKENS: &str = "FROM project_invites i
+    JOIN members m ON m.id = i.redeemed_member_id AND m.revoked_at IS NULL
+    JOIN api_tokens t ON t.id = (
+        SELECT first.id FROM api_tokens first WHERE first.member_id = m.id
+        ORDER BY first.rowid LIMIT 1
+    )";
+
+/// See `BridgeStore::list_member_sign_in_handles`.
 pub(crate) fn sign_in_handles(conn: &Connection) -> BridgeResult<Vec<String>> {
     let mut stmt = conn
-        .prepare(
-            "SELECT LOWER(t.agent_id) FROM project_invites i
-             JOIN members m ON m.id = i.redeemed_member_id AND m.revoked_at IS NULL
-             JOIN api_tokens t ON t.id = (
-                 SELECT first.id FROM api_tokens first WHERE first.member_id = m.id
-                 ORDER BY first.rowid LIMIT 1
-             )
-             ORDER BY 1",
-        )
+        .prepare(&format!(
+            "SELECT LOWER(t.agent_id) {SIGN_IN_TOKENS} ORDER BY 1"
+        ))
         .map_err(|err| map_sqlite_err("prepare sign_in_handles", &err))?;
     stmt.query_map([], |row| row.get(0))
         .and_then(Iterator::collect)
         .map_err(|err| map_sqlite_err("list sign-in handles", &err))
+}
+
+/// The sign-in handles of the people `owner_id` lets hand work to their agents, on any project.
+pub(crate) fn work_grantee_handles(conn: &Connection, owner_id: &str) -> BridgeResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT LOWER(t.agent_id) {SIGN_IN_TOKENS}
+             WHERE m.id IN (SELECT grantee_id FROM member_work_grants WHERE owner_id = ?1)
+             ORDER BY 1"
+        ))
+        .map_err(|err| map_sqlite_err("prepare work_grantee_handles", &err))?;
+    stmt.query_map(params![owner_id], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list work grantee handles", &err))
+}
+
+/// The ID of the token the member got by redeeming their invite: the one they sign in with, as
+/// opposed to those they made for their agents.
+pub(crate) fn sign_in_token_id(conn: &Connection, member_id: &str) -> BridgeResult<Option<String>> {
+    conn.query_row(
+        &format!("SELECT t.id {SIGN_IN_TOKENS} WHERE m.id = ?1 LIMIT 1"),
+        params![member_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("look up sign-in token", &err))
 }
 
 pub(crate) fn set_membership(
@@ -225,6 +253,12 @@ pub(crate) fn remove_membership(
         params![member_id, slug],
     )
     .map_err(|err| map_sqlite_err("delete delegation grant", &err))?;
+    tx.execute(
+        "DELETE FROM member_work_grants
+         WHERE project_slug = ?2 AND (owner_id = ?1 OR grantee_id = ?1)",
+        params![member_id, slug],
+    )
+    .map_err(|err| map_sqlite_err("delete member work grants", &err))?;
     let removed = tx
         .execute(
             "DELETE FROM project_memberships WHERE member_id = ?1 AND project_slug = ?2",
@@ -285,6 +319,11 @@ pub(crate) fn revoke_member(conn: &mut Connection, member_id: &str) -> BridgeRes
         params![member_id],
     )
     .map_err(|err| map_sqlite_err("delete member grants", &err))?;
+    tx.execute(
+        "DELETE FROM member_work_grants WHERE owner_id = ?1 OR grantee_id = ?1",
+        params![member_id],
+    )
+    .map_err(|err| map_sqlite_err("delete member work grants", &err))?;
     tx.execute(
         "DELETE FROM project_memberships WHERE member_id = ?1",
         params![member_id],

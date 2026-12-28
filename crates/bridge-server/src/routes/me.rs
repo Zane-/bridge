@@ -1,14 +1,18 @@
-//! The signed-in caller's own account. A member uses it to connect their own agents.
+//! The signed-in caller's own account. A member uses it to connect their own agents, and to say
+//! who else may hand those agents work.
 
 use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
-use bridge_core::{AgentRole, BridgeError, CreateToken, MAX_MEMBER_HANDLE_LEN, TokenRecord};
+use axum::routing::{delete, get, post, put};
+use bridge_core::{
+    AgentRole, BridgeError, CreateToken, HUB_OWNER_GRANTEE, MAX_MEMBER_HANDLE_LEN, MemberRole,
+    MemberWorkGrant, TokenRecord,
+};
 use bridge_mcp::{McpCaller, MemberScope};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::{extract_bearer_token, extract_session_cookie_from_headers};
@@ -21,6 +25,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/me", get(get_me))
         .route("/api/me/agents", post(create_agent_token))
         .route("/api/me/agents/{id}", delete(revoke_agent_token))
+        .route("/api/me/work-grants", get(list_work_grants))
+        .route(
+            "/api/me/work-grants/{slug}/{grantee}",
+            put(set_work_grant).delete(remove_work_grant),
+        )
 }
 
 fn require_member(caller: &McpCaller) -> ApiResult<&MemberScope> {
@@ -139,4 +148,130 @@ async fn revoke_agent_token(
         return Err(ApiError::not_found(format!("token '{id}'")));
     }
     Ok(Json(state.store.revoke_token(id).await?))
+}
+
+/// The caller as a member signed in as themselves. A grant opens their machine to someone else, so
+/// the tokens they made for their agents don't count.
+async fn require_signed_in<'a>(
+    state: &AppState,
+    caller: &'a McpCaller,
+    headers: &HeaderMap,
+) -> ApiResult<&'a MemberScope> {
+    let scope = require_member(caller)?;
+    let current = current_token_id(state, headers).await?;
+    let sign_in = state
+        .store
+        .member_sign_in_token_id(&scope.member_id)
+        .await?;
+    if caller.dispatched || current.is_none() || current != sign_in {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    Ok(scope)
+}
+
+/// Someone a member can let hand work to their agents.
+#[derive(Debug, Serialize)]
+struct WorkGrantee {
+    /// A member ID, or `owner` for the hub owner.
+    id: String,
+    /// `None` for the hub owner.
+    display_name: Option<String>,
+    allowed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectWorkGrants {
+    project_slug: String,
+    people: Vec<WorkGrantee>,
+}
+
+/// `GET /api/me/work-grants`: for each project the member can contribute to, who else works on it
+/// and whether they may hand work to the member's agents there.
+async fn list_work_grants(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<ProjectWorkGrants>>> {
+    let caller = extract_caller(caller_ext)?;
+    let scope = require_signed_in(&state, &caller, &headers).await?;
+    let memberships = state.store.list_project_memberships(None, None).await?;
+    let members = state.store.list_members().await?;
+    let grants = state
+        .store
+        .list_member_work_grants(&scope.member_id)
+        .await?;
+
+    let works = |role: MemberRole| role != MemberRole::Viewer;
+    let projects = memberships
+        .iter()
+        .filter(|mine| mine.member_id == scope.member_id && works(mine.role))
+        .map(|mine| {
+            let grantee = |id: &str, display_name: Option<String>| WorkGrantee {
+                allowed: grants
+                    .iter()
+                    .any(|g| g.project_slug == mine.project_slug && g.grantee_id == id),
+                id: id.to_string(),
+                display_name,
+            };
+            let others = memberships
+                .iter()
+                .filter(|other| {
+                    other.project_slug == mine.project_slug
+                        && other.member_id != scope.member_id
+                        && works(other.role)
+                })
+                .filter_map(|other| {
+                    members
+                        .iter()
+                        .find(|m| m.id == other.member_id && m.revoked_at.is_none())
+                })
+                .map(|member| grantee(&member.id, Some(member.display_name.clone())));
+            ProjectWorkGrants {
+                project_slug: mine.project_slug.clone(),
+                people: std::iter::once(grantee(HUB_OWNER_GRANTEE, None))
+                    .chain(others)
+                    .collect(),
+            }
+        })
+        .collect();
+    Ok(Json(projects))
+}
+
+/// `PUT /api/me/work-grants/{slug}/{grantee}`
+async fn set_work_grant(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Path((slug, grantee)): Path<(String, String)>,
+) -> ApiResult<Json<MemberWorkGrant>> {
+    let caller = extract_caller(caller_ext)?;
+    let scope = require_signed_in(&state, &caller, &headers).await?;
+    Ok(Json(
+        state
+            .store
+            .set_member_work_grant(&scope.member_id, grantee.trim(), slug.trim())
+            .await?,
+    ))
+}
+
+/// `DELETE /api/me/work-grants/{slug}/{grantee}` puts the person back to talk only.
+async fn remove_work_grant(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Path((slug, grantee)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    let scope = require_signed_in(&state, &caller, &headers).await?;
+    let (slug, grantee) = (slug.trim(), grantee.trim());
+    if !state
+        .store
+        .remove_member_work_grant(&scope.member_id, grantee, slug)
+        .await?
+    {
+        return Err(ApiError::not_found(format!(
+            "work grant for '{grantee}' in project '{slug}'"
+        )));
+    }
+    Ok(Json(json!({ "removed": true })))
 }

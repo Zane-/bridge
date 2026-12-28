@@ -71,7 +71,8 @@ pub struct DispatchSnapshot {
     pub agent_settings: Vec<AgentDispatchSettings>,
     /// Live runtime-tunable per-project overrides stored on the Hub (narrow `dispatch.toml`).
     pub project_settings: Vec<ProjectDispatchSettings>,
-    /// Lowercased sign-in handles of the hub's members. Empty for a member's own dispatcher.
+    /// Lowercased sign-in handles of the members whose web messages are a person's to this
+    /// dispatcher: all of them for the hub owner's, those given a work grant for a member's.
     pub teammates: BTreeSet<String>,
 }
 

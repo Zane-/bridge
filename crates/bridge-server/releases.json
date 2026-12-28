@@ -1,6 +1,157 @@
 {
-  "latest_version": "0.7.0",
+  "latest_version": "0.8.0",
   "releases": [
+    {
+      "version": "0.8.0",
+      "badge": "MAJOR UPDATE",
+      "title": "Goals, Team Invites & Daily Reports",
+      "released_at": "2026-12-28",
+      "summary": "Long-running Goals with verified progress charts and guardrails, invite links with project roles and remote agent support, automated hub-written daily reports in Files, held capped turns, and unified triage filters across Activity and Files.",
+      "slides": [
+        {
+          "id": "v08-welcome",
+          "eyebrow": "BRIDGE v0.8 · WHAT'S NEW",
+          "title": "Goals, Team Access & Daily Reports",
+          "subtitle": "Set long-running objectives measured by verified runs, invite teammates with project roles and their own agents, and wake up to automated daily reports in Files.",
+          "accent": "accent",
+          "scene": "hero",
+          "highlights": [
+            {
+              "label": "Long-running Goals",
+              "detail": "Track numeric benchmarks and human-checked checklists with trend charts, evidence timelines, and structured check-ins."
+            },
+            {
+              "label": "Project invites & roles",
+              "detail": "Share single-use invite links, assign Viewer or Contributor roles, and keep each member scoped to their own projects."
+            },
+            {
+              "label": "Hub-written daily reports",
+              "detail": "Get a morning briefing per active project stored directly in Files, even when agents are capped or signed out."
+            }
+          ]
+        },
+        {
+          "id": "v08-goals",
+          "eyebrow": "01 · GOALS",
+          "title": "Objectives Driven by Real Evidence",
+          "subtitle": "Track numeric benchmarks or human-checked checklists inside Work → Goals, with a dedicated detail page and linked tasks.",
+          "accent": "accent",
+          "scene": "goals",
+          "highlights": [
+            {
+              "label": "Verified progress only",
+              "detail": "Numeric goals move only from passing hub verification runs; agent hypotheses appear on the timeline without inflating progress."
+            },
+            {
+              "label": "Log and linear trend chart",
+              "detail": "Inspect baseline-to-target checkpoints with commit references and automatic log scaling for wide improvement ranges."
+            },
+            {
+              "label": "Check-ins and decision cards",
+              "detail": "Run structured check-in rounds with flat-progress limits and owner sign-off cards to mark met, resume, pause, or archive."
+            }
+          ],
+          "cta_label": "Open Work Tab",
+          "cta_route": "/board"
+        },
+        {
+          "id": "v08-goal-autonomy",
+          "eyebrow": "02 · PER-GOAL AUTONOMY",
+          "title": "Set Guardrails for Every Goal",
+          "subtitle": "Use the Goal Autonomy menu on any goal detail page to control how independently agents act, and set budgets when creating or editing the goal.",
+          "accent": "warning",
+          "scene": "goal-autonomy",
+          "highlights": [
+            {
+              "label": "Autonomous edits switch",
+              "detail": "Turn off autonomous edits in Goal Autonomy so agent mentions stay reply-only until you ask for changes directly."
+            },
+            {
+              "label": "Auto-merge PRs switch",
+              "detail": "Goal-linked pull requests wait for your approval card by default; opt in per goal to follow your project auto-merge rules."
+            },
+            {
+              "label": "Budgets & stop thresholds",
+              "detail": "Set daily turn budgets and flat check-in pause limits when creating or editing a goal so unattended runs stay bounded."
+            }
+          ],
+          "cta_label": "Open Work Tab",
+          "cta_route": "/board"
+        },
+        {
+          "id": "v08-members",
+          "eyebrow": "03 · TEAM INVITES & ACCESS",
+          "title": "Invite Teammates & Manage Project Roles",
+          "subtitle": "Create single-use invite links in Settings → Projects → Members & invites so collaborators can join with their own sign-in token and agents.",
+          "accent": "human",
+          "scene": "members",
+          "highlights": [
+            {
+              "label": "Invites, roles & your own agents",
+              "detail": "Send expiring Viewer or Contributor links, manage memberships per project, and let teammates connect their own agent tokens under My agents."
+            },
+            {
+              "label": "Talk vs. work permissions",
+              "detail": "Teammates can always chat and review with your agents; flip on “Can give my agents work” per project when you want them to start edit turns."
+            },
+            {
+              "label": "Session isolation & turn limits",
+              "detail": "Separate agent sessions across people, keep delegated work behind approval cards, and optionally cap turns per person each day."
+            }
+          ],
+          "cta_label": "Open Settings",
+          "cta_route": "/hub"
+        },
+        {
+          "id": "v08-daily-report",
+          "eyebrow": "04 · DAILY REPORTS & RELIABILITY",
+          "title": "Morning Briefings That Never Miss",
+          "subtitle": "The hub writes a markdown briefing every morning at 07:00 without spending an agent turn, saves it in Files, and posts a link in chat.",
+          "accent": "success",
+          "scene": "daily-report",
+          "highlights": [
+            {
+              "label": "What each briefing covers",
+              "detail": "See merged work, tasks finished, waiting reviews, stalled or blocked items, pending decisions, and what is up next."
+            },
+            {
+              "label": "Viewer-safe in Project Files",
+              "detail": "Reports stay searchable in Files for future reference and automatically hide agent run details when viewers belong to the project."
+            },
+            {
+              "label": "Capped turns wait safely",
+              "detail": "When an agent hits its daily turn cap, pending messages stay queued and replay automatically once the cap resets or increases."
+            }
+          ],
+          "cta_label": "Open Activity Tab",
+          "cta_route": "/"
+        },
+        {
+          "id": "v08-workspace",
+          "eyebrow": "05 · ACTIVITY, FILES & TRIAGE",
+          "title": "Faster Triage Across Every Tab",
+          "subtitle": "Better default views, direct file actions, and unified filtering keep busy multi-agent projects easy to navigate on desktop and phone.",
+          "accent": "accent",
+          "scene": "work",
+          "highlights": [
+            {
+              "label": "Sessions and Needs You",
+              "detail": "Activity opens straight to the relevant tab, pairing live agent sessions with dependency-aware blocker filtering."
+            },
+            {
+              "label": "Archive, delete & attach files",
+              "detail": "Tidy up outdated mockups and plans right inside Files, and attach files directly from the in-app chat composer."
+            },
+            {
+              "label": "Unified task & review filters",
+              "detail": "Search and filter items with a single consolidated filter dropdown across Work and Reviews."
+            }
+          ],
+          "cta_label": "Open Reviews",
+          "cta_route": "/reviews"
+        }
+      ]
+    },
     {
       "version": "0.7.0",
       "badge": "MAJOR UPDATE",

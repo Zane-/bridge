@@ -27,7 +27,8 @@ pub(crate) const RUN_COLUMNS: &str = "
     trigger_author_id, trigger_author_role, state, worker_id, summary, error,
     started_at, finished_at, reply_channel, permission_profile, runtime, streams_events,
     reply_message_seq, input_tokens, output_tokens, cache_read_tokens, cost_micros,
-    duration_ms, event_count, cancel_requested_at, cancel_requested_by, worktree_branch
+    duration_ms, event_count, cancel_requested_at, cancel_requested_by, worktree_branch,
+    origin_json
 ";
 
 fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
@@ -120,6 +121,7 @@ pub(crate) fn row_to_run(row: &Row<'_>) -> BridgeResult<DispatchRun> {
         cancel_requested_at: row.get(26).map_err(|e| col("cancel_requested_at", &e))?,
         cancel_requested_by: row.get(27).map_err(|e| col("cancel_requested_by", &e))?,
         worktree_branch: row.get(28).map_err(|e| col("worktree_branch", &e))?,
+        origin: crate::origin::decode(row.get(29).map_err(|e| col("origin_json", &e))?)?,
         ..base
     })
 }
@@ -182,6 +184,7 @@ fn row_to_run_base(row: &Row<'_>) -> BridgeResult<DispatchRun> {
             .map_err(|err| map_sqlite_err("read dispatch_runs.finished_at", &err))?,
         reply_channel: String::new(),
         worktree_branch: None,
+        origin: None,
         permission_profile: PermissionProfile::default(),
         runtime: String::new(),
         streams_events: false,
@@ -1130,15 +1133,24 @@ pub(crate) fn claim_dispatch(
         }
     };
 
+    let origin = crate::origin::for_claim(
+        &tx,
+        &claim.agent_id,
+        claim.trigger_seq,
+        &input.coalesced_seqs,
+    )?;
+    let origin_json = crate::origin::encode(origin.as_ref())?;
+
     let run_id = format!("drun-{}", Uuid::new_v4());
     tx.execute(
         "INSERT INTO dispatch_runs (
             id, route_id, agent_id, project_slug, scope_key, trigger_seq,
             trigger_source, trigger_author_id, trigger_author_role, state,
             worker_id, summary, error, started_at, finished_at,
-            reply_channel, permission_profile, runtime, streams_events, worktree_branch
+            reply_channel, permission_profile, runtime, streams_events, worktree_branch,
+            origin_json
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL,
-                   ?12, ?13, ?14, ?15, ?16)",
+                   ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             run_id,
             route_id,
@@ -1156,6 +1168,7 @@ pub(crate) fn claim_dispatch(
             claim.runtime,
             i64::from(claim.streams_events),
             claim.worktree_branch,
+            origin_json,
         ],
     )
     .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;

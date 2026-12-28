@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64};
-use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
+use crate::messages::{PostedMessageOutcome, insert_message_in_tx, insert_session_message_in_tx};
 
 const APPROVAL_COLUMNS: &str = "
     id, project_slug, channel, message_seq, requester_id, action_kind, title, target,
@@ -730,7 +730,7 @@ pub(crate) fn create_approval(
         .map_err(|err| map_sqlite_err("begin create_approval tx", &err))?;
 
     let posted = if input.post_message {
-        let outcome = insert_message_in_tx(
+        let outcome = insert_session_message_in_tx(
             &tx,
             PostMessage {
                 project_slug: created.project_slug.clone(),
@@ -743,6 +743,7 @@ pub(crate) fn create_approval(
                 source: input.source,
                 external_ref: None,
             },
+            input.session_run_id.as_deref(),
         )?;
         if let Some(tid) = created.channel.strip_prefix("thread:") {
             let _ = auto_follow_thread_if_unset(&tx, tid, &created.requester_id);
@@ -1350,6 +1351,7 @@ mod tests {
                 ttl_secs: Some(300),
                 post_message: false,
                 source: MessageSource::Web,
+                session_run_id: None,
             },
         )
         .unwrap();
@@ -1423,6 +1425,7 @@ mod tests {
             ttl_secs: None,
             post_message: true,
             source: MessageSource::Mcp,
+            session_run_id: None,
         }
     }
 

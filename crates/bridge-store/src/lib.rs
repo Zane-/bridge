@@ -16,6 +16,7 @@ mod members;
 mod messages;
 mod milestones;
 mod notifications;
+mod origin;
 mod projects;
 mod releases;
 mod reviews;

@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalState, BridgeError,
-    CreateApproval, MessageSource,
+    CreateApproval,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -87,7 +87,8 @@ pub(super) async fn handle_approval_request(
             options: args.options,
             ttl_secs: args.ttl_secs,
             post_message: true,
-            source: MessageSource::Mcp,
+            source: caller.message_source(),
+            session_run_id: caller.dispatched_run_id.clone(),
         })
         .await?;
 

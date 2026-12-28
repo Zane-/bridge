@@ -676,6 +676,7 @@ mod tests {
             trigger_source: MessageSource::Web,
             trigger_author_id: "zane".to_string(),
             trigger_author_role: Some(AgentRole::Admin),
+            origin: None,
             state: DispatchRunState::Running,
             worker_id: "worker-1".to_string(),
             summary: None,

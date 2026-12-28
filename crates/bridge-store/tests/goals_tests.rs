@@ -753,3 +753,124 @@ async fn first_measurement_past_target_does_not_lock_goal_and_delete_milestone_c
         1
     );
 }
+
+#[tokio::test]
+async fn draft_checklist_blocks_non_admin_tampering_and_allows_unticked_edits() {
+    let store = setup_store().await;
+    let item_a = GoalChecklistItem {
+        id: "a".to_string(),
+        text: "Admin ticked".to_string(),
+        done: true,
+        proof: Some("abc123".to_string()),
+    };
+    let item_b = GoalChecklistItem {
+        id: "b".to_string(),
+        text: "Open step".to_string(),
+        done: false,
+        proof: None,
+    };
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Draft checklist".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Draft),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![item_a.clone(), item_b.clone()],
+            daily_turn_budget: None,
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create draft checklist goal");
+    assert_eq!(goal.progress_pct, Some(50));
+
+    // Unticking, removing, or editing item_a as a non-admin is rejected without changing state or recording audit rows.
+    for bad_list in [
+        vec![
+            GoalChecklistItem {
+                done: false,
+                ..item_a.clone()
+            },
+            item_b.clone(),
+        ],
+        vec![item_b.clone()],
+        vec![
+            GoalChecklistItem {
+                text: "Changed".to_string(),
+                ..item_a.clone()
+            },
+            item_b.clone(),
+        ],
+        vec![
+            GoalChecklistItem {
+                proof: Some("tampered".to_string()),
+                ..item_a.clone()
+            },
+            item_b.clone(),
+        ],
+    ] {
+        let err = store
+            .update_goal(
+                &goal.id,
+                UpdateGoal {
+                    checklist: Some(bad_list),
+                    ..Default::default()
+                },
+                "agent",
+                false,
+            )
+            .await
+            .expect_err("non-admin must not alter admin-ticked draft item");
+        assert!(matches!(err, BridgeError::Forbidden));
+    }
+
+    let unchanged = store.get_goal(&goal.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.progress_pct, Some(50));
+    assert_eq!(unchanged.checklist, vec![item_a.clone(), item_b.clone()]);
+    assert!(
+        store
+            .list_goal_evidence(&goal.id, Some(GoalEvidenceSource::Checklist), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Editing item_b while keeping item_a unchanged succeeds and emits no checklist audit row.
+    let updated = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                checklist: Some(vec![
+                    item_a.clone(),
+                    GoalChecklistItem {
+                        text: "Refined open step".to_string(),
+                        ..item_b
+                    },
+                ]),
+                ..Default::default()
+            },
+            "agent",
+            false,
+        )
+        .await
+        .expect("non-admin can edit unticked items while preserving ticked item");
+    assert_eq!(updated.progress_pct, Some(50));
+    assert_eq!(updated.checklist[0], item_a);
+    assert_eq!(updated.checklist[1].text, "Refined open step");
+    assert!(
+        store
+            .list_goal_evidence(&goal.id, Some(GoalEvidenceSource::Checklist), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

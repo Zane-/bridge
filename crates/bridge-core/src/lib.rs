@@ -12,6 +12,7 @@ pub mod goal;
 pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
+pub mod origin;
 pub mod runs;
 pub mod skill;
 pub mod store;
@@ -74,6 +75,7 @@ pub use model_catalog::{
 pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
+pub use origin::Origin;
 pub use runs::{
     AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
     RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,
@@ -111,15 +113,15 @@ pub use types::{
     ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest,
     ApprovalState, AttachmentMeta, ChatSearchHit, ClaimDispatchOutcome, CreateInvite,
     CreatedInvite, DEFAULT_INVITE_TTL_SECS, DEFAULT_THREAD_CATEGORY, DISPATCHED_PROFILE_HEADER,
-    DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun, DispatchRunState, DriverCapabilities,
-    FindingSeverity, ForumThread, HandoffPacket, HubEvent, ItemKind, ItemStatus,
-    LocalProjectDispatch, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS, Member, MemberRole, Message,
-    MessageRead, MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
-    NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
-    ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, ReleaseSeen,
-    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope,
-    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
-    WorkItem,
+    DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
+    DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
+    ItemKind, ItemStatus, LocalProjectDispatch, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS, Member,
+    MemberRole, Message, MessageRead, MessageReadEvent, MessageSource, Milestone, MilestoneCounts,
+    MilestoneStatus, NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project,
+    ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind,
+    SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord,
+    TypingIndicator, WorkItem,
 };
 pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,

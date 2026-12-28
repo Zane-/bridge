@@ -886,6 +886,7 @@ mod tests {
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let req = DriverTurnRequest {
             agent_id: "neon-mac".to_string(),
+            run_id: "drun-test".to_string(),
             project_slug: "bridge".to_string(),
             scope_key: "thread:live-test".to_string(),
             reply_channel: "thread:live-test".to_string(),

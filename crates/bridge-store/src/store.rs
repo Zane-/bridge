@@ -15,14 +15,14 @@ use bridge_core::{
     DecideApproval, DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
     ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member,
     MemberRole, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
-    PostMessage, Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
-    ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent,
-    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
-    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode,
-    StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
-    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
-    UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
-    rfc3339_after_secs_from,
+    Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
+    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
+    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
+    SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -32,8 +32,8 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, autopilots, dispatch, files, goals, invites, items, locks, members,
-    messages, milestones, notifications, projects, releases, reviews, runs, schema, search, skills,
-    threads, tokens, verifications,
+    messages, milestones, notifications, origin, projects, releases, reviews, runs, schema, search,
+    skills, threads, tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -116,6 +116,45 @@ impl SqliteStore {
             .map_err(|err| map_sqlite_err("open in-memory sqlite db", &err))?;
         debug!("opened in-memory sqlite bridge store");
         Self::from_connection(conn)
+    }
+
+    /// Persists a message, then runs the live side effects of a new one.
+    async fn post_and_emit(
+        &self,
+        input: PostMessage,
+        session_run_id: Option<String>,
+    ) -> BridgeResult<Message> {
+        let outcome = self
+            .with_conn(move |conn| messages::post_message(conn, input, session_run_id.as_deref()))
+            .await?;
+        if outcome.is_new {
+            if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
+                let tid = tid.to_string();
+                let author = outcome.message.author_id.clone();
+                let _ = self
+                    .with_conn(move |conn| {
+                        approvals::auto_follow_thread_if_unset(conn, &tid, &author)
+                    })
+                    .await;
+            }
+            self.clear_typing_for(
+                &outcome.message.project_slug,
+                &outcome.message.channel,
+                &outcome.message.author_id,
+            );
+            self.emit(HubEvent::MessagePosted(outcome.message.clone()));
+            if let Some(updated_thread) = outcome.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+            if outcome.message.source != MessageSource::System {
+                match self.link_run_reply(&outcome.message).await {
+                    Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
+                    Ok(None) => {}
+                    Err(err) => debug!(error = %err, "failed to link run reply"),
+                }
+            }
+        }
+        Ok(outcome.message)
     }
 
     fn from_connection(conn: Connection) -> BridgeResult<Self> {
@@ -606,37 +645,20 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
-        let outcome = self
-            .with_conn(move |conn| messages::post_message(conn, input))
-            .await?;
-        if outcome.is_new {
-            if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
-                let tid = tid.to_string();
-                let author = outcome.message.author_id.clone();
-                let _ = self
-                    .with_conn(move |conn| {
-                        approvals::auto_follow_thread_if_unset(conn, &tid, &author)
-                    })
-                    .await;
-            }
-            self.clear_typing_for(
-                &outcome.message.project_slug,
-                &outcome.message.channel,
-                &outcome.message.author_id,
-            );
-            self.emit(HubEvent::MessagePosted(outcome.message.clone()));
-            if let Some(updated_thread) = outcome.updated_thread {
-                self.emit(HubEvent::ThreadUpdated(updated_thread));
-            }
-            if outcome.message.source != MessageSource::System {
-                match self.link_run_reply(&outcome.message).await {
-                    Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
-                    Ok(None) => {}
-                    Err(err) => debug!(error = %err, "failed to link run reply"),
-                }
-            }
-        }
-        Ok(outcome.message)
+        self.post_and_emit(input, None).await
+    }
+
+    async fn post_session_message(
+        &self,
+        input: PostMessage,
+        run_id: &str,
+    ) -> BridgeResult<Message> {
+        self.post_and_emit(input, Some(run_id.to_string())).await
+    }
+
+    async fn message_origin(&self, seq: i64) -> BridgeResult<Option<Origin>> {
+        self.with_conn(move |conn| origin::of_message(conn, seq))
+            .await
     }
 
     async fn read_messages(&self, filter: ReadMessagesFilter) -> BridgeResult<Vec<Message>> {

@@ -1036,6 +1036,10 @@ pub struct DispatchRun {
     /// Verified authorization role of the triggering author, when known.
     #[serde(default)]
     pub trigger_author_role: Option<AgentRole>,
+    /// Whom the turn started from, derived by the hub at claim time. `None` when that isn't on
+    /// record.
+    #[serde(default)]
+    pub origin: Option<crate::Origin>,
     /// Current run lifecycle state.
     pub state: DispatchRunState,
     /// Dispatcher worker instance identifier that claimed this run.

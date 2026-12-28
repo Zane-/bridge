@@ -135,6 +135,7 @@ pub async fn create_approval(
             ttl_secs: body.ttl_secs,
             post_message: body.post_message,
             source: MessageSource::Web,
+            session_run_id: None,
         })
         .await?;
     Ok(Json(created))

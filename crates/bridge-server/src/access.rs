@@ -5,7 +5,7 @@
 //! rules are what enforcement will apply.
 
 use axum::http::Method;
-use bridge_core::MemberRole::{Admin, Contributor, Viewer};
+use bridge_core::MemberRole::{Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
 use bridge_core::access::ProjectFrom::{
     Approval, Attachment, Autopilot, Goal, HandoffTarget, Item, Message, Milestone, Named, Run,
@@ -15,11 +15,13 @@ use bridge_core::access::ProjectFrom::{
 /// One row per method of every route in `routes/`.
 #[rustfmt::skip]
 pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
-    // Workspace
+    // Workspace. Bootstrap also carries dispatcher settings, routes and runs, which are closed to
+    // members on their own routes; enforcement must leave them out.
     (Method::GET, "/api/bootstrap", MemberProjects(Viewer)),
     (Method::GET, "/api/bridges/status", OwnerOnly),
     (Method::GET, "/api/config-snippets", OwnerOnly),
-    (Method::GET, "/api/releases", OwnData),
+    // `pending_approvals_total` counts every project; enforcement must filter it.
+    (Method::GET, "/api/releases", MemberProjects(Viewer)),
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
     (Method::POST, "/api/github/sync", OwnerOnly),
@@ -50,13 +52,16 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::PUT, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
     (Method::DELETE, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
 
-    // Skills are instructions fed to the owner's agents, so only the owner writes them.
+    // Skills are instructions fed to the owner's agents, so only the owner writes them. Reading
+    // them runs `git fetch` in the hub's checkout; enforcement must skip that for members.
     (Method::GET, "/api/projects/{slug}/skills", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/skills", OwnerOnly),
     (Method::PATCH, "/api/skills/{id}", OwnerOnly),
     (Method::DELETE, "/api/skills/{id}", OwnerOnly),
 
     // Work items and reviews. Assigning starts an agent on work, which is delegation.
+    // Setting a PR item's `head_sha` picks the commit that diffs read and that a `run_verify`
+    // autopilot executes on the hub machine; enforcement must restrict it for members.
     (Method::GET, "/api/items", MemberProjects(Viewer)),
     (Method::POST, "/api/items", Project(Named, Contributor)),
     (Method::GET, "/api/items/{id}", Project(Item, Viewer)),
@@ -65,6 +70,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/items/{id}/release", Project(Item, Contributor)),
     (Method::POST, "/api/items/{id}/assign", OwnerOnly),
     (Method::GET, "/api/items/{id}/reviews", Project(Item, Viewer)),
+    // Enforcement must refuse `post_to_github: true` from members: it uses the hub's GitHub login.
     (Method::POST, "/api/items/{id}/reviews", Project(Item, Contributor)),
     (Method::GET, "/api/items/{id}/diff", Project(Item, Viewer)),
     (Method::GET, "/api/review-queue", MemberProjects(Viewer)),
@@ -82,13 +88,14 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::PATCH, "/api/messages/{seq}/pin", Project(Message, Contributor)),
     (Method::GET, "/api/typing", MemberProjects(Viewer)),
     (Method::POST, "/api/typing", Project(Named, Contributor)),
-    (Method::GET, "/api/channels", MemberProjects(Viewer)),
+    (Method::GET, "/api/channels", Project(Named, Viewer)),
     (Method::POST, "/api/channels", Project(Named, Contributor)),
     (Method::GET, "/api/threads", MemberProjects(Viewer)),
     (Method::POST, "/api/threads", Project(Named, Contributor)),
     (Method::GET, "/api/threads/{id}", Project(Thread, Viewer)),
     (Method::PATCH, "/api/threads/{id}", Project(Thread, Contributor)),
     (Method::POST, "/api/threads/{id}/follow", Project(Thread, Viewer)),
+    // Without a `project_slug` the upload goes to "default"; enforcement must check that project.
     (Method::POST, "/api/attachments", Project(Named, Contributor)),
     (Method::GET, "/api/attachments/{id}", Project(Attachment, Viewer)),
 
@@ -99,20 +106,21 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),
 
-    // Approval cards. Only project admins decide; consuming one spends it.
+    // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, and
+    // consuming one spends it, so both stay with the owner.
     (Method::GET, "/api/approvals", MemberProjects(Viewer)),
     (Method::POST, "/api/approvals", Project(Named, Contributor)),
     (Method::GET, "/api/approvals/{id}", Project(Approval, Viewer)),
-    (Method::POST, "/api/approvals/{id}/decide", Project(Approval, Admin)),
+    (Method::POST, "/api/approvals/{id}/decide", OwnerOnly),
     (Method::POST, "/api/approvals/{id}/consume", OwnerOnly),
     (Method::POST, "/api/approvals/{id}/cancel", Project(Approval, Contributor)),
 
-    // Milestones
+    // Milestones. Deleting one already requires the hub admin.
     (Method::GET, "/api/projects/{slug}/milestones", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/milestones", Project(Named, Contributor)),
     (Method::GET, "/api/milestones/{id}", Project(Milestone, Viewer)),
     (Method::PATCH, "/api/milestones/{id}", Project(Milestone, Contributor)),
-    (Method::DELETE, "/api/milestones/{id}", Project(Milestone, Admin)),
+    (Method::DELETE, "/api/milestones/{id}", OwnerOnly),
 
     // Goals. Deleting one already requires the hub admin.
     (Method::GET, "/api/projects/{slug}/goals", Project(Named, Viewer)),
@@ -126,9 +134,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/goals/{id}/evidence", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
 
-    // Verification and autopilots. Autopilots start agents, which is delegation.
+    // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
+    // unsandboxed. Autopilots start agents, which is delegation.
     (Method::GET, "/api/verifications", MemberProjects(Viewer)),
-    (Method::POST, "/api/verifications", Project(Named, Contributor)),
+    (Method::POST, "/api/verifications", OwnerOnly),
     (Method::GET, "/api/verifications/{id}", Project(Verification, Viewer)),
     (Method::GET, "/api/autopilots", MemberProjects(Viewer)),
     (Method::POST, "/api/autopilots", OwnerOnly),
@@ -186,6 +195,17 @@ mod tests {
 
     const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
+    /// Method handlers this test can't match to a rule, so a route using one fails it.
+    const UNSUPPORTED_METHODS: [&str; 6] = ["any", "connect", "head", "on", "options", "trace"];
+
+    /// The only routes registered outside `routes/`. They need no token, so they have no rule.
+    const PUBLIC_ROUTES: [(&str, &str); 4] = [
+        ("DELETE", "/api/auth/session"),
+        ("GET", "/"),
+        ("GET", "/health"),
+        ("POST", "/api/auth/session"),
+    ];
+
     /// The text of a call's arguments, given what follows its opening parenthesis.
     fn call_arguments(rest: &str) -> Option<&str> {
         let mut depth = 1_usize;
@@ -231,6 +251,11 @@ mod tests {
                 .strip_prefix('"')
                 .and_then(|quoted| quoted.split_once('"'))
                 .ok_or_else(|| format!("route path is not a literal: {arguments}"))?;
+            if handlers.contains("_service(")
+                || UNSUPPORTED_METHODS.iter().any(|m| uses_method(handlers, m))
+            {
+                return Err(format!("{path} has a handler this test can't check"));
+            }
             let before = routes.len();
             for method in METHODS {
                 if uses_method(handlers, method) {
@@ -248,10 +273,49 @@ mod tests {
         let mut all = BTreeSet::new();
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
         for entry in std::fs::read_dir(dir)? {
-            let source = std::fs::read_to_string(entry?.path())?;
-            all.extend(registered_routes(&source)?);
+            let path = entry?.path();
+            if path.is_dir() {
+                return Err(format!("{} is not scanned by this test", path.display()).into());
+            }
+            all.extend(registered_routes(&std::fs::read_to_string(path)?)?);
         }
         Ok(all)
+    }
+
+    #[test]
+    fn http_rs_registers_only_public_routes() -> Result<(), Box<dyn std::error::Error>> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http.rs");
+        // The app fallback serves embedded files only.
+        let source = std::fs::read_to_string(path)?.replacen(".fallback(assets::serve_spa)", "", 1);
+        let registered: BTreeSet<_> = registered_routes(&source)?.into_iter().collect();
+        let public: BTreeSet<_> = PUBLIC_ROUTES
+            .iter()
+            .map(|(method, path)| ((*method).to_string(), (*path).to_string()))
+            .collect();
+        assert_eq!(registered, public);
+        Ok(())
+    }
+
+    #[test]
+    fn routes_the_coverage_test_cannot_check_are_rejected() {
+        for source in [
+            r#".route("/api/x", get(a).head(b))"#,
+            r#".route("/api/x", get(a).options(b))"#,
+            r#".route("/api/x", any(a))"#,
+            r#".route("/api/x", get(a).on(MethodFilter::TRACE, b))"#,
+            r#".route("/api/x", get(a).post_service(b))"#,
+            ".route(PATH, get(a))",
+            r#".nest("/api/x", other())"#,
+        ] {
+            assert!(registered_routes(source).is_err(), "{source}");
+        }
+        assert_eq!(
+            registered_routes(r#".route("/api/x", get(a).delete(b))"#),
+            Ok(vec![
+                ("GET".to_string(), "/api/x".to_string()),
+                ("DELETE".to_string(), "/api/x".to_string()),
+            ])
+        );
     }
 
     #[test]
@@ -302,6 +366,15 @@ mod tests {
             {
                 assert_eq!(*access, OwnerOnly, "{method} {path}");
             }
+        }
+        for (method, path) in [
+            (Method::POST, "/api/verifications"),
+            (Method::POST, "/api/approvals/{id}/decide"),
+            (Method::POST, "/api/approvals/{id}/consume"),
+            (Method::DELETE, "/api/milestones/{id}"),
+            (Method::DELETE, "/api/goals/{id}"),
+        ] {
+            assert_eq!(route_access(&method, path), OwnerOnly, "{method} {path}");
         }
         assert_eq!(route_access(&Method::GET, "/api/nope"), OwnerOnly);
         assert_eq!(route_access(&Method::DELETE, "/api/items/{id}"), OwnerOnly);

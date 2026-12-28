@@ -866,7 +866,8 @@ mod tests {
         assert!(!result.is_error);
 
         let payload: serde_json::Value =
-            serde_json::from_str(&result.content[0].text).expect("valid json payload");
+            serde_json::from_str(result.content[0].text.as_deref().unwrap_or(""))
+                .expect("valid json payload");
         assert_eq!(payload["woke"], false);
         assert_eq!(store.start.elapsed(), Duration::from_secs(300));
         assert_eq!(

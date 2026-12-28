@@ -290,6 +290,7 @@ fn tool_arguments(access: MemberAccess, rows: &Rows) -> Value {
     let key = match from {
         ProjectFrom::Item | ProjectFrom::HandoffTarget => "item_id",
         ProjectFrom::Thread => "thread_id",
+        ProjectFrom::Attachment => "attachment_id",
         ProjectFrom::Approval => "approval_id",
         ProjectFrom::Milestone => "milestone_id",
         ProjectFrom::Goal => "goal_id",
@@ -783,9 +784,9 @@ async fn every_list_holds_only_the_members_projects() -> Result<()> {
 
     let mut lists = 0;
     for (method, path, access) in ROUTE_ACCESS {
-        // The live stream has its own test.
-        if *method != Method::GET || !matches!(access, MemberProjects(_)) || *path == "/api/events"
-        {
+        // Live stream and binary avatar fetch have dedicated isolation tests.
+        let skip = matches!(*path, "/api/events" | "/api/profiles/{handle}/avatar");
+        if *method != Method::GET || !matches!(access, MemberProjects(_)) || skip {
             continue;
         }
         let url = if *path == "/api/search" {

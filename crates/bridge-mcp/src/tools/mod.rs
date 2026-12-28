@@ -32,8 +32,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (44 tools).
-pub const TOOL_NAMES: [&str; 44] = [
+/// All supported MCP tool names in deterministic order (46 tools).
+pub const TOOL_NAMES: [&str; 46] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -55,6 +55,8 @@ pub const TOOL_NAMES: [&str; 44] = [
     "bridge_wait",
     "bridge_handoff",
     "bridge_attachment_upload",
+    "bridge_attachment_read",
+    "bridge_file_list",
     "bridge_github_sync",
     "bridge_thread_create",
     "bridge_thread_list",
@@ -254,7 +256,29 @@ pub(crate) async fn dispatch_tool(
     }
 
     let raw_args = arguments.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    let outcome = match name {
+    if name == "bridge_attachment_read" {
+        return Ok(
+            match attachments::handle_attachment_read(state, raw_args).await {
+                Ok(res) => res,
+                Err(err) => ToolCallResult::from_bridge_error(&err),
+            },
+        );
+    }
+    let outcome = invoke_json_tool(state, caller, name, raw_args).await?;
+
+    Ok(match outcome {
+        Ok(value) => ToolCallResult::ok_json(&value),
+        Err(err) => ToolCallResult::from_bridge_error(&err),
+    })
+}
+
+async fn invoke_json_tool(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    raw_args: Value,
+) -> Result<bridge_core::BridgeResult<Value>, (i32, String)> {
+    Ok(match name {
         "bridge_register" => work::handle_register(state, caller, raw_args).await,
         "bridge_who" => work::handle_who(state, caller, raw_args).await,
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
@@ -278,6 +302,7 @@ pub(crate) async fn dispatch_tool(
         "bridge_attachment_upload" => {
             attachments::handle_attachment_upload(state, caller, raw_args).await
         }
+        "bridge_file_list" => attachments::handle_file_list(state, caller, raw_args).await,
         "bridge_github_sync" => review_lock::handle_github_sync(state, raw_args).await,
         "bridge_thread_create" => forum::handle_thread_create(state, caller, raw_args).await,
         "bridge_thread_list" => forum::handle_thread_list(state, caller, raw_args).await,
@@ -310,11 +335,6 @@ pub(crate) async fn dispatch_tool(
             goals::handle_goal_evidence_record(state, caller, raw_args).await
         }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
-    };
-
-    Ok(match outcome {
-        Ok(value) => ToolCallResult::ok_json(&value),
-        Err(err) => ToolCallResult::from_bridge_error(&err),
     })
 }
 
@@ -339,13 +359,20 @@ fn tool_fields(name: &str, arguments: Option<&Value>) -> Result<Vec<(String, Val
         Some(Value::Object(map)) => Ok(map
             .iter()
             .map(|(key, value)| {
-                // The one tool here that reads its project from `slug`.
-                let key = if name == "bridge_project_get" && key == "slug" {
-                    "project_slug"
+                // Normalize field aliases so member/project checks resolve the exact target row.
+                if name == "bridge_project_get" && key == "slug" {
+                    ("project_slug".to_string(), value.clone())
+                } else if name == "bridge_attachment_read"
+                    && matches!(key.as_str(), "attachment_id" | "id" | "url")
+                {
+                    let normalized = value.as_str().map_or_else(
+                        || value.clone(),
+                        |s| Value::String(attachments::normalize_attachment_id(s).to_string()),
+                    );
+                    ("attachment_id".to_string(), normalized)
                 } else {
-                    key
-                };
-                (key.to_string(), value.clone())
+                    (key.clone(), value.clone())
+                }
             })
             .collect()),
         Some(_) => Err(BridgeError::Forbidden),

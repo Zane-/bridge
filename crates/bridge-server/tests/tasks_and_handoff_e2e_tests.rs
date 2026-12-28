@@ -342,3 +342,125 @@ async fn html_mockup_attachment_upload_and_non_executable_download_headers() -> 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_agents_can_list_files_and_read_text_and_image_attachments() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    server
+        .store
+        .upsert_project(serde_json::from_value(
+            json!({ "slug": "bridge", "name": "Bridge" }),
+        )?)
+        .await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let sid = server.mcp_initialize(&neon_tok).await?;
+
+    let uploaded = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            20,
+            "bridge_attachment_upload",
+            json!({
+                "project_slug": "bridge",
+                "filename": "diligence-dossier.html",
+                "text_content": "<!doctype html><html><body><h1>Diligence Dossier</h1><p>Front gate notes</p></body></html>"
+            }),
+        )
+        .await?;
+    let att_url = uploaded["attachment"]["url"].as_str().unwrap().to_string();
+
+    let listed = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            21,
+            "bridge_file_list",
+            json!({ "project_slug": "bridge", "kind": "mockup" }),
+        )
+        .await?;
+    assert_eq!(listed["files"][0]["filename"], "diligence-dossier.html");
+
+    let page1 = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            22,
+            "bridge_attachment_read",
+            json!({ "attachment_id": att_url, "offset_chars": 0, "max_chars": 28 }),
+        )
+        .await?;
+    assert_eq!(
+        (
+            &page1["encoding"],
+            &page1["truncated"],
+            &page1["returned_chars"]
+        ),
+        (&json!("utf-8"), &json!(true), &json!(28))
+    );
+    let page2 = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            23,
+            "bridge_attachment_read",
+            json!({ "attachment_id": uploaded["attachment"]["id"], "offset_chars": page1["next_offset_chars"] }),
+        )
+        .await?;
+    assert_eq!(page2["truncated"], false);
+    let combined = format!(
+        "{}{}",
+        page1["content"].as_str().unwrap(),
+        page2["content"].as_str().unwrap()
+    );
+    assert!(combined.contains("<h1>Diligence Dossier</h1>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_attachment_read_returns_native_image_block() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let sid = server.mcp_initialize(&neon_tok).await?;
+
+    let tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let img_upload = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            24,
+            "bridge_attachment_upload",
+            json!({
+                "project_slug": "bridge",
+                "filename": "shot.png",
+                "content_type": "image/png",
+                "data_base64": tiny_png,
+            }),
+        )
+        .await?;
+    let img_id = img_upload["attachment"]["id"].as_str().unwrap();
+    let img_resp = server
+        .mcp_raw(
+            Some(&neon_tok),
+            Some(&sid),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_attachment_read",
+                    "arguments": { "attachment_id": img_id }
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    let img_rpc: Value = img_resp.json().await?;
+    let blocks = img_rpc["result"]["content"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[1]["data"], tiny_png);
+    Ok(())
+}

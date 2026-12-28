@@ -119,6 +119,16 @@ impl SqliteStore {
         Self::from_connection(conn)
     }
 
+    /// Records the repository that projects naming none are synced with, so that hub messages in
+    /// them are treated as sharing it.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::Storage`] if the write fails.
+    pub async fn set_default_repo(&self, repo: Option<String>) -> BridgeResult<()> {
+        self.with_conn(move |conn| schema::set_default_repo(conn, repo.as_deref()))
+            .await
+    }
+
     /// Persists a message, then runs the live side effects of a new one.
     async fn post_and_emit(
         &self,

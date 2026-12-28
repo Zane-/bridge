@@ -1,14 +1,17 @@
 //! Live Server-Sent Events stream (`GET /api/events?project=<slug>&since=<seq>`).
 
 use std::convert::Infallible;
+use std::future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderName, HeaderValue, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use bridge_core::{HubEvent, MAX_MESSAGE_LIMIT, ReadMessagesFilter};
+use bridge_core::{HubEvent, MAX_MESSAGE_LIMIT, MemberRole, ReadMessagesFilter};
 use bridge_mcp::McpCaller;
+use bridge_mcp::reach::{self, member_receives};
 use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -40,22 +43,26 @@ pub async fn stream_events(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<EventsQuery>,
 ) -> ApiResult<Response> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project_filter = clean_opt(query.project);
+    let member = caller.member.as_ref().map(|m| m.member_id.clone());
+    let store = Arc::clone(&state.store);
 
     // Subscribe BEFORE reading backlog so zero live events are lost in the gap.
     let rx = state.store.subscribe();
 
     let replayed = if let Some(since_seq) = query.since {
-        state
-            .store
-            .read_messages(ReadMessagesFilter {
+        reach::read_messages(
+            state.store.as_ref(),
+            &caller.reach(MemberRole::Viewer),
+            ReadMessagesFilter {
                 project_slug: project_filter.clone(),
                 since: Some(since_seq),
                 limit: Some(MAX_MESSAGE_LIMIT),
                 ..Default::default()
-            })
-            .await?
+            },
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -68,35 +75,47 @@ pub async fn stream_events(
         .collect();
     let replay_stream = stream::iter(replay_frames);
 
-    let live_stream = BroadcastStream::new(rx).filter_map(move |item| {
-        let project_filter = project_filter.clone();
-        async move {
-            match item {
-                Ok(event) => {
-                    if let HubEvent::MessagePosted(ref msg) = event
-                        && msg.seq <= max_replayed_seq
-                    {
-                        return None;
+    // `None` ends the stream and `Some(None)` skips one event.
+    let live_stream = BroadcastStream::new(rx)
+        .then(move |item| {
+            let project_filter = project_filter.clone();
+            let member = member.clone();
+            let store = Arc::clone(&store);
+            async move {
+                match item {
+                    Ok(event) => {
+                        if let HubEvent::MessagePosted(ref msg) = event
+                            && msg.seq <= max_replayed_seq
+                        {
+                            return Some(None);
+                        }
+                        // Approval cards are human-in-the-loop decisions that must reach the UI
+                        // even when the user is currently viewing another project (the client
+                        // filters its active-project list itself and tracks global pending
+                        // approvals).
+                        if !matches!(event, HubEvent::ApprovalUpdated(_))
+                            && let Some(ref target_project) = project_filter
+                            && let Some(event_project) = event.project_slug()
+                            && event_project != target_project
+                        {
+                            return Some(None);
+                        }
+                        if let Some(ref id) = member
+                            && !member_receives(store.as_ref(), id, &event).await?
+                        {
+                            return Some(None);
+                        }
+                        Some(Some(hub_event_to_sse(&event)))
                     }
-                    // Approval cards are human-in-the-loop decisions that must reach the UI even
-                    // when the user is currently viewing another project (the client filters its
-                    // active-project list itself and tracks global pending approvals).
-                    if !matches!(event, HubEvent::ApprovalUpdated(_))
-                        && let Some(ref target_project) = project_filter
-                        && let Some(event_project) = event.project_slug()
-                        && event_project != target_project
-                    {
-                        return None;
+                    Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+                        warn!(skipped, "SSE subscriber lagged behind HubEvent broadcast");
+                        Some(None)
                     }
-                    Some(Ok(hub_event_to_sse(&event)))
-                }
-                Err(BroadcastStreamRecvError::Lagged(skipped)) => {
-                    warn!(skipped, "SSE subscriber lagged behind HubEvent broadcast");
-                    None
                 }
             }
-        }
-    });
+        })
+        .take_while(|step| future::ready(step.is_some()))
+        .filter_map(|step| future::ready(step.flatten().map(Ok::<_, Infallible>)));
 
     let combined = replay_stream
         .chain(live_stream)

@@ -6,9 +6,9 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState,
-    BridgeError, CreateApproval, DecideApproval, MessageSource, ThreadFollow,
+    BridgeError, CreateApproval, DecideApproval, MemberRole, MessageSource, ThreadFollow,
 };
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, reach};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -36,19 +36,18 @@ pub async fn list_approvals(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListApprovalsQuery>,
 ) -> ApiResult<Json<Vec<ApprovalRequest>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let parsed_state = clean_opt(query.state)
         .map(|s| ApprovalState::from_str(&s))
         .transpose()?;
-    let approvals = state
-        .store
-        .list_approvals(ApprovalFilter {
-            project_slug: clean_opt(query.project),
-            channel: clean_opt(query.channel),
-            state: parsed_state,
-            limit: query.limit,
-        })
-        .await?;
+    let filter = ApprovalFilter {
+        project_slug: clean_opt(query.project),
+        channel: clean_opt(query.channel),
+        state: parsed_state,
+        limit: query.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let approvals = reach::list_approvals(state.store.as_ref(), &reach, filter).await?;
     Ok(Json(approvals))
 }
 

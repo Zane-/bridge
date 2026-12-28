@@ -2415,8 +2415,13 @@ pub trait BridgeStore: Send + Sync {
 
     /// Whether any of a PR's work was done for someone other than the hub owner, so only a
     /// human-approved card may merge it.
-    async fn is_delegated_pr(&self, project_slug: &str, pr_number: u64) -> BridgeResult<bool> {
-        let _ = (project_slug, pr_number);
+    async fn is_delegated_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        head_branch: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, pr_number, head_branch);
         Err(crate::BridgeError::Storage(
             "is_delegated_pr is not implemented for this store".to_string(),
         ))

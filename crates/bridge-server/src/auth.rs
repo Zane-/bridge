@@ -6,13 +6,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bridge_core::{AgentRole, BridgeError, BridgeResult};
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, MemberScope};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::error;
 
 use crate::error::ApiError;
-use crate::member_gate::{authorize_request, load_scope};
+use crate::member_gate::authorize_request;
 use crate::state::AppState;
 
 pub use bridge_core::DEV_NO_AUTH_AGENT_ID;
@@ -290,7 +290,7 @@ pub async fn auth_middleware(
             let mut caller = McpCaller::new(record.agent_id, record.role).with_model(record.model);
             if let Some(member_id) = record.member_id {
                 let store = state.store.as_ref();
-                let scope = match load_scope(store, &member_id).await {
+                let scope = match MemberScope::load(store, &member_id).await {
                     Ok(scope) => scope,
                     Err(err) => return ApiError(err).into_response(),
                 };

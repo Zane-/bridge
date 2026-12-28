@@ -190,7 +190,12 @@ impl BridgeStore for MockStore {
         Ok(Vec::new())
     }
 
-    async fn is_delegated_pr(&self, _project_slug: &str, _pr_number: u64) -> BridgeResult<bool> {
+    async fn is_delegated_pr(
+        &self,
+        _project_slug: &str,
+        _pr_number: u64,
+        _head_branch: &str,
+    ) -> BridgeResult<bool> {
         Ok(false)
     }
 

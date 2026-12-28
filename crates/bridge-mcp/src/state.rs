@@ -5,13 +5,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bridge_core::{
-    ActingSession, AgentRole, BridgeResult, BridgeStore, Message, MessageSource, PermissionProfile,
-    PostMessage,
+    ActingSession, AgentRole, BridgeResult, BridgeStore, MemberRole, Message, MessageSource,
+    PermissionProfile, PostMessage,
 };
 use uuid::Uuid;
 
 use crate::hooks::{BridgeHooks, NoopBridgeHooks};
 use crate::member::MemberScope;
+use crate::reach::ProjectReach;
 use crate::tools::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 
 /// Authenticated caller identity injected into Axum request extensions by auth middleware.
@@ -69,6 +70,15 @@ impl McpCaller {
             dispatched: self.dispatched,
             run_id: self.dispatched_run_id.clone(),
         }
+    }
+
+    /// The projects this caller's lists and streams may draw from, asking for at least `needed`
+    /// of a member.
+    #[must_use]
+    pub fn reach(&self, needed: MemberRole) -> ProjectReach {
+        self.member
+            .as_ref()
+            .map_or(ProjectReach::All, |member| member.reach(needed))
     }
 
     /// The transport to record on a message this caller causes.

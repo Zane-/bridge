@@ -192,6 +192,9 @@ pub struct PrMergeState {
     /// Bridge work items the PR's branch and body name (see [`extract_task_refs`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_refs: Vec<String>,
+    /// Name of the PR's head branch on GitHub; empty if GitHub did not report one.
+    #[serde(default)]
+    pub head_branch: String,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`GitHubBridge::pr_diff`].
@@ -443,6 +446,7 @@ impl GitHubBridge {
             is_draft: pr.is_draft,
             task_refs: extract_task_refs(&pr.head_ref_name, &pr.body),
             head_sha: pr.head_ref_oid,
+            head_branch: pr.head_ref_name,
         })
     }
 

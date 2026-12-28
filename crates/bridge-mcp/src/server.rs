@@ -24,6 +24,7 @@ use crate::protocol::{
     ERR_PARSE, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
     MCP_SESSION_HEADER_LOWER, SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION,
 };
+use crate::reach::member_receives;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{dispatch_tool, tool_definitions};
 
@@ -204,33 +205,48 @@ async fn handle_tools_call(
     }
 }
 
+fn notification(method: &str, params: &impl serde::Serialize) -> Event {
+    let body = json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "method": method,
+        "params": params,
+    });
+    Event::default().data(serde_json::to_string(&body).unwrap_or_default())
+}
+
 async fn handle_get(
     State(state): State<Arc<McpState>>,
+    caller_ext: Option<Extension<McpCaller>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let member = caller_ext
+        .and_then(|Extension(caller)| caller.member)
+        .map(|member| member.member_id.clone());
+    let store = Arc::clone(&state.store);
     let rx = state.store.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|item| async move {
-        match item {
-            Ok(hub_event) => {
-                let notification = json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "method": "notifications/bridge/event",
-                    "params": hub_event,
-                });
-                let data = serde_json::to_string(&notification).unwrap_or_default();
-                Some(Ok(Event::default().data(data)))
+    // `None` ends the stream and `Some(None)` skips one event.
+    let stream = BroadcastStream::new(rx)
+        .then(move |item| {
+            let member = member.clone();
+            let store = Arc::clone(&store);
+            async move {
+                match item {
+                    Ok(hub_event) => {
+                        let send = match &member {
+                            Some(id) => member_receives(store.as_ref(), id, &hub_event).await?,
+                            None => true,
+                        };
+                        Some(send.then(|| notification("notifications/bridge/event", &hub_event)))
+                    }
+                    Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+                        warn!(skipped, "MCP SSE subscriber lagged behind broadcast stream");
+                        let params = json!({ "skipped": skipped });
+                        Some(Some(notification("notifications/bridge/lagged", &params)))
+                    }
+                }
             }
-            Err(BroadcastStreamRecvError::Lagged(skipped)) => {
-                warn!(skipped, "MCP SSE subscriber lagged behind broadcast stream");
-                let notification = json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "method": "notifications/bridge/lagged",
-                    "params": { "skipped": skipped },
-                });
-                let data = serde_json::to_string(&notification).unwrap_or_default();
-                Some(Ok(Event::default().data(data)))
-            }
-        }
-    });
+        })
+        .take_while(|step| std::future::ready(step.is_some()))
+        .filter_map(|step| std::future::ready(step.flatten().map(Ok)));
 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

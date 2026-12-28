@@ -256,8 +256,13 @@ async fn pr(store: &SqliteStore, number: u64, branch: Option<&str>, author: &str
     store.create_item(item).await.unwrap().id
 }
 
-async fn delegated(store: &SqliteStore, number: u64) -> bool {
-    store.is_delegated_pr("bridge", number).await.unwrap()
+/// Whether PR `number`, live on `bridge/opus-mac/<name>`, is delegated work.
+async fn delegated(store: &SqliteStore, number: u64, name: &str) -> bool {
+    let branch = format!("bridge/opus-mac/{name}");
+    store
+        .is_delegated_pr("bridge", number, &branch)
+        .await
+        .unwrap()
 }
 
 fn session(agent_id: &str, run_id: Option<String>) -> ActingSession {
@@ -287,8 +292,8 @@ async fn edit_run(store: &SqliteStore, author: &str, scope: &str, branch: Option
 async fn a_hub_without_members_has_no_delegated_work() {
     let store = SqliteStore::open_in_memory().unwrap();
     project(&store).await;
-    pr(&store, 1, None, "opus-mac").await;
-    assert!(!delegated(&store, 1).await);
+    pr(&store, 1, None, "sam-bot").await;
+    assert!(!delegated(&store, 1, "one").await);
 }
 
 #[tokio::test]
@@ -302,18 +307,19 @@ async fn a_pr_is_delegated_when_a_member_is_behind_any_of_its_work() {
     pr(&store, 2, Some("bridge/opus-mac/two"), "opus-mac").await;
     let third = pr(&store, 3, Some("bridge/opus-mac/three"), "opus-mac").await;
     pr(&store, 4, Some("bridge/opus-mac/four"), "opus-mac").await;
-    pr(&store, 5, Some("bridge/sam-bot/five"), "sam-bot").await;
-    pr(&store, 6, None, "opus-mac").await;
+    pr(&store, 5, Some("bridge/opus-mac/five"), "sam-bot").await;
+    // The work item names a clean branch, whatever the PR is really on.
+    pr(&store, 6, Some("bridge/opus-mac/one"), "opus-mac").await;
 
     // The owner's own work stays free to auto-merge.
     edit_run(&store, "zane", "channel:a", Some("bridge/opus-mac/one")).await;
-    assert!(!delegated(&store, 1).await);
+    assert!(!delegated(&store, 1, "one").await);
 
     // A member's run on the branch, or on the task's own scope.
     edit_run(&store, "sam", "channel:b", Some("bridge/opus-mac/two")).await;
-    assert!(delegated(&store, 2).await);
+    assert!(delegated(&store, 2, "two").await);
     edit_run(&store, "sam", &format!("item:{third}"), None).await;
-    assert!(delegated(&store, 3).await);
+    assert!(delegated(&store, 3, "three").await);
 
     // A branch a member's turn pushes, having run somewhere else.
     let owners = edit_run(&store, "zane", "channel:c", None).await;
@@ -325,7 +331,7 @@ async fn a_pr_is_delegated_when_a_member_is_behind_any_of_its_work() {
         )
         .await
         .unwrap();
-    assert!(!delegated(&store, 4).await);
+    assert!(!delegated(&store, 4, "four").await);
     let sams = edit_run(&store, "sam", "channel:d", None).await;
     store
         .note_delegated_branch(
@@ -335,11 +341,13 @@ async fn a_pr_is_delegated_when_a_member_is_behind_any_of_its_work() {
         )
         .await
         .unwrap();
-    assert!(delegated(&store, 4).await);
+    assert!(delegated(&store, 4, "four").await);
 
-    // A member's agent's PR, and one whose branch the hub can't check.
-    assert!(delegated(&store, 5).await);
-    assert!(delegated(&store, 6).await);
+    // A member's agent's PR.
+    assert!(delegated(&store, 5, "five").await);
+    // The live branch decides, and a PR without one can't be checked.
+    assert!(delegated(&store, 6, "two").await);
+    assert!(store.is_delegated_pr("bridge", 1, "").await.unwrap());
 }
 
 #[tokio::test]

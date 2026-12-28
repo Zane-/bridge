@@ -1754,9 +1754,15 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
-    async fn is_delegated_pr(&self, project_slug: &str, pr_number: u64) -> BridgeResult<bool> {
+    async fn is_delegated_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        head_branch: &str,
+    ) -> BridgeResult<bool> {
         let slug = project_slug.to_string();
-        self.with_conn(move |conn| delegation::delegated_pr(conn, &slug, pr_number))
+        let branch = head_branch.to_string();
+        self.with_conn(move |conn| delegation::delegated_pr(conn, &slug, pr_number, &branch))
             .await
     }
 

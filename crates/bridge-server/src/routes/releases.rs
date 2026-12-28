@@ -2,8 +2,8 @@
 
 use axum::Json;
 use axum::extract::{Extension, Path, State};
-use bridge_core::{BridgeError, ReleaseSeen};
-use bridge_mcp::McpCaller;
+use bridge_core::{BridgeError, MemberRole, ReleaseSeen};
+use bridge_mcp::{McpCaller, reach};
 use serde::Serialize;
 
 use crate::error::{ApiError, ApiResult};
@@ -20,7 +20,7 @@ pub struct ReleasesResponse {
     pub last_seen_version: Option<String>,
     /// All release versions marked seen by the authenticated person.
     pub seen_versions: Vec<String>,
-    /// Exact count of pending, unexpired approvals across all projects (used by the approval-first guard).
+    /// Count of pending, unexpired approvals the caller can see (used by the approval-first guard).
     pub pending_approvals_total: usize,
     /// Ordered release entries (newest first).
     pub releases: Vec<ReleaseNote>,
@@ -47,7 +47,9 @@ pub async fn get_releases(
     let caller = extract_caller(caller_ext)?;
     let manifest = release_manifest()?;
     let seen = state.store.list_seen_releases(&caller.agent_id).await?;
-    let pending_approvals_total = state.store.count_pending_approvals().await?;
+    let reach = caller.reach(MemberRole::Viewer);
+    let pending_approvals_total =
+        reach::count_pending_approvals(state.store.as_ref(), &reach).await?;
     let last_seen_version = seen.last().map(|r| r.version.clone());
     let seen_versions = seen.into_iter().map(|r| r.version).collect();
     Ok(Json(ReleasesResponse {

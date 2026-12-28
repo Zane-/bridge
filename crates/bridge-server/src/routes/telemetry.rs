@@ -1,14 +1,15 @@
 //! REST handler for event-backed live agent telemetry (`GET /api/telemetry/agents`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Extension, Query, State};
 use bridge_core::{
-    ActiveWaiter, AgentPresence, DispatchRouteFilter, ItemFilter, ReadMessagesFilter, ResourceLock,
-    ReviewRecord, SessionRoute, TypingIndicator, WorkItem, format_timestamp, now_utc,
+    ActiveWaiter, AgentPresence, DispatchRouteFilter, DispatchRunFilter, ItemFilter, MemberRole,
+    ReadMessagesFilter, ResourceLock, ReviewRecord, SessionRoute, TypingIndicator, WorkItem,
+    format_timestamp, now_utc,
 };
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, reach};
 use serde::Serialize;
 
 use crate::error::ApiResult;
@@ -64,6 +65,8 @@ pub(crate) struct LoadedTelemetryContext<'a> {
     pub routes: &'a [SessionRoute],
     pub project_slug: Option<&'a str>,
     pub waiters: &'a [ActiveWaiter],
+    /// Whose activity may be counted: the caller's.
+    pub caller: &'a McpCaller,
 }
 
 /// Computes [`AgentTelemetry`] reusing data already queried by the caller (e.g. `/api/bootstrap`),
@@ -73,17 +76,24 @@ pub(crate) async fn compute_agent_telemetry_with_loaded(
     ctx: &LoadedTelemetryContext<'_>,
 ) -> ApiResult<Vec<AgentTelemetry>> {
     let now = now_utc();
-    let messages = state
-        .store
-        .read_messages(ReadMessagesFilter {
+    let messages = reach::read_messages(
+        state.store.as_ref(),
+        &ctx.caller.reach(MemberRole::Viewer),
+        ReadMessagesFilter {
             limit: Some(TELEMETRY_MESSAGE_WINDOW),
             ..Default::default()
-        })
-        .await?;
-    let runs = state
-        .store
-        .list_dispatch_runs(None, None, TELEMETRY_RUN_WINDOW)
-        .await?;
+        },
+    )
+    .await?;
+    let runs = reach::query_dispatch_runs(
+        state.store.as_ref(),
+        &ctx.caller.reach(MemberRole::Contributor),
+        DispatchRunFilter {
+            limit: Some(TELEMETRY_RUN_WINDOW),
+            ..Default::default()
+        },
+    )
+    .await?;
 
     Ok(compute_agent_telemetry(&TelemetryInputs {
         now,
@@ -101,39 +111,90 @@ pub(crate) async fn compute_agent_telemetry_with_loaded(
     }))
 }
 
-/// Loads all authoritative server signals in O(1) queries (single batch review query) and computes
-/// [`AgentTelemetry`] across registered agents.
+/// The signals a telemetry snapshot is derived from, limited to what one caller may see.
+pub(crate) struct TelemetrySignals {
+    pub agents: Vec<AgentPresence>,
+    pub items: Vec<WorkItem>,
+    pub reviews: Vec<ReviewRecord>,
+    pub review_summaries: BTreeMap<String, ReviewSummary>,
+    pub locks: Vec<ResourceLock>,
+    pub typing: Vec<TypingIndicator>,
+    pub routes: Vec<SessionRoute>,
+    pub waiters: Vec<ActiveWaiter>,
+}
+
+/// Loads all authoritative server signals in O(1) queries (single batch review query). The
+/// dispatcher's sessions and waiters are the owner's, so a member gets none.
+pub(crate) async fn load_signals(
+    state: &AppState,
+    caller: &McpCaller,
+) -> ApiResult<TelemetrySignals> {
+    let reach = caller.reach(MemberRole::Viewer);
+    let agents = state.store.list_agents().await?;
+    let items = reach::list_items(state.store.as_ref(), &reach, ItemFilter::default()).await?;
+    let mut reviews = state.store.list_all_reviews().await?;
+    if !reach.is_all() {
+        let visible: BTreeSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        reviews.retain(|review| visible.contains(review.item_id.as_str()));
+    }
+    let review_summaries = compute_review_summaries_map(&items, &reviews);
+    let mut locks = state.store.list_locks(None).await?;
+    reach.retain(&mut locks, |lock| &lock.project_slug);
+    let mut typing = state.store.list_typing(None, None).await?;
+    reach.retain(&mut typing, |indicator| &indicator.project_slug);
+    let (routes, waiters) = if reach.is_all() {
+        (
+            state
+                .store
+                .list_session_routes(DispatchRouteFilter::default())
+                .await?,
+            state.store.list_active_waiters(None).await?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(TelemetrySignals {
+        agents,
+        items,
+        reviews,
+        review_summaries,
+        locks,
+        typing,
+        routes,
+        waiters,
+    })
+}
+
+/// Computes [`AgentTelemetry`] across registered agents from what `caller` may see.
 pub(crate) async fn load_agent_telemetry(
     state: &AppState,
+    caller: &McpCaller,
     project_slug: Option<&str>,
 ) -> ApiResult<Vec<AgentTelemetry>> {
-    let agents = state.store.list_agents().await?;
-    let items = state.store.list_items(ItemFilter::default()).await?;
-    let reviews = state.store.list_all_reviews().await?;
-    let review_summaries = compute_review_summaries_map(&items, &reviews);
-    let locks = state.store.list_locks(None).await?;
-    let typing = state.store.list_typing(None, None).await?;
-    let routes = state
-        .store
-        .list_session_routes(DispatchRouteFilter::default())
-        .await?;
-    let waiters = state.store.list_active_waiters(None).await?;
+    let signals = load_signals(state, caller).await?;
+    compute_agent_telemetry_with_loaded(state, &signals.context(caller, project_slug)).await
+}
 
-    compute_agent_telemetry_with_loaded(
-        state,
-        &LoadedTelemetryContext {
-            agents: &agents,
-            items: &items,
-            reviews: &reviews,
-            review_summaries: &review_summaries,
-            locks: &locks,
-            typing: &typing,
-            routes: &routes,
+impl TelemetrySignals {
+    pub(crate) fn context<'a>(
+        &'a self,
+        caller: &'a McpCaller,
+        project_slug: Option<&'a str>,
+    ) -> LoadedTelemetryContext<'a> {
+        LoadedTelemetryContext {
+            agents: &self.agents,
+            items: &self.items,
+            reviews: &self.reviews,
+            review_summaries: &self.review_summaries,
+            locks: &self.locks,
+            typing: &self.typing,
+            routes: &self.routes,
             project_slug,
-            waiters: &waiters,
-        },
-    )
-    .await
+            waiters: &self.waiters,
+            caller,
+        }
+    }
 }
 
 /// `GET /api/telemetry/agents`
@@ -142,9 +203,9 @@ pub async fn get_agent_telemetry(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ProjectQuery>,
 ) -> ApiResult<Json<AgentTelemetryResponse>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project_slug = clean_opt(query.project);
-    let agents = load_agent_telemetry(&state, project_slug.as_deref()).await?;
+    let agents = load_agent_telemetry(&state, &caller, project_slug.as_deref()).await?;
     Ok(Json(AgentTelemetryResponse {
         computed_at: format_timestamp(now_utc()),
         project_slug,

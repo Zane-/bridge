@@ -14,12 +14,11 @@ use bridge_core::access::ProjectFrom::{
 /// One row per method of every route in `routes/`.
 #[rustfmt::skip]
 pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
-    // Workspace. Bootstrap also carries dispatcher settings, routes and runs, which are closed to
-    // members on their own routes; filtering it for members has to leave them out.
+    // Workspace. A `MemberProjects` handler filters what it returns through `bridge_mcp::reach`.
+    // Bootstrap leaves the owner's dispatcher and bridges out for members.
     (Method::GET, "/api/bootstrap", MemberProjects(Viewer)),
     (Method::GET, "/api/bridges/status", OwnerOnly),
     (Method::GET, "/api/config-snippets", OwnerOnly),
-    // `pending_approvals_total` counts every project, so this waits for that count to be filtered.
     (Method::GET, "/api/releases", MemberProjects(Viewer)),
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
@@ -108,8 +107,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Notification settings
     (Method::GET, "/api/notifications/prefs", OwnData),
     (Method::PATCH, "/api/notifications/prefs", OwnData),
-    // A registered device is pushed every project's approvals and merges, so it waits for
-    // notifications to be filtered by membership.
+    // The push worker sends a member's device only what their projects hold.
     (Method::POST, "/api/push/devices", MemberProjects(Viewer)),
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),

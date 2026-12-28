@@ -12,6 +12,8 @@ use bridge_core::{
 };
 use serde_json::Value;
 
+use crate::reach::ProjectReach;
+
 /// Who a member token belongs to and what that person may touch. Loaded on every request, so a
 /// role change applies to the next one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,44 @@ pub struct MemberScope {
     pub display_name: String,
     /// Role per project slug.
     pub roles: BTreeMap<String, MemberRole>,
+}
+
+impl MemberScope {
+    /// Loads what the member may touch now.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::Forbidden`] for a revoked or unknown member, or a store error.
+    pub async fn load(store: &dyn BridgeStore, member_id: &str) -> BridgeResult<Self> {
+        let member = store
+            .list_members()
+            .await?
+            .into_iter()
+            .find(|member| member.id == member_id && member.revoked_at.is_none())
+            .ok_or(BridgeError::Forbidden)?;
+        let roles = store
+            .list_project_memberships(Some(member_id), None)
+            .await?
+            .into_iter()
+            .map(|membership| (membership.project_slug, membership.role))
+            .collect();
+        Ok(Self {
+            member_id: member.id,
+            display_name: member.display_name,
+            roles,
+        })
+    }
+
+    /// The projects where the member holds at least `needed`.
+    #[must_use]
+    pub fn reach(&self, needed: MemberRole) -> ProjectReach {
+        ProjectReach::Only(
+            self.roles
+                .iter()
+                .filter(|(_, role)| **role >= needed)
+                .map(|(project, _)| project.clone())
+                .collect(),
+        )
+    }
 }
 
 /// Item fields that report what is on GitHub. The hub reads them to build diffs from its own
@@ -43,6 +83,10 @@ const ACTOR_KEYS: &[&str] = &[
     "reader_id",
     "reviewer_id",
 ];
+
+/// Actor keys that only narrow a list under a [`MemberAccess::MemberProjects`] rule, such as the
+/// runs of one agent. The handlers there record who is acting from the token or `reader_id`.
+const LIST_FILTER_KEYS: &[&str] = &["agent_id", "reviewer_id"];
 
 /// Text keys a member must leave blank.
 const CLOSED_TEXT_KEYS: &[&str] = &[
@@ -148,16 +192,25 @@ fn names(value: &Value, allowed: &[&str]) -> bool {
         })
 }
 
+/// Item lists take `milestone_id=none` to mean unscheduled items, so there it names no row.
+fn is_no_milestone(key: &str, value: &Value) -> bool {
+    key == "milestone_id"
+        && value
+            .as_str()
+            .is_some_and(|text| text.trim().eq_ignore_ascii_case("none"))
+}
+
 /// Refuses values a member may not send, whichever project they are working in.
 fn check_values(
     handle: &str,
     scope: &MemberScope,
     fields: &[(String, Value)],
     locked: &[&str],
+    filters: &[&str],
 ) -> BridgeResult<()> {
     for (key, value) in fields {
         let key = key.as_str();
-        let allowed = if ACTOR_KEYS.contains(&key) {
+        let allowed = if ACTOR_KEYS.contains(&key) && !filters.contains(&key) {
             // Handles are case-sensitive in the store, so `Sam` would be a second agent beside `sam`.
             is_blank(value) || value.as_str().map(str::trim) == Some(handle.trim())
         } else if key == "display_name" {
@@ -313,7 +366,9 @@ async fn reached_projects(
 /// Lets a member's request through only if `access` opens it to them.
 ///
 /// `handle` is the token's agent handle and `locked` lists fields this operation may not set.
-/// [`MemberAccess::MemberProjects`] stays closed until each list and stream filters its results.
+///
+/// A [`MemberAccess::MemberProjects`] rule checks only what the request names. Its handler has to
+/// filter what it returns through [`crate::reach`].
 ///
 /// # Errors
 /// Returns [`BridgeError::Forbidden`] when the request is not open to this member, or a store
@@ -326,26 +381,36 @@ pub async fn authorize_member(
     fields: &[(String, Value)],
     locked: &[&str],
 ) -> BridgeResult<()> {
-    let (from, needed) = match access {
-        MemberAccess::OwnData => return check_values(handle, scope, fields, locked),
-        MemberAccess::Project(from, needed) => (from, needed),
-        MemberAccess::MemberProjects(_) | MemberAccess::OwnerOnly => {
-            return Err(BridgeError::Forbidden);
+    let allowed = match access {
+        MemberAccess::OwnData => {
+            check_values(handle, scope, fields, locked, &[])?;
+            true
         }
+        MemberAccess::Project(from, needed) => {
+            check_values(handle, scope, fields, locked, &[])?;
+            let (projects, anchored) = reached_projects(store, from, fields).await?;
+            let mut projects = projects.into_iter();
+            match (anchored, projects.next(), projects.next()) {
+                (true, Some(project), None) => scope.reach(needed).includes(&project),
+                _ => false,
+            }
+        }
+        MemberAccess::MemberProjects(needed) => {
+            check_values(handle, scope, fields, locked, LIST_FILTER_KEYS)?;
+            let named: Vec<_> = fields
+                .iter()
+                .filter(|(key, value)| !is_no_milestone(key, value))
+                .cloned()
+                .collect();
+            let (projects, _) = reached_projects(store, ProjectFrom::Named, &named).await?;
+            let reach = scope.reach(needed);
+            projects.iter().all(|project| reach.includes(project))
+        }
+        MemberAccess::OwnerOnly => false,
     };
-    check_values(handle, scope, fields, locked)?;
-
-    let (projects, anchored) = reached_projects(store, from, fields).await?;
-    let mut projects = projects.into_iter();
-    match (anchored, projects.next(), projects.next()) {
-        (true, Some(project), None)
-            if scope
-                .roles
-                .get(&project)
-                .is_some_and(|role| *role >= needed) =>
-        {
-            Ok(())
-        }
-        _ => Err(BridgeError::Forbidden),
+    if allowed {
+        Ok(())
+    } else {
+        Err(BridgeError::Forbidden)
     }
 }

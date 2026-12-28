@@ -9,7 +9,7 @@ use axum::extract::{MatchedPath, Query, RawPathParams, Request};
 use axum::http::Method;
 use axum::response::{IntoResponse, Response};
 use bridge_core::access::MemberAccess;
-use bridge_core::{BridgeError, BridgeResult, BridgeStore};
+use bridge_core::{BridgeError, BridgeStore};
 use bridge_mcp::{ITEM_GITHUB_FIELDS, McpCaller, MemberScope, authorize_member};
 use serde_json::Value;
 
@@ -19,30 +19,6 @@ use crate::routes::MAX_ATTACHMENT_UPLOAD_BODY_BYTES;
 
 /// Largest JSON body read for any other route (axum's own default for `Json`).
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-
-/// Loads what the member behind a token may touch.
-pub(crate) async fn load_scope(
-    store: &dyn BridgeStore,
-    member_id: &str,
-) -> BridgeResult<MemberScope> {
-    let member = store
-        .list_members()
-        .await?
-        .into_iter()
-        .find(|member| member.id == member_id && member.revoked_at.is_none())
-        .ok_or(BridgeError::Forbidden)?;
-    let roles = store
-        .list_project_memberships(Some(member_id), None)
-        .await?
-        .into_iter()
-        .map(|membership| (membership.project_slug, membership.role))
-        .collect();
-    Ok(MemberScope {
-        member_id: member.id,
-        display_name: member.display_name,
-        roles,
-    })
-}
 
 fn refuse(err: BridgeError) -> Response {
     ApiError(err).into_response()
@@ -61,17 +37,13 @@ pub(crate) async fn authorize_request(
     };
     let path = matched.as_str().to_string();
 
-    // Tool calls are checked one by one. `GET /mcp` streams every hub event, so it stays closed.
+    // Tool calls are checked one by one, and the `GET /mcp` stream filters its own events.
     if path == "/mcp" {
-        return if method == Method::POST || method == Method::DELETE {
-            Ok(req)
-        } else {
-            Err(refuse(BridgeError::Forbidden))
-        };
+        return Ok(req);
     }
 
     let access = route_access(&method, &path);
-    if !matches!(access, MemberAccess::Project(..) | MemberAccess::OwnData) {
+    if access == MemberAccess::OwnerOnly {
         return Err(refuse(BridgeError::Forbidden));
     }
 

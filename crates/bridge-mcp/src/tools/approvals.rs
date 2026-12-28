@@ -8,11 +8,12 @@ use std::str::FromStr;
 
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalState, BridgeError,
-    CreateApproval,
+    CreateApproval, MemberRole,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::reach;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty};
 
@@ -131,6 +132,7 @@ struct ApprovalListArgs {
 
 pub(super) async fn handle_approval_list(
     state: &McpState,
+    caller: &McpCaller,
     raw_args: Value,
 ) -> Result<Value, BridgeError> {
     let args: ApprovalListArgs = parse_args(raw_args)?;
@@ -141,15 +143,14 @@ pub(super) async fn handle_approval_list(
         .filter(|s| !s.is_empty())
         .map(ApprovalState::from_str)
         .transpose()?;
-    let approvals = state
-        .store
-        .list_approvals(ApprovalFilter {
-            project_slug: args.project,
-            channel: args.channel,
-            state: parsed_state,
-            limit: args.limit,
-        })
-        .await?;
+    let filter = ApprovalFilter {
+        project_slug: args.project,
+        channel: args.channel,
+        state: parsed_state,
+        limit: args.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let approvals = reach::list_approvals(state.store.as_ref(), &reach, filter).await?;
     Ok(json!({ "approvals": approvals }))
 }
 

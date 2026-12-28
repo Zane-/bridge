@@ -463,8 +463,17 @@ async fn refuse_goal_pr(state: &McpState, project: &str, pr_number: u64) -> Brid
 }
 
 /// Delegated work is the human's call.
-async fn refuse_delegated_pr(state: &McpState, project: &str, pr_number: u64) -> BridgeResult<()> {
-    if state.store.is_delegated_pr(project, pr_number).await? {
+async fn refuse_delegated_pr(
+    state: &McpState,
+    project: &str,
+    pr_number: u64,
+    head_branch: &str,
+) -> BridgeResult<()> {
+    if state
+        .store
+        .is_delegated_pr(project, pr_number, head_branch)
+        .await?
+    {
         return Err(BridgeError::Conflict(format!(
             "auto-merge: PR #{pr_number} includes work done for someone other than the hub owner; raise a merge_pr approval card and pass its approval_id"
         )));
@@ -487,7 +496,7 @@ async fn check_live_auto_merge(
         .record_pr_task_refs(project, pr_number, &live.task_refs)
         .await?;
     refuse_goal_pr(state, project, pr_number).await?;
-    refuse_delegated_pr(state, project, pr_number).await
+    refuse_delegated_pr(state, project, pr_number, &live.head_branch).await
 }
 
 /// Verifies that every `required` configured suite has a hub verification run at exactly
@@ -1028,6 +1037,7 @@ mod tests {
             is_draft: false,
             head_sha: SHA.to_uppercase(),
             task_refs: Vec::new(),
+            head_branch: "feature".to_string(),
         };
         assert!(check_pr_ready(&ready, 2, SHA).is_ok());
         for bad in [

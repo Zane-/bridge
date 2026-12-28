@@ -301,6 +301,11 @@ impl BridgeStore for SqliteStore {
         self.with_conn(|conn| projects::list_agents(conn)).await
     }
 
+    async fn list_owner_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        self.with_conn(|conn| projects::list_owner_agents(conn))
+            .await
+    }
+
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
         let item = self
             .with_conn(move |conn| items::create_item(conn, input))

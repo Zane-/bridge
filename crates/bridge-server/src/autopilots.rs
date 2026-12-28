@@ -654,7 +654,8 @@ async fn resolve_target_agent(
 async fn resolve_opposite_reviewer(state: &AppState, item: Option<&WorkItem>) -> Option<String> {
     let item = item?;
     let agents = state.store.list_agents().await.unwrap_or_default();
-    resolve_opposite_reviewer_from_agents(&agents, item)
+    let reviewers = state.store.list_owner_agents().await.unwrap_or_default();
+    resolve_opposite_reviewer_from_agents(&agents, &reviewers, item)
 }
 
 async fn load_enabled_rules(
@@ -1448,6 +1449,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_members_agent_is_never_picked_as_reviewer() {
+        let state = test_state().await;
+        let item: CreateItem = serde_json::from_value(serde_json::json!({
+            "project_slug": "bridge", "title": "Add feature", "kind": "pr",
+            "author_id": "neon-mac", "author_model": "gemini-neon-high"
+        }))
+        .unwrap();
+        let item = state.store.create_item(item).await.unwrap();
+
+        let member = state.store.create_member("Sam").await.unwrap();
+        let token = bridge_core::CreateToken {
+            name: "sam-bot".to_string(),
+            agent_id: "sam-bot".to_string(),
+            role: AgentRole::Agent,
+            model: None,
+        };
+        state
+            .store
+            .create_member_token(&member.id, token)
+            .await
+            .unwrap();
+        state
+            .store
+            .register_agent(RegisterAgent {
+                agent_id: "Sam-Bot".to_string(),
+                display_name: "Sam".to_string(),
+                model: "claude-opus-5-5".to_string(),
+                environment: "mac".to_string(),
+                capabilities: vec![],
+                avatar_url: None,
+            })
+            .await
+            .unwrap();
+
+        // It was seen last, so it would win if members' agents counted.
+        let everyone = state.store.list_agents().await.unwrap();
+        assert_eq!(
+            resolve_opposite_reviewer_from_agents(&everyone, &everyone, &item).as_deref(),
+            Some("Sam-Bot")
+        );
+        assert_eq!(
+            resolve_opposite_reviewer(&state, Some(&item))
+                .await
+                .as_deref(),
+            Some("opus-mac")
+        );
+    }
+
+    #[tokio::test]
     async fn changes_requested_resolves_bridge_branch_author_instead_of_github_placeholder() {
         let state = test_state().await;
 
@@ -1485,7 +1535,7 @@ mod tests {
             Some("neon-mac")
         );
         assert_eq!(
-            resolve_opposite_reviewer_from_agents(&agents, &pr_item).as_deref(),
+            resolve_opposite_reviewer_from_agents(&agents, &agents, &pr_item).as_deref(),
             Some("opus-mac")
         );
 

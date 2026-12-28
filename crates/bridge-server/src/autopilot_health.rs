@@ -46,6 +46,7 @@ pub(crate) async fn execute_health_check(
         .await
         .unwrap_or_default();
     let agents = state.store.list_agents().await.unwrap_or_default();
+    let reviewers = state.store.list_owner_agents().await.unwrap_or_default();
     let pending_approvals = state
         .store
         .list_approvals(ApprovalFilter {
@@ -144,7 +145,7 @@ pub(crate) async fn execute_health_check(
                 ));
             }
             ReviewBucket::NeedsReviewer => {
-                let reviewer = resolve_opposite_reviewer_from_agents(&agents, item);
+                let reviewer = resolve_opposite_reviewer_from_agents(&agents, &reviewers, item);
                 let ping = reviewer.as_deref().map_or_else(String::new, |r| {
                     mentions.insert(r.to_string());
                     format!(" → @{r}")
@@ -383,9 +384,11 @@ pub(crate) fn resolve_item_author_handle(
     None
 }
 
-/// Resolves the best opposite-model-family reviewer from a preloaded agent presence slice.
+/// Resolves the best opposite-model-family reviewer among `reviewers`. `agents` holds every known
+/// agent, to identify the author.
 pub(crate) fn resolve_opposite_reviewer_from_agents(
     agents: &[AgentPresence],
+    reviewers: &[AgentPresence],
     item: &WorkItem,
 ) -> Option<String> {
     let resolved_author = resolve_item_author_handle(agents, item)
@@ -398,7 +401,7 @@ pub(crate) fn resolve_opposite_reviewer_from_agents(
             .and_then(|a| model_family(Some(&a.model)))
     });
 
-    let mut candidates: Vec<&AgentPresence> = agents
+    let mut candidates: Vec<&AgentPresence> = reviewers
         .iter()
         .filter(|a| {
             let id_lower = a.agent_id.trim().to_ascii_lowercase();

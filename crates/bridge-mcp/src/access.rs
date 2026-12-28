@@ -1,0 +1,113 @@
+//! Member access rule for every MCP tool (see [`bridge_core::access`]).
+//!
+//! Member tokens are still refused outright; these rules are what enforcement will apply.
+
+use bridge_core::MemberRole::{Contributor, Viewer};
+use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
+use bridge_core::access::ProjectFrom::{
+    Approval, Goal, HandoffTarget, Item, Milestone, Named, Thread,
+};
+
+use crate::tools::TOOL_NAMES;
+
+/// One rule per entry of [`TOOL_NAMES`].
+pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
+    ("bridge_register", OwnData),
+    ("bridge_who", MemberProjects(Viewer)),
+    // Sets codepaths, repo and default branch, which decide what runs on the hub machine.
+    ("bridge_project_upsert", OwnerOnly),
+    ("bridge_project_get", Project(Named, Viewer)),
+    ("bridge_item_create", Project(Named, Contributor)),
+    ("bridge_item_update", Project(Item, Contributor)),
+    ("bridge_item_list", MemberProjects(Viewer)),
+    ("bridge_item_get", Project(Item, Viewer)),
+    ("bridge_claim", Project(Item, Contributor)),
+    ("bridge_release", Project(Item, Contributor)),
+    ("bridge_review_submit", Project(Item, Contributor)),
+    ("bridge_review_queue", MemberProjects(Viewer)),
+    ("bridge_lock_acquire", Project(Named, Contributor)),
+    ("bridge_lock_release", Project(Named, Contributor)),
+    ("bridge_post", Project(Named, Contributor)),
+    ("bridge_read", MemberProjects(Viewer)),
+    // Read receipts, so a viewer may send them.
+    ("bridge_ack", MemberProjects(Viewer)),
+    ("bridge_typing", Project(Named, Contributor)),
+    ("bridge_wait", MemberProjects(Viewer)),
+    ("bridge_handoff", Project(HandoffTarget, Viewer)),
+    ("bridge_attachment_upload", Project(Named, Contributor)),
+    // Uses the hub's GitHub login.
+    ("bridge_github_sync", OwnerOnly),
+    ("bridge_thread_create", Project(Named, Contributor)),
+    ("bridge_thread_list", MemberProjects(Viewer)),
+    ("bridge_thread_get", Project(Thread, Viewer)),
+    ("bridge_thread_update", Project(Thread, Contributor)),
+    ("bridge_approval_request", Project(Named, Contributor)),
+    ("bridge_approval_get", Project(Approval, Viewer)),
+    ("bridge_approval_list", MemberProjects(Viewer)),
+    // Spends an approval, possibly one raised for the owner's agent.
+    ("bridge_approval_consume", OwnerOnly),
+    // Uses the hub's GitHub login and checkout, as do the other git tools below.
+    ("bridge_pr_merge", OwnerOnly),
+    ("bridge_approval_cancel", Project(Approval, Contributor)),
+    ("bridge_milestone_list", Project(Named, Viewer)),
+    ("bridge_milestone_upsert", Project(Milestone, Contributor)),
+    ("bridge_git_push", OwnerOnly),
+    ("bridge_git_branch", OwnerOnly),
+    ("bridge_pr_create", OwnerOnly),
+    ("bridge_verify", Project(Named, Contributor)),
+    ("bridge_verification_list", Project(Named, Viewer)),
+    ("bridge_goal_list", Project(Named, Viewer)),
+    ("bridge_goal_get", Project(Goal, Viewer)),
+    ("bridge_goal_upsert", Project(Goal, Contributor)),
+    ("bridge_goal_link", Project(Goal, Contributor)),
+    ("bridge_goal_evidence_record", Project(Goal, Contributor)),
+];
+
+/// The rule for `tool`. A tool without one is closed to members.
+#[must_use]
+pub fn tool_access(tool: &str) -> MemberAccess {
+    TOOL_ACCESS
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .map_or(OwnerOnly, |(_, access)| *access)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::tools::is_mutating_tool;
+
+    #[test]
+    fn every_tool_has_exactly_one_member_access_rule() {
+        let declared: BTreeSet<&str> = TOOL_ACCESS.iter().map(|(name, _)| *name).collect();
+        let known: BTreeSet<&str> = TOOL_NAMES.iter().copied().collect();
+        assert_eq!(declared, known);
+        assert_eq!(declared.len(), TOOL_ACCESS.len(), "a tool is listed twice");
+    }
+
+    #[test]
+    fn viewers_get_no_tool_that_changes_anything() {
+        let open_to_viewers: Vec<&str> = TOOL_ACCESS
+            .iter()
+            .filter(|(name, access)| is_mutating_tool(name) && access.min_role() == Some(Viewer))
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(open_to_viewers, ["bridge_ack"]);
+    }
+
+    #[test]
+    fn tools_using_the_hubs_github_login_or_checkout_are_owner_only() {
+        for tool in [
+            "bridge_git_branch",
+            "bridge_git_push",
+            "bridge_pr_create",
+            "bridge_pr_merge",
+            "bridge_github_sync",
+        ] {
+            assert_eq!(tool_access(tool), OwnerOnly, "{tool}");
+        }
+        assert_eq!(tool_access("bridge_not_a_tool"), OwnerOnly);
+    }
+}

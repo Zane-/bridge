@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod assets;
 pub mod auth;
 mod autopilot_health;

@@ -1,5 +1,6 @@
 //! Core domain model, authentication helpers, configuration, and storage trait for Bridge.
 
+pub mod access;
 pub mod auth;
 pub mod autopilot;
 pub mod config;

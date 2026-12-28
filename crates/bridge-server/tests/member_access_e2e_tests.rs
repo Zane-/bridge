@@ -221,6 +221,7 @@ impl Hub {
             .replace("{version}", "1")
             .replace("{kind}", "item")
             .replace("{target_id}", &rows.item)
+            .replace("{member_id}", &self.member_id)
             .replace("{agent_id}", "sam");
         let names_project = matches!(from, Some(ProjectFrom::Named | ProjectFrom::HandoffTarget));
         let body = if method == Method::GET || method == Method::DELETE {
@@ -400,6 +401,9 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         post(json!({ "author_id": "owner-bot" })),
         post(json!({ "author_display": "owner-bot" })),
         post(json!({ "external_ref": "seeded" })),
+        // "false" is only a way to leave a switch off; in a text field it is a value.
+        post(json!({ "author_display": "false" })),
+        post(json!({ "external_ref": "false" })),
         post(json!({ "source": "discord" })),
         (
             Method::PATCH,

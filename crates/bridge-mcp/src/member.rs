@@ -44,12 +44,16 @@ const ACTOR_KEYS: &[&str] = &[
     "reviewer_id",
 ];
 
-/// Keys a member must leave unset or false.
-const CLOSED_KEYS: &[&str] = &[
+/// Text keys a member must leave blank.
+const CLOSED_TEXT_KEYS: &[&str] = &[
     // Shown instead of the handle, so it could pose as someone else.
     "author_display",
     // Hub-wide dedup key: a match returns the other message, whichever project holds it.
     "external_ref",
+];
+
+/// Switches a member must leave unset or false.
+const CLOSED_SWITCHES: &[&str] = &[
     // Hides the item from later edits, as a mirrored external task does.
     "external_readonly",
     // Takes over a claim or lock that someone else holds.
@@ -162,7 +166,9 @@ fn check_values(
         } else if key == "source" {
             // `web` is the app's message source; `hypothesis` is unmeasured goal evidence.
             names(value, &["web", "hypothesis"])
-        } else if CLOSED_KEYS.contains(&key) {
+        } else if CLOSED_TEXT_KEYS.contains(&key) {
+            is_blank(value)
+        } else if CLOSED_SWITCHES.contains(&key) {
             is_unset(value)
         } else if locked.contains(&key) {
             // Null only: a blank or false value would still overwrite what is stored.

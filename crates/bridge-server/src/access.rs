@@ -41,6 +41,15 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/tokens", OwnerOnly),
     (Method::DELETE, "/api/tokens/{id}", OwnerOnly),
 
+    // Invites and members decide who can reach the hub.
+    (Method::GET, "/api/projects/{slug}/invites", OwnerOnly),
+    (Method::POST, "/api/projects/{slug}/invites", OwnerOnly),
+    (Method::DELETE, "/api/invites/{id}", OwnerOnly),
+    (Method::GET, "/api/members", OwnerOnly),
+    (Method::DELETE, "/api/members/{id}", OwnerOnly),
+    (Method::PUT, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
+    (Method::DELETE, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
+
     // Skills are instructions fed to the owner's agents, so only the owner writes them.
     (Method::GET, "/api/projects/{slug}/skills", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/skills", OwnerOnly),
@@ -286,7 +295,11 @@ mod tests {
     #[test]
     fn hub_administration_is_owner_only_and_unknown_routes_are_closed() {
         for (method, path, access) in ROUTE_ACCESS {
-            if path.starts_with("/api/dispatch/") || path.starts_with("/api/tokens") {
+            if path.starts_with("/api/dispatch/")
+                || path.starts_with("/api/tokens")
+                || path.contains("/invites")
+                || path.contains("/members")
+            {
                 assert_eq!(*access, OwnerOnly, "{method} {path}");
             }
         }

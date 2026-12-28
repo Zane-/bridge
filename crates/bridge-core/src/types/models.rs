@@ -824,6 +824,66 @@ pub struct ProjectMembership {
     pub updated_at: String,
 }
 
+/// An invitation to join one project with a given role. The invite code itself is never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInvite {
+    /// Unique invite ID.
+    pub id: String,
+    /// Project the invite grants access to.
+    pub project_slug: String,
+    /// Role granted on that project.
+    pub role: super::MemberRole,
+    /// Non-secret display prefix (`bri_<8-hex>`).
+    pub code_prefix: String,
+    /// Handle that created the invite.
+    pub created_by: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC timestamp after which the code no longer works.
+    pub expires_at: String,
+    /// RFC 3339 UTC revocation timestamp, if revoked.
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+}
+
+/// Input for a new [`ProjectInvite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateInvite {
+    /// Project to invite into.
+    pub project_slug: String,
+    /// Role to grant.
+    pub role: super::MemberRole,
+    /// Handle creating the invite.
+    pub created_by: String,
+    /// Lifetime in seconds; [`DEFAULT_INVITE_TTL_SECS`] when `None`.
+    pub expires_in_secs: Option<u64>,
+}
+
+/// A new invite together with its code, which cannot be read back later.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedInvite {
+    /// Stored invite record.
+    pub invite: ProjectInvite,
+    /// Plaintext invite code.
+    pub code: String,
+}
+
+impl std::fmt::Debug for CreatedInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedInvite")
+            .field("invite", &self.invite)
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Invite lifetime when none is requested (7 days).
+pub const DEFAULT_INVITE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Shortest allowed invite lifetime (1 minute).
+pub const MIN_INVITE_TTL_SECS: u64 = 60;
+/// Longest allowed invite lifetime (30 days).
+pub const MAX_INVITE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// Public metadata for an uploaded file or image attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentMeta {

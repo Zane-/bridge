@@ -20,9 +20,9 @@ pub mod types;
 pub mod verify;
 
 pub use auth::{
-    TOKEN_PREFIX, extract_mentions, generate_token, hash_token, redact_webhook_url,
-    resolve_mentions_against_agents, validate_discord_webhook_url, validate_http_url,
-    verify_token_hash,
+    INVITE_PREFIX, TOKEN_PREFIX, extract_mentions, generate_invite_code, generate_token,
+    hash_token, redact_webhook_url, resolve_mentions_against_agents, validate_discord_webhook_url,
+    validate_http_url, verify_token_hash,
 };
 pub use autopilot::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AutopilotAction, AutopilotRule, AutopilotRun,
@@ -109,15 +109,17 @@ pub use time::{
 pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest,
-    ApprovalState, AttachmentMeta, ChatSearchHit, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
-    DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
-    DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
-    ItemKind, ItemStatus, LocalProjectDispatch, Member, MemberRole, Message, MessageRead,
-    MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
+    ApprovalState, AttachmentMeta, ChatSearchHit, ClaimDispatchOutcome, CreateInvite,
+    CreatedInvite, DEFAULT_INVITE_TTL_SECS, DEFAULT_THREAD_CATEGORY, DISPATCHED_PROFILE_HEADER,
+    DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun, DispatchRunState, DriverCapabilities,
+    FindingSeverity, ForumThread, HandoffPacket, HubEvent, ItemKind, ItemStatus,
+    LocalProjectDispatch, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS, Member, MemberRole, Message,
+    MessageRead, MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
     NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
-    ProjectDispatchSettings, ProjectMembership, PushDevice, ReleaseSeen, ResourceLock,
-    ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute,
-    SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
+    ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, ReleaseSeen,
+    ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope,
+    SessionRoute, SessionState, StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator,
+    WorkItem,
 };
 pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,

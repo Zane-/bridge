@@ -119,7 +119,7 @@ pub use store::{
     UpdateThread, UpsertProject, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel,
     thread_op_external_ref, validate_target_date,
 };
-pub use store::{GOAL_BUDGET_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
+pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,

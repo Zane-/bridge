@@ -1570,6 +1570,16 @@ impl BridgeStore for SqliteStore {
         self.with_conn(|conn| members::list_members(conn)).await
     }
 
+    async fn set_member_daily_turn_limit(
+        &self,
+        member_id: &str,
+        limit: Option<u32>,
+    ) -> BridgeResult<Member> {
+        let member_id = member_id.to_string();
+        self.with_conn(move |conn| members::set_daily_turn_limit(conn, &member_id, limit))
+            .await
+    }
+
     async fn list_member_sign_in_handles(&self) -> BridgeResult<Vec<String>> {
         self.with_conn(|conn| members::sign_in_handles(conn)).await
     }

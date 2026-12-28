@@ -4,10 +4,10 @@
 
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
-    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HandOutTask, MemberRole,
-    MessageSource, Origin, PermissionProfile, PostMessage, ReadMessagesFilter, ReviewVerdict,
-    SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
-    UpsertProject,
+    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HandOutTask,
+    MEMBER_LIMIT_CLAIM_REASON, MemberRole, MessageSource, Origin, PermissionProfile, PostMessage,
+    ReadMessagesFilter, ReviewVerdict, SessionRoute, SessionState, SubmitReview,
+    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -151,6 +151,57 @@ async fn finish(store: &SqliteStore, run_id: &str, session_id: Option<&str>) -> 
     }))
     .unwrap();
     store.complete_dispatch_run(input).await.unwrap().1
+}
+
+#[tokio::test]
+async fn a_member_at_their_daily_limit_waits_for_the_owners_agents() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    join(&store, "kim", MemberRole::Contributor).await;
+    let turn = async |agent: &str, seqs: &[i64]| {
+        let outcome = claim(
+            &store,
+            agent,
+            "item:a",
+            seqs,
+            PermissionProfile::ReadReviewReply,
+        )
+        .await;
+        if let Some(run) = &outcome.run {
+            finish(&store, &run.id, None).await;
+        }
+        outcome.reason
+    };
+    let held = Some(MEMBER_LIMIT_CLAIM_REASON.to_string());
+
+    let none = store.set_member_daily_turn_limit(&sam, Some(0)).await;
+    assert!(matches!(none, Err(BridgeError::InvalidInput(_))));
+    let member = store
+        .set_member_daily_turn_limit(&sam, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(member.daily_turn_limit, Some(1));
+
+    // Turns on their own agent run on their own account, so they don't count.
+    let ask = post(&store, "sam", MessageSource::Web).await;
+    assert_eq!(turn("sam-bot", &[ask]).await, None);
+    assert_eq!(turn("opus-mac", &[ask]).await, None);
+
+    // Asking through their agent is still asking.
+    let again = post(&store, "sam-bot", MessageSource::Mcp).await;
+    assert_eq!(turn("opus-mac", &[again]).await, held);
+    assert_eq!(turn("sam-bot", &[again]).await, None);
+
+    // Anyone else in the batch gets it run, so a channel isn't stuck behind one person.
+    let kims = post(&store, "kim", MessageSource::Web).await;
+    assert_eq!(turn("opus-mac", &[kims, again]).await, None);
+    let owners = post(&store, "zane", MessageSource::Web).await;
+    assert_eq!(turn("opus-mac", &[owners]).await, None);
+    assert_eq!(turn("opus-mac", &[again]).await, held);
+
+    store.set_member_daily_turn_limit(&sam, None).await.unwrap();
+    assert_eq!(turn("opus-mac", &[again]).await, None);
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use bridge_core::{
     AgentRole, ClaimDispatch, CreateInvite, CreateToken, DispatchRouteFilter, DispatchRunState,
     MemberRole, MessageSource, PermissionProfile, ProjectDispatchSettingsPatch, RedeemInvite,
+    RedeemedInvite,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, DispatchConfig, DispatcherRunner, DriverRuntime, MockDriver,
@@ -297,12 +298,9 @@ async fn a_collaborators_runner_edits_in_their_own_checkout_for_their_own_messag
     Ok(())
 }
 
-#[tokio::test]
-async fn a_teammates_sign_in_counts_as_a_person_to_the_owners_runner() -> Result<()> {
-    let hub = hub().await?;
-    let base = Laptop::new()?;
+/// Kim joins `penny` as a contributor through an invite, as a person does.
+async fn join_kim(hub: &Hub) -> Result<RedeemedInvite> {
     let store = &hub.server.store;
-    let (_, opus) = hub.server.mint_token("opus-mac", AgentRole::Agent).await?;
     let invite = store
         .create_invite(CreateInvite {
             project_slug: "penny".to_string(),
@@ -311,13 +309,69 @@ async fn a_teammates_sign_in_counts_as_a_person_to_the_owners_runner() -> Result
             expires_in_secs: None,
         })
         .await?;
-    let kim = store
+    Ok(store
         .redeem_invite(RedeemInvite {
             code: invite.code,
             handle: "kim".to_string(),
             display_name: None,
         })
+        .await?)
+}
+
+#[tokio::test]
+async fn a_teammate_past_their_daily_limit_is_held_not_dropped() -> Result<()> {
+    let hub = hub().await?;
+    let base = Laptop::new()?;
+    let (_, opus) = hub.server.mint_token("opus-mac", AgentRole::Agent).await?;
+    let kim = join_kim(&hub).await?;
+    let (runner, mock) = runner_for(&hub, base.path(), "opus-mac", &hub.owner, &opus, 4)?;
+    runner.run(ONCE).await?;
+
+    let limit = hub
+        .server
+        .url(&format!("/api/members/{}/daily-turn-limit", kim.member.id));
+    let set = async |token: &str| {
+        hub.server
+            .client
+            .put(&limit)
+            .bearer_auth(token)
+            .json(&json!({ "limit": 1 }))
+            .send()
+            .await
+    };
+    assert_eq!(
+        set(&kim.token.plaintext).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(set(&hub.owner).await?.status(), StatusCode::OK);
+
+    for _ in 0..2 {
+        hub.post(&kim.token.plaintext, "penny", "general", "@opus-mac hello")
+            .await?;
+        runner.run(ONCE).await?;
+    }
+    assert_eq!(mock.recorded_calls().len(), 1);
+
+    let cleared = hub
+        .server
+        .client
+        .delete(&limit)
+        .bearer_auth(&hub.owner)
+        .send()
         .await?;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    runner.run(ONCE).await?;
+    assert_eq!(mock.recorded_calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_teammates_sign_in_counts_as_a_person_to_the_owners_runner() -> Result<()> {
+    let hub = hub().await?;
+    let base = Laptop::new()?;
+    let store = &hub.server.store;
+    let (_, opus) = hub.server.mint_token("opus-mac", AgentRole::Agent).await?;
+    let kim = join_kim(&hub).await?;
     let kims_agent = store
         .create_member_token(
             &kim.member.id,

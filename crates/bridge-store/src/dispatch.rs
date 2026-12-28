@@ -4,10 +4,10 @@
 use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MessageSource, Origin, PermissionProfile,
-    ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState,
-    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsdCost, WORK_BUSY_CLAIM_REASON,
-    now_rfc3339,
+    DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, MessageSource, Origin,
+    PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent,
+    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsdCost,
+    WORK_BUSY_CLAIM_REASON, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -1138,6 +1138,9 @@ fn refusal(
     // Budgets bound unattended work: what the owner asks for runs, and still counts.
     let mut seqs = coalesced_seqs.to_vec();
     seqs.push(claim.trigger_seq);
+    if claim_guards::member_limit_spent(conn, &claim.agent_id, &claim.project_slug, &seqs)? {
+        return Ok(Some(MEMBER_LIMIT_CLAIM_REASON));
+    }
     if !claim_guards::owner_asked(conn, &claim.project_slug, &seqs)?
         && claim_guards::goal_budget_spent(conn, &claim.project_slug, &claim.scope_key, &[])?
     {

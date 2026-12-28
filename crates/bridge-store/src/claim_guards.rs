@@ -1,5 +1,5 @@
-//! Reasons to hold a turn back when it is claimed: a goal's daily turn budget, and another turn
-//! already editing the same pull request or work item.
+//! Reasons to hold a turn back when it is claimed: a goal's daily turn budget, a member's daily
+//! turn limit, and another turn already editing the same pull request or work item.
 
 use std::collections::BTreeSet;
 
@@ -78,6 +78,70 @@ pub(crate) fn goal_budget_spent(
         }
     }
     Ok(false)
+}
+
+/// Whether the member has started as many turns today as their limit allows. Turns on their own
+/// agents run on their own accounts, so only turns on the hub owner's agents count.
+fn at_daily_limit(conn: &Connection, member_id: &str, since: &str) -> BridgeResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM members m
+             WHERE m.id = ?1 AND m.daily_turn_limit <= (
+                 SELECT COUNT(*) FROM dispatch_runs d
+                 WHERE d.started_at >= ?2 AND d.state != 'retired'
+                   AND EXISTS(SELECT 1 FROM json_each(d.origin_json, '$.member_ids')
+                              WHERE value = ?1)
+                   AND NOT EXISTS(SELECT 1 FROM api_tokens t
+                                  WHERE LOWER(t.agent_id) = LOWER(d.agent_id)
+                                    AND t.member_id IS NOT NULL)
+             )
+         )",
+        params![member_id, since],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("check member turn limit", &err))
+}
+
+/// Whether every message the turn would deliver comes from someone at their daily limit on the hub
+/// owner's agents. One message from anyone else runs the turn for the whole batch, so a person at
+/// their limit can't hold up the others in a channel.
+pub(crate) fn member_limit_spent(
+    conn: &Connection,
+    agent_id: &str,
+    project_slug: &str,
+    seqs: &[i64],
+) -> BridgeResult<bool> {
+    if crate::origin::member_of(conn, agent_id)?.is_some() {
+        return Ok(false);
+    }
+    let since = start_of_utc_day(now_utc());
+    let mut held_back = false;
+    for &seq in seqs {
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT origin_json FROM messages WHERE seq = ?1 AND project_slug = ?2",
+                params![seq, project_slug],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err("read batched message origin", &err))?;
+        let Some(raw) = raw else {
+            continue;
+        };
+        // Nobody on record, as for most hub wakeups, is nobody's limit.
+        let Some(origin) = crate::origin::decode(raw)? else {
+            return Ok(false);
+        };
+        let mut spent = false;
+        for member_id in &origin.member_ids {
+            spent |= at_daily_limit(conn, member_id, &since)?;
+        }
+        if !spent {
+            return Ok(false);
+        }
+        held_back = true;
+    }
+    Ok(held_back)
 }
 
 /// Whether a person with the admin role wrote one of these messages themselves.

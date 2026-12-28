@@ -11,9 +11,10 @@ use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
     DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
-    Message, MessageSource, PermissionProfile, Project, RunEventData, RunEventInput, SessionRoute,
-    SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator, UpdateDispatchRunWorkspace,
-    WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc, select_skills_for_mode,
+    MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, PermissionProfile, Project, RunEventData,
+    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator,
+    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
+    select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -2056,8 +2057,10 @@ async fn execute_single_trigger(
             );
             return TriggerOutcome::TalkOnly;
         }
-        if let Some(reason @ (GOAL_BUDGET_CLAIM_REASON | WORK_BUSY_CLAIM_REASON)) =
-            outcome.reason.as_deref()
+        if let Some(
+            reason
+            @ (GOAL_BUDGET_CLAIM_REASON | MEMBER_LIMIT_CLAIM_REASON | WORK_BUSY_CLAIM_REASON),
+        ) = outcome.reason.as_deref()
         {
             if !hold.held {
                 info!(

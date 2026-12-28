@@ -624,6 +624,10 @@ pub const GOAL_BUDGET_CLAIM_REASON: &str = "goal_budget";
 /// dispatcher holds the turn.
 pub const WORK_BUSY_CLAIM_REASON: &str = "work_busy";
 
+/// Why a claim on the hub owner's agent is refused when everyone who asked for the turn has used
+/// their daily turn limit. The dispatcher holds the turn.
+pub const MEMBER_LIMIT_CLAIM_REASON: &str = "member_limit";
+
 /// Record-first atomic claim input for [`BridgeStore::claim_dispatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimDispatch {
@@ -2109,6 +2113,19 @@ pub trait BridgeStore: Send + Sync {
     /// Lists members, including revoked ones, in creation order.
     async fn list_members(&self) -> BridgeResult<Vec<crate::Member>> {
         Ok(Vec::new())
+    }
+
+    /// Sets how many turns a day a member may start on the hub owner's agents; `None` removes
+    /// the limit.
+    async fn set_member_daily_turn_limit(
+        &self,
+        member_id: &str,
+        limit: Option<u32>,
+    ) -> BridgeResult<crate::Member> {
+        let _ = (member_id, limit);
+        Err(crate::BridgeError::Storage(
+            "set_member_daily_turn_limit is not implemented for this store".to_string(),
+        ))
     }
 
     /// The lowercased handles active members signed up under by redeeming an invite. A message

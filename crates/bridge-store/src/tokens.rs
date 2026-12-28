@@ -2,8 +2,9 @@
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CreateToken, CreatedToken, DEV_NO_AUTH_AGENT_ID,
-    GITHUB_AUTHOR_ID, SYSTEM_AUTHOR_ID, TokenRecord, generate_token, hash_token,
-    normalize_token_model, now_rfc3339, resolve_mentions_against_agents, verify_token_hash,
+    GITHUB_AUTHOR_ID, MAX_MEMBER_HANDLES, MAX_MEMBER_TOKENS, SYSTEM_AUTHOR_ID, TokenRecord,
+    generate_token, hash_token, normalize_token_model, now_rfc3339,
+    resolve_mentions_against_agents, verify_token_hash,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
@@ -26,7 +27,7 @@ const RESERVED_HANDLES: [&str; 4] = [
 /// Every column that records who did something, or whom something belongs to, by handle.
 ///
 /// A handle found in any of them is taken: its next holder would inherit that history.
-const HANDLE_COLUMNS: [(&str, &str); 37] = [
+const HANDLE_COLUMNS: [(&str, &str); 40] = [
     ("agents", "agent_id"),
     ("api_tokens", "agent_id"),
     ("approvals", "decided_by"),
@@ -59,11 +60,14 @@ const HANDLE_COLUMNS: [(&str, &str); 37] = [
     ("release_reads", "agent_id"),
     ("resource_locks", "holder_id"),
     ("reviews", "reviewer_id"),
+    ("runner_cursors", "agent_id"),
     ("session_routes", "agent_id"),
     ("thread_follows", "agent_id"),
     ("verification_runs", "requested_by"),
     ("work_items", "assignee_id"),
     ("work_items", "author_id"),
+    ("work_queue_handouts", "agent_id"),
+    ("work_queue_shift", "started_by"),
 ];
 
 fn row_to_token(row: &Row<'_>) -> BridgeResult<TokenRecord> {
@@ -132,6 +136,21 @@ pub(crate) fn create_member_token(
     member_id: &str,
     input: &CreateToken,
 ) -> BridgeResult<CreatedToken> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_member_token tx", &err))?;
+    let created = write_member_token(&tx, member_id, input)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit create_member_token tx", &err))?;
+    Ok(created)
+}
+
+/// The body of [`create_member_token`], for callers that already hold a transaction.
+pub(crate) fn write_member_token(
+    conn: &Connection,
+    member_id: &str,
+    input: &CreateToken,
+) -> BridgeResult<CreatedToken> {
     let member_id = require_non_empty("member_id", member_id)?;
     let agent_id = require_non_empty("agent_id", &input.agent_id)?;
     if input.role == AgentRole::Admin {
@@ -158,24 +177,48 @@ pub(crate) fn create_member_token(
         return Err(handle_taken(agent_id));
     }
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin create_member_token tx", &err))?;
-    crate::members::require_active_member(&tx, member_id)?;
+    crate::members::require_active_member(conn, member_id)?;
+
+    // Counted in the caller's transaction, so concurrent requests cannot each pass the check.
+    let active: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM api_tokens WHERE member_id = ?1 AND revoked_at IS NULL",
+            params![member_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("count member tokens", &err))?;
+    if usize::try_from(active).map_or(true, |count| count >= MAX_MEMBER_TOKENS) {
+        return Err(BridgeError::Conflict(format!(
+            "a member can have at most {MAX_MEMBER_TOKENS} active tokens; revoke one first"
+        )));
+    }
 
     let already_theirs = exists(
-        &tx,
+        conn,
         "SELECT 1 FROM api_tokens WHERE LOWER(agent_id) = LOWER(?1) AND member_id = ?2",
         &[agent_id, member_id],
     )?;
-    if !already_theirs && handle_in_use(&tx, agent_id)? {
-        return Err(handle_taken(agent_id));
+    if !already_theirs {
+        // Revoking a token does not free its handle, so without a limit one member could mint and
+        // revoke their way through every name on the hub.
+        let claimed: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT LOWER(agent_id)) FROM api_tokens WHERE member_id = ?1",
+                params![member_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_err("count member handles", &err))?;
+        if usize::try_from(claimed).map_or(true, |count| count >= MAX_MEMBER_HANDLES) {
+            return Err(BridgeError::Conflict(format!(
+                "a member can claim at most {MAX_MEMBER_HANDLES} handles; reuse one of yours"
+            )));
+        }
+        if handle_in_use(conn, agent_id)? {
+            return Err(handle_taken(agent_id));
+        }
     }
 
-    let created = insert_token(&tx, input, Some(member_id))?;
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit create_member_token tx", &err))?;
-    Ok(created)
+    insert_token(conn, input, Some(member_id))
 }
 
 /// Returns `true` if the handle is recorded anywhere, or if mentioning it reaches an existing agent
@@ -395,7 +438,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::schema::init_schema(&conn).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-        let member = crate::members::create_member(&mut conn, "Sam").unwrap();
+        let member = crate::members::create_member(&conn, "Sam").unwrap();
 
         let columns = schema_columns(&conn);
         let mut checked = 0;

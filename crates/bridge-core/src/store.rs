@@ -17,6 +17,7 @@ use crate::types::{
     ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
     TokenRecord, TypingIndicator, WorkItem,
 };
+use crate::work_queue::{CloseHandout, HandOutTask, WorkQueueHandout, WorkQueueShift};
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
 /// thread's opening post trigger auto-routing, `bridge_wait`, and read receipts without
@@ -41,6 +42,10 @@ pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
 /// Prefix for daily report announcements: `daily-report:<project_slug>:<date>`. Only the hub may
 /// post it, so nobody can take a day's ref and block that report.
 pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
+
+/// Prefix for health watchdog alerts: `health-alert:<kind>:<subject>:<episode>`. Only the hub may
+/// post it, so nobody can take an episode's ref and silence that alert.
+pub const HEALTH_ALERT_EXTERNAL_REF_PREFIX: &str = "health-alert:";
 
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
@@ -330,6 +335,10 @@ pub struct UpdateItem {
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+    /// The session making the change, so wakeups it causes are counted against whoever it acts
+    /// for; never deserialized from external API payloads.
+    #[serde(skip)]
+    pub actor: Option<ActingSession>,
 }
 
 /// Input for [`BridgeStore::create_milestone`].
@@ -474,6 +483,9 @@ pub struct ReleaseItem {
     /// When `true`, allow releasing a lease held by another agent.
     #[serde(default)]
     pub force: bool,
+    /// The session making the release, as in [`UpdateItem::actor`].
+    #[serde(skip)]
+    pub actor: Option<ActingSession>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Required by serde `skip_serializing_if`.
@@ -610,6 +622,18 @@ pub struct ActingSession {
 /// Why a `worktree_edit` claim is refused when the turn's people may only talk to the agent. The
 /// dispatcher claims again as `read_review_reply`.
 pub const TALK_ONLY_CLAIM_REASON: &str = "talk_only";
+
+/// Why a claim is refused when a goal behind its scope has used up today's turns. The dispatcher
+/// holds the turn.
+pub const GOAL_BUDGET_CLAIM_REASON: &str = "goal_budget";
+
+/// Why a `worktree_edit` claim is refused while another editing turn is on the same PR or item. The
+/// dispatcher holds the turn.
+pub const WORK_BUSY_CLAIM_REASON: &str = "work_busy";
+
+/// Why a claim on the hub owner's agent is refused when everyone who asked for the turn has used
+/// their daily turn limit. The dispatcher holds the turn.
+pub const MEMBER_LIMIT_CLAIM_REASON: &str = "member_limit";
 
 /// Record-first atomic claim input for [`BridgeStore::claim_dispatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1103,6 +1127,17 @@ impl std::fmt::Debug for CreatedToken {
     }
 }
 
+/// What joining with an invite code created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedeemedInvite {
+    /// The new member.
+    pub member: crate::Member,
+    /// Their role on the invite's project.
+    pub membership: crate::ProjectMembership,
+    /// Their sign-in token. The plaintext cannot be read back later.
+    pub token: CreatedToken,
+}
+
 /// Input for [`BridgeStore::update_notification_prefs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateNotificationPreferences {
@@ -1186,6 +1221,14 @@ pub trait BridgeStore: Send + Sync {
 
     /// Lists all known agents with computed `online` status.
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>>;
+
+    /// Lists the hub owner's agents: [`BridgeStore::list_agents`] without members' handles.
+    ///
+    /// The hub picks from these when it chooses whom to wake, because anyone who joins can
+    /// register an agent with any model.
+    async fn list_owner_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        self.list_agents().await
+    }
 
     // --- Work items ---
 
@@ -1352,6 +1395,65 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    // --- Work queue ---
+
+    /// Whether the hub has ever had a member besides its owner.
+    async fn hub_has_members(&self) -> BridgeResult<bool> {
+        Err(crate::BridgeError::Storage(
+            "hub_has_members is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// The current shift, which may already have reached its stop time.
+    async fn get_work_queue_shift(&self) -> BridgeResult<Option<WorkQueueShift>> {
+        Ok(None)
+    }
+
+    /// Starts a shift that stops at `stop_at`, or moves the stop time of the one running.
+    async fn start_work_queue_shift(
+        &self,
+        stop_at: &str,
+        started_by: &str,
+    ) -> BridgeResult<WorkQueueShift> {
+        let _ = (stop_at, started_by);
+        Err(crate::BridgeError::Storage(
+            "start_work_queue_shift is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Ends the shift. Turns already handed out still finish.
+    async fn stop_work_queue_shift(&self) -> BridgeResult<()> {
+        Err(crate::BridgeError::Storage(
+            "stop_work_queue_shift is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// The handouts of `shift_id` and any still open from earlier ones, oldest first.
+    async fn list_work_queue_handouts(
+        &self,
+        shift_id: Option<&str>,
+    ) -> BridgeResult<Vec<WorkQueueHandout>> {
+        let _ = shift_id;
+        Ok(Vec::new())
+    }
+
+    /// Claims a ready task for an agent and posts the message that starts its turn, in one step.
+    /// Returns `None` when the task or the shift no longer allows it.
+    async fn hand_out_task(&self, input: HandOutTask) -> BridgeResult<Option<WorkQueueHandout>> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "hand_out_task is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Ends an open handout, releasing the task's claim when asked to.
+    async fn close_work_queue_handout(&self, input: CloseHandout) -> BridgeResult<()> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "close_work_queue_handout is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- Auto-routing dispatcher state, routes, and record-first claims ---
 
     /// Returns the persistent global dispatcher pause/resume state.
@@ -1382,6 +1484,21 @@ pub trait BridgeStore: Send + Sync {
         let _ = cursor_seq;
         Err(crate::BridgeError::Storage(
             "set_dispatch_cursor is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// The message cursor of a runner other than the hub's, kept apart from
+    /// [`Self::set_dispatch_cursor`] and keyed by the handle it signs in with.
+    async fn get_runner_cursor(&self, agent_id: &str) -> BridgeResult<Option<i64>> {
+        let _ = agent_id;
+        Ok(None)
+    }
+
+    /// Persists [`Self::get_runner_cursor`].
+    async fn set_runner_cursor(&self, agent_id: &str, cursor_seq: i64) -> BridgeResult<()> {
+        let _ = (agent_id, cursor_seq);
+        Err(crate::BridgeError::Storage(
+            "set_runner_cursor is not implemented for this store".to_string(),
         ))
     }
 
@@ -2005,6 +2122,25 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Sets how many turns a day a member may start on the hub owner's agents; `None` removes
+    /// the limit.
+    async fn set_member_daily_turn_limit(
+        &self,
+        member_id: &str,
+        limit: Option<u32>,
+    ) -> BridgeResult<crate::Member> {
+        let _ = (member_id, limit);
+        Err(crate::BridgeError::Storage(
+            "set_member_daily_turn_limit is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// The lowercased handles active members signed up under by redeeming an invite. A message
+    /// typed in the web app under one comes from a person; their other handles are their agents'.
+    async fn list_member_sign_in_handles(&self) -> BridgeResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Adds an active member to a project, or changes their role there.
     async fn set_project_membership(
         &self,
@@ -2121,7 +2257,17 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Returns the invite for a code, unless it is unknown, expired or revoked.
+    /// Creates a member from an unused invite code, with the invite's role on its project and a
+    /// sign-in token for the chosen handle. The code then stops working. Nothing is written if
+    /// any part fails, so a refused handle leaves the invite usable.
+    async fn redeem_invite(&self, input: crate::RedeemInvite) -> BridgeResult<RedeemedInvite> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "redeem_invite is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Returns the invite for a code, unless it is unknown, used, expired or revoked.
     async fn find_active_invite(&self, code: &str) -> BridgeResult<Option<crate::ProjectInvite>> {
         let _ = code;
         Ok(None)
@@ -2418,6 +2564,18 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// The projects a dispatched session is held to because the hub owner didn't start its turn,
+    /// or `None` when it may reach every project.
+    async fn session_projects(
+        &self,
+        session: ActingSession,
+    ) -> BridgeResult<Option<std::collections::BTreeSet<String>>> {
+        let _ = session;
+        Err(crate::BridgeError::Storage(
+            "session_projects is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Records `branch` as delegated work when the session is acting for anyone but the hub owner.
     async fn note_delegated_branch(
         &self,
@@ -2598,6 +2756,25 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<u64> {
         let _ = (project_slug, scope_keys, since_iso);
         Ok(0)
+    }
+
+    /// The dispatch scope keys whose turns count against `goal_id`: its check-in thread, linked
+    /// threads and items, those items' direct children, and `pr:<n>` for any of them with a PR.
+    async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {
+        let _ = goal_id;
+        Ok(Vec::new())
+    }
+
+    /// Whether a goal behind `scope_key` has no turn left today, counting one turn for each of
+    /// `waiting_scopes` that has been asked for but has not started.
+    async fn goal_budget_spent(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+        waiting_scopes: Vec<String>,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, scope_key, waiting_scopes);
+        Ok(false)
     }
 
     /// Ensures `goal_id` has an existing same-project check-in forum thread, creating and linking

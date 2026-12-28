@@ -12,13 +12,15 @@ mod schemas;
 mod verify;
 mod work;
 
+use std::sync::Arc;
+
 use bridge_core::{BridgeError, PermissionProfile};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::debug;
 
 use crate::access::tool_access;
-use crate::member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_member};
+use crate::member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_held_turn, authorize_member};
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
@@ -230,6 +232,16 @@ pub(crate) async fn dispatch_tool(
         return Ok(ToolCallResult::from_bridge_error(&err));
     }
 
+    let held;
+    let caller = match hold_turn(state, caller, name, arguments.as_ref()).await {
+        Ok(Some(narrowed)) => {
+            held = narrowed;
+            &held
+        }
+        Ok(None) => caller,
+        Err(err) => return Ok(held_refusal(&err)),
+    };
+
     if name != "bridge_register"
         && let Err(err) = state.store.touch_agent(&caller.agent_id).await
     {
@@ -248,7 +260,7 @@ pub(crate) async fn dispatch_tool(
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
         "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
-        "bridge_item_update" => work::handle_item_update(state, raw_args).await,
+        "bridge_item_update" => work::handle_item_update(state, caller, raw_args).await,
         "bridge_item_list" => work::handle_item_list(state, caller, raw_args).await,
         "bridge_item_get" => work::handle_item_get(state, raw_args).await,
         "bridge_claim" => work::handle_claim(state, caller, raw_args).await,
@@ -306,6 +318,61 @@ pub(crate) async fn dispatch_tool(
     })
 }
 
+/// Says why a held turn was refused, so the agent can tell whoever asked.
+fn held_refusal(err: &BridgeError) -> ToolCallResult {
+    match err {
+        BridgeError::Forbidden => ToolCallResult::error_json(
+            "forbidden",
+            "the hub owner did not start this turn, so it reaches only its own project, or none \
+             when the hub can't tell which run it is",
+            None,
+        ),
+        other => ToolCallResult::from_bridge_error(other),
+    }
+}
+
+/// The `(key, value)` pairs that access rules read from a tool's arguments.
+fn tool_fields(name: &str, arguments: Option<&Value>) -> Result<Vec<(String, Value)>, BridgeError> {
+    // Only an object: serde would also build an argument struct from an array, by position.
+    match arguments {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(map)) => Ok(map
+            .iter()
+            .map(|(key, value)| {
+                // The one tool here that reads its project from `slug`.
+                let key = if name == "bridge_project_get" && key == "slug" {
+                    "project_slug"
+                } else {
+                    key
+                };
+                (key.to_string(), value.clone())
+            })
+            .collect()),
+        Some(_) => Err(BridgeError::Forbidden),
+    }
+}
+
+/// For a dispatched session serving a turn the hub owner didn't start: checks the call stays in
+/// the turn's project, and returns the caller narrowed to it.
+async fn hold_turn(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Result<Option<McpCaller>, BridgeError> {
+    if !caller.dispatched {
+        return Ok(None);
+    }
+    let Some(projects) = state.store.session_projects(caller.session()).await? else {
+        return Ok(None);
+    };
+    let fields = tool_fields(name, arguments)?;
+    authorize_held_turn(state.store.as_ref(), &projects, tool_access(name), &fields).await?;
+    let mut narrowed = caller.clone();
+    narrowed.held_to = Some(Arc::new(projects));
+    Ok(Some(narrowed))
+}
+
 /// Applies the member access rule for tool `name` to its arguments.
 async fn authorize_member_tool(
     state: &McpState,
@@ -314,23 +381,7 @@ async fn authorize_member_tool(
     name: &str,
     arguments: Option<&Value>,
 ) -> Result<(), BridgeError> {
-    // Only an object: serde would also build an argument struct from an array, by position.
-    let fields: Vec<(String, Value)> = match arguments {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(key, value)| {
-                // The one tool a member may call that reads its project from `slug`.
-                let key = if name == "bridge_project_get" && key == "slug" {
-                    "project_slug"
-                } else {
-                    key
-                };
-                (key.to_string(), value.clone())
-            })
-            .collect(),
-        Some(_) => return Err(BridgeError::Forbidden),
-    };
+    let fields = tool_fields(name, arguments)?;
     let locked = match name {
         "bridge_item_create" | "bridge_item_update" => ITEM_GITHUB_FIELDS,
         _ => &[],

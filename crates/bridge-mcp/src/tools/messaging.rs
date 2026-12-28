@@ -1,10 +1,11 @@
 //! Tool handlers for channel messaging and zero-token blocking `bridge_wait`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
+    ActingSession, AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
     DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, MemberRole,
     PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID, SetTyping, extract_mentions,
     resolve_mentions_against_agents, thread_channel,
@@ -256,9 +257,28 @@ struct WaitMatcher {
     include_item_events: bool,
     /// Set for a member, who only wakes on what their projects hold.
     member_id: Option<String>,
+    /// Set for a turn held to its project, which only wakes on what that project holds.
+    held_to: Option<Arc<BTreeSet<String>>>,
+    /// Set for a dispatched session. One that can't name its run may come to be held mid-wait,
+    /// when someone else's turn starts.
+    session: Option<ActingSession>,
 }
 
 impl WaitMatcher {
+    /// What the turn is held to right now, on top of what it was held to when the wait began.
+    async fn held_reach(&self, store: &dyn BridgeStore) -> BridgeResult<ProjectReach> {
+        let mut reach = ProjectReach::All;
+        if let Some(projects) = &self.held_to {
+            reach = reach.held_to(projects);
+        }
+        if let Some(session) = &self.session
+            && let Some(projects) = store.session_projects(session.clone()).await?
+        {
+            reach = reach.held_to(&projects);
+        }
+        Ok(reach)
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn matches(&self, store: &dyn BridgeStore, event: &HubEvent) -> BridgeResult<bool> {
         if let Some(ref member_id) = self.member_id
@@ -266,6 +286,14 @@ impl WaitMatcher {
                 .await?
                 .sees(store, event)
                 .await?
+        {
+            return Ok(false);
+        }
+        let held = self.held_reach(store).await?;
+        if !held.is_all()
+            && !event_project(store, event)
+                .await?
+                .is_some_and(|project| held.includes(&project))
         {
             return Ok(false);
         }
@@ -414,6 +442,17 @@ fn max_event_seq(events: &[HubEvent], fallback: i64) -> i64 {
         .fold(fallback, i64::max)
 }
 
+/// The project an event belongs to, when it has one.
+async fn event_project(store: &dyn BridgeStore, event: &HubEvent) -> BridgeResult<Option<String>> {
+    Ok(match event {
+        HubEvent::ReviewSubmitted(review) => store
+            .get_item(&review.item_id)
+            .await?
+            .map(|item| item.project_slug),
+        other => other.project_slug().map(str::to_string),
+    })
+}
+
 async fn read_missed_messages(
     store: &dyn BridgeStore,
     matcher: &WaitMatcher,
@@ -428,12 +467,15 @@ async fn read_missed_messages(
         limit: Some(DEFAULT_MESSAGE_LIMIT),
     };
     // Read again here, so a role lost during the wait already applies.
-    let reach = match matcher.member_id {
+    let mut reach = match matcher.member_id {
         Some(ref member_id) => MemberScope::load(store, member_id)
             .await?
             .reach(MemberRole::Viewer),
         None => ProjectReach::All,
     };
+    if let ProjectReach::Only(projects) = matcher.held_reach(store).await? {
+        reach = reach.held_to(&projects);
+    }
     let msgs = reach::read_messages(store, &reach, filter).await?;
     Ok(msgs.into_iter().map(HubEvent::MessagePosted).collect())
 }
@@ -480,6 +522,7 @@ impl Drop for WaiterGuard {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_wait(
     state: &McpState,
     caller: &McpCaller,
@@ -497,13 +540,20 @@ pub(crate) async fn handle_wait(
         None => None,
     };
 
-    let _waiter_guard = WaiterGuard {
-        store: Arc::clone(&state.store),
-        waiter_id: state.store.register_waiter(
+    // The dispatcher drops messages it takes a listener to have seen. A dispatched session may be
+    // held to one project, so it never counts as that listener.
+    let waiter_id = if caller.dispatched {
+        None
+    } else {
+        state.store.register_waiter(
             &caller.agent_id,
             args.project_slug.as_deref(),
             args.channel.as_deref(),
-        ),
+        )
+    };
+    let _waiter_guard = WaiterGuard {
+        store: Arc::clone(&state.store),
+        waiter_id,
     };
 
     let matcher = WaitMatcher {
@@ -513,6 +563,8 @@ pub(crate) async fn handle_wait(
         mention,
         include_item_events: args.include_item_events,
         member_id: caller.member.as_ref().map(|m| m.member_id.clone()),
+        held_to: caller.held_to.clone(),
+        session: caller.dispatched.then(|| caller.session()),
     };
 
     // CRITICAL ORDERING: subscribe to live events FIRST, then read persisted backlog

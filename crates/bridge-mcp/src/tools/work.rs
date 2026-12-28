@@ -448,7 +448,11 @@ struct ItemUpdateArgs {
     clear_milestone: bool,
 }
 
-pub(crate) async fn handle_item_update(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_item_update(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ItemUpdateArgs = parse_args(raw)?;
     let item_id = require_non_empty("item_id", &args.item_id)?;
     let updated = state
@@ -477,6 +481,7 @@ pub(crate) async fn handle_item_update(state: &McpState, raw: Value) -> BridgeRe
                 author_id: None,
                 author_model: bridge_core::AuthorModelPatch::Unchanged,
                 from_github_sync: false,
+                actor: Some(caller.session()),
             },
         )
         .await?;
@@ -791,6 +796,7 @@ pub(crate) async fn handle_release(
             agent_id,
             next_status: args.next_status,
             force: args.force,
+            actor: Some(caller.session()),
         })
         .await?;
 

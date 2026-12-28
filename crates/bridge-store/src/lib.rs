@@ -5,6 +5,7 @@
 mod approvals;
 mod attachments;
 mod autopilots;
+mod claim_guards;
 mod delegation;
 mod dispatch;
 mod files;
@@ -31,5 +32,6 @@ mod threads;
 mod tokens;
 mod verifications;
 mod wakeups;
+mod work_queue;
 
 pub use store::{EVENT_CHANNEL_CAPACITY, SqliteStore};

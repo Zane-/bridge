@@ -36,7 +36,7 @@ export interface MessageActionsProps {
   pinned?: boolean;
   pinBusy?: boolean;
   onQuote: () => void;
-  onReply: () => void;
+  onReply?: () => void;
   onCopyLink?: () => void;
   onTogglePin?: () => void;
 }
@@ -95,33 +95,35 @@ export const MessageActions = React.memo(function MessageActions({
         </Text>
       </Pressable>
 
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Reply to message"
-        hitSlop={6}
-        onPress={() => {
-          triggerHaptic();
-          onReply();
-        }}
-        style={({ pressed }) => ({
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 4,
-          paddingHorizontal: 8,
-          paddingVertical: 4,
-          minHeight: 28,
-          borderRadius: radius.sm,
-          borderCurve: 'continuous',
-          backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
-          borderWidth: 1,
-          borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
-        })}
-      >
-        <Icon name="reply" size={12} color={colors.textSecondary} />
-        <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '500' }]}>
-          Reply
-        </Text>
-      </Pressable>
+      {onReply ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Reply to message"
+          hitSlop={6}
+          onPress={() => {
+            triggerHaptic();
+            onReply();
+          }}
+          style={({ pressed }) => ({
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            minHeight: 28,
+            borderRadius: radius.sm,
+            borderCurve: 'continuous',
+            backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
+            borderWidth: 1,
+            borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
+          })}
+        >
+          <Icon name="reply" size={12} color={colors.textSecondary} />
+          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '500' }]}>
+            Reply
+          </Text>
+        </Pressable>
+      ) : null}
 
       {onCopyLink ? (
         <Pressable

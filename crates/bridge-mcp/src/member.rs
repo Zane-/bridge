@@ -20,7 +20,7 @@ use crate::reach::ProjectReach;
 pub struct MemberScope {
     /// Member that owns the token.
     pub member_id: String,
-    /// The member's name as the hub owner recorded it.
+    /// The member's own label. They may have chosen it, so it never names an agent.
     pub display_name: String,
     /// Role per project slug.
     pub roles: BTreeMap<String, MemberRole>,
@@ -121,6 +121,7 @@ enum Row {
     Goal,
     Autopilot,
     Run,
+    Route,
     Verification,
 }
 
@@ -129,7 +130,7 @@ const fn referenced_row(key: &str) -> Option<Row> {
     match key.as_bytes() {
         b"item_id" | b"parent_id" | b"blocked_by" => Some(Row::Item),
         b"thread_id" => Some(Row::Thread),
-        b"seq" | b"seqs" => Some(Row::Message),
+        b"seq" | b"seqs" | b"trigger_seq" | b"coalesced_seqs" => Some(Row::Message),
         b"attachment_id" => Some(Row::Attachment),
         b"approval_id" => Some(Row::Approval),
         b"milestone_id" => Some(Row::Milestone),
@@ -167,6 +168,7 @@ const fn anchor_row(from: ProjectFrom) -> Option<Row> {
         ProjectFrom::Goal => Some(Row::Goal),
         ProjectFrom::Autopilot => Some(Row::Autopilot),
         ProjectFrom::Run => Some(Row::Run),
+        ProjectFrom::Route => Some(Row::Route),
         ProjectFrom::Verification => Some(Row::Verification),
     }
 }
@@ -200,10 +202,14 @@ fn is_no_milestone(key: &str, value: &Value) -> bool {
             .is_some_and(|text| text.trim().eq_ignore_ascii_case("none"))
 }
 
+/// A dispatch claim that no message triggered sends `trigger_seq: 0`, so there it names no row.
+fn is_no_trigger(key: &str, value: &Value) -> bool {
+    key == "trigger_seq" && value.as_i64() == Some(0)
+}
+
 /// Refuses values a member may not send, whichever project they are working in.
 fn check_values(
     handle: &str,
-    scope: &MemberScope,
     fields: &[(String, Value)],
     locked: &[&str],
     filters: &[&str],
@@ -214,8 +220,10 @@ fn check_values(
             // Handles are case-sensitive in the store, so `Sam` would be a second agent beside `sam`.
             is_blank(value) || value.as_str().map(str::trim) == Some(handle.trim())
         } else if key == "display_name" {
-            // Mentions resolve against display names, so another name would capture them.
-            names(value, &[handle, &scope.display_name])
+            // Mentions resolve against display names, so any other name would capture them. That
+            // includes the member's own, which they chose when they joined: it may match the hub
+            // owner or another agent.
+            names(value, &[handle])
         } else if key == "source" {
             // `web` is the app's message source; `hypothesis` is unmeasured goal evidence.
             names(value, &["web", "hypothesis"])
@@ -268,6 +276,7 @@ async fn row_project(store: &dyn BridgeStore, row: Row, id: &str) -> BridgeResul
         Row::Goal => store.get_goal(id).await?.map(|r| r.project_slug),
         Row::Autopilot => store.get_autopilot_rule(id).await?.map(|r| r.project_slug),
         Row::Run => store.get_dispatch_run(id).await?.map(|r| r.project_slug),
+        Row::Route => store.get_session_route(id).await?.map(|r| r.project_slug),
         Row::Verification => store
             .get_verification_run(id)
             .await?
@@ -336,7 +345,9 @@ async fn reached_projects(
                 });
                 (row, is_anchor)
             };
-            let Some(row) = row else { continue };
+            let Some(row) = row.filter(|_| !is_no_trigger(key, value)) else {
+                continue;
+            };
             let values = match value {
                 Value::Array(many) => many.iter().collect(),
                 one => vec![one],
@@ -363,6 +374,56 @@ async fn reached_projects(
     Ok((projects, anchored))
 }
 
+/// Holds a turn the hub owner didn't start to `projects`. Unlike a member's request, it keeps the
+/// agent's own permissions there.
+///
+/// A list or stream rule checks only what the request names; its handler has to filter what it
+/// returns through [`crate::reach`].
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] when the request reaches outside `projects` or `projects` is
+/// empty, or a store error.
+pub async fn authorize_held_turn(
+    store: &dyn BridgeStore,
+    projects: &BTreeSet<String>,
+    access: MemberAccess,
+    fields: &[(String, Value)],
+) -> BridgeResult<()> {
+    // Lists that name no project would pass the checks below and still show the agent roster.
+    if projects.is_empty() {
+        return Err(BridgeError::Forbidden);
+    }
+    // A match on the hub-wide dedup key returns the other message, whichever project holds it.
+    if fields
+        .iter()
+        .any(|(key, value)| key == "external_ref" && !is_blank(value))
+    {
+        return Err(BridgeError::Forbidden);
+    }
+    let from = match access {
+        MemberAccess::Project(from, _) => from,
+        _ => ProjectFrom::Named,
+    };
+    let is_list = matches!(access, MemberAccess::MemberProjects(_));
+    let named: Vec<_> = fields
+        .iter()
+        .filter(|(key, value)| !(is_list && is_no_milestone(key, value)))
+        .cloned()
+        .collect();
+    let (reached, anchored) = reached_projects(store, from, &named).await?;
+    let allowed = match access {
+        MemberAccess::OwnData | MemberAccess::MemberProjects(_) => true,
+        MemberAccess::Project(..) => anchored,
+        // The git, merge and verify tools: each has to say which project, one way or another.
+        MemberAccess::OwnerOnly => !reached.is_empty(),
+    };
+    if allowed && reached.iter().all(|project| projects.contains(project)) {
+        Ok(())
+    } else {
+        Err(BridgeError::Forbidden)
+    }
+}
+
 /// Lets a member's request through only if `access` opens it to them.
 ///
 /// `handle` is the token's agent handle and `locked` lists fields this operation may not set.
@@ -383,11 +444,11 @@ pub async fn authorize_member(
 ) -> BridgeResult<()> {
     let allowed = match access {
         MemberAccess::OwnData => {
-            check_values(handle, scope, fields, locked, &[])?;
+            check_values(handle, fields, locked, &[])?;
             true
         }
         MemberAccess::Project(from, needed) => {
-            check_values(handle, scope, fields, locked, &[])?;
+            check_values(handle, fields, locked, &[])?;
             let (projects, anchored) = reached_projects(store, from, fields).await?;
             let mut projects = projects.into_iter();
             match (anchored, projects.next(), projects.next()) {
@@ -396,7 +457,7 @@ pub async fn authorize_member(
             }
         }
         MemberAccess::MemberProjects(needed) => {
-            check_values(handle, scope, fields, locked, LIST_FILTER_KEYS)?;
+            check_values(handle, fields, locked, LIST_FILTER_KEYS)?;
             let named: Vec<_> = fields
                 .iter()
                 .filter(|(key, value)| !is_no_milestone(key, value))

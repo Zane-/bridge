@@ -91,6 +91,10 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         SqliteStore::open(&cfg.db_path)
             .with_context(|| format!("failed to open SQLite DB '{}'", cfg.db_path.display()))?,
     );
+    // Before anything posts: projects naming no repo share the default one.
+    store
+        .set_default_repo(cfg.github.default_repo.clone())
+        .await?;
     let store_dyn: Arc<dyn BridgeStore> = store;
 
     if cfg.dev_no_auth {
@@ -180,6 +184,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_dispatch_baseline(dispatch_baseline.clone());
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
+    let state_for_work_queue = state.clone();
     let router = build_router(state);
 
     let listener = TcpListener::bind(&bind_addr)
@@ -261,6 +266,21 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         let hour = args.daily_report_hour;
         bridge_handles.push(tokio::spawn(async move {
             crate::daily_report::run_daily_report_worker(report_store, hour, report_rx).await;
+        }));
+    }
+
+    {
+        let health_store = Arc::clone(&store_dyn);
+        let health_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::health_watchdog::run_health_watchdog(health_store, health_rx).await;
+        }));
+    }
+
+    {
+        let queue_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::work_queue::run_work_queue(state_for_work_queue, queue_rx).await;
         }));
     }
 

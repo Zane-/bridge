@@ -7,16 +7,17 @@ use axum::routing::{get, post};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
-use crate::assets;
 use crate::auth::{auth_middleware, clear_session, create_session};
 use crate::routes::api_router;
 use crate::state::AppState;
+use crate::{assets, join};
 
 /// Constructs the full Bridge HTTP/SSE/MCP Axum router.
 ///
 /// Public unauthenticated routes are strictly limited to:
 /// - `GET /health`
 /// - `POST /api/auth/session` and `DELETE /api/auth/session` (web `HttpOnly` session login/logout)
+/// - `POST /api/invites/preview` and `POST /api/invites/redeem` (the invite code is the credential)
 /// - Embedded UI static assets and SPA fallback
 ///
 /// Every other `/api/*` endpoint and `/mcp` (`POST`, `GET`, `DELETE`) is wrapped by
@@ -28,6 +29,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/auth/session",
             post(create_session).delete(clear_session),
         )
+        .route("/api/invites/preview", post(join::preview_invite))
+        .route("/api/invites/redeem", post(join::redeem_invite))
         .route("/", get(assets::index_html))
         .with_state(state.clone());
 

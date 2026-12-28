@@ -393,6 +393,79 @@ export interface CreatedToken {
   plaintext: string;
 }
 
+export type MemberRole = 'viewer' | 'contributor' | 'admin';
+
+export interface ProjectMembership {
+  member_id: string;
+  project_slug: string;
+  role: MemberRole;
+}
+
+export interface MemberSummary {
+  id: string;
+  display_name: string;
+  created_at: string;
+  revoked_at?: string | null;
+  projects: ProjectMembership[];
+  agent_ids: string[];
+}
+
+export interface ProjectInvite {
+  id: string;
+  project_slug: string;
+  role: MemberRole;
+  code_prefix: string;
+  created_by: string;
+  created_at: string;
+  expires_at: string;
+  revoked_at?: string | null;
+  redeemed_at?: string | null;
+}
+
+export interface CreatedInvite {
+  invite: ProjectInvite;
+  code: string;
+}
+
+export interface DelegationGrant {
+  member_id: string;
+  project_slug: string;
+  created_at: string;
+}
+
+export interface InvitePreview {
+  project_slug: string;
+  project_name: string;
+  role: MemberRole;
+  expires_at: string;
+}
+
+export interface RedeemedInvite {
+  project_slug: string;
+  role: MemberRole;
+  handle: string;
+  token: string;
+}
+
+export interface MyAccount {
+  agent_id: string;
+  role: AgentRole;
+  /** The token this session signed in with. */
+  current_token_id: string | null;
+  /** `null` for the hub owner. */
+  member: {
+    id: string;
+    display_name: string;
+    projects: ProjectMembership[];
+    tokens: TokenRecord[];
+  } | null;
+}
+
+export interface CreatedAgentToken {
+  record: TokenRecord;
+  token: string;
+}
+
 export type SessionState = 'idle' | 'working' | 'needs_input' | 'done' | 'failed' | 'paused';
 
 export type PermissionProfile = 'read_review_reply' | 'worktree_edit';
@@ -411,6 +484,20 @@ export interface DispatchControl {
   paused: boolean;
   updated_at: string;
   updated_by?: string | null;
+}
+
+export interface WorkQueueStatus {
+  /** The running shift, or null once it has reached its stop time. */
+  shift: { id: string; stop_at: string; started_at: string; started_by: string } | null;
+  /** Why nothing can be handed out on this hub. */
+  blocked: string | null;
+  handouts: {
+    id: string;
+    shift_id: string;
+    item_id: string;
+    agent_id: string;
+    state: 'open' | 'finished' | 'returned';
+  }[];
 }
 
 export interface AgentDispatchSettings {

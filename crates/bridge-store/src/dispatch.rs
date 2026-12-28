@@ -4,14 +4,16 @@
 use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    UpdateDispatchRunWorkspace, UsdCost, now_rfc3339,
+    DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, MessageSource, Origin,
+    PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent,
+    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsdCost,
+    WORK_BUSY_CLAIM_REASON, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
 
+use crate::claim_guards;
 use crate::helpers::{
     decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64,
 };
@@ -289,6 +291,36 @@ pub(crate) fn set_dispatch_cursor(
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_control cursor", &err))?;
     get_dispatch_control(conn)
+}
+
+pub(crate) fn get_runner_cursor(conn: &Connection, agent_id: &str) -> BridgeResult<Option<i64>> {
+    conn.query_row(
+        "SELECT cursor_seq FROM runner_cursors WHERE agent_id = ?1",
+        params![agent_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query runner cursor", &err))
+}
+
+pub(crate) fn set_runner_cursor(
+    conn: &Connection,
+    agent_id: &str,
+    cursor_seq: i64,
+) -> BridgeResult<()> {
+    let agent_id = require_non_empty("agent_id", agent_id)?;
+    if cursor_seq < 0 {
+        return Err(BridgeError::InvalidInput(
+            "cursor_seq must be non-negative".to_string(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO runner_cursors (agent_id, cursor_seq) VALUES (?1, ?2)
+         ON CONFLICT(agent_id) DO UPDATE SET cursor_seq = excluded.cursor_seq",
+        params![agent_id, cursor_seq],
+    )
+    .map_err(|err| map_sqlite_err("upsert runner cursor", &err))?;
+    Ok(())
 }
 
 fn row_to_agent_settings(row: &Row<'_>) -> BridgeResult<AgentDispatchSettings> {
@@ -984,9 +1016,12 @@ enum RouteClaimSlot {
     Busy(Box<SessionRoute>),
 }
 
+/// Takes the route for a turn serving `audience` (its origin as JSON). A CLI session remembers
+/// what it read, so once the hub has members it is only resumed for the same people.
 fn acquire_route_slot(
     tx: &rusqlite::Transaction<'_>,
     claim: &NormalizedClaim,
+    audience: &str,
     now: &str,
 ) -> BridgeResult<RouteClaimSlot> {
     let existing = fetch_route_by_key(tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
@@ -995,24 +1030,37 @@ fn acquire_route_slot(
             Ok(RouteClaimSlot::Busy(Box::new(route)))
         }
         Some(route) => {
-            let (next_session_id, next_turns, next_reset_at) =
-                if claim.force_rotate || route.session_id.trim().is_empty() {
-                    (
-                        claim.preassigned.clone().unwrap_or_default(),
-                        0_i64,
-                        if claim.force_rotate {
-                            Some(now.to_string())
-                        } else {
-                            route.reset_at.clone()
-                        },
-                    )
-                } else {
-                    (
-                        route.session_id.clone(),
-                        route.turn_count,
-                        route.reset_at.clone(),
-                    )
-                };
+            let served: Option<String> = tx
+                .query_row(
+                    "SELECT session_origin_json FROM session_routes WHERE id = ?1",
+                    params![route.id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| map_sqlite_err("read route session origin", &err))?;
+            let empty = route.session_id.trim().is_empty();
+            let same_people = served.as_deref() == Some(audience);
+            let rotate = claim.force_rotate
+                || (!empty && !same_people && crate::delegation::has_members(tx)?);
+            let (next_session_id, next_turns, next_reset_at, next_served) = if rotate || empty {
+                (
+                    claim.preassigned.clone().unwrap_or_default(),
+                    0_i64,
+                    if rotate {
+                        Some(now.to_string())
+                    } else {
+                        route.reset_at.clone()
+                    },
+                    Some(audience),
+                )
+            } else {
+                (
+                    route.session_id.clone(),
+                    route.turn_count,
+                    route.reset_at.clone(),
+                    // Without members a session may be shared, and is marked as such.
+                    same_people.then_some(audience),
+                )
+            };
             let next_cwd = if claim.cwd.is_empty() {
                 route.cwd.clone()
             } else {
@@ -1023,7 +1071,8 @@ fn acquire_route_slot(
                 "UPDATE session_routes
                  SET reply_channel = ?1, runtime = ?2, session_id = ?3, cwd = ?4,
                      worktree_branch = ?5, state = 'working', permission_profile = ?6,
-                     turn_count = ?7, last_error = NULL, updated_at = ?8, reset_at = ?9
+                     turn_count = ?7, last_error = NULL, updated_at = ?8, reset_at = ?9,
+                     session_origin_json = ?11
                  WHERE id = ?10",
                 params![
                     claim.reply_channel,
@@ -1036,6 +1085,7 @@ fn acquire_route_slot(
                     now,
                     next_reset_at,
                     route.id,
+                    next_served,
                 ],
             )
             .map_err(|err| map_sqlite_err("update route for claim_dispatch", &err))?;
@@ -1049,8 +1099,8 @@ fn acquire_route_slot(
                     id, agent_id, project_slug, scope_key, reply_channel, runtime,
                     session_id, cwd, worktree_branch, state, permission_profile, turn_count,
                     consecutive_agent_turns, last_dispatched_seq, last_error,
-                    created_at, updated_at, reset_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'working', ?10, 0, 0, 0, NULL, ?11, ?11, NULL)",
+                    created_at, updated_at, reset_at, session_origin_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'working', ?10, 0, 0, 0, NULL, ?11, ?11, NULL, ?12)",
                 params![
                     new_id,
                     claim.agent_id,
@@ -1063,6 +1113,7 @@ fn acquire_route_slot(
                     claim.worktree_branch,
                     claim.permission_profile.as_str(),
                     now,
+                    audience,
                 ],
             )
             .map_err(|err| map_sqlite_err("insert route for claim_dispatch", &err))?;
@@ -1071,11 +1122,52 @@ fn acquire_route_slot(
     }
 }
 
+/// Why this turn may not start as asked, if anything. A refusal leaves the route untouched.
+fn refusal(
+    conn: &Connection,
+    claim: &NormalizedClaim,
+    coalesced_seqs: &[i64],
+    origin: Option<&Origin>,
+) -> BridgeResult<Option<&'static str>> {
+    let edits = claim.permission_profile == PermissionProfile::WorktreeEdit;
+    // Refused rather than silently downgraded, so the dispatcher prepares a talk workspace and a
+    // dispatcher that doesn't know the reason runs nothing.
+    if edits && !crate::delegation::may_work(conn, &claim.agent_id, &claim.project_slug, origin)? {
+        return Ok(Some(TALK_ONLY_CLAIM_REASON));
+    }
+    // Budgets bound unattended work: what the owner asks for runs, and still counts.
+    let mut seqs = coalesced_seqs.to_vec();
+    seqs.push(claim.trigger_seq);
+    if claim_guards::member_limit_spent(conn, &claim.agent_id, &claim.project_slug, &seqs)? {
+        return Ok(Some(MEMBER_LIMIT_CLAIM_REASON));
+    }
+    if !claim_guards::owner_asked(conn, &claim.project_slug, &seqs)?
+        && claim_guards::goal_budget_spent(conn, &claim.project_slug, &claim.scope_key, &[])?
+    {
+        return Ok(Some(GOAL_BUDGET_CLAIM_REASON));
+    }
+    if edits
+        && claim_guards::work_is_taken(
+            conn,
+            &claim.agent_id,
+            &claim.project_slug,
+            &claim.scope_key,
+            &seqs,
+        )?
+    {
+        return Ok(Some(WORK_BUSY_CLAIM_REASON));
+    }
+    Ok(None)
+}
+
 /// Record-first atomic dispatch claim:
 /// 1. Rejects if global dispatcher is paused.
 /// 2. Upserts or loads the route for `(agent_id, project_slug, scope_key)` and refuses if already `working`.
 /// 3. Inserts the `dispatch_runs` claim row (protected by `UNIQUE(agent_id, trigger_seq)` when `trigger_seq > 0`).
 /// 4. Transitions the route to `working` (storing pre-assigned `session_id` if cold-starting or rotating).
+///
+/// Before touching the route it also refuses a turn that may not edit, whose goal has spent its
+/// daily turns, or whose PR or item another editing turn is on.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn claim_dispatch(
     conn: &mut Connection,
@@ -1123,25 +1215,24 @@ pub(crate) fn claim_dispatch(
     let origin = crate::origin::for_claim(
         &tx,
         &claim.agent_id,
+        &claim.project_slug,
         claim.trigger_seq,
         &input.coalesced_seqs,
     )?;
-    // Refused rather than silently downgraded, so the dispatcher prepares a talk workspace and a
-    // dispatcher that doesn't know the reason runs nothing.
-    if claim.permission_profile == PermissionProfile::WorktreeEdit
-        && !crate::delegation::may_work(&tx, &claim.agent_id, &claim.project_slug, origin.as_ref())?
-    {
+    if let Some(reason) = refusal(&tx, &claim, &input.coalesced_seqs, origin.as_ref())? {
         tx.commit()
-            .map_err(|err| map_sqlite_err("commit talk-only claim_dispatch tx", &err))?;
+            .map_err(|err| map_sqlite_err("commit refused claim_dispatch tx", &err))?;
         return Ok(ClaimDispatchOutcome {
             claimed: false,
-            reason: Some(TALK_ONLY_CLAIM_REASON.to_string()),
+            reason: Some(reason.to_string()),
             route: None,
             run: None,
         });
     }
 
-    let route_id = match acquire_route_slot(&tx, &claim, &now)? {
+    // `null` for a turn with nobody on record.
+    let audience = encode_json("session_origin_json", &origin)?;
+    let route_id = match acquire_route_slot(&tx, &claim, &audience, &now)? {
         RouteClaimSlot::Acquired(id) => id,
         RouteClaimSlot::Busy(route) => {
             tx.commit()
@@ -1156,6 +1247,8 @@ pub(crate) fn claim_dispatch(
     };
 
     let origin_json = crate::origin::encode(origin.as_ref())?;
+    let coalesced_seqs_json = serde_json::to_string(&input.coalesced_seqs)
+        .map_err(|err| BridgeError::Storage(format!("encode batched messages: {err}")))?;
 
     let run_id = format!("drun-{}", Uuid::new_v4());
     tx.execute(
@@ -1164,9 +1257,9 @@ pub(crate) fn claim_dispatch(
             trigger_source, trigger_author_id, trigger_author_role, state,
             worker_id, summary, error, started_at, finished_at,
             reply_channel, permission_profile, runtime, streams_events, worktree_branch,
-            origin_json
+            origin_json, coalesced_seqs_json
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL,
-                   ?12, ?13, ?14, ?15, ?16, ?17)",
+                   ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             run_id,
             route_id,
@@ -1185,6 +1278,7 @@ pub(crate) fn claim_dispatch(
             i64::from(claim.streams_events),
             claim.worktree_branch,
             origin_json,
+            coalesced_seqs_json,
         ],
     )
     .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;
@@ -1203,6 +1297,20 @@ pub(crate) fn claim_dispatch(
         route: Some(route),
         run: Some(run),
     })
+}
+
+/// Whether a later run has claimed the route since `run_id` did, as happens when the route is
+/// reset or the run retired. The route, and its record of whom the session served, then belong to
+/// the later run, so the overtaken one must leave it alone.
+fn overtaken(conn: &Connection, route_id: &str, run_id: &str) -> BridgeResult<bool> {
+    let latest: String = conn
+        .query_row(
+            "SELECT id FROM dispatch_runs WHERE route_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![route_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("read latest run for route", &err))?;
+    Ok(latest != run_id)
 }
 
 pub(crate) fn update_dispatch_run_workspace(
@@ -1243,6 +1351,12 @@ pub(crate) fn update_dispatch_run_workspace(
     let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
+    // An error, not the route: the caller would adopt the later run's session from it.
+    if overtaken(&tx, &route.id, &run_id)? {
+        return Err(BridgeError::Conflict(format!(
+            "dispatch run '{run_id}' was overtaken by a later run on its route"
+        )));
+    }
 
     let worktree_branch = input
         .worktree_branch
@@ -1359,6 +1473,15 @@ pub(crate) fn complete_dispatch_run(
     let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
+
+    // The run's own record is complete; an overtaken run changes nothing on the route.
+    if overtaken(&tx, &route.id, &run_id)? {
+        let updated_run = fetch_run_by_id(&tx, &run_id)?
+            .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit overtaken complete_dispatch_run tx", &err))?;
+        return Ok((updated_run, route, events));
+    }
 
     let next_session_id = if input.clear_session_id {
         String::new()
@@ -1512,6 +1635,13 @@ pub(crate) fn retire_stale_dispatch_runs(
     if let Some(aid) = agent {
         where_clause.push_str(" AND LOWER(agent_id) = LOWER(?)");
         filter_values.push(Value::Text(aid));
+    } else {
+        // Members' agents run on their own machines, so whoever is restarting can't have
+        // orphaned their turns. Each of those runners retires its own by name.
+        where_clause.push_str(
+            " AND LOWER(agent_id) NOT IN (SELECT LOWER(agent_id) FROM api_tokens
+               WHERE member_id IS NOT NULL AND revoked_at IS NULL)",
+        );
     }
 
     let route_ids: Vec<String> = {

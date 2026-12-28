@@ -1,14 +1,16 @@
 //! REST handlers for the Auto-Routing Session Dispatcher (active waiters, server-owned session
 //! routes, pause control, and record-first dispatch claims).
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchModelCatalogResponse,
-    DispatchRouteFilter, DispatchRun, DispatchRunState, MessageSource, PermissionProfile,
-    ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunUsage, SessionRoute, SessionState,
-    UpdateDispatchRunWorkspace, normalize_model_overrides,
+    DispatchRouteFilter, DispatchRun, DispatchRunState, MemberRole, MessageSource,
+    PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ReadMessagesFilter,
+    RunUsage, SessionRoute, SessionState, UpdateDispatchRunWorkspace, normalize_model_overrides,
     validate_model_overrides_against_catalog,
 };
 use bridge_mcp::McpCaller;
@@ -32,18 +34,79 @@ pub struct DispatchFilterQuery {
     pub limit: Option<usize>,
 }
 
+/// The lowercased handles a member's runner may act for and see, or `None` for the hub owner.
+async fn member_agents(
+    state: &AppState,
+    caller: &McpCaller,
+) -> ApiResult<Option<BTreeSet<String>>> {
+    let Some(member) = caller.member.as_deref() else {
+        return Ok(None);
+    };
+    let tokens = state.store.list_tokens().await?;
+    Ok(Some(
+        tokens
+            .into_iter()
+            .filter(|t| t.revoked_at.is_none())
+            .filter(|t| t.member_id.as_deref() == Some(member.member_id.as_str()))
+            .map(|t| t.agent_id.to_ascii_lowercase())
+            .collect(),
+    ))
+}
+
+/// Whether `agent_id` is one of `own`, where `None` stands for every agent.
+fn is_own(own: Option<&BTreeSet<String>>, agent_id: &str) -> bool {
+    own.is_none_or(|own| own.contains(&agent_id.to_ascii_lowercase()))
+}
+
+/// What a member's runner reads from a project's settings. Verification commands and their
+/// environment, auto-merge, who edited the row and other agents' models stay with the owner.
+/// Every field is listed, so a new one has to be decided here.
+fn member_project_settings(
+    own: Option<&BTreeSet<String>>,
+    settings: ProjectDispatchSettings,
+) -> ProjectDispatchSettings {
+    ProjectDispatchSettings {
+        project_slug: settings.project_slug,
+        enabled: settings.enabled,
+        allow_agent_worktree_edit: settings.allow_agent_worktree_edit,
+        max_permission_profile: settings.max_permission_profile,
+        allowed_agents: settings.allowed_agents,
+        lead_agent: settings.lead_agent,
+        model_overrides: settings
+            .model_overrides
+            .map(|mut overrides| {
+                overrides.retain(|agent, _| is_own(own, agent));
+                overrides
+            })
+            .filter(|overrides| !overrides.is_empty()),
+        auto_merge: None,
+        verify_suites: None,
+        updated_at: None,
+        updated_by: None,
+        local: None,
+    }
+}
+
 /// `GET /api/dispatch/status`
+///
+/// A member sees their own agents only, the settings that apply to them, and their own cursor.
 pub async fn get_dispatch_status(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<DispatchFilterQuery>,
 ) -> ApiResult<Json<Value>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project = clean_opt(query.project);
     let agent_id = clean_opt(query.agent_id);
-    let control = state.store.get_dispatch_control().await?;
-    let waiters = state.store.list_active_waiters(agent_id.as_deref()).await?;
-    let routes = state
+    let own = member_agents(&state, &caller).await?;
+    let mut control = state.store.get_dispatch_control().await?;
+    if own.is_some() {
+        control.updated_at = String::new();
+        control.updated_by = None;
+        control.cursor_seq = state.store.get_runner_cursor(&caller.agent_id).await?;
+    }
+    let mut waiters = state.store.list_active_waiters(agent_id.as_deref()).await?;
+    let mut routes = state
         .store
         .list_session_routes(DispatchRouteFilter {
             project_slug: project.clone(),
@@ -51,7 +114,7 @@ pub async fn get_dispatch_status(
             scope_key: clean_opt(query.scope_key),
         })
         .await?;
-    let recent_runs = state
+    let mut recent_runs = state
         .store
         .list_dispatch_runs(
             project.as_deref(),
@@ -59,12 +122,31 @@ pub async fn get_dispatch_status(
             query.limit.unwrap_or(40),
         )
         .await?;
-    let agent_settings = state.store.list_agent_dispatch_settings().await?;
-    let project_settings = state
-        .dispatch_baseline
-        .annotate(state.store.list_project_dispatch_settings().await?);
+    let mut agent_settings = state.store.list_agent_dispatch_settings().await?;
+    let mut project_settings = state.store.list_project_dispatch_settings().await?;
+    // The people the owner's dispatcher takes work from besides the owner. A member's own
+    // dispatcher takes it from that member only, so it gets none.
+    let mut teammates = Vec::new();
+    if own.is_some() {
+        let own = own.as_ref();
+        let reach = caller.reach(MemberRole::Contributor);
+        waiters.retain(|w| is_own(own, &w.agent_id));
+        routes.retain(|r| is_own(own, &r.agent_id) && reach.includes(&r.project_slug));
+        recent_runs.retain(|r| is_own(own, &r.agent_id) && reach.includes(&r.project_slug));
+        agent_settings.retain(|s| is_own(own, &s.agent_id));
+        project_settings.retain(|s| reach.includes(&s.project_slug));
+        project_settings = project_settings
+            .into_iter()
+            .map(|s| member_project_settings(own, s))
+            .collect();
+    } else {
+        // The baseline is read from the owner's `dispatch.toml`, so only the owner gets it.
+        project_settings = state.dispatch_baseline.annotate(project_settings);
+        teammates = state.store.list_member_sign_in_handles().await?;
+    }
 
     Ok(Json(json!({
+        "teammates": teammates,
         "control": control,
         "waiters": waiters,
         "routes": routes,
@@ -219,6 +301,15 @@ pub async fn set_dispatch_cursor(
 ) -> ApiResult<Json<DispatchControl>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if caller.member.is_some() {
+        state
+            .store
+            .set_runner_cursor(&caller.agent_id, body.cursor_seq)
+            .await?;
+        let mut control = state.store.get_dispatch_control().await?;
+        control.cursor_seq = Some(body.cursor_seq);
+        return Ok(Json(control));
+    }
     let control = state.store.set_dispatch_cursor(body.cursor_seq).await?;
     Ok(Json(control))
 }
@@ -235,9 +326,11 @@ pub async fn list_waiters(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<WaitersQuery>,
 ) -> ApiResult<Json<Vec<ActiveWaiter>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let agent = clean_opt(query.agent_id);
-    let waiters = state.store.list_active_waiters(agent.as_deref()).await?;
+    let own = member_agents(&state, &caller).await?;
+    let mut waiters = state.store.list_active_waiters(agent.as_deref()).await?;
+    waiters.retain(|w| is_own(own.as_ref(), &w.agent_id));
     Ok(Json(waiters))
 }
 
@@ -370,16 +463,53 @@ pub struct ClaimDispatchRequest {
     pub streams_events: bool,
 }
 
+/// Replaces what a member's runner says about its trigger with what the hub recorded. The author
+/// lands on the run and holds that handle hub-wide, so it can't be free text. With no message,
+/// only the member's own handles may be named.
+async fn verify_member_trigger(
+    state: &AppState,
+    own: &BTreeSet<String>,
+    body: &mut ClaimDispatchRequest,
+) -> ApiResult<()> {
+    if body.trigger_seq == 0 {
+        if !is_own(Some(own), body.trigger_author_id.trim())
+            || body.trigger_author_role == Some(AgentRole::Admin)
+        {
+            return Err(ApiError(BridgeError::Forbidden));
+        }
+        return Ok(());
+    }
+    let message = state
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some(body.project_slug.clone()),
+            since: Some(body.trigger_seq.saturating_sub(1)),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await?
+        .into_iter()
+        .find(|message| message.seq == body.trigger_seq)
+        .ok_or(ApiError(BridgeError::Forbidden))?;
+    body.trigger_author_id = message.author_id;
+    body.trigger_author_role = message.author_role;
+    body.trigger_source = message.source;
+    Ok(())
+}
+
 /// `POST /api/dispatch/claim`
 pub async fn claim_dispatch(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
-    Json(body): Json<ClaimDispatchRequest>,
+    Json(mut body): Json<ClaimDispatchRequest>,
 ) -> ApiResult<Json<ClaimDispatchOutcome>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     if !body.agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
         return Err(ApiError(BridgeError::Forbidden));
+    }
+    if let Some(own) = member_agents(&state, &caller).await? {
+        verify_member_trigger(&state, &own, &mut body).await?;
     }
     let outcome = state
         .store
@@ -565,7 +695,11 @@ pub async fn daily_count(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<DailyCountQuery>,
 ) -> ApiResult<Json<Value>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
+    let own = member_agents(&state, &caller).await?;
+    if !is_own(own.as_ref(), &query.agent_id) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
     let count = state
         .store
         .count_daily_dispatch_runs(&query.agent_id, &query.since)

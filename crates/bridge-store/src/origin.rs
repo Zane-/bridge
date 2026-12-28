@@ -3,7 +3,12 @@
 //! Everything here reads hub records: who owns the author's handle, and which run a dispatched
 //! session is serving. Requests carry no origin of their own.
 
-use bridge_core::{BridgeResult, MessageSource, Origin};
+use bridge_core::{
+    AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActingSession,
+    BridgeResult, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MessageSource, Origin, SYSTEM_AUTHOR_ID,
+    WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::helpers::{decode_json, encode_json, map_sqlite_err};
@@ -22,17 +27,23 @@ pub(crate) fn member_of(conn: &Connection, handle: &str) -> BridgeResult<Option<
     .map_err(|err| map_sqlite_err("look up handle owner", &err))
 }
 
-/// What a session serving `origin` says as `handle`: a member's agent adds its member. The owner's
-/// agents add nobody, so a member's request stays theirs when it is passed back.
+/// What a session serving `origin` says as `handle`: a member's agent adds its member, even when
+/// nobody else is on record. The owner's agents add nobody, so a member's request stays theirs
+/// when it is passed back.
 fn carried_by(
     conn: &Connection,
     handle: &str,
     origin: Option<Origin>,
 ) -> BridgeResult<Option<Origin>> {
-    let member = member_of(conn, handle)?;
-    Ok(origin.map(|origin| match member {
-        Some(member) => origin.through_member(member),
-        None => origin,
+    let Some(member) = member_of(conn, handle)? else {
+        return Ok(origin);
+    };
+    Ok(Some(match origin {
+        Some(origin) => origin.through_member(member),
+        None => Origin {
+            unrecorded: true,
+            ..Origin::member(member)
+        },
     }))
 }
 
@@ -99,11 +110,101 @@ fn of_active_runs(conn: &Connection, agent_id: &str) -> BridgeResult<Option<Orig
     Ok(least)
 }
 
+/// Hub messages about one project's own work. Health alerts and daily reports aren't listed,
+/// because they can quote other projects.
+const OWN_WORK_REFS: [&str; 7] = [
+    WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX,
+    AUTOCLOSE_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_WORK_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
+    GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
+];
+
+/// The member whose review a changes-requested wakeup answers, from the reference autopilot gave
+/// the message.
+fn reviewed_by_member(conn: &Connection, external_ref: &str) -> BridgeResult<Option<String>> {
+    let Some((_, review_id)) = external_ref
+        .strip_prefix(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)
+        .and_then(|rest| rest.split_once(":creq:"))
+    else {
+        return Ok(None);
+    };
+    let reviewer: Option<String> = conn
+        .query_row(
+            "SELECT reviewer_id FROM reviews WHERE id = ?1",
+            params![review_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("read reviewer behind a wakeup", &err))?;
+    match reviewer {
+        Some(reviewer) => member_of(conn, &reviewer),
+        None => Ok(None),
+    }
+}
+
+/// Whom `session` is acting for.
+pub(crate) fn of_session(
+    conn: &Connection,
+    session: &ActingSession,
+) -> BridgeResult<Option<Origin>> {
+    let source = if session.dispatched {
+        MessageSource::Dispatched
+    } else {
+        MessageSource::Mcp
+    };
+    for_new_message(conn, &session.agent_id, source, session.run_id.as_deref())
+}
+
+/// The origin of a hub message that `actor`'s own action caused. It keeps the access of `base`
+/// unless a member is behind the action, whose turn it then is, with nobody vouching for the rest.
+pub(crate) fn caused_by(base: Option<Origin>, actor: Option<Origin>) -> Option<Origin> {
+    match actor {
+        Some(actor) if !actor.member_ids.is_empty() => Origin::least(None, Some(actor)),
+        _ => base,
+    }
+}
+
+/// The origin of a message the hub generated itself, such as a wakeup: the hub owner's, when it is
+/// about a project's own work and no member has ever been on that project or one sharing its
+/// repository or checkout, so nobody else can have had a hand in it. Otherwise unrecorded, naming
+/// the member whose review it answers.
+pub(crate) fn for_hub_message(
+    conn: &Connection,
+    project_slug: &str,
+    author_id: &str,
+    external_ref: Option<&str>,
+) -> BridgeResult<Option<Origin>> {
+    let own_work = author_id == SYSTEM_AUTHOR_ID
+        && external_ref.is_some_and(|r| OWN_WORK_REFS.iter().any(|prefix| r.starts_with(prefix)));
+    if !own_work {
+        return Ok(None);
+    }
+    if let Some(member) = external_ref
+        .map(|r| reviewed_by_member(conn, r))
+        .transpose()?
+        .flatten()
+    {
+        return Ok(caused_by(None, Some(Origin::member(member))));
+    }
+    let shared: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_projects WHERE project_slug = LOWER(?1))",
+            params![project_slug],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check shared project", &err))?;
+    Ok((!shared).then(Origin::owner))
+}
+
 /// The origin to record on a new message.
 ///
 /// A dispatched session speaks for whoever started the turn it is serving, and never for more
 /// than the person who owns its handle. A direct post is from that person. Hub-generated and
-/// externally mirrored messages have no person behind them that the hub can verify.
+/// externally mirrored messages have no person behind them that the hub can verify, though a
+/// member who posts one under their own handle is still on record.
 pub(crate) fn for_new_message(
     conn: &Connection,
     author_id: &str,
@@ -111,9 +212,9 @@ pub(crate) fn for_new_message(
     session_run_id: Option<&str>,
 ) -> BridgeResult<Option<Origin>> {
     let session = match (source, session_run_id) {
-        (MessageSource::System | MessageSource::Discord | MessageSource::GitHub, _) => {
-            return Ok(None);
-        }
+        (MessageSource::System, _) => return Ok(None),
+        // A request can claim these sources, so they mustn't hide who sent it.
+        (MessageSource::Discord | MessageSource::GitHub, _) => None,
         (_, Some(run_id)) => of_run(conn, run_id, author_id)?,
         (MessageSource::Dispatched, None) => of_active_runs(conn, author_id)?,
         (MessageSource::Web | MessageSource::Mcp, None) => {
@@ -125,16 +226,29 @@ pub(crate) fn for_new_message(
 }
 
 /// The origin to record on a claimed run: the least of every message that triggered it, carried
-/// by the agent's own person.
+/// by the agent's own person. A message outside `project_slug` counts as unrecorded, so a claim
+/// never reads another project's records.
 pub(crate) fn for_claim(
     conn: &Connection,
     agent_id: &str,
+    project_slug: &str,
     trigger_seq: i64,
     coalesced_seqs: &[i64],
 ) -> BridgeResult<Option<Origin>> {
-    let mut least = of_message(conn, trigger_seq)?;
+    let in_project = |seq: i64| -> BridgeResult<Option<Origin>> {
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT origin_json FROM messages WHERE seq = ?1 AND project_slug = ?2",
+                params![seq, project_slug],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err("read trigger origin", &err))?;
+        decode(raw.flatten())
+    };
+    let mut least = in_project(trigger_seq)?;
     for &seq in coalesced_seqs {
-        least = Origin::least(least, of_message(conn, seq)?);
+        least = Origin::least(least, in_project(seq)?);
     }
     carried_by(conn, agent_id, least)
 }

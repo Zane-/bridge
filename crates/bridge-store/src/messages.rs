@@ -6,9 +6,10 @@ use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole,
     BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
-    ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead,
-    MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
-    WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
+    ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
+    MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, Origin, PostMessage,
+    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -224,6 +225,25 @@ pub(crate) fn insert_session_message_in_tx(
     input: PostMessage,
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
+    insert_in_tx(tx, input, session_run_id, None)
+}
+
+/// [`insert_message_in_tx`] for a hub message that an action by `actor` caused.
+pub(crate) fn insert_caused_message_in_tx(
+    tx: &Connection,
+    input: PostMessage,
+    actor: Option<&Origin>,
+) -> BridgeResult<PostedMessageOutcome> {
+    insert_in_tx(tx, input, None, actor)
+}
+
+#[allow(clippy::too_many_lines)]
+fn insert_in_tx(
+    tx: &Connection,
+    input: PostMessage,
+    session_run_id: Option<&str>,
+    actor: Option<&Origin>,
+) -> BridgeResult<PostedMessageOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let channel = require_non_empty("channel", &input.channel)?.to_string();
     let author_id = require_non_empty("author_id", &input.author_id)?.to_string();
@@ -262,7 +282,13 @@ pub(crate) fn insert_session_message_in_tx(
         None => lookup_verified_token_role(tx, &author_id)?,
     };
 
-    let origin = crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?;
+    let origin = if input.source == MessageSource::System {
+        let base =
+            crate::origin::for_hub_message(tx, &project_slug, &author_id, external_ref.as_deref())?;
+        crate::origin::caused_by(base, actor.cloned())
+    } else {
+        crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?
+    };
     let origin_json = crate::origin::encode(origin.as_ref())?;
 
     let created_at = now_rfc3339();
@@ -342,8 +368,9 @@ pub(crate) fn post_message(
     input: PostMessage,
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
-    // `wakeup:`, `autoclose:`, and `goal-checkin:` refs are reserved for hub-generated messages
-    // (inserted in-transaction by internal store helpers); `autopilot:` / `autopilot-work:` /
+    // `wakeup:`, `autoclose:`, `goal-checkin:` and `work-queue:` refs are reserved for
+    // hub-generated messages (inserted in-transaction by internal store helpers); `autopilot:` /
+    // `autopilot-work:` /
     // `autopilot-health:` are reserved strictly for hub-authored `MessageSource::System` autopilot
     // posts so no external/agent caller can spoof worktree-edit wakeup or health-check
     // classification. `daily-report:` is reserved the same way so nobody can block a day's report.
@@ -364,6 +391,11 @@ pub(crate) fn post_message(
                 "external_ref prefix '{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}' is reserved for Bridge goal check-ins"
             )));
         }
+        if trimmed.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX) {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{WORK_QUEUE_EXTERNAL_REF_PREFIX}' is reserved for the Bridge work queue"
+            )));
+        }
         let is_hub_system_author = input.source == MessageSource::System
             && input
                 .author_id
@@ -375,6 +407,7 @@ pub(crate) fn post_message(
                 AUTOPILOT_WORK_EXTERNAL_REF_PREFIX,
                 AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
                 DAILY_REPORT_EXTERNAL_REF_PREFIX,
+                HEALTH_ALERT_EXTERNAL_REF_PREFIX,
             ] {
                 if trimmed.starts_with(prefix) {
                     return Err(BridgeError::InvalidInput(format!(

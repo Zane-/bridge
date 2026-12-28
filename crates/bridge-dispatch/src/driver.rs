@@ -1,6 +1,7 @@
 //! Runtime drivers (`ClaudeDriver`, `AgyDriver`, `MockDriver`) with honest capability
 //! declarations, stdin-only prompt delivery, strict MCP isolation, and wall-clock timeouts.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -192,6 +193,10 @@ pub struct DriverTurnRequest {
     pub allowed_tools: Vec<String>,
     /// Extra CLI flags.
     pub extra_args: Vec<String>,
+    /// Optional shared per-project `CARGO_TARGET_DIR` injected ONLY for `WorktreeEdit` turns
+    /// on Rust repositories so isolated worktrees share one compiled target cache instead of
+    /// multiplying multi-gigabyte `target/` directories per worktree.
+    pub shared_cargo_target_dir: Option<PathBuf>,
     /// Live hooks: operator cancel signal and stdout line streaming.
     pub hooks: TurnHooks,
 }
@@ -233,6 +238,9 @@ pub struct CommandSpec {
     pub cwd: PathBuf,
     /// Prompt written strictly to child `stdin`.
     pub stdin_prompt: String,
+    /// Explicit non-secret environment variables injected after clearing the parent environment
+    /// (for example, shared `CARGO_TARGET_DIR` for isolated Rust worktrees).
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 /// Runtime-agnostic contract for invoking an agent CLI on one routed turn.
@@ -442,11 +450,22 @@ impl ClaudeDriver {
 
         push_extra_args_filtering_effort(&mut args, &req.extra_args, effort_override.is_some());
 
+        let mut env_overrides = BTreeMap::new();
+        if req.permission_profile == PermissionProfile::WorktreeEdit
+            && let Some(ref target_dir) = req.shared_cargo_target_dir
+        {
+            let target_str = target_dir.to_string_lossy().to_string();
+            args.push("--add-dir".to_string());
+            args.push(target_str.clone());
+            env_overrides.insert("CARGO_TARGET_DIR".to_string(), target_str);
+        }
+
         Ok(CommandSpec {
             program: self.binary.clone(),
             args,
             cwd: req.cwd.clone(),
             stdin_prompt: req.prompt.clone(),
+            env_overrides,
         })
     }
 }
@@ -574,15 +593,16 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
 
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns.
 /// Confines file reads/writes strictly to the isolated git worktree `cwd` (plus its linked
-/// `.git` common dir when provided so `git add`/`commit`/`push` succeed), enables the
-/// `bridge-dispatched-edit` MCP server, allows local build/test and `bridge/*` branch push
-/// commands, and hard-denies raw shells (`bash`/`sh`), `cat`, `gh pr merge`, secrets,
+/// `.git` common dir and any explicit `extra_rw_dirs` such as a shared `CARGO_TARGET_DIR`),
+/// enables the `bridge-dispatched-edit` MCP server, allows local build/test and `bridge/*` branch
+/// push commands, and hard-denies raw shells (`bash`/`sh`), `cat`, `gh pr merge`, secrets,
 /// main-branch pushes, force-pushes, `launchctl`, and web fetches.
 #[must_use]
-pub fn build_agy_worktree_edit_settings_json_with_options(
+pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
     cwd: &Path,
     git_common_dir: Option<&Path>,
     _allow_approval_gated_merge: bool,
+    extra_rw_dirs: &[&Path],
 ) -> String {
     let cwd_str = cwd.to_string_lossy();
     let env_path = cwd.join(".env");
@@ -716,6 +736,11 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
             ));
         }
     }
+    for extra_dir in extra_rw_dirs {
+        let dir_str = extra_dir.to_string_lossy();
+        allow.push(format!("read_file({dir_str})"));
+        allow.push(format!("write_file({dir_str})"));
+    }
     json!({
         "agentMode": "",
         "toolPermission": "request-review",
@@ -727,6 +752,22 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         }
     })
     .to_string()
+}
+
+/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
+/// without extra read-write cache directories.
+#[must_use]
+pub fn build_agy_worktree_edit_settings_json_with_options(
+    cwd: &Path,
+    git_common_dir: Option<&Path>,
+    allow_approval_gated_merge: bool,
+) -> String {
+    build_agy_worktree_edit_settings_json_with_extra_dirs(
+        cwd,
+        git_common_dir,
+        allow_approval_gated_merge,
+        &[],
+    )
 }
 
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
@@ -848,10 +889,17 @@ impl AgyDriver {
             args.push("--add-dir".to_string());
             args.push(git_dir.to_string_lossy().to_string());
         }
+        let mut env_overrides = BTreeMap::new();
         if req.permission_profile == PermissionProfile::WorktreeEdit {
             for nm_dir in crate::worktree::resolve_symlinked_node_modules_dirs(&req.cwd) {
                 args.push("--add-dir".to_string());
                 args.push(nm_dir.to_string_lossy().to_string());
+            }
+            if let Some(ref target_dir) = req.shared_cargo_target_dir {
+                let target_str = target_dir.to_string_lossy().to_string();
+                args.push("--add-dir".to_string());
+                args.push(target_str.clone());
+                env_overrides.insert("CARGO_TARGET_DIR".to_string(), target_str);
             }
         }
 
@@ -890,6 +938,7 @@ impl AgyDriver {
             args,
             cwd: req.cwd.clone(),
             stdin_prompt: String::new(),
+            env_overrides,
         })
     }
 }
@@ -922,11 +971,16 @@ impl AgentDriver for AgyDriver {
             PermissionProfile::ReadReviewReply => {
                 build_agy_read_only_settings_json_with_git_dir(&req.cwd, git_common_dir.as_deref())
             }
-            PermissionProfile::WorktreeEdit => build_agy_worktree_edit_settings_json_with_options(
-                &req.cwd,
-                git_common_dir.as_deref(),
-                req.allow_approval_gated_merge,
-            ),
+            PermissionProfile::WorktreeEdit => {
+                let extra_rw: Vec<&Path> =
+                    req.shared_cargo_target_dir.as_deref().into_iter().collect();
+                build_agy_worktree_edit_settings_json_with_extra_dirs(
+                    &req.cwd,
+                    git_common_dir.as_deref(),
+                    req.allow_approval_gated_merge,
+                    &extra_rw,
+                )
+            }
         };
         let mcp_server_name = match req.permission_profile {
             PermissionProfile::ReadReviewReply => "bridge-dispatched",
@@ -1520,6 +1574,9 @@ pub async fn execute_command_spec_with_hooks(
 ) -> Result<String, DriverError> {
     let mut cmd = Command::new(&spec.program);
     configure_sanitized_env(&mut cmd);
+    for (k, v) in &spec.env_overrides {
+        cmd.env(k, v);
+    }
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
@@ -1612,14 +1669,77 @@ pub async fn execute_command_spec_with_hooks(
     };
 
     if !status.success() {
-        let excerpt: String = stderr.trim().chars().take(600).collect();
         return Err(DriverError::NonZeroExit {
             code: status.code(),
-            stderr: excerpt,
+            stderr: failure_detail(&stdout, &stderr),
         });
     }
 
     Ok(stdout)
+}
+
+/// Longest failure text kept on a run.
+const MAX_FAILURE_CHARS: usize = 600;
+
+/// Why a process failed, with secrets masked. The CLIs report refused sign-ins and rate limits on
+/// stdout, often with a silent stderr.
+fn failure_detail(stdout: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let reported = stdout_error(stdout);
+    // JSON output that names no error is the turn's transcript, so only plain text is quoted.
+    let is_plain = !stdout.lines().any(|l| l.trim_start().starts_with('{'));
+    if reported.is_none() && stderr.is_empty() && is_plain {
+        let text = bridge_core::redact_secrets(stdout.trim());
+        let skipped = text.chars().count().saturating_sub(MAX_FAILURE_CHARS);
+        return text.chars().skip(skipped).collect();
+    }
+    let detail = [reported.as_deref().unwrap_or_default(), stderr]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    bridge_core::redact_secrets(&detail)
+        .chars()
+        .take(MAX_FAILURE_CHARS)
+        .collect()
+}
+
+/// The error a CLI put in its JSON output: a Claude `result` marked `is_error`, or a top-level
+/// `error` or `errors`.
+fn stdout_error(stdout: &str) -> Option<String> {
+    let message = |json: &str| -> Option<String> {
+        let value: Value = serde_json::from_str(json.trim()).ok()?;
+        let failed = value.get("is_error").and_then(Value::as_bool) == Some(true);
+        let keys: &[&str] = if failed {
+            &["result", "error", "errors", "subtype"]
+        } else {
+            &["error", "errors"]
+        };
+        keys.iter()
+            .find_map(|key| value.get(key).and_then(error_text))
+    };
+    message(stdout).or_else(|| stdout.lines().rev().find_map(message))
+}
+
+/// Flattens an error given as text, as an object such as
+/// `{"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "…"}`, or as a list of either.
+fn error_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(errors) => errors
+            .iter()
+            .filter_map(error_text)
+            .collect::<Vec<_>>()
+            .join("; "),
+        Value::Object(fields) => ["code", "status", "type", "message"]
+            .iter()
+            .filter_map(|key| fields.get(*key).and_then(error_text))
+            .collect::<Vec<_>>()
+            .join(": "),
+        Value::Null | Value::Bool(_) => String::new(),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
@@ -1637,6 +1757,82 @@ mod mcp_config_tests {
 
         let unnamed = build_bridge_only_mcp_json_for_profile("http://127.0.0.1:7777", "t", profile);
         assert!(!unnamed.contains(DISPATCHED_RUN_HEADER), "{unnamed}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exit_error_tests {
+    use super::{CommandSpec, DriverError, execute_command_spec, failure_detail};
+
+    #[tokio::test]
+    async fn a_failed_exit_keeps_the_error_printed_on_stdout() {
+        let result = r#"{"type":"result","is_error":true,"result":"Please run /login"}"#;
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".to_string(),
+                format!("printf '%s\\n' '{result}'; echo noise >&2; exit 1"),
+            ],
+            cwd: std::env::temp_dir(),
+            stdin_prompt: String::new(),
+            env_overrides: std::collections::BTreeMap::new(),
+        };
+        let err = execute_command_spec(&spec, 30).await.err();
+        assert!(
+            matches!(&err, Some(DriverError::NonZeroExit { stderr, .. })
+                if stderr == "Please run /login\nnoise"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn errors_are_found_in_every_shape_the_clis_print() {
+        for (stdout, expected) in [
+            (
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota hit"}}"#,
+                "429: RESOURCE_EXHAUSTED: Quota hit",
+            ),
+            (
+                r#"{"type":"error","error":{"type":"authentication_error","message":"Bad key"}}"#,
+                "authentication_error: Bad key",
+            ),
+            (r#"{"is_error":true,"error":"No quota"}"#, "No quota"),
+            (
+                r#"{"is_error":true,"subtype":"error_during_execution","errors":["One","Two"]}"#,
+                "One; Two",
+            ),
+            (
+                r#"{"is_error":true,"subtype":"error_during_execution","errors":[]}"#,
+                "error_during_execution",
+            ),
+            ("Please sign in\n", "Please sign in"),
+            ("{\"type\":\"assistant\",\"text\":\"rate limit\"}\nbye", ""),
+        ] {
+            assert_eq!(failure_detail(stdout, ""), expected, "{stdout}");
+        }
+    }
+
+    #[test]
+    fn plain_stdout_is_quoted_from_its_end_and_only_without_stderr() {
+        let stdout = format!("{}\nlast words", "x ".repeat(1_000));
+        let detail = failure_detail(&stdout, "");
+        assert_eq!(detail.chars().count(), 600);
+        assert!(detail.ends_with("last words"), "{detail}");
+        assert_eq!(failure_detail(&stdout, "boom"), "boom");
+    }
+
+    #[test]
+    fn secrets_are_masked_wherever_they_were_printed() {
+        let secret = "ghp_abcdefghijklmnop1234";
+        for (stdout, stderr) in [
+            (format!(r#"{{"error":"bad {secret}"}}"#), String::new()),
+            (format!("bad {secret}"), String::new()),
+            (String::new(), format!("bad {secret}")),
+        ] {
+            let detail = failure_detail(&stdout, &stderr);
+            assert!(detail.starts_with("bad "), "{detail}");
+            assert!(!detail.contains("abcdefghijklmnop"), "{detail}");
+        }
     }
 }
 

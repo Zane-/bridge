@@ -14,12 +14,14 @@ pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
 pub mod origin;
+pub mod pr_refs;
 pub mod runs;
 pub mod skill;
 pub mod store;
 pub mod time;
 pub mod types;
 pub mod verify;
+pub mod work_queue;
 
 pub use auth::{
     INVITE_PREFIX, TOKEN_PREFIX, extract_mentions, generate_invite_code, generate_token,
@@ -86,6 +88,7 @@ pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
 pub use origin::Origin;
+pub use pr_refs::extract_pr_numbers;
 pub use runs::{
     AgentActivity, AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS,
     MAX_STEER_CHARS, RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate,
@@ -105,16 +108,18 @@ pub use store::{
     DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS,
     DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS, DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT,
     DEFAULT_SEARCH_LIMIT, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DEV_NO_AUTH_AGENT_ID,
-    DecideApproval, DispatchRouteFilter, DispatchRunFilter, GITHUB_AUTHOR_ID, ItemFilter,
-    MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_DECISION_OPTIONS, MAX_DECISION_OTHER_CHARS,
-    MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS,
-    MIN_APPROVAL_TTL_SECS, PostMessage, ProjectDispatchSettingsPatch, ReadMessagesFilter,
-    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReviewQueueFilter,
-    SYSTEM_AUTHOR_ID, SetTyping, SubmitReview, TALK_ONLY_CLAIM_REASON,
-    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateDispatchRunWorkspace, UpdateItem,
-    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref, validate_target_date,
+    DecideApproval, DispatchRouteFilter, DispatchRunFilter, GITHUB_AUTHOR_ID,
+    HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES,
+    MAX_DECISION_OPTIONS, MAX_DECISION_OTHER_CHARS, MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT,
+    MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage,
+    ProjectDispatchSettingsPatch, ReadMessagesFilter, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReviewQueueFilter, SYSTEM_AUTHOR_ID, SetTyping,
+    SubmitReview, TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter,
+    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
+    UpdateThread, UpsertProject, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel,
+    thread_op_external_ref, validate_target_date,
 };
+pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
@@ -126,16 +131,21 @@ pub use types::{
     CreatedInvite, DEFAULT_INVITE_TTL_SECS, DEFAULT_THREAD_CATEGORY, DISPATCHED_PROFILE_HEADER,
     DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DelegationGrant, DispatchControl,
     DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket,
-    HubEvent, ItemKind, ItemStatus, LocalProjectDispatch, MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS,
-    Member, MemberRole, Message, MessageRead, MessageReadEvent, MessageSource, Milestone,
-    MilestoneCounts, MilestoneStatus, NotificationPreferences, PermissionProfile, PrMergeMethod,
-    Priority, Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership,
-    PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    HubEvent, ItemKind, ItemStatus, LocalProjectDispatch, MAX_INVITE_TTL_SECS,
+    MAX_MEMBER_HANDLE_LEN, MAX_MEMBER_HANDLES, MAX_MEMBER_NAME_LEN, MAX_MEMBER_TOKENS,
+    MIN_INVITE_TTL_SECS, Member, MemberRole, Message, MessageRead, MessageReadEvent, MessageSource,
+    Milestone, MilestoneCounts, MilestoneStatus, NotificationPreferences, PermissionProfile,
+    PrMergeMethod, Priority, Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite,
+    ProjectMembership, PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding,
+    ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState,
+    StoredAttachment, ThreadFollow, TokenRecord, TypingIndicator, WorkItem,
 };
 pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,
     UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
+};
+pub use work_queue::{
+    CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueHandout,
+    WorkQueueShift,
 };

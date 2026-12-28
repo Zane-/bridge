@@ -17,9 +17,19 @@ import type {
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
   CreateProjectSkillInput,
+  CreatedAgentToken,
+  CreatedInvite,
   CreatedToken,
   CreateTokenInput,
   DecideApprovalInput,
+  DelegationGrant,
+  InvitePreview,
+  MemberRole,
+  MemberSummary,
+  MyAccount,
+  ProjectInvite,
+  ProjectMembership,
+  RedeemedInvite,
   DispatchBootstrapSnapshot,
   DispatchConfigDocumentResponse,
   DispatchConfigValidation,
@@ -83,6 +93,7 @@ import type {
   UpsertProjectInput,
   VerificationRun,
   WorkItem,
+  WorkQueueStatus,
 } from '@/types/bridge';
 
 export class ApiError extends Error {
@@ -252,6 +263,71 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     revokeToken: (id: string) =>
       request<TokenRecord>('DELETE', `/api/tokens/${encodeURIComponent(id)}`),
+
+    previewInvite: (code: string, serverUrlOverride?: string) =>
+      request<InvitePreview>(
+        'POST',
+        '/api/invites/preview',
+        { code },
+        { skipAuthCallback: true, serverUrlOverride },
+      ),
+
+    redeemInvite: (
+      payload: { code: string; handle: string; display_name?: string },
+      serverUrlOverride?: string,
+    ) =>
+      request<RedeemedInvite>('POST', '/api/invites/redeem', payload, {
+        skipAuthCallback: true,
+        serverUrlOverride,
+      }),
+
+    listInvites: (project: string) =>
+      request<ProjectInvite[]>('GET', `/api/projects/${encodeURIComponent(project)}/invites`),
+
+    createInvite: (project: string, role: MemberRole, expiresInSecs: number) =>
+      request<CreatedInvite>('POST', `/api/projects/${encodeURIComponent(project)}/invites`, {
+        role,
+        expires_in_secs: expiresInSecs,
+      }),
+
+    revokeInvite: (id: string) =>
+      request<ProjectInvite>('DELETE', `/api/invites/${encodeURIComponent(id)}`),
+
+    /** Everyone on the hub, including revoked members. */
+    listMembers: () => request<MemberSummary[]>('GET', '/api/members'),
+
+    revokeMember: (memberId: string) =>
+      request<unknown>('DELETE', `/api/members/${encodeURIComponent(memberId)}`),
+
+    setMemberRole: (project: string, memberId: string, role: MemberRole) =>
+      request<ProjectMembership>(
+        'PUT',
+        `/api/projects/${encodeURIComponent(project)}/members/${encodeURIComponent(memberId)}`,
+        { role },
+      ),
+
+    removeMember: (project: string, memberId: string) =>
+      request<unknown>(
+        'DELETE',
+        `/api/projects/${encodeURIComponent(project)}/members/${encodeURIComponent(memberId)}`,
+      ),
+
+    listWorkGrants: (project: string) =>
+      request<DelegationGrant[]>('GET', `/api/projects/${encodeURIComponent(project)}/delegation`),
+
+    setWorkGrant: (project: string, memberId: string, allowed: boolean) =>
+      request<unknown>(
+        allowed ? 'PUT' : 'DELETE',
+        `/api/projects/${encodeURIComponent(project)}/delegation/${encodeURIComponent(memberId)}`,
+      ),
+
+    getMyAccount: () => request<MyAccount>('GET', '/api/me'),
+
+    createMyAgentToken: (payload: { handle: string; model?: string }) =>
+      request<CreatedAgentToken>('POST', '/api/me/agents', payload),
+
+    revokeMyToken: (id: string) =>
+      request<TokenRecord>('DELETE', `/api/me/agents/${encodeURIComponent(id)}`),
 
     getBootstrap: (
       project?: string,
@@ -600,6 +676,11 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     setDispatchPaused: (paused: boolean) =>
       request<DispatchControl>('POST', '/api/dispatch/pause', { paused }),
+
+    getWorkQueue: () => request<WorkQueueStatus>('GET', '/api/dispatch/queue'),
+    startWorkQueue: (stopAt: string) =>
+      request<WorkQueueStatus>('PUT', '/api/dispatch/queue', { stop_at: stopAt }),
+    stopWorkQueue: () => request<WorkQueueStatus>('DELETE', '/api/dispatch/queue'),
 
     resetSessionRoute: (routeId: string) =>
       request<SessionRoute>('POST', `/api/dispatch/routes/${encodeURIComponent(routeId)}/reset`, {}),

@@ -33,7 +33,8 @@ pub use driver::{
     CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS, CLAUDE_WORKTREE_EDIT_TOOLS, ClaudeDriver, CommandSpec,
     DriverError, DriverTurnOutput, DriverTurnRequest, MockDriver, ParsedCliOutput, TurnHooks,
     build_agy_read_only_settings_json, build_agy_read_only_settings_json_with_git_dir,
-    build_agy_worktree_edit_settings_json, build_agy_worktree_edit_settings_json_with_git_dir,
+    build_agy_worktree_edit_settings_json, build_agy_worktree_edit_settings_json_with_extra_dirs,
+    build_agy_worktree_edit_settings_json_with_git_dir,
     build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
     build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
     execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
@@ -54,11 +55,13 @@ pub use router::{
 pub use run_stream::{claude_stream_events, final_usage};
 pub use runner::{
     AgentMessageProgress, DispatchReloader, DispatchStats, DispatcherRunner, ReloadOutcome,
-    RunOptions, classify_agent_message_progress, has_fresh_custom_typing, post_ack_typing_status,
-    validate_token_files,
+    RunOptions, classify_agent_message_progress, effective_agent_config, has_fresh_custom_typing,
+    post_ack_typing_status, validate_token_files,
 };
 pub use worktree::{
-    WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,
-    default_worktree_root, ensure_worktree, ensure_worktree_for_branch, existing_worktree,
-    resolve_git_common_dir, resolve_symlinked_node_modules_dirs, resolve_worktree_location,
+    PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,
+    default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree,
+    ensure_worktree_for_branch, existing_worktree, prune_merged_ephemeral_worktrees,
+    resolve_git_common_dir, resolve_shared_cargo_target_dir, resolve_symlinked_node_modules_dirs,
+    resolve_worktree_location,
 };

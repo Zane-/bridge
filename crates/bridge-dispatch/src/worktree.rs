@@ -5,9 +5,10 @@
 //! `bridge/<agent>/<scope>` so dispatched agents never collide with each other or with
 //! the operator's primary checkout.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 
@@ -651,6 +652,217 @@ pub fn resolve_symlinked_node_modules_dirs(cwd: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Computes the shared per-project Cargo target directory derived as a sibling of `worktree_root`
+/// (`<worktree_root>/../cargo-target/<project>`, i.e. `~/.local/share/bridge/cargo-target/<project>`).
+///
+/// Sharing one Cargo target cache across all isolated worktrees of a Rust project prevents each
+/// PR/item worktree from compiling its own duplicate multi-gigabyte `target/` directory while
+/// Cargo's built-in lockfile serializes concurrent artifact writes safely.
+#[must_use]
+pub fn resolve_shared_cargo_target_dir(worktree_root: &Path, project_slug: &str) -> PathBuf {
+    let safe_project = sanitize_segment(project_slug, 24, "project");
+    let base = worktree_root.parent().unwrap_or(worktree_root);
+    base.join("cargo-target").join(safe_project)
+}
+
+/// Ensures the shared per-project Cargo target directory exists when `repo_root` is a Cargo
+/// workspace/crate (contains `Cargo.toml`). Returns `None` for non-Rust repositories or if the
+/// directory cannot be created.
+#[must_use]
+pub fn ensure_shared_cargo_target_dir(
+    worktree_root: &Path,
+    repo_root: &Path,
+    project_slug: &str,
+) -> Option<PathBuf> {
+    if !repo_root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let dir = resolve_shared_cargo_target_dir(worktree_root, project_slug);
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::canonicalize(&dir).ok().or(Some(dir))
+}
+
+/// Summary of an automatic idle/merged ephemeral worktree cleanup sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Clean merged `pr-*`/`item-*` worktrees safely removed.
+    pub pruned: usize,
+    /// Worktrees skipped because they had uncommitted or untracked changes.
+    pub kept_dirty: usize,
+    /// Worktrees skipped because `HEAD` was not yet merged into `origin/<default_branch>`.
+    pub kept_unmerged: usize,
+    /// Worktrees skipped because an active or queued turn owns their scope.
+    pub kept_active: usize,
+    /// Worktrees skipped because they were modified more recently than `min_idle_age`.
+    pub kept_recent: usize,
+    /// Persistent `ch-*`/`thread-*` worktrees left untouched.
+    pub kept_persistent: usize,
+}
+
+fn is_ephemeral_scope_dir(name: &str) -> bool {
+    name.starts_with("pr-") || name.starts_with("item-")
+}
+
+fn worktree_is_idle_enough(wt_path: &Path, min_idle_age: Duration) -> bool {
+    if min_idle_age.is_zero() {
+        return true;
+    }
+    let now = SystemTime::now();
+    let mut candidates = vec![wt_path.to_path_buf(), wt_path.join(".git")];
+    if let Ok(git_dir_raw) = run_git(
+        wt_path,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    ) {
+        let git_dir = PathBuf::from(git_dir_raw.trim());
+        if !git_dir.as_os_str().is_empty() {
+            candidates.push(git_dir.join("index"));
+            candidates.push(git_dir.join("HEAD"));
+        }
+    }
+    let latest_mtime = candidates
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .max();
+    match latest_mtime {
+        Some(ts) => now
+            .duration_since(ts)
+            .is_ok_and(|elapsed| elapsed >= min_idle_age),
+        None => false,
+    }
+}
+
+/// Safely prunes clean, idle, merged ephemeral (`pr-*` and `item-*`) worktrees for `project_slug`
+/// under `worktree_root`.
+///
+/// Guarantees:
+/// - Persistent `ch-*` and `thread-*` worktrees are never removed.
+/// - Any path listed in `active_worktree_paths` is skipped.
+/// - Any worktree modified within `min_idle_age` is skipped.
+/// - Any worktree with uncommitted/untracked files (`git status --porcelain`) is skipped.
+/// - Any worktree whose `HEAD` is not an ancestor of `origin/<default_branch>` (or `<default_branch>`)
+///   is skipped so unmerged commits are never lost.
+/// - Merged `bridge/*` branches are deleted strictly with `git branch -d` (never `-D`).
+#[must_use]
+pub fn prune_merged_ephemeral_worktrees(
+    worktree_root: &Path,
+    repo_root: &Path,
+    project_slug: &str,
+    default_branch: &str,
+    active_worktree_paths: &BTreeSet<PathBuf>,
+    min_idle_age: Duration,
+) -> PruneReport {
+    let mut report = PruneReport::default();
+    let safe_project = sanitize_segment(project_slug, 24, "project");
+    let project_dir = worktree_root.join(&safe_project);
+    let Ok(agent_entries) = std::fs::read_dir(&project_dir) else {
+        return report;
+    };
+
+    let clean_default = {
+        let trimmed = default_branch.trim();
+        if is_safe_default_branch(trimmed) {
+            trimmed
+        } else {
+            "main"
+        }
+    };
+
+    refresh_default_branch_ref(repo_root, clean_default);
+    let Some((_, base_sha)) = resolve_default_base_commit(repo_root, clean_default) else {
+        return report;
+    };
+
+    let canon_active: BTreeSet<PathBuf> = active_worktree_paths
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    let mut agent_dirs: Vec<PathBuf> = agent_entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    agent_dirs.sort();
+
+    for agent_dir in agent_dirs {
+        let Ok(scope_entries) = std::fs::read_dir(&agent_dir) else {
+            continue;
+        };
+        let mut scope_dirs: Vec<PathBuf> = scope_entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        scope_dirs.sort();
+
+        for wt_path in scope_dirs {
+            let Some(scope_name) = wt_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_ephemeral_scope_dir(scope_name) {
+                report.kept_persistent += 1;
+                continue;
+            }
+            let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
+            if canon_active.contains(&canon_wt) || active_worktree_paths.contains(&wt_path) {
+                report.kept_active += 1;
+                continue;
+            }
+            if !worktree_is_idle_enough(&wt_path, min_idle_age) {
+                report.kept_recent += 1;
+                continue;
+            }
+            if !wt_path.join(".git").exists() {
+                continue;
+            }
+            let Ok(porcelain) = run_git(&wt_path, &["status", "--porcelain"]) else {
+                report.kept_dirty += 1;
+                continue;
+            };
+            if !porcelain.trim().is_empty() {
+                report.kept_dirty += 1;
+                continue;
+            }
+            let Ok(head_raw) = run_git(&wt_path, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            else {
+                report.kept_unmerged += 1;
+                continue;
+            };
+            let head_sha = head_raw.trim();
+            if run_git(
+                repo_root,
+                &["merge-base", "--is-ancestor", head_sha, &base_sha],
+            )
+            .is_err()
+            {
+                report.kept_unmerged += 1;
+                continue;
+            }
+
+            // Remove any leftover local Cargo target directory first so `git worktree remove`
+            // doesn't struggle over untracked build artifacts.
+            let local_target = wt_path.join("target");
+            if local_target.is_dir()
+                && !local_target
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                let _ = std::fs::remove_dir_all(&local_target);
+            }
+
+            if matches!(cleanup_worktree_if_clean(worktree_root, &wt_path), Ok(true)) {
+                report.pruned += 1;
+            }
+        }
+    }
+
+    if report.pruned > 0 {
+        let _ = run_git(repo_root, &["worktree", "prune"]);
+    }
+
+    report
 }
 
 /// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`

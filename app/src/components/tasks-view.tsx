@@ -5,14 +5,10 @@ import { Pressable, ScrollView, Text, View } from 'react-native';
 import { ActiveRunPill } from '@/components/active-run-pill';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
-import {
-  BridgeFilterActiveTags,
-  BridgeFilterDropdown,
-  type BridgeFilterSection,
-} from '@/components/bridge-filter-dropdown';
+import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
-import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon, type IconName } from '@/components/icon';
+import { ListFilterHeader } from '@/components/list-filter-header';
 import { formatRelativeTime, formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
@@ -312,75 +308,16 @@ export function TasksView({
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
-      {/* Action & Search Row directly below the Tasks | Board | Milestones switcher */}
-      <View
-        style={{
-          backgroundColor: colors.surface,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-          paddingTop: spacing.sm,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: spacing.sm,
-            paddingHorizontal: spacing.lg,
-          }}
-        >
-          <View
-            style={{
-              flex: 1,
-              minWidth: 0,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: spacing.xs + 2,
-              backgroundColor: colors.canvas,
-              borderRadius: radius.full,
-              borderWidth: 1,
-              borderColor: query.trim() ? colors.accentBorder : colors.border,
-              paddingLeft: spacing.md,
-              paddingRight: spacing.xs + 2,
-              minHeight: 38,
-            }}
-          >
-            <Icon name="search" size={15} color={colors.textMuted} />
-            <BridgeTextInput
-              value={query}
-              onChangeText={setQuery}
-              placeholder="Search tasks, PRs, milestones…"
-              placeholderTextColor={colors.textMuted}
-              autoCorrect={false}
-              autoCapitalize="none"
-              returnKeyType="search"
-              style={{
-                flex: 1,
-                alignSelf: 'stretch',
-                color: colors.text,
-                fontSize: 14,
-                paddingVertical: 0,
-              }}
-            />
-            {query ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Clear task search"
-                onPress={() => setQuery('')}
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 14,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Icon name="close" size={14} color={colors.textMuted} />
-              </Pressable>
-            ) : null}
-          </View>
-
-          {canWrite ? (
+      {/* Merged Search + Filter Header directly below the Tasks | Board | Milestones | Goals switcher */}
+      <ListFilterHeader
+        query={query}
+        onChangeQuery={setQuery}
+        placeholder="Search tasks, PRs, milestones…"
+        clearLabel="Clear task search"
+        filterSections={filterSections}
+        summary={`${visibleItems.length} shown · ${countsByFilter.open} open · ${countsByFilter.done} done`}
+        rightAction={
+          canWrite ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="New Task"
@@ -402,34 +339,9 @@ export function TasksView({
                 New Task
               </Text>
             </Pressable>
-          ) : null}
-        </View>
-
-          {/* Unified Filter Dropdown + Summary Row */}
-          <View
-            style={{
-              paddingHorizontal: spacing.lg,
-              paddingTop: spacing.sm,
-              paddingBottom: spacing.sm,
-              gap: spacing.xs,
-            }}
-          >
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: spacing.sm,
-              }}
-            >
-              <BridgeFilterDropdown sections={filterSections} compact />
-              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                {`${visibleItems.length} shown · ${countsByFilter.open} open · ${countsByFilter.done} done`}
-              </Text>
-            </View>
-            <BridgeFilterActiveTags sections={filterSections} />
-          </View>
-        </View>
+          ) : null
+        }
+      />
 
       {/* Scrollable All-Tasks List */}
       <BridgeRefreshScrollView

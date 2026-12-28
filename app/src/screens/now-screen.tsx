@@ -21,6 +21,7 @@ import { Icon, type IconName } from '@/components/icon';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
+import { WorkQueueCard } from '@/components/work-queue-card';
 import {
   buildItemStatusMap,
   classifyModel,
@@ -901,6 +902,8 @@ export function NowScreen() {
           </>
         ) : (
           <>
+            {isAdmin ? <WorkQueueCard /> : null}
+
             {/* Agent Status Horizontal Strip */}
             <View style={{ gap: spacing.sm }}>
               <View

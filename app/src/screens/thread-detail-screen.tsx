@@ -1278,14 +1278,19 @@ export function ThreadDetailScreen({
                   buildQuoteMarkdown(authorName, thread.body || thread.title),
                 );
               }}
-              onReply={() => {
-                composerRef.current?.startReply({
-                  seq: opMessage?.seq ?? 0,
-                  authorId: thread.author_id,
-                  displayName: authorName,
-                  excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
-                });
-              }}
+              onReply={
+                caller?.agent_id &&
+                thread.author_id.toLowerCase() === caller.agent_id.toLowerCase()
+                  ? undefined
+                  : () => {
+                      composerRef.current?.startReply({
+                        seq: opMessage?.seq ?? 0,
+                        authorId: thread.author_id,
+                        displayName: authorName,
+                        excerpt: buildMessageExcerpt(thread.body || thread.title, 110),
+                      });
+                    }
+              }
               onCopyLink={() => {
                 void copyText(formatThreadDeepLink(thread), 'Copied thread link');
               }}

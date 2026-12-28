@@ -388,7 +388,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     }, []);
 
     const mentionOptions = useMemo<MentionOption[]>(() => {
-      const seen = new Set<string>(['all']);
+      const selfKey = caller?.agent_id?.trim().toLowerCase() ?? '';
+      const seen = new Set<string>(selfKey ? ['all', selfKey] : ['all']);
       const list: MentionOption[] = [
         {
           handle: 'all',
@@ -416,19 +417,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           avatarUrl: agent.avatar_url,
           online: agent.online,
         });
-      }
-
-      if (caller?.agent_id) {
-        const key = caller.agent_id.toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          list.push({
-            handle: caller.agent_id,
-            displayName: caller.agent_id.charAt(0).toUpperCase() + caller.agent_id.slice(1),
-            subtitle: caller.role === 'admin' ? 'Human · admin' : caller.role,
-            kind: 'human',
-          });
-        }
       }
 
       for (const msg of messages) {

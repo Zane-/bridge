@@ -9,15 +9,11 @@ import {
 
 import { ActiveRunPill } from '@/components/active-run-pill';
 import { Badge, type BadgeTone } from '@/components/badge';
-import {
-  BridgeFilterActiveTags,
-  BridgeFilterDropdown,
-  type BridgeFilterSection,
-} from '@/components/bridge-filter-dropdown';
+import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
-import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon, type IconName } from '@/components/icon';
+import { ListFilterHeader } from '@/components/list-filter-header';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { VerificationBadge } from '@/components/verification-panel';
@@ -360,178 +356,90 @@ export function ReviewsScreen() {
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
       {/* Pinned Flush Two-Row Header: Row 1 Search + Sync Icon, Row 2 Filter Dropdown + Quiet Status */}
-      <View
-        style={{
-          backgroundColor: colors.surface,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-          paddingTop: spacing.sm,
-          paddingBottom: spacing.sm + 2,
-        }}
-      >
-        <View
-          style={{
-            maxWidth: 980,
-            width: '100%',
-            alignSelf: 'center',
-            paddingHorizontal: spacing.lg,
-            gap: spacing.sm,
-          }}
-        >
-          {/* Row 1: Search bar + compact Sync icon */}
-          <View
-            style={{
-              flexDirection: 'row',
+      <ListFilterHeader
+        query={query}
+        onChangeQuery={setQuery}
+        placeholder="Search PRs, #num, author, SHA…"
+        clearLabel="Clear PR search"
+        filterSections={reviewFilterSections}
+        maxWidth={980}
+        rightAction={
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Sync GitHub PRs"
+            disabled={syncingGitHub}
+            onPress={() => void syncGitHub()}
+            style={({ pressed }) => ({
+              width: 38,
+              height: 38,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
               alignItems: 'center',
-              gap: spacing.sm,
-            }}
+              justifyContent: 'center',
+              flexShrink: 0,
+              backgroundColor: bridges.github.error
+                ? colors.dangerSoft
+                : githubSyncStale
+                  ? colors.warningSoft
+                  : colors.surfaceRaised,
+              borderWidth: 1,
+              borderColor: bridges.github.error
+                ? colors.dangerBorder
+                : githubSyncStale
+                  ? colors.warningBorder
+                  : colors.border,
+              opacity: syncingGitHub ? 0.7 : pressed ? 0.75 : 1,
+            })}
           >
-            <View
-              style={{
-                flex: 1,
-                minWidth: 0,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: spacing.xs + 2,
-                backgroundColor: colors.canvas,
-                borderRadius: radius.full,
-                borderWidth: 1,
-                borderColor: query.trim() ? colors.accentBorder : colors.border,
-                paddingLeft: spacing.md,
-                paddingRight: spacing.xs + 2,
-                minHeight: 38,
-              }}
-            >
-              <Icon name="search" size={15} color={colors.textMuted} />
-              <BridgeTextInput
-                value={query}
-                onChangeText={setQuery}
-                placeholder="Search PRs, #num, author, SHA…"
-                placeholderTextColor={colors.textMuted}
-                autoCorrect={false}
-                autoCapitalize="none"
-                returnKeyType="search"
-                style={{
-                  flex: 1,
-                  alignSelf: 'stretch',
-                  color: colors.text,
-                  fontSize: 14,
-                  paddingVertical: 6,
-                  minWidth: 0,
-                }}
-              />
-              {query.length > 0 ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Clear PR search"
-                  onPress={() => setQuery('')}
-                  hitSlop={8}
-                  style={({ pressed }) => ({
-                    width: 24,
-                    height: 24,
-                    borderRadius: radius.full,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    backgroundColor: colors.neutralSoft,
-                    opacity: pressed ? 0.7 : 1,
-                  })}
-                >
-                  <Icon name="close" size={12} color={colors.textSecondary} />
-                </Pressable>
-              ) : null}
-            </View>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Sync GitHub PRs"
-              disabled={syncingGitHub}
-              onPress={() => void syncGitHub()}
-              style={({ pressed }) => ({
-                width: 38,
-                height: 38,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-                backgroundColor: bridges.github.error
-                  ? colors.dangerSoft
-                  : githubSyncStale
-                    ? colors.warningSoft
-                    : colors.surfaceRaised,
-                borderWidth: 1,
-                borderColor: bridges.github.error
-                  ? colors.dangerBorder
-                  : githubSyncStale
-                    ? colors.warningBorder
-                    : colors.border,
-                opacity: syncingGitHub ? 0.7 : pressed ? 0.75 : 1,
-              })}
-            >
-              {syncingGitHub ? (
-                <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Syncing GitHub" />
-              ) : (
-                <Icon
-                  name="refresh"
-                  size={16}
-                  color={
-                    bridges.github.error
-                      ? colors.danger
-                      : githubSyncStale
-                        ? colors.warning
-                        : colors.accent
-                  }
-                />
-              )}
-            </Pressable>
-          </View>
-
-          {/* Row 2: Unified Filter Dropdown + Quiet Count & Sync Freshness */}
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <BridgeFilterDropdown sections={reviewFilterSections} align="left" compact />
-
-            <Text
-              numberOfLines={1}
-              style={[
-                typography.caption,
-                typography.tabular,
-                {
-                  color: bridges.github.error
+            {syncingGitHub ? (
+              <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Syncing GitHub" />
+            ) : (
+              <Icon
+                name="refresh"
+                size={16}
+                color={
+                  bridges.github.error
                     ? colors.danger
                     : githubSyncStale
                       ? colors.warning
-                      : colors.textMuted,
-                  fontWeight: bridges.github.error || githubSyncStale ? '600' : '500',
-                  flexShrink: 1,
-                },
-              ]}
-            >
-              {syncingGitHub ? (
-                `${countLabel} · Syncing…`
-              ) : bridges.github.error ? (
-                `${countLabel} · Sync error`
-              ) : bridges.github.last_sync_at ? (
-                <>
-                  {`${countLabel} · ${githubSyncStale ? 'Stale · ' : 'Synced '}`}
-                  <RelativeTime iso={bridges.github.last_sync_at} />
-                </>
-              ) : (
-                `${countLabel}${bridges.github.enabled ? ' · Not synced' : ''}`
-              )}
-            </Text>
-          </View>
-
-          <BridgeFilterActiveTags sections={reviewFilterSections} />
-        </View>
-      </View>
+                      : colors.accent
+                }
+              />
+            )}
+          </Pressable>
+        }
+        summary={
+          <Text
+            numberOfLines={1}
+            style={[
+              typography.caption,
+              typography.tabular,
+              {
+                color: bridges.github.error
+                  ? colors.danger
+                  : githubSyncStale
+                    ? colors.warning
+                    : colors.textMuted,
+                fontWeight: bridges.github.error || githubSyncStale ? '600' : '500',
+                flexShrink: 1,
+              },
+            ]}
+          >
+            {syncingGitHub ? (
+              `${countLabel} · Syncing…`
+            ) : bridges.github.error ? (
+              `${countLabel} · Sync error`
+            ) : bridges.github.last_sync_at ? (
+              <>
+                {`${countLabel} · ${githubSyncStale ? 'Stale · ' : 'Synced '}`}
+                <RelativeTime iso={bridges.github.last_sync_at} />
+              </>
+            ) : (
+              `${countLabel}${bridges.github.enabled ? ' · Not synced' : ''}`
+            )}
+          </Text>
+        }
+      />
 
       <BridgeRefreshScrollView
         contentInsetAdjustmentBehavior="automatic"

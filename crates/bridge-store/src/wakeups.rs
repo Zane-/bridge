@@ -7,14 +7,14 @@
 //! and deduplicated by `wakeup:<dependent>:<blocker>` so re-closing a blocker never double-pings.
 
 use bridge_core::{
-    AgentRole, BridgeResult, ItemStatus, MessageSource, PostMessage, SYSTEM_AUTHOR_ID,
+    AgentRole, BridgeResult, ItemStatus, MessageSource, Origin, PostMessage, SYSTEM_AUTHOR_ID,
     WAKEUP_EXTERNAL_REF_PREFIX, WorkItem, now_rfc3339,
 };
 use rusqlite::{Connection, params};
 
 use crate::helpers::map_sqlite_err;
 use crate::items::{ITEM_COLUMNS, fetch_item_by_id, row_to_item};
-use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
+use crate::messages::{PostedMessageOutcome, insert_caused_message_in_tx};
 
 /// Statuses that resolve a blocker.
 #[must_use]
@@ -56,7 +56,7 @@ fn dependents_of(tx: &Connection, blocker: &WorkItem) -> BridgeResult<Vec<WorkIt
 }
 
 /// `true` when every blocker of `item` is resolved (deleted/missing blockers count as resolved).
-fn all_blockers_resolved(tx: &Connection, item: &WorkItem) -> BridgeResult<bool> {
+pub(crate) fn all_blockers_resolved(tx: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     for blocker_id in &item.blocked_by {
         if let Some(blocker) = fetch_item_by_id(tx, blocker_id)?
             && !resolves_blockers(blocker.status)
@@ -79,7 +79,7 @@ fn wakeup_owner(item: &WorkItem) -> Option<String> {
 
 /// Neutralizes `@handle` text inside user-controlled titles (zero-width space after `@`) so a
 /// wakeup only ever pings the item's owner.
-fn defang_mentions(text: &str) -> String {
+pub(crate) fn defang_mentions(text: &str) -> String {
     text.replace('@', "@\u{200B}")
 }
 
@@ -113,10 +113,11 @@ fn wakeup_body(owner: &str, dependent: &WorkItem, blocker: &WorkItem) -> String 
 /// Posts one `[Unblocked]` wakeup for every open dependent that `blocker` was the last open
 /// blocker of, and transitions `Blocked` (non-`external_readonly`) dependents back to `Ready` so
 /// they immediately re-enter the queue without flashing as operator-blocked. Must run inside the
-/// same write transaction that resolved `blocker`.
+/// same write transaction that resolved `blocker`. `actor` is whom the resolving session acts for.
 pub(crate) fn wake_unblocked_dependents(
     tx: &Connection,
     blocker: &WorkItem,
+    actor: Option<&Origin>,
 ) -> BridgeResult<(Vec<WorkItem>, Vec<PostedMessageOutcome>)> {
     if !resolves_blockers(blocker.status) {
         return Ok((Vec::new(), Vec::new()));
@@ -144,7 +145,7 @@ pub(crate) fn wake_unblocked_dependents(
         let Some(owner) = wakeup_owner(&dependent) else {
             continue;
         };
-        let outcome = insert_message_in_tx(
+        let outcome = insert_caused_message_in_tx(
             tx,
             PostMessage {
                 project_slug: dependent.project_slug.clone(),
@@ -160,6 +161,7 @@ pub(crate) fn wake_unblocked_dependents(
                     dependent.id, blocker.id
                 )),
             },
+            actor,
         )?;
         if outcome.is_new {
             posted.push(outcome);

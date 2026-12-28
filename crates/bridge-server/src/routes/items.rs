@@ -169,10 +169,11 @@ pub async fn update_item(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
-    Json(patch): Json<UpdateItem>,
+    Json(mut patch): Json<UpdateItem>,
 ) -> ApiResult<Json<WorkItem>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    patch.actor = Some(caller.session());
     let updated = state.store.update_item(id.trim(), patch).await?;
     Ok(Json(updated))
 }
@@ -243,6 +244,7 @@ pub async fn release_item(
             agent_id,
             next_status: req.next_status,
             force: req.force,
+            actor: Some(caller.session()),
         })
         .await?;
     Ok(Json(item))

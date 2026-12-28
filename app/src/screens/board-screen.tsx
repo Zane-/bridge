@@ -12,6 +12,7 @@ import { ActiveRunPill } from '@/components/active-run-pill';
 import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import { BoardSubtabBar } from '@/components/board-subtab-bar';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { GoalsView } from '@/components/goals-view';
@@ -121,6 +122,16 @@ export function BoardScreen() {
     );
     return firstNonEmpty?.key ?? BOARD_SEGMENTS[0].key;
   }, [projectItems]);
+
+  const boardSegments = useMemo(
+    () =>
+      BOARD_SEGMENTS.map((seg) => ({
+        key: seg.key,
+        label: seg.label,
+        count: projectItems.filter((i) => seg.statuses.includes(i.status)).length,
+      })),
+    [projectItems],
+  );
 
   const selectedSegment = manualSegment ?? defaultSegment;
   const canWrite = caller?.role !== 'read_only';
@@ -490,9 +501,10 @@ export function BoardScreen() {
             alignItems: 'center',
             justifyContent: 'space-between',
             paddingHorizontal: spacing.lg,
-            paddingVertical: spacing.sm,
+            paddingTop: spacing.sm,
+            paddingBottom: viewMode === 'board' ? spacing.sm : 0,
             backgroundColor: colors.surface,
-            borderBottomWidth: 1,
+            borderBottomWidth: viewMode === 'board' ? 1 : 0,
             borderBottomColor: colors.border,
             gap: spacing.md,
           }}
@@ -503,7 +515,7 @@ export function BoardScreen() {
               {`${projectItems.length} item${projectItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
             </Text>
           </View>
-          {viewMode !== 'tasks' && viewMode !== 'goals' ? newTaskButton : null}
+          {viewMode === 'board' ? newTaskButton : null}
         </View>
         {viewMode === 'tasks' ? (
           <TasksView
@@ -603,7 +615,7 @@ export function BoardScreen() {
       <View
         style={{
           backgroundColor: colors.surface,
-          borderBottomWidth: viewMode === 'tasks' ? 0 : 1,
+          borderBottomWidth: viewMode === 'board' ? 1 : 0,
           borderBottomColor: colors.border,
         }}
       >
@@ -613,69 +625,17 @@ export function BoardScreen() {
             alignItems: 'center',
             paddingHorizontal: spacing.lg,
             paddingTop: spacing.sm,
-            paddingBottom: viewMode === 'board' ? 0 : viewMode === 'tasks' ? 0 : spacing.sm,
+            paddingBottom: 0,
           }}
         >
           {modeSwitcher}
         </View>
         {viewMode === 'board' ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{
-            paddingHorizontal: spacing.lg,
-            paddingRight: 20,
-            paddingVertical: spacing.sm,
-            gap: spacing.sm,
-          }}
-        >
-          {BOARD_SEGMENTS.map((seg) => {
-            const count = projectItems.filter((i) => seg.statuses.includes(i.status)).length;
-            const active = seg.key === activeDef.key;
-            return (
-              <Pressable
-                key={seg.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => setManualSegment(seg.key)}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  minHeight: 36,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  flexShrink: 0,
-                  backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Text
-                  style={[
-                    typography.subhead,
-                    {
-                      color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '600' : '500',
-                    },
-                  ]}
-                >
-                  {seg.label}
-                </Text>
-                <Text
-                  style={[
-                    typography.caption,
-                    typography.tabular,
-                    { color: active ? colors.accent : colors.textMuted, fontWeight: '600' },
-                  ]}
-                >
-                  {count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+          <BoardSubtabBar
+            segments={boardSegments}
+            activeKey={activeDef.key}
+            onSelect={setManualSegment}
+          />
         ) : null}
       </View>
 

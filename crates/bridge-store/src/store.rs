@@ -1,6 +1,6 @@
 //! [`SqliteStore`] implementation of [`bridge_core::BridgeStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -10,20 +10,20 @@ use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
     AgentRunStats, ApprovalFilter, ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult,
     BridgeStore, ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
-    CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
+    CloseHandout, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
-    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent,
-    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
+    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask,
+    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
     MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
     Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite,
-    ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
-    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
-    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
+    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode,
+    StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
     UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
-    UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
-    rfc3339_after_secs_from,
+    UpdateThread, UpsertProject, WorkItem, WorkQueueHandout, WorkQueueShift, is_expired,
+    now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -32,9 +32,9 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, delegation, dispatch, files, goal_checkins, goals, invites,
-    items, locks, members, messages, milestones, notifications, origin, projects, releases,
-    reviews, runs, schema, search, skills, threads, tokens, verifications,
+    approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, goal_checkins,
+    goals, invites, items, locks, members, messages, milestones, notifications, origin, projects,
+    releases, reviews, runs, schema, search, skills, threads, tokens, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -117,6 +117,16 @@ impl SqliteStore {
             .map_err(|err| map_sqlite_err("open in-memory sqlite db", &err))?;
         debug!("opened in-memory sqlite bridge store");
         Self::from_connection(conn)
+    }
+
+    /// Records the repository that projects naming none are synced with, so that hub messages in
+    /// them are treated as sharing it.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::Storage`] if the write fails.
+    pub async fn set_default_repo(&self, repo: Option<String>) -> BridgeResult<()> {
+        self.with_conn(move |conn| schema::set_default_repo(conn, repo.as_deref()))
+            .await
     }
 
     /// Persists a message, then runs the live side effects of a new one.
@@ -299,6 +309,11 @@ impl BridgeStore for SqliteStore {
 
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
         self.with_conn(|conn| projects::list_agents(conn)).await
+    }
+
+    async fn list_owner_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        self.with_conn(|conn| projects::list_owner_agents(conn))
+            .await
     }
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
@@ -899,8 +914,78 @@ impl BridgeStore for SqliteStore {
         Ok(out)
     }
 
+    async fn hub_has_members(&self) -> BridgeResult<bool> {
+        self.with_conn(|conn| delegation::has_members(conn)).await
+    }
+
+    async fn get_work_queue_shift(&self) -> BridgeResult<Option<WorkQueueShift>> {
+        self.with_conn(|conn| work_queue::get_shift(conn)).await
+    }
+
+    async fn start_work_queue_shift(
+        &self,
+        stop_at: &str,
+        started_by: &str,
+    ) -> BridgeResult<WorkQueueShift> {
+        let stop_at = stop_at.to_string();
+        let actor = started_by.to_string();
+        self.with_conn(move |conn| work_queue::start_shift(conn, &stop_at, &actor))
+            .await
+    }
+
+    async fn stop_work_queue_shift(&self) -> BridgeResult<()> {
+        self.with_conn(|conn| work_queue::stop_shift(conn)).await
+    }
+
+    async fn list_work_queue_handouts(
+        &self,
+        shift_id: Option<&str>,
+    ) -> BridgeResult<Vec<WorkQueueHandout>> {
+        let shift_id = shift_id.map(str::to_string);
+        self.with_conn(move |conn| work_queue::list_handouts(conn, shift_id.as_deref()))
+            .await
+    }
+
+    async fn hand_out_task(&self, input: HandOutTask) -> BridgeResult<Option<WorkQueueHandout>> {
+        let outcome = self
+            .with_conn(move |conn| work_queue::hand_out(conn, &input))
+            .await?;
+        let Some(outcome) = outcome else {
+            return Ok(None);
+        };
+        let milestone = outcome.item.milestone_id.clone();
+        self.emit(HubEvent::ItemUpdated(outcome.item));
+        self.emit_wakeups(vec![outcome.message]);
+        self.emit_milestone_rollups([milestone]).await;
+        Ok(Some(outcome.handout))
+    }
+
+    async fn close_work_queue_handout(&self, input: CloseHandout) -> BridgeResult<()> {
+        let released = self
+            .with_conn(move |conn| work_queue::close_handout(conn, &input))
+            .await?;
+        if let Some(item) = released {
+            let milestone = item.milestone_id.clone();
+            self.emit(HubEvent::ItemUpdated(item));
+            self.emit_milestone_rollups([milestone]).await;
+        }
+        Ok(())
+    }
+
     async fn get_dispatch_control(&self) -> BridgeResult<DispatchControl> {
         self.with_conn(|conn| dispatch::get_dispatch_control(conn))
+            .await
+    }
+
+    async fn get_runner_cursor(&self, agent_id: &str) -> BridgeResult<Option<i64>> {
+        let agent_id = agent_id.to_string();
+        self.with_conn(move |conn| dispatch::get_runner_cursor(conn, &agent_id))
+            .await
+    }
+
+    async fn set_runner_cursor(&self, agent_id: &str, cursor_seq: i64) -> BridgeResult<()> {
+        let agent_id = agent_id.to_string();
+        self.with_conn(move |conn| dispatch::set_runner_cursor(conn, &agent_id, cursor_seq))
             .await
     }
 
@@ -1485,6 +1570,20 @@ impl BridgeStore for SqliteStore {
         self.with_conn(|conn| members::list_members(conn)).await
     }
 
+    async fn set_member_daily_turn_limit(
+        &self,
+        member_id: &str,
+        limit: Option<u32>,
+    ) -> BridgeResult<Member> {
+        let member_id = member_id.to_string();
+        self.with_conn(move |conn| members::set_daily_turn_limit(conn, &member_id, limit))
+            .await
+    }
+
+    async fn list_member_sign_in_handles(&self) -> BridgeResult<Vec<String>> {
+        self.with_conn(|conn| members::sign_in_handles(conn)).await
+    }
+
     async fn set_project_membership(
         &self,
         member_id: &str,
@@ -1580,6 +1679,11 @@ impl BridgeStore for SqliteStore {
     async fn revoke_invite(&self, invite_id: &str) -> BridgeResult<ProjectInvite> {
         let invite_id = invite_id.to_string();
         self.with_conn(move |conn| invites::revoke_invite(conn, &invite_id))
+            .await
+    }
+
+    async fn redeem_invite(&self, input: RedeemInvite) -> BridgeResult<RedeemedInvite> {
+        self.with_conn(move |conn| invites::redeem_invite(conn, &input))
             .await
     }
 
@@ -1749,6 +1853,14 @@ impl BridgeStore for SqliteStore {
 
     async fn is_acting_for_others(&self, session: ActingSession) -> BridgeResult<bool> {
         self.with_conn(move |conn| delegation::for_others(conn, &session))
+            .await
+    }
+
+    async fn session_projects(
+        &self,
+        session: ActingSession,
+    ) -> BridgeResult<Option<BTreeSet<String>>> {
+        self.with_conn(move |conn| delegation::session_projects(conn, &session))
             .await
     }
 
@@ -1991,6 +2103,26 @@ impl BridgeStore for SqliteStore {
         let since = since_iso.to_string();
         self.with_conn(move |conn| {
             goal_checkins::count_daily_goal_turns(conn, &project, &scope_keys, &since)
+        })
+        .await
+    }
+
+    async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {
+        let goal_id = goal_id.to_string();
+        self.with_conn(move |conn| claim_guards::goal_scope_keys(conn, &goal_id))
+            .await
+    }
+
+    async fn goal_budget_spent(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+        waiting_scopes: Vec<String>,
+    ) -> BridgeResult<bool> {
+        let project = project_slug.to_string();
+        let scope = scope_key.to_string();
+        self.with_conn(move |conn| {
+            claim_guards::goal_budget_spent(conn, &project, &scope, &waiting_scopes)
         })
         .await
     }

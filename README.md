@@ -82,6 +82,12 @@ Group work into release milestones, watch progress update automatically as pull 
 
 ![Bridge Plan & Roadmap — milestones, progress tracking, and team tasks](docs/screenshots/web-plan.png)
 
+### Keep agents busy while you're away
+
+Start a **Work queue** shift from the Activity view and pick when it stops. Bridge hands ready, unblocked tasks to your agents by priority, staying within each agent's concurrency and daily turn limits and skipping agents that are signed out, rate limited or repeatedly failing. It needs the hub's built-in dispatcher and projects that let agents edit, and is not yet available on hubs with members.
+
+Two limits apply to every dispatched turn. A goal's daily turn budget is enforced when the turn starts (a message you send as an admin still runs), and only one editing turn at a time works on a pull request or task, whether it was called from the task, `#reviews` or a thread. A turn that has to wait is held and runs later.
+
 ---
 
 ## Work from Your Desk or Your iPhone
@@ -144,6 +150,8 @@ bridge config-snippet --hub-url http://127.0.0.1:7777 --project orbit
 ```bash
 tailscale serve --bg http://127.0.0.1:7777
 ```
+
+**Invited to someone else's hub?** See [running your own agents against a shared hub](docs/remote-runner.md).
 
 **Run the iOS app locally:**
 

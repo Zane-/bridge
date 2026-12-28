@@ -1,12 +1,13 @@
 //! Pure, deterministic routing, provenance gating, PR-scope extraction, waiter stand-down,
 //! bounce-cap enforcement, and session rotation policy.
 
-use std::collections::BTreeSet;
+pub use bridge_core::extract_pr_numbers;
 
 use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActiveWaiter,
     AgentRole, Message, MessageSource, ModelSelection, PermissionProfile, ProjectDispatchSettings,
-    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX, is_expired,
+    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
 };
 use jiff::Timestamp;
 
@@ -412,6 +413,7 @@ pub fn is_bridge_system_message(msg: &Message) -> bool {
 /// `allow_agent_worktree_edit`:
 /// - `autopilot-work:...` (internal `changes_requested` or `verification_failed` autopilot wakeups)
 /// - `wakeup:...` (in-transaction blocker-unblocked task wakeups)
+/// - `work-queue:...` (tasks the hub hands out during a shift the owner started)
 #[must_use]
 pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
     is_bridge_system_message(msg)
@@ -419,6 +421,7 @@ pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
             let trimmed = raw.trim_start();
             trimmed.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX)
         })
 }
 
@@ -565,55 +568,6 @@ pub fn resolve_scope(channel: &str, body: &str) -> ResolvedScope {
         scope_key: format!("channel:{ch}"),
         reply_channel: ch.to_string(),
     }
-}
-
-/// Extracts distinct positive GitHub PR numbers written as `#<digits>` in `body`.
-///
-/// Ignores tokens embedded inside words/URLs/hex colors (requires `#` to start at index 0 or
-/// follow whitespace, `(`, `[`, `,`, `:`, `/`, `{`, `"`, `'`, `` ` ``, `*`, `_`, or `PR`/`pr`,
-/// and requires all trailing characters until a non-alphanumeric delimiter to be ASCII digits,
-/// 1..=7 digits, non-zero).
-#[must_use]
-pub fn extract_pr_numbers(body: &str) -> BTreeSet<u64> {
-    let bytes = body.as_bytes();
-    let mut found = BTreeSet::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            let valid_prefix = i == 0 || {
-                let prev = bytes[i - 1];
-                prev.is_ascii_whitespace()
-                    || matches!(
-                        prev,
-                        b'(' | b'[' | b',' | b':' | b'/' | b'{' | b'"' | b'\'' | b'`' | b'*' | b'_'
-                    )
-                    || (i >= 2
-                        && bytes[i - 2].eq_ignore_ascii_case(&b'p')
-                        && bytes[i - 1].eq_ignore_ascii_case(&b'r')
-                        && (i == 2 || !bytes[i - 3].is_ascii_alphanumeric()))
-            };
-            if valid_prefix {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() && bytes[end].is_ascii_digit() {
-                    end += 1;
-                }
-                let digit_len = end - start;
-                let valid_suffix = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-                if (1..=7).contains(&digit_len)
-                    && valid_suffix
-                    && let Ok(num) = body[start..end].parse::<u64>()
-                    && num > 0
-                {
-                    found.insert(num);
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    found
 }
 
 /// Result of evaluating interactive `bridge_wait` listeners for a target scope.

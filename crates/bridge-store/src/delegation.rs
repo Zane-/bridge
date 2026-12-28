@@ -6,15 +6,18 @@
 //!
 //! Work done for anyone but the hub owner never auto-merges. The hub records it where it happens:
 //! at claim time on the run, and at its own git and review tools.
+//!
+//! A turn the hub owner didn't start stays in its run's project, because the agent's token
+//! reaches them all.
 
-use bridge_core::{
-    ActingSession, BridgeError, BridgeResult, DelegationGrant, MessageSource, Origin, now_rfc3339,
-};
+use std::collections::BTreeSet;
+
+use bridge_core::{ActingSession, BridgeError, BridgeResult, DelegationGrant, Origin, now_rfc3339};
 use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
 use crate::helpers::map_sqlite_err;
 use crate::members::require_active_member;
-use crate::origin::{for_new_message, member_of};
+use crate::origin::{member_of, of_session};
 
 const GRANT_SELECT: &str = "SELECT member_id, project_slug, created_at FROM delegation_grants";
 
@@ -51,7 +54,7 @@ fn granted(conn: &Connection, member_id: &str, project_slug: &str) -> BridgeResu
 }
 
 /// Whether the hub has ever had a member. Without one there is nobody to restrict.
-fn has_members(conn: &Connection) -> BridgeResult<bool> {
+pub(crate) fn has_members(conn: &Connection) -> BridgeResult<bool> {
     exists(
         conn,
         "SELECT 1 FROM api_tokens WHERE member_id IS NOT NULL",
@@ -64,13 +67,51 @@ pub(crate) fn for_others(conn: &Connection, session: &ActingSession) -> BridgeRe
     if !has_members(conn)? {
         return Ok(false);
     }
-    let source = if session.dispatched {
-        MessageSource::Dispatched
-    } else {
-        MessageSource::Mcp
-    };
-    let origin = for_new_message(conn, &session.agent_id, source, session.run_id.as_deref())?;
+    let origin = of_session(conn, session)?;
     Ok(origin.is_none_or(|origin| !origin.is_owner_only()))
+}
+
+/// The projects a session is held to, or `None` when it may reach them all.
+///
+/// A turn the hub owner didn't start (or has no record of) stays in its run's project. A session
+/// that can't name its run is held by every such run its agent is on, and reaches nothing when
+/// they disagree or when no run is on record.
+pub(crate) fn session_projects(
+    conn: &Connection,
+    session: &ActingSession,
+) -> BridgeResult<Option<BTreeSet<String>>> {
+    if !session.dispatched || !has_members(conn)? {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_slug, origin_json FROM dispatch_runs
+             WHERE LOWER(agent_id) = LOWER(?1)
+               AND (id = ?2 OR (?2 IS NULL AND state IN ('claimed', 'running')))",
+        )
+        .map_err(|err| map_sqlite_err("prepare session_projects", &err))?;
+    let runs: Vec<(String, Option<String>)> = stmt
+        .query_map(params![session.agent_id, session.run_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list session runs", &err))?;
+    if runs.is_empty() {
+        return Ok(Some(BTreeSet::new()));
+    }
+
+    let mut held: Option<BTreeSet<String>> = None;
+    for (project, origin) in runs {
+        if crate::origin::decode(origin)?.is_some_and(|origin| origin.is_owner_only()) {
+            continue;
+        }
+        let only = BTreeSet::from([project]);
+        held = Some(match held {
+            Some(held) => held.intersection(&only).cloned().collect(),
+            None => only,
+        });
+    }
+    Ok(held)
 }
 
 /// Remembers a branch that a session acting for others created, pushed or opened a PR from.
@@ -199,7 +240,7 @@ pub(crate) fn may_work(
     if !has_members(conn)? {
         return Ok(true);
     }
-    let Some(origin) = origin else {
+    let Some(origin) = origin.filter(|origin| !origin.unrecorded) else {
         return Ok(false);
     };
     let agent_owner = member_of(conn, agent_id)?;

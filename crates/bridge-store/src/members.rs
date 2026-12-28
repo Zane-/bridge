@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
 
-const MEMBER_SELECT: &str = "SELECT id, display_name, created_at, revoked_at FROM members";
+const MEMBER_SELECT: &str =
+    "SELECT id, display_name, created_at, revoked_at, daily_turn_limit FROM members";
 
 const MEMBERSHIP_SELECT: &str =
     "SELECT member_id, project_slug, role, created_at, updated_at FROM project_memberships";
@@ -17,6 +18,7 @@ fn row_to_member(row: &Row<'_>) -> rusqlite::Result<Member> {
         display_name: row.get(1)?,
         created_at: row.get(2)?,
         revoked_at: row.get(3)?,
+        daily_turn_limit: row.get(4)?,
     })
 }
 
@@ -80,12 +82,13 @@ pub(crate) fn require_project(conn: &Connection, slug: &str) -> BridgeResult<()>
     }
 }
 
-pub(crate) fn create_member(conn: &mut Connection, display_name: &str) -> BridgeResult<Member> {
+pub(crate) fn create_member(conn: &Connection, display_name: &str) -> BridgeResult<Member> {
     let member = Member {
         id: Uuid::new_v4().to_string(),
         display_name: require_non_empty("display_name", display_name)?.to_string(),
         created_at: now_rfc3339(),
         revoked_at: None,
+        daily_turn_limit: None,
     };
     conn.execute(
         "INSERT INTO members (id, display_name, created_at, revoked_at) VALUES (?1, ?2, ?3, NULL)",
@@ -106,6 +109,55 @@ pub(crate) fn list_members(conn: &Connection) -> BridgeResult<Vec<Member>> {
         .map_err(|err| map_sqlite_err("list members", &err))
 }
 
+/// See `BridgeStore::set_member_daily_turn_limit`.
+pub(crate) fn set_daily_turn_limit(
+    conn: &mut Connection,
+    member_id: &str,
+    limit: Option<u32>,
+) -> BridgeResult<Member> {
+    // Talking is always allowed, so a limit can't be used to mute someone.
+    if limit == Some(0) {
+        return Err(BridgeError::InvalidInput(
+            "a daily turn limit must be at least 1".to_string(),
+        ));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_daily_turn_limit tx", &err))?;
+    let member = require_active_member(&tx, member_id)?;
+    tx.execute(
+        "UPDATE members SET daily_turn_limit = ?1 WHERE id = ?2",
+        params![limit, member.id],
+    )
+    .map_err(|err| map_sqlite_err("set daily turn limit", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_daily_turn_limit tx", &err))?;
+    Ok(Member {
+        daily_turn_limit: limit,
+        ..member
+    })
+}
+
+/// See `BridgeStore::list_member_sign_in_handles`. Redeeming an invite mints the member's first
+/// token, so later ones, which are for their agents, don't count. Token rows are never deleted, so
+/// `rowid` gives the order they were minted in even if the clock stepped back.
+pub(crate) fn sign_in_handles(conn: &Connection) -> BridgeResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT LOWER(t.agent_id) FROM project_invites i
+             JOIN members m ON m.id = i.redeemed_member_id AND m.revoked_at IS NULL
+             JOIN api_tokens t ON t.id = (
+                 SELECT first.id FROM api_tokens first WHERE first.member_id = m.id
+                 ORDER BY first.rowid LIMIT 1
+             )
+             ORDER BY 1",
+        )
+        .map_err(|err| map_sqlite_err("prepare sign_in_handles", &err))?;
+    stmt.query_map([], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list sign-in handles", &err))
+}
+
 pub(crate) fn set_membership(
     conn: &mut Connection,
     member_id: &str,
@@ -118,16 +170,29 @@ pub(crate) fn set_membership(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin set_membership tx", &err))?;
 
-    require_active_member(&tx, member_id)?;
+    let stored = write_membership(&tx, member_id, slug, role)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_membership tx", &err))?;
+    Ok(stored)
+}
+
+/// The body of [`set_membership`], for callers that already hold a transaction.
+pub(crate) fn write_membership(
+    conn: &Connection,
+    member_id: &str,
+    slug: &str,
+    role: MemberRole,
+) -> BridgeResult<ProjectMembership> {
+    require_active_member(conn, member_id)?;
     // Some lookups fold slug case, so a role on `Foo` would also read a project named `foo`.
     if slug.chars().any(char::is_uppercase) {
         return Err(BridgeError::InvalidInput(format!(
             "members can only join a project with a lowercase slug, not '{slug}'"
         )));
     }
-    require_project(&tx, slug)?;
+    require_project(conn, slug)?;
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO project_memberships (member_id, project_slug, role, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?4)
          ON CONFLICT (member_id, project_slug)
@@ -135,15 +200,13 @@ pub(crate) fn set_membership(
         params![member_id, slug, role.as_str(), now_rfc3339()],
     )
     .map_err(|err| map_sqlite_err("upsert membership", &err))?;
-    let stored = tx
+    let stored = conn
         .query_row(
             &format!("{MEMBERSHIP_SELECT} WHERE member_id = ?1 AND project_slug = ?2"),
             params![member_id, slug],
             row_to_membership,
         )
         .map_err(|err| map_sqlite_err("read membership", &err))?;
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit set_membership tx", &err))?;
     with_role(stored)
 }
 

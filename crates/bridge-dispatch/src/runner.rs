@@ -9,12 +9,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bridge_core::{
-    ActiveWaiter, AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun,
-    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, HubEvent, Message, PermissionProfile,
-    Project, RunEventData, RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc, select_skills_for_mode,
+    ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
+    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
+    MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, PermissionProfile, Project, RunEventData,
+    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator,
+    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
+    select_skills_for_mode,
 };
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -29,11 +31,13 @@ use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
     message_requests_read_only_mode, resolve_lead_routing, resolve_turn_model_selection,
-    resolve_turn_permission_profile_for_message, resolve_turn_phase, skill_mode_for_turn_phase,
+    resolve_turn_permission_profile, resolve_turn_permission_profile_for_message,
+    resolve_turn_phase, skill_mode_for_turn_phase,
 };
 use crate::run_live::LiveRun;
 use crate::worktree::{
-    default_worktree_root, ensure_worktree_for_branch, existing_worktree, resolve_worktree_location,
+    default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
+    existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
 
 /// Runtime options controlling [`DispatcherRunner`].
@@ -66,6 +70,9 @@ struct PendingTrigger {
     message: Message,
     scope: ResolvedScope,
     human_triggered: bool,
+    /// `message` was typed in the web app by a member whose work this dispatcher may take: on a
+    /// collaborator's machine that member, on the hub owner's a teammate.
+    from_member: bool,
     escalate_worktree: bool,
     allow_approval_gated_merge: bool,
     /// `Some(roster)` when this agent is the project's triage lead handling an `@all` message;
@@ -75,6 +82,8 @@ struct PendingTrigger {
     coalesced_seqs: Vec<i64>,
     /// The message predates this dispatcher run, so it is being caught up on.
     replayed: bool,
+    /// This dispatcher runs on a member's machine, not beside the hub.
+    collaborator: bool,
 }
 
 impl PendingTrigger {
@@ -83,6 +92,22 @@ impl PendingTrigger {
         self.coalesced_seqs
             .iter()
             .fold(self.message.seq, |first, &seq| first.min(seq))
+    }
+
+    /// Folds an earlier trigger into this one, keeping its human priority and escalation. The hub
+    /// gives the turn the least access of everyone in the batch.
+    fn absorb(&mut self, earlier: Self) {
+        self.human_triggered |= earlier.human_triggered;
+        self.escalate_worktree |= earlier.escalate_worktree;
+        self.allow_approval_gated_merge |= earlier.allow_approval_gated_merge;
+        // Keep triage duty if any coalesced trigger was an @all the lead must triage.
+        if self.lead_roster.is_none() {
+            self.lead_roster = earlier.lead_roster;
+        }
+        let mut seqs = earlier.coalesced_seqs;
+        seqs.push(earlier.message.seq);
+        seqs.append(&mut self.coalesced_seqs);
+        self.coalesced_seqs = seqs;
     }
 }
 
@@ -187,7 +212,9 @@ impl Drop for DynamicPermit {
     }
 }
 
-fn effective_agent_config(
+/// An agent's `dispatch.toml` entry with the live settings saved in the hub applied over it.
+#[must_use]
+pub fn effective_agent_config(
     base: &AgentDispatchConfig,
     overrides: &[AgentDispatchSettings],
 ) -> AgentDispatchConfig {
@@ -439,7 +466,20 @@ pub struct DispatcherRunner {
     capped_retry: Duration,
     /// The newest message that already existed when this run started.
     replay_through: AtomicI64,
+    /// The handles of the member this dispatcher signs in as (`None` for the hub owner), fetched
+    /// once.
+    member_handles: OnceCell<Option<BTreeSet<String>>>,
 }
+
+/// Interval between background sweeps that prune clean, idle, merged ephemeral (`pr-*`/`item-*`)
+/// worktrees so per-PR checkouts do not accumulate indefinitely on disk.
+const WORKTREE_PRUNE_INTERVAL: Duration = Duration::from_hours(6);
+
+/// Initial delay after daemon startup before the first background worktree prune sweep.
+const WORKTREE_PRUNE_INITIAL_DELAY: Duration = Duration::from_secs(60);
+
+/// Minimum idle age an ephemeral worktree must have before automatic pruning removes it.
+const WORKTREE_PRUNE_MIN_IDLE_AGE: Duration = Duration::from_hours(6);
 
 /// How often a turn held on the daily cap checks whether it may run.
 const DEFAULT_CAPPED_RETRY: Duration = Duration::from_secs(30);
@@ -539,6 +579,7 @@ impl DispatcherRunner {
             draining: watch::Sender::new(false),
             capped_retry: DEFAULT_CAPPED_RETRY,
             replay_through: AtomicI64::new(0),
+            member_handles: OnceCell::new(),
         })
     }
 
@@ -625,6 +666,7 @@ impl DispatcherRunner {
             draining: watch::Sender::new(false),
             capped_retry: DEFAULT_CAPPED_RETRY,
             replay_through: AtomicI64::new(0),
+            member_handles: OnceCell::new(),
         })
     }
 
@@ -707,6 +749,11 @@ impl DispatcherRunner {
 
         let mut current_poll_secs = initial.config.poll_interval_secs.max(3);
         let mut ticker = make_poll_ticker(current_poll_secs);
+        let mut prune_ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + WORKTREE_PRUNE_INITIAL_DELAY,
+            WORKTREE_PRUNE_INTERVAL,
+        );
+        prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let desired_poll_secs = self.current_snapshot().config.poll_interval_secs.max(3);
@@ -733,6 +780,9 @@ impl DispatcherRunner {
                 }
                 _ = ticker.tick() => {
                     self.poll_and_accumulate("dispatcher catch-up", &mut cursor, &mut tasks, &requeue_tx, &mut totals).await;
+                }
+                _ = prune_ticker.tick() => {
+                    self.sweep_merged_worktrees().await;
                 }
                 Some(res) = tasks.join_next(), if !tasks.is_empty() => {
                     if let Err(err) = res {
@@ -767,20 +817,104 @@ impl DispatcherRunner {
         if self.dry_run {
             return;
         }
-        let retired = self
+        let warn_failed = |err: anyhow::Error| {
+            warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
+            0
+        };
+        let mut retired = self
             .hub
             .retire_stale_runs(Some(&self.worker_id), None)
             .await
-            .unwrap_or_else(|err| {
-                warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
-                0
-            });
+            .unwrap_or_else(warn_failed);
+        // A member's token only retires its own agent's turns, so each agent asks for itself.
+        for agent in &self.current_snapshot().agents {
+            retired += agent
+                .client
+                .retire_stale_runs(Some(&self.worker_id), Some(&agent.config.agent_id))
+                .await
+                .unwrap_or_else(warn_failed);
+        }
         if retired > 0 {
             info!(
                 worker_id = %self.worker_id,
                 retired,
                 "retired stale in-flight dispatch runs"
             );
+        }
+    }
+
+    async fn sweep_merged_worktrees(&self) {
+        if self.dry_run {
+            return;
+        }
+        let snap = self.current_snapshot();
+        let active_paths: BTreeSet<PathBuf> = {
+            let guard = self.scopes.lock().await;
+            guard
+                .iter()
+                .filter(|(_, state)| state.running || state.pending.is_some())
+                .map(|((agent_id, project_slug, scope_key), _)| {
+                    resolve_worktree_location(
+                        &self.worktree_root,
+                        project_slug,
+                        agent_id,
+                        scope_key,
+                    )
+                    .path
+                })
+                .collect()
+        };
+        let hub_projects = self.hub.list_projects().await.unwrap_or_default();
+        let projects: Vec<(String, PathBuf, String)> = snap
+            .config
+            .projects
+            .iter()
+            .filter(|(_, cfg)| cfg.enabled)
+            .map(|(slug, cfg)| {
+                let default_branch = hub_projects
+                    .iter()
+                    .find(|p| p.slug == *slug)
+                    .map(|p| p.default_branch.trim())
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or("main")
+                    .to_string();
+                (slug.clone(), cfg.cwd.clone(), default_branch)
+            })
+            .collect();
+        if projects.is_empty() {
+            return;
+        }
+        let root = self.worktree_root.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            let mut summary = Vec::new();
+            for (slug, cwd, default_branch) in projects {
+                let report = prune_merged_ephemeral_worktrees(
+                    &root,
+                    &cwd,
+                    &slug,
+                    &default_branch,
+                    &active_paths,
+                    WORKTREE_PRUNE_MIN_IDLE_AGE,
+                );
+                if report.pruned > 0 {
+                    summary.push((slug, report));
+                }
+            }
+            summary
+        })
+        .await;
+        if let Ok(pruned_projects) = results {
+            for (slug, report) in pruned_projects {
+                info!(
+                    project = %slug,
+                    pruned = report.pruned,
+                    kept_dirty = report.kept_dirty,
+                    kept_unmerged = report.kept_unmerged,
+                    kept_active = report.kept_active,
+                    kept_recent = report.kept_recent,
+                    "pruned clean merged ephemeral worktrees"
+                );
+            }
         }
     }
 
@@ -1021,6 +1155,34 @@ impl DispatcherRunner {
             return HandleMessageOutcome::processed(stats);
         }
 
+        let member_handles = match self
+            .member_handles
+            .get_or_try_init(|| self.hub.member_handles())
+            .await
+        {
+            Ok(handles) => handles.as_ref(),
+            Err(err) => {
+                warn!(error = %err, seq = msg.seq, "deferring message: failed to query who this dispatcher is");
+                return HandleMessageOutcome::deferred();
+            }
+        };
+        // Members' own messages carry the `agent` role. One typed in the web app is a person's:
+        // on a collaborator's machine, under a handle of theirs that isn't an agent here; on the
+        // owner's, under a teammate's sign-in handle.
+        let author = msg.author_id.to_ascii_lowercase();
+        let from_member = msg.source == MessageSource::Web
+            && match member_handles {
+                Some(handles) => {
+                    handles.contains(&author)
+                        && !snap
+                            .agents
+                            .iter()
+                            .any(|a| a.config.agent_id.eq_ignore_ascii_case(&author))
+                }
+                None => hub_snap.teammates.contains(&author),
+            };
+        let collaborator = member_handles.is_some();
+
         let effective: Vec<_> = snap
             .agents
             .iter()
@@ -1090,7 +1252,9 @@ impl DispatcherRunner {
                         agent,
                         msg,
                         scope,
-                        human_triggered,
+                        human_triggered || from_member,
+                        from_member,
+                        collaborator,
                         lead_roster,
                         &policy,
                         &cwd,
@@ -1113,6 +1277,8 @@ impl DispatcherRunner {
         msg: &Message,
         scope: ResolvedScope,
         human_triggered: bool,
+        from_member: bool,
+        collaborator: bool,
         lead_roster: Option<Vec<String>>,
         policy: &EffectiveProjectPolicy,
         cwd: &Path,
@@ -1127,6 +1293,8 @@ impl DispatcherRunner {
             msg,
             &scope.scope_key,
             human_triggered,
+            from_member,
+            collaborator,
             policy,
         )
         .await;
@@ -1160,11 +1328,13 @@ impl DispatcherRunner {
             message: msg.clone(),
             scope,
             human_triggered,
+            from_member,
             escalate_worktree,
             allow_approval_gated_merge,
             lead_roster,
             coalesced_seqs: Vec::new(),
             replayed: msg.seq <= self.replay_through.load(Ordering::Relaxed),
+            collaborator,
         };
 
         let spawn_trigger = {
@@ -1175,25 +1345,8 @@ impl DispatcherRunner {
                 return;
             }
             if entry.running {
-                // Preserve verified human priority & escalation when coalescing behind an in-flight turn.
-                let prev_human = entry.pending.as_ref().is_some_and(|p| p.human_triggered);
-                let prev_escalate = entry.pending.as_ref().is_some_and(|p| p.escalate_worktree);
-                let prev_merge = entry
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.allow_approval_gated_merge);
-                trigger.human_triggered |= prev_human;
-                trigger.escalate_worktree |= prev_escalate;
-                trigger.allow_approval_gated_merge |= prev_merge;
-                // Keep triage duty if any coalesced trigger was an @all the lead must triage.
-                if trigger.lead_roster.is_none() {
-                    trigger.lead_roster =
-                        entry.pending.as_ref().and_then(|p| p.lead_roster.clone());
-                }
-                // The hub gives the turn the least access of everyone in the batch.
                 if let Some(prev) = entry.pending.take() {
-                    trigger.coalesced_seqs = prev.coalesced_seqs;
-                    trigger.coalesced_seqs.push(prev.message.seq);
+                    trigger.absorb(prev);
                 }
                 entry.pending = Some(trigger);
                 None
@@ -1240,24 +1393,45 @@ impl DispatcherRunner {
 }
 
 /// Whether the turn `msg` triggers gets a `worktree_edit` session.
+#[allow(clippy::too_many_arguments)]
 async fn turn_may_edit(
     hub: &HubClient,
     agent: &AgentRuntimeHandle,
     msg: &Message,
     scope_key: &str,
     human_triggered: bool,
+    from_member: bool,
+    collaborator: bool,
     policy: &EffectiveProjectPolicy,
 ) -> bool {
     if message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only() {
         return false;
     }
-    let profile = resolve_turn_permission_profile_for_message(
-        agent.config.permission_profile,
-        agent.driver.capabilities().max_supported_profile,
-        human_triggered,
-        msg,
-        policy.allow_agent_worktree_edit,
-    );
+    // Admin is the hub owner, who can only talk to a member's agents.
+    if collaborator && !from_member && msg.author_role == Some(AgentRole::Admin) {
+        return false;
+    }
+    let configured = agent.config.permission_profile;
+    let driver_max = agent.driver.capabilities().max_supported_profile;
+    let profile = if from_member {
+        // A member typing has the say an admin has: over their own dispatcher, or over the hub
+        // owner's as a teammate. The hub still decides whether their work may edit.
+        resolve_turn_permission_profile(
+            configured,
+            driver_max,
+            true,
+            msg.source,
+            Some(AgentRole::Admin),
+        )
+    } else {
+        resolve_turn_permission_profile_for_message(
+            configured,
+            driver_max,
+            human_triggered,
+            msg,
+            policy.allow_agent_worktree_edit,
+        )
+    };
     if profile != PermissionProfile::WorktreeEdit {
         return false;
     }
@@ -1307,6 +1481,9 @@ enum TriggerOutcome {
     Requeue,
     /// The hub refused an edit session: the people behind this turn may only talk to the agent.
     TalkOnly,
+    /// The hub won't start the turn yet: a goal is out of turns, or another turn is editing the
+    /// same PR or item. It is retried in place.
+    Held,
 }
 
 enum PermitWaitResult {
@@ -1416,6 +1593,20 @@ async fn run_scope_loop(
                 )
                 .await;
             }
+            if outcome == TriggerOutcome::Held {
+                if !hold.wait().await {
+                    break TriggerOutcome::Requeue;
+                }
+                // Newer messages join the held turn, so one the owner sent isn't stuck behind it.
+                if let Some(state) = scopes.lock().await.get_mut(&scope_map_key)
+                    && let Some(mut newer) = state.pending.take()
+                {
+                    newer.absorb(trigger.clone());
+                    state.activate(&newer);
+                    trigger = newer;
+                }
+                continue;
+            }
             if outcome == TriggerOutcome::Requeue && hold.held && hold.wait().await {
                 continue;
             }
@@ -1459,6 +1650,20 @@ struct ResolvedWorkspace {
     branch: Option<String>,
     rotated_from: Option<String>,
     dirty_warning: Option<String>,
+    shared_cargo_target_dir: Option<PathBuf>,
+}
+
+impl ResolvedWorkspace {
+    fn read_only(cwd: PathBuf, branch: Option<String>) -> Self {
+        Self {
+            profile: PermissionProfile::ReadReviewReply,
+            cwd,
+            branch,
+            rotated_from: None,
+            dirty_warning: None,
+            shared_cargo_target_dir: None,
+        }
+    }
 }
 
 /// Read-only workspace preview computed BEFORE `claim_dispatch` so declined/busy claims never
@@ -1544,18 +1749,21 @@ async fn resolve_turn_workspace(
 
     if requested == PermissionProfile::WorktreeEdit {
         match tokio::task::spawn_blocking(move || {
-            ensure_worktree_for_branch(
+            let info = ensure_worktree_for_branch(
                 &root,
                 &repo,
                 &project_slug,
                 &agent_id,
                 &scope_key,
                 &default_br,
-            )
+            )?;
+            let shared_cargo_target_dir =
+                ensure_shared_cargo_target_dir(&root, &repo, &project_slug);
+            Ok::<_, crate::worktree::WorktreeError>((info, shared_cargo_target_dir))
         })
         .await
         {
-            Ok(Ok(info)) => {
+            Ok(Ok((info, shared_cargo_target_dir))) => {
                 info!(
                     agent = %agent.config.agent_id,
                     scope = %trigger.scope.scope_key,
@@ -1563,6 +1771,7 @@ async fn resolve_turn_workspace(
                     rotated_from = ?info.rotated_from,
                     dirty_warning = ?info.dirty_warning,
                     worktree = %info.path.display(),
+                    shared_cargo_target_dir = ?shared_cargo_target_dir,
                     created = info.created,
                     "resolved isolated git worktree for worktree_edit turn"
                 );
@@ -1572,6 +1781,7 @@ async fn resolve_turn_workspace(
                     branch: Some(info.branch),
                     rotated_from: info.rotated_from,
                     dirty_warning: info.dirty_warning,
+                    shared_cargo_target_dir,
                 };
             }
             Ok(Err(err)) => {
@@ -1591,13 +1801,7 @@ async fn resolve_turn_workspace(
                 );
             }
         }
-        return ResolvedWorkspace {
-            profile: PermissionProfile::ReadReviewReply,
-            cwd: base_cwd.to_path_buf(),
-            branch: None,
-            rotated_from: None,
-            dirty_warning: None,
-        };
+        return ResolvedWorkspace::read_only(base_cwd.to_path_buf(), None);
     }
 
     // Read-only turns reuse an existing isolated worktree (if already created for this scope)
@@ -1607,22 +1811,10 @@ async fn resolve_turn_workspace(
     })
     .await
     {
-        return ResolvedWorkspace {
-            profile: PermissionProfile::ReadReviewReply,
-            cwd: loc.path,
-            branch: Some(loc.branch),
-            rotated_from: None,
-            dirty_warning: None,
-        };
+        return ResolvedWorkspace::read_only(loc.path, Some(loc.branch));
     }
 
-    ResolvedWorkspace {
-        profile: PermissionProfile::ReadReviewReply,
-        cwd: base_cwd.to_path_buf(),
-        branch: None,
-        rotated_from: None,
-        dirty_warning: None,
-    }
+    ResolvedWorkspace::read_only(base_cwd.to_path_buf(), None)
 }
 
 /// A turn cleared to claim, with the agent, batch and directory it should run with.
@@ -1745,6 +1937,8 @@ async fn narrow_permissions(
             &trigger.message,
             &trigger.scope.scope_key,
             trigger.human_triggered,
+            trigger.from_member,
+            trigger.collaborator,
             policy,
         )
         .await;
@@ -1822,11 +2016,10 @@ async fn execute_single_trigger(
     let caps = agent.driver.capabilities();
     let mut needs_fresh_session =
         force_rotate || existing_route.is_none_or(|r| r.session_id.trim().is_empty());
-    let preassigned_session_id = if needs_fresh_session && caps.supports_preassigned_session_id {
-        Some(Uuid::new_v4().to_string())
-    } else {
-        None
-    };
+    // Offered even when resuming: the hub starts a new session if the turn's people differ.
+    let preassigned_session_id = caps
+        .supports_preassigned_session_id
+        .then(|| Uuid::new_v4().to_string());
 
     let claim = ClaimDispatch {
         agent_id: agent_id.clone(),
@@ -1837,7 +2030,7 @@ async fn execute_single_trigger(
         cwd: preview_cwd.to_string_lossy().to_string(),
         worktree_branch: preview_branch.clone(),
         permission_profile: preview_profile,
-        preassigned_session_id,
+        preassigned_session_id: preassigned_session_id.clone(),
         trigger_seq: trigger.message.seq,
         trigger_source: trigger.message.source,
         trigger_author_id: trigger.message.author_id.clone(),
@@ -1864,6 +2057,23 @@ async fn execute_single_trigger(
             );
             return TriggerOutcome::TalkOnly;
         }
+        if let Some(
+            reason
+            @ (GOAL_BUDGET_CLAIM_REASON | MEMBER_LIMIT_CLAIM_REASON | WORK_BUSY_CLAIM_REASON),
+        ) = outcome.reason.as_deref()
+        {
+            if !hold.held {
+                info!(
+                    agent = %agent_id,
+                    scope = %scope.scope_key,
+                    seq = trigger.message.seq,
+                    reason,
+                    "holding dispatch until the hub allows it"
+                );
+            }
+            hold.held = true;
+            return TriggerOutcome::Held;
+        }
         let should_requeue = matches!(outcome.reason.as_deref(), Some("paused" | "route_working"));
         debug!(
             agent = %agent_id,
@@ -1884,6 +2094,7 @@ async fn execute_single_trigger(
     let (Some(mut route), Some(run)) = (outcome.route, outcome.run) else {
         return TriggerOutcome::Done;
     };
+    needs_fresh_session |= preassigned_session_id.as_deref() == Some(route.session_id.as_str());
 
     // 5b. Now that we exclusively own this route, fetch project metadata and provision/rotate
     //     the isolated git worktree (failing closed to read_review_reply on git errors).
@@ -1905,6 +2116,7 @@ async fn execute_single_trigger(
     let worktree_branch = workspace.branch;
     let worktree_rotated_from = workspace.rotated_from;
     let worktree_dirty_warning = workspace.dirty_warning;
+    let shared_cargo_target_dir = workspace.shared_cargo_target_dir;
 
     // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
     // persist the actual workspace on both the run and route BEFORE starting the driver so live
@@ -2085,6 +2297,7 @@ async fn execute_single_trigger(
         new_messages: &new_messages,
         lead_roster: trigger.lead_roster.as_deref(),
         skills_section,
+        collaborator: trigger.collaborator,
     });
 
     // 7. Keep an honest live typing heartbeat running for the entire turn:
@@ -2156,6 +2369,7 @@ async fn execute_single_trigger(
         effort: turn_effort,
         allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
         extra_args: effective.extra_args.clone(),
+        shared_cargo_target_dir,
         hooks,
     };
     let driver_res = agent.driver.run_turn(turn_req).await;
@@ -2563,6 +2777,8 @@ mod scope_queue_tests {
                 reply_channel: "general".to_string(),
             },
             human_triggered: true,
+            from_member: false,
+            collaborator: false,
             escalate_worktree: false,
             allow_approval_gated_merge: false,
             lead_roster: None,

@@ -146,6 +146,11 @@ pub(crate) async fn handle_git_push(
         .await?
         .ok_or_else(|| BridgeError::NotFound(format!("project '{project_slug}'")))?;
 
+    // Recorded before acting, so a push that half succeeds is still held for a human.
+    state
+        .store
+        .note_delegated_branch(&project.slug, &branch, caller.session())
+        .await?;
     let pushed = state
         .hooks
         .push_git_branch(&project.slug, &branch, expected_sha.as_deref())
@@ -192,6 +197,10 @@ pub(crate) async fn handle_git_branch(
             ToString::to_string,
         );
 
+    state
+        .store
+        .note_delegated_branch(&project.slug, &branch, caller.session())
+        .await?;
     let created = state
         .hooks
         .create_git_branch(&project.slug, &branch, &base)
@@ -274,6 +283,10 @@ pub(crate) async fn handle_pr_create(
     .await?
     .map(|item| item.id);
 
+    state
+        .store
+        .note_delegated_branch(&project.slug, &head, caller.session())
+        .await?;
     let pr = state
         .hooks
         .create_github_pr(

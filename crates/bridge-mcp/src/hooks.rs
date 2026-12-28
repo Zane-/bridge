@@ -30,6 +30,9 @@ pub struct PullRequestState {
     /// IDs (or 8+ character prefixes) of the work items the live branch name and body name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_refs: Vec<String>,
+    /// Name of the PR's live head branch; empty if GitHub did not report one.
+    #[serde(default)]
+    pub head_branch: String,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`BridgeHooks::github_pr_diff`].

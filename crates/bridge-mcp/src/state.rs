@@ -5,8 +5,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bridge_core::{
-    AgentRole, BridgeResult, BridgeStore, MemberRole, Message, MessageSource, PermissionProfile,
-    PostMessage,
+    ActingSession, AgentRole, BridgeResult, BridgeStore, MemberRole, Message, MessageSource,
+    PermissionProfile, PostMessage,
 };
 use uuid::Uuid;
 
@@ -60,6 +60,16 @@ impl McpCaller {
     pub fn with_member(mut self, member: MemberScope) -> Self {
         self.member = Some(Arc::new(member));
         self
+    }
+
+    /// The session behind this call, for the hub to work out whom it is acting for.
+    #[must_use]
+    pub fn session(&self) -> ActingSession {
+        ActingSession {
+            agent_id: self.agent_id.clone(),
+            dispatched: self.dispatched,
+            run_id: self.dispatched_run_id.clone(),
+        }
     }
 
     /// The projects this caller's lists and streams may draw from, asking for at least `needed`

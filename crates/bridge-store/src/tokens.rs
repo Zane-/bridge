@@ -132,6 +132,21 @@ pub(crate) fn create_member_token(
     member_id: &str,
     input: &CreateToken,
 ) -> BridgeResult<CreatedToken> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_member_token tx", &err))?;
+    let created = write_member_token(&tx, member_id, input)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit create_member_token tx", &err))?;
+    Ok(created)
+}
+
+/// The body of [`create_member_token`], for callers that already hold a transaction.
+pub(crate) fn write_member_token(
+    conn: &Connection,
+    member_id: &str,
+    input: &CreateToken,
+) -> BridgeResult<CreatedToken> {
     let member_id = require_non_empty("member_id", member_id)?;
     let agent_id = require_non_empty("agent_id", &input.agent_id)?;
     if input.role == AgentRole::Admin {
@@ -158,24 +173,18 @@ pub(crate) fn create_member_token(
         return Err(handle_taken(agent_id));
     }
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin create_member_token tx", &err))?;
-    crate::members::require_active_member(&tx, member_id)?;
+    crate::members::require_active_member(conn, member_id)?;
 
     let already_theirs = exists(
-        &tx,
+        conn,
         "SELECT 1 FROM api_tokens WHERE LOWER(agent_id) = LOWER(?1) AND member_id = ?2",
         &[agent_id, member_id],
     )?;
-    if !already_theirs && handle_in_use(&tx, agent_id)? {
+    if !already_theirs && handle_in_use(conn, agent_id)? {
         return Err(handle_taken(agent_id));
     }
 
-    let created = insert_token(&tx, input, Some(member_id))?;
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit create_member_token tx", &err))?;
-    Ok(created)
+    insert_token(conn, input, Some(member_id))
 }
 
 /// Returns `true` if the handle is recorded anywhere, or if mentioning it reaches an existing agent
@@ -395,7 +404,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::schema::init_schema(&conn).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-        let member = crate::members::create_member(&mut conn, "Sam").unwrap();
+        let member = crate::members::create_member(&conn, "Sam").unwrap();
 
         let columns = schema_columns(&conn);
         let mut checked = 0;

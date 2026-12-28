@@ -233,7 +233,9 @@ CREATE TABLE IF NOT EXISTS project_invites (
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    redeemed_at TEXT,
+    redeemed_member_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_project_invites_project
@@ -683,7 +685,23 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_project_settings_columns(conn)?;
     ensure_token_columns(conn)?;
     ensure_goal_checkin_columns(conn)?;
+    ensure_invite_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `project_invites` tables written before codes could be redeemed record who used them.
+fn ensure_invite_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "project_invites")?;
+    for column in ["redeemed_at", "redeemed_member_id"] {
+        if !columns.contains(column) {
+            conn.execute(
+                &format!("ALTER TABLE project_invites ADD COLUMN {column} TEXT"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err("add project_invites column", &err))?;
+        }
+    }
     Ok(())
 }
 

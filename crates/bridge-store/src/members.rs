@@ -80,7 +80,7 @@ pub(crate) fn require_project(conn: &Connection, slug: &str) -> BridgeResult<()>
     }
 }
 
-pub(crate) fn create_member(conn: &mut Connection, display_name: &str) -> BridgeResult<Member> {
+pub(crate) fn create_member(conn: &Connection, display_name: &str) -> BridgeResult<Member> {
     let member = Member {
         id: Uuid::new_v4().to_string(),
         display_name: require_non_empty("display_name", display_name)?.to_string(),
@@ -118,16 +118,29 @@ pub(crate) fn set_membership(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin set_membership tx", &err))?;
 
-    require_active_member(&tx, member_id)?;
+    let stored = write_membership(&tx, member_id, slug, role)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_membership tx", &err))?;
+    Ok(stored)
+}
+
+/// The body of [`set_membership`], for callers that already hold a transaction.
+pub(crate) fn write_membership(
+    conn: &Connection,
+    member_id: &str,
+    slug: &str,
+    role: MemberRole,
+) -> BridgeResult<ProjectMembership> {
+    require_active_member(conn, member_id)?;
     // Some lookups fold slug case, so a role on `Foo` would also read a project named `foo`.
     if slug.chars().any(char::is_uppercase) {
         return Err(BridgeError::InvalidInput(format!(
             "members can only join a project with a lowercase slug, not '{slug}'"
         )));
     }
-    require_project(&tx, slug)?;
+    require_project(conn, slug)?;
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO project_memberships (member_id, project_slug, role, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?4)
          ON CONFLICT (member_id, project_slug)
@@ -135,15 +148,13 @@ pub(crate) fn set_membership(
         params![member_id, slug, role.as_str(), now_rfc3339()],
     )
     .map_err(|err| map_sqlite_err("upsert membership", &err))?;
-    let stored = tx
+    let stored = conn
         .query_row(
             &format!("{MEMBERSHIP_SELECT} WHERE member_id = ?1 AND project_slug = ?2"),
             params![member_id, slug],
             row_to_membership,
         )
         .map_err(|err| map_sqlite_err("read membership", &err))?;
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit set_membership tx", &err))?;
     with_role(stored)
 }
 

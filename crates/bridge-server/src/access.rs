@@ -41,7 +41,13 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/tokens", OwnerOnly),
     (Method::DELETE, "/api/tokens/{id}", OwnerOnly),
 
-    // Invites and members decide who can reach the hub.
+    // A member's own account, including tokens for their own agents. Those reach no further than
+    // the member does.
+    (Method::GET, "/api/me", OwnData),
+    (Method::POST, "/api/me/agents", OwnData),
+    (Method::DELETE, "/api/me/agents/{id}", OwnData),
+
+    // Invites and members decide who can reach the hub. Redeeming a code is public (`http.rs`).
     (Method::GET, "/api/projects/{slug}/invites", OwnerOnly),
     (Method::POST, "/api/projects/{slug}/invites", OwnerOnly),
     (Method::DELETE, "/api/invites/{id}", OwnerOnly),
@@ -211,11 +217,13 @@ mod tests {
     const UNSUPPORTED_METHODS: [&str; 6] = ["any", "connect", "head", "on", "options", "trace"];
 
     /// The only routes registered outside `routes/`. They need no token, so they have no rule.
-    const PUBLIC_ROUTES: [(&str, &str); 4] = [
+    const PUBLIC_ROUTES: [(&str, &str); 6] = [
         ("DELETE", "/api/auth/session"),
         ("GET", "/"),
         ("GET", "/health"),
         ("POST", "/api/auth/session"),
+        ("POST", "/api/invites/preview"),
+        ("POST", "/api/invites/redeem"),
     ];
 
     /// The text of a call's arguments, given what follows its opening parenthesis.

@@ -17,10 +17,10 @@ use bridge_core::{
     ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
     MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
     Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite,
-    ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
-    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
-    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter,
+    ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode,
+    StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
     UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
     UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
     rfc3339_after_secs_from,
@@ -1580,6 +1580,11 @@ impl BridgeStore for SqliteStore {
     async fn revoke_invite(&self, invite_id: &str) -> BridgeResult<ProjectInvite> {
         let invite_id = invite_id.to_string();
         self.with_conn(move |conn| invites::revoke_invite(conn, &invite_id))
+            .await
+    }
+
+    async fn redeem_invite(&self, input: RedeemInvite) -> BridgeResult<RedeemedInvite> {
+        self.with_conn(move |conn| invites::redeem_invite(conn, &input))
             .await
     }
 

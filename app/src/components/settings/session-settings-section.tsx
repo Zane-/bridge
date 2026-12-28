@@ -6,6 +6,7 @@ import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
+import { MyAgentsCard } from './my-agents-card';
 import { SettingsSectionCard } from './settings-primitives';
 import { TokensSettingsCard } from './tokens-settings-card';
 
@@ -115,7 +116,7 @@ export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => voi
         ) : null}
       </SettingsSectionCard>
 
-      {caller?.role === 'admin' ? <TokensSettingsCard /> : null}
+      {caller?.role === 'admin' ? <TokensSettingsCard /> : <MyAgentsCard />}
     </View>
   );
 }

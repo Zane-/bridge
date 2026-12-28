@@ -1,7 +1,5 @@
 //! REST handlers for project invites, members and work grants. All of them require the hub admin.
-//!
-//! There is no route that redeems an invite or mints a member token yet: member access rules are
-//! not enforced, so neither may exist.
+//! Redeeming an invite is public and lives in `join.rs`.
 
 use axum::Json;
 use axum::Router;

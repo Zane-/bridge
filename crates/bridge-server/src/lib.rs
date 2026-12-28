@@ -15,6 +15,7 @@ pub mod health_watchdog;
 pub mod hooks;
 pub mod http;
 pub mod item_diff;
+mod join;
 mod member_gate;
 pub mod push;
 pub mod releases;

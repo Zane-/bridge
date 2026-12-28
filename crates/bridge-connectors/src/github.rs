@@ -1826,7 +1826,7 @@ fn build_pr_create_input(
         })
         .unwrap_or_else(|| {
             if author_model == "Unknown" {
-                "github".to_string()
+                bridge_core::GITHUB_AUTHOR_ID.to_string()
             } else {
                 author_model.to_ascii_lowercase()
             }

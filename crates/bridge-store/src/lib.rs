@@ -10,6 +10,7 @@ mod files;
 mod helpers;
 mod items;
 mod locks;
+mod members;
 mod messages;
 mod milestones;
 mod notifications;

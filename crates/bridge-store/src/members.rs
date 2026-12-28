@@ -1,0 +1,207 @@
+//! Collaborators and their per-project roles.
+
+use bridge_core::{BridgeError, BridgeResult, Member, MemberRole, ProjectMembership, now_rfc3339};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use uuid::Uuid;
+
+use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
+
+const MEMBER_SELECT: &str = "SELECT id, display_name, created_at, revoked_at FROM members";
+
+const MEMBERSHIP_SELECT: &str =
+    "SELECT member_id, project_slug, role, created_at, updated_at FROM project_memberships";
+
+fn row_to_member(row: &Row<'_>) -> rusqlite::Result<Member> {
+    Ok(Member {
+        id: row.get(0)?,
+        display_name: row.get(1)?,
+        created_at: row.get(2)?,
+        revoked_at: row.get(3)?,
+    })
+}
+
+fn row_to_membership(row: &Row<'_>) -> rusqlite::Result<(ProjectMembership, String)> {
+    let role_raw: String = row.get(2)?;
+    let membership = ProjectMembership {
+        member_id: row.get(0)?,
+        project_slug: row.get(1)?,
+        // Replaced by `with_role` once the stored text parses.
+        role: MemberRole::Viewer,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+    };
+    Ok((membership, role_raw))
+}
+
+fn with_role(
+    (membership, role_raw): (ProjectMembership, String),
+) -> BridgeResult<ProjectMembership> {
+    Ok(ProjectMembership {
+        role: parse_stored_enum("project_memberships.role", &role_raw)?,
+        ..membership
+    })
+}
+
+fn fetch_member(conn: &Connection, member_id: &str) -> BridgeResult<Member> {
+    conn.query_row(
+        &format!("{MEMBER_SELECT} WHERE id = ?1"),
+        params![member_id],
+        row_to_member,
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query member", &err))?
+    .ok_or_else(|| BridgeError::NotFound(format!("member '{member_id}'")))
+}
+
+/// Returns the member, or a conflict if they have been revoked.
+pub(crate) fn require_active_member(conn: &Connection, member_id: &str) -> BridgeResult<Member> {
+    let member = fetch_member(conn, member_id)?;
+    if member.revoked_at.is_some() {
+        return Err(BridgeError::Conflict(format!(
+            "member '{member_id}' has been revoked"
+        )));
+    }
+    Ok(member)
+}
+
+pub(crate) fn create_member(conn: &mut Connection, display_name: &str) -> BridgeResult<Member> {
+    let member = Member {
+        id: Uuid::new_v4().to_string(),
+        display_name: require_non_empty("display_name", display_name)?.to_string(),
+        created_at: now_rfc3339(),
+        revoked_at: None,
+    };
+    conn.execute(
+        "INSERT INTO members (id, display_name, created_at, revoked_at) VALUES (?1, ?2, ?3, NULL)",
+        params![member.id, member.display_name, member.created_at],
+    )
+    .map_err(|err| map_sqlite_err("insert member", &err))?;
+    Ok(member)
+}
+
+pub(crate) fn list_members(conn: &Connection) -> BridgeResult<Vec<Member>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "{MEMBER_SELECT} ORDER BY created_at ASC, rowid ASC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_members", &err))?;
+    stmt.query_map([], row_to_member)
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list members", &err))
+}
+
+pub(crate) fn set_membership(
+    conn: &mut Connection,
+    member_id: &str,
+    project_slug: &str,
+    role: MemberRole,
+) -> BridgeResult<ProjectMembership> {
+    let member_id = require_non_empty("member_id", member_id)?;
+    let slug = require_non_empty("project_slug", project_slug)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_membership tx", &err))?;
+
+    require_active_member(&tx, member_id)?;
+    let project_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE slug = ?1)",
+            params![slug],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check membership project", &err))?;
+    if !project_exists {
+        return Err(BridgeError::NotFound(format!("project '{slug}'")));
+    }
+
+    tx.execute(
+        "INSERT INTO project_memberships (member_id, project_slug, role, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT (member_id, project_slug)
+         DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at",
+        params![member_id, slug, role.as_str(), now_rfc3339()],
+    )
+    .map_err(|err| map_sqlite_err("upsert membership", &err))?;
+    let stored = tx
+        .query_row(
+            &format!("{MEMBERSHIP_SELECT} WHERE member_id = ?1 AND project_slug = ?2"),
+            params![member_id, slug],
+            row_to_membership,
+        )
+        .map_err(|err| map_sqlite_err("read membership", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_membership tx", &err))?;
+    with_role(stored)
+}
+
+pub(crate) fn remove_membership(
+    conn: &mut Connection,
+    member_id: &str,
+    project_slug: &str,
+) -> BridgeResult<bool> {
+    let removed = conn
+        .execute(
+            "DELETE FROM project_memberships WHERE member_id = ?1 AND project_slug = ?2",
+            params![member_id.trim(), project_slug.trim()],
+        )
+        .map_err(|err| map_sqlite_err("delete membership", &err))?;
+    Ok(removed > 0)
+}
+
+pub(crate) fn list_memberships(
+    conn: &Connection,
+    member_id: Option<&str>,
+    project_slug: Option<&str>,
+) -> BridgeResult<Vec<ProjectMembership>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "{MEMBERSHIP_SELECT}
+             WHERE (?1 IS NULL OR member_id = ?1) AND (?2 IS NULL OR project_slug = ?2)
+             ORDER BY project_slug ASC, created_at ASC, member_id ASC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_memberships", &err))?;
+    let rows: Vec<(ProjectMembership, String)> = stmt
+        .query_map(
+            params![member_id.map(str::trim), project_slug.map(str::trim)],
+            row_to_membership,
+        )
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list memberships", &err))?;
+    rows.into_iter().map(with_role).collect()
+}
+
+/// Revokes a member, their tokens and their project roles together. Repeating it is a no-op.
+pub(crate) fn revoke_member(conn: &mut Connection, member_id: &str) -> BridgeResult<Member> {
+    let member_id = require_non_empty("member_id", member_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin revoke_member tx", &err))?;
+    let existing = fetch_member(&tx, member_id)?;
+    if existing.revoked_at.is_some() {
+        return Ok(existing);
+    }
+
+    let revoked_at = now_rfc3339();
+    tx.execute(
+        "UPDATE members SET revoked_at = ?1 WHERE id = ?2",
+        params![revoked_at, member_id],
+    )
+    .map_err(|err| map_sqlite_err("revoke member", &err))?;
+    tx.execute(
+        "UPDATE api_tokens SET revoked_at = ?1 WHERE member_id = ?2 AND revoked_at IS NULL",
+        params![revoked_at, member_id],
+    )
+    .map_err(|err| map_sqlite_err("revoke member tokens", &err))?;
+    tx.execute(
+        "DELETE FROM project_memberships WHERE member_id = ?1",
+        params![member_id],
+    )
+    .map_err(|err| map_sqlite_err("delete member roles", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit revoke_member tx", &err))?;
+
+    Ok(Member {
+        revoked_at: Some(revoked_at),
+        ..existing
+    })
+}

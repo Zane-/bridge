@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Pressable,
-  Switch,
   Text,
   View,
 } from 'react-native';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -719,7 +719,7 @@ export function PrReviewComposer({
               <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
                 Mirror review comment to GitHub PR #{item.pr_number}
               </Text>
-              <Switch value={postToGithub} onValueChange={setPostToGithub} />
+              <BridgeSwitch value={postToGithub} onValueChange={setPostToGithub} />
             </View>
           ) : null}
 

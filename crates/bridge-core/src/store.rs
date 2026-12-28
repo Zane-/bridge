@@ -26,6 +26,12 @@ pub const THREAD_OP_EXTERNAL_REF_PREFIX: &str = "thread_op:";
 /// Reserved author handle for messages Bridge itself generates (e.g. blocker wakeups).
 pub const SYSTEM_AUTHOR_ID: &str = "bridge";
 
+/// Fallback author handle for GitHub-synced PRs whose author is unknown.
+pub const GITHUB_AUTHOR_ID: &str = "github";
+
+/// Default operator handle injected when `--dev-no-auth` is enabled on loopback.
+pub const DEV_NO_AUTH_AGENT_ID: &str = "zane";
+
 /// Prefix for `[Unblocked]` wakeup messages: `wakeup:<dependent_item_id>:<closed_blocker_id>`.
 pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 
@@ -1900,6 +1906,77 @@ pub trait BridgeStore: Send + Sync {
     /// Revokes a token by ID, returning the updated [`TokenRecord`].
     async fn revoke_token(&self, token_id: &str) -> BridgeResult<TokenRecord>;
 
+    // --- Members and project roles ---
+
+    /// Creates a collaborator with no project access.
+    async fn create_member(&self, display_name: &str) -> BridgeResult<crate::Member> {
+        let _ = display_name;
+        Err(crate::BridgeError::Storage(
+            "create_member is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists members, including revoked ones, in creation order.
+    async fn list_members(&self) -> BridgeResult<Vec<crate::Member>> {
+        Ok(Vec::new())
+    }
+
+    /// Adds an active member to a project, or changes their role there.
+    async fn set_project_membership(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+        role: crate::MemberRole,
+    ) -> BridgeResult<crate::ProjectMembership> {
+        let _ = (member_id, project_slug, role);
+        Err(crate::BridgeError::Storage(
+            "set_project_membership is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Removes a member from a project, returning `false` if they were not in it.
+    async fn remove_project_membership(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (member_id, project_slug);
+        Err(crate::BridgeError::Storage(
+            "remove_project_membership is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists memberships, optionally narrowed to one member and/or one project.
+    async fn list_project_memberships(
+        &self,
+        member_id: Option<&str>,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<crate::ProjectMembership>> {
+        let _ = (member_id, project_slug);
+        Ok(Vec::new())
+    }
+
+    /// Mints a token owned by an active member. It can never carry the hub `Admin` role, and its
+    /// handle must not belong to anyone else.
+    async fn create_member_token(
+        &self,
+        member_id: &str,
+        input: CreateToken,
+    ) -> BridgeResult<CreatedToken> {
+        let _ = (member_id, input);
+        Err(crate::BridgeError::Storage(
+            "create_member_token is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Revokes a member, every token they own, and all their project roles.
+    async fn revoke_member(&self, member_id: &str) -> BridgeResult<crate::Member> {
+        let _ = member_id;
+        Err(crate::BridgeError::Storage(
+            "revoke_member is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- Project autopilots ---
 
     /// Lists autopilot rules (scoped to `project_slug` when provided).
@@ -2076,15 +2153,17 @@ pub trait BridgeStore: Send + Sync {
 
     /// Applies a partial update to an existing goal (never modifying `current_value`).
     ///
-    /// When `audit_actor` is supplied and checklist completion changes, appends a
-    /// [`crate::GoalEvidenceSource::Checklist`] audit row atomically.
+    /// Authorization runs atomically against the freshly read row inside the write transaction.
+    /// When checklist completion changes, appends a [`crate::GoalEvidenceSource::Checklist`] audit
+    /// row atomically.
     async fn update_goal(
         &self,
         goal_id: &str,
         patch: crate::UpdateGoal,
         audit_actor: &str,
+        is_admin: bool,
     ) -> BridgeResult<crate::Goal> {
-        let _ = (goal_id, patch, audit_actor);
+        let _ = (goal_id, patch, audit_actor, is_admin);
         Err(crate::BridgeError::Storage(
             "update_goal is not implemented for this store".to_string(),
         ))

@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
-  Switch,
   Text,
   View,
 } from 'react-native';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -956,11 +956,10 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   </View>
 
                   {isAdmin ? (
-                    <Switch
+                    <BridgeSwitch
                       value={rule.enabled}
                       disabled={busy}
                       onValueChange={() => void handleToggleEnabled(rule)}
-                      trackColor={{ false: colors.border, true: colors.accent }}
                     />
                   ) : (
                     <Badge

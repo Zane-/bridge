@@ -169,6 +169,28 @@ def check_custom_loaders_and_refresh(errors: list[str]) -> None:
                 )
 
 
+def check_switch_contrast(errors: list[str]) -> None:
+    primitive = APP_SRC / "components" / "bridge-switch.tsx"
+    if not primitive.exists():
+        errors.append("Missing shared Switch primitive: app/src/components/bridge-switch.tsx")
+    else:
+        text = primitive.read_text()
+        if "ios_backgroundColor" not in text:
+            errors.append("bridge-switch.tsx: must set ios_backgroundColor so off switches stay visible in Light Mode on iOS")
+        if "switchTrackOff" not in text:
+            errors.append("bridge-switch.tsx: must use colors.switchTrackOff for high-contrast off-state tracks")
+    for path in sorted(APP_SRC.rglob("*.tsx")):
+        if path.name == "bridge-switch.tsx":
+            continue
+        lines = path.read_text().splitlines()
+        for idx, line in enumerate(lines, start=1):
+            if re.search(r"<Switch\b", line):
+                rel = path.relative_to(ROOT)
+                errors.append(
+                    f"{rel}:{idx}: use <BridgeSwitch> instead of raw <Switch> so off-state tracks stay visible in Light Mode"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     check_modal_header_primitive(errors)
@@ -176,6 +198,7 @@ def main() -> int:
     check_badge_and_container_wrapping(errors)
     check_text_input_vertical_centering(errors)
     check_custom_loaders_and_refresh(errors)
+    check_switch_contrast(errors)
 
     if errors:
         print("UI alignment & layout check FAILED:")
@@ -184,7 +207,7 @@ def main() -> int:
         return 1
 
     print(
-        "UI alignment & layout check passed (ModalHeader centering, modal insets, container badge-wrap, TextInput centering, and custom loader/refresh guards verified)."
+        "UI alignment & layout check passed (ModalHeader centering, modal insets, container badge-wrap, TextInput centering, switch contrast, and custom loader/refresh guards verified)."
     )
     return 0
 

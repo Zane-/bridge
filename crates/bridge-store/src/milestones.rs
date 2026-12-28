@@ -358,6 +358,11 @@ pub(crate) fn delete_milestone(conn: &mut Connection, id: &str) -> BridgeResult<
             params![id, now_rfc3339()],
         )
         .map_err(|err| map_sqlite_err("unschedule milestone items", &err))?;
+    tx.execute(
+        "DELETE FROM goal_links WHERE target_kind = 'milestone' AND target_id = ?1",
+        params![id],
+    )
+    .map_err(|err| map_sqlite_err("remove milestone goal_links", &err))?;
     tx.execute("DELETE FROM milestones WHERE id = ?1", params![id])
         .map_err(|err| map_sqlite_err("delete milestone", &err))?;
     tx.commit()

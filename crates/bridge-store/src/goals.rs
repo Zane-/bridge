@@ -11,8 +11,8 @@ use bridge_core::{
     MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS,
     MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS,
     MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, UpdateGoal,
-    VerificationState, compute_goal_progress, is_full_commit_sha, now_rfc3339,
-    validate_finite_number, validate_numeric_bounds,
+    VerificationState, authorize_goal_update, compute_goal_progress, is_full_commit_sha,
+    now_rfc3339, validate_finite_number, validate_numeric_bounds,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 use uuid::Uuid;
@@ -525,14 +525,15 @@ fn checklist_done_delta(
     }
     let before_done = before.iter().filter(|i| i.done).count();
     let after_done = after.iter().filter(|i| i.done).count();
-    let changed_done = before.iter().any(|b| {
-        after
-            .iter()
-            .find(|a| a.id == b.id)
-            .is_some_and(|a| a.done != b.done)
-    }) || after
+    let changed_done = before
         .iter()
-        .any(|a| !before.iter().any(|b| b.id == a.id) && a.done);
+        .any(|b| match after.iter().find(|a| a.id == b.id) {
+            Some(a) => a.done != b.done,
+            None => b.done,
+        })
+        || after
+            .iter()
+            .any(|a| !before.iter().any(|b| b.id == a.id) && a.done);
     if !changed_done {
         return None;
     }
@@ -578,6 +579,11 @@ fn apply_goal_patch(tx: &Connection, g: &mut Goal, patch: UpdateGoal) -> BridgeR
     } else if let Some(val) = patch.verify_suite {
         g.verify_suite = clean_opt_bounded("verify_suite", Some(val), MAX_GOAL_SUITE_NAME_CHARS)?;
     }
+    let touches_bounds = patch.direction.is_some()
+        || patch.baseline_value.is_some()
+        || patch.clear_baseline_value
+        || patch.target_value.is_some()
+        || patch.clear_target_value;
     if patch.clear_baseline_value {
         g.baseline_value = None;
     } else if let Some(val) = patch.baseline_value {
@@ -589,7 +595,9 @@ fn apply_goal_patch(tx: &Connection, g: &mut Goal, patch: UpdateGoal) -> BridgeR
         g.target_value = Some(validate_finite_number("target_value", val)?);
     }
     if g.kind == GoalKind::Numeric {
-        validate_numeric_bounds(g.direction, g.baseline_value, g.target_value)?;
+        if touches_bounds {
+            validate_numeric_bounds(g.direction, g.baseline_value, g.target_value)?;
+        }
     } else {
         g.baseline_value = None;
         g.target_value = None;
@@ -631,6 +639,7 @@ pub(crate) fn update_goal(
     goal_id: &str,
     patch: UpdateGoal,
     audit_actor: &str,
+    is_admin: bool,
 ) -> BridgeResult<Goal> {
     let id = require_non_empty("goal_id", goal_id)?.to_string();
     let tx = conn
@@ -638,6 +647,8 @@ pub(crate) fn update_goal(
         .map_err(|err| map_sqlite_err("begin update_goal tx", &err))?;
     let mut g =
         fetch_goal_raw(&tx, &id)?.ok_or_else(|| BridgeError::NotFound(format!("goal '{id}'")))?;
+    // Enforce authorization atomically against the freshly read row to avoid TOCTOU races.
+    authorize_goal_update(is_admin, &g, &patch)?;
     let old_checklist = g.checklist.clone();
     apply_goal_patch(&tx, &mut g, patch)?;
 
@@ -922,14 +933,25 @@ fn verify_and_apply_hub_measurement(
             "commit_sha '{sha}' does not match verification run sha '{run_sha}'"
         )));
     }
+    let should_seed_baseline = goal.baseline_value.is_none()
+        && match (goal.direction, goal.target_value) {
+            (Some(GoalDirection::Lower), Some(target)) => target < measured,
+            (Some(GoalDirection::Higher), Some(target)) => target > measured,
+            _ => true,
+        };
+    let next_baseline = if should_seed_baseline {
+        Some(measured)
+    } else {
+        goal.baseline_value
+    };
     let now = now_rfc3339();
     tx.execute(
         "UPDATE goals
          SET current_value = ?1,
-             baseline_value = COALESCE(baseline_value, ?1),
-             updated_at = ?2
-         WHERE id = ?3",
-        params![measured, now, goal.id],
+             baseline_value = ?2,
+             updated_at = ?3
+         WHERE id = ?4",
+        params![measured, next_baseline, now, goal.id],
     )
     .map_err(|err| map_sqlite_err("advance goal current_value", &err))?;
     Ok(run_sha)

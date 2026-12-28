@@ -10,9 +10,7 @@ use bridge_core::{
     GoalChecklistItem, GoalDirection, GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind,
     GoalLink, GoalLinkKind, GoalStatus, RecordGoalEvidence, UpdateGoal,
 };
-use bridge_mcp::{
-    McpCaller, authorize_goal_create, authorize_goal_evidence, authorize_goal_update,
-};
+use bridge_mcp::{McpCaller, authorize_goal_create, authorize_goal_evidence};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -166,15 +164,9 @@ async fn update_goal(
 ) -> ApiResult<Json<Goal>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
-    let existing = state
-        .store
-        .get_goal(id.trim())
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("goal '{id}'")))?;
-    authorize_goal_update(caller.role.is_admin(), &existing, &patch)?;
     let goal = state
         .store
-        .update_goal(&existing.id, patch, &caller.agent_id)
+        .update_goal(id.trim(), patch, &caller.agent_id, caller.role.is_admin())
         .await?;
     Ok(Json(goal))
 }

@@ -169,11 +169,6 @@ pub fn is_known_tool(tool_name: &str) -> bool {
     TOOL_NAMES.contains(&tool_name)
 }
 
-/// Dispatches an MCP `tools/call` invocation to its typed handler.
-///
-/// Returns `Err((jsonrpc_code, message))` only for protocol-level errors (unknown tool name);
-/// domain, validation, and permission errors are returned as `Ok(ToolCallResult)` with
-/// `is_error == true`.
 fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult> {
     if is_mutating_tool(name) && !caller.role.can_write() {
         return Some(ToolCallResult::error_json(
@@ -207,6 +202,11 @@ fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult>
     None
 }
 
+/// Dispatches an MCP `tools/call` invocation to its typed handler.
+///
+/// Returns `Err((jsonrpc_code, message))` only for protocol-level errors (unknown tool name);
+/// domain, validation, and permission errors are returned as `Ok(ToolCallResult)` with
+/// `is_error == true`.
 pub(crate) async fn dispatch_tool(
     state: &McpState,
     caller: &McpCaller,

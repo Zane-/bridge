@@ -343,6 +343,7 @@ async fn only_hub_measured_evidence_advances_current_value_and_requires_passing_
                 ..Default::default()
             },
             "zane",
+            true,
         )
         .await
         .expect("update goal");
@@ -532,6 +533,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
                 ..Default::default()
             },
             "zane",
+            true,
         )
         .await
         .expect("tick checklist");
@@ -568,5 +570,186 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             .unwrap()
             .len(),
         0
+    );
+}
+
+#[tokio::test]
+async fn first_measurement_past_target_does_not_lock_goal_and_delete_milestone_clears_links() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Sub-10ms".to_string(),
+            statement: "Keep p95 under 10ms".to_string(),
+            kind: GoalKind::Numeric,
+            status: Some(GoalStatus::Active),
+            metric_name: Some("p95".to_string()),
+            metric_unit: Some("ms".to_string()),
+            direction: Some(GoalDirection::Lower),
+            verify_suite: Some("bench".to_string()),
+            baseline_value: None,
+            target_value: Some(10.0),
+            checklist: Vec::new(),
+            daily_turn_budget: None,
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create goal");
+
+    let run = store
+        .create_verification_run(CreateVerificationRun {
+            project_slug: "bridge".to_string(),
+            sha: SHA_A.to_string(),
+            suite: "bench".to_string(),
+            command: vec!["true".to_string()],
+            required: false,
+            requested_by: "zane".to_string(),
+        })
+        .await
+        .expect("create run");
+    store
+        .update_verification_run(
+            &run.id,
+            UpdateVerificationRun {
+                state: VerificationState::Passed,
+                exit_code: Some(0),
+                duration_ms: Some(10),
+                log_tail: None,
+            },
+        )
+        .await
+        .expect("pass run");
+
+    let (_, after) = store
+        .record_goal_evidence(RecordGoalEvidence {
+            goal_id: goal.id.clone(),
+            source: GoalEvidenceSource::HubMeasured,
+            value: Some(8.0),
+            verification_run_id: Some(run.id),
+            commit_sha: None,
+            attachment_id: None,
+            summary: "Already beats target".to_string(),
+            recorded_by: "zane".to_string(),
+        })
+        .await
+        .expect("record past target");
+    assert_eq!(after.baseline_value, None);
+    assert_eq!(after.current_value, Some(8.0));
+    assert_eq!(after.progress_pct, Some(100));
+
+    // Non-admin cannot rewrite active goal atomically in store, while admin can pause/met/archive.
+    assert!(matches!(
+        store
+            .update_goal(
+                &goal.id,
+                UpdateGoal {
+                    statement: Some("Tampered".to_string()),
+                    ..Default::default()
+                },
+                "neon-mac",
+                false,
+            )
+            .await,
+        Err(BridgeError::Forbidden)
+    ));
+    let met = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                status: Some(GoalStatus::Met),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await
+        .expect("admin can mark met");
+    assert_eq!(met.status, GoalStatus::Met);
+
+    // Deleting a linked milestone removes its dangling goal_links row.
+    let ms = store
+        .create_milestone(CreateMilestone {
+            project_slug: "bridge".to_string(),
+            title: "m1".to_string(),
+            description: String::new(),
+            status: None,
+            target_date: None,
+            sort_order: None,
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create milestone");
+    store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: ms.id.clone(),
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("link milestone");
+    assert_eq!(
+        store.get_goal(&goal.id).await.unwrap().unwrap().links.len(),
+        1
+    );
+    store
+        .delete_milestone(&ms.id)
+        .await
+        .expect("delete milestone");
+    assert_eq!(
+        store.get_goal(&goal.id).await.unwrap().unwrap().links.len(),
+        0
+    );
+
+    // Removing a ticked checklist item records an audit row.
+    let chk_goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Checklist".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "done-1".to_string(),
+                text: "Shipped".to_string(),
+                done: true,
+                proof: None,
+            }],
+            daily_turn_budget: None,
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create checklist goal");
+    store
+        .update_goal(
+            &chk_goal.id,
+            UpdateGoal {
+                checklist: Some(Vec::new()),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await
+        .expect("remove ticked item");
+    assert_eq!(
+        store
+            .list_goal_evidence(&chk_goal.id, Some(GoalEvidenceSource::Checklist), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }

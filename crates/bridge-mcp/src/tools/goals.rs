@@ -1,121 +1,17 @@
 //! MCP tool definitions, handlers, and shared RBAC authorization helpers for Goals.
 
 use bridge_core::{
-    AddGoalLink, BridgeError, BridgeResult, CreateGoal, DEFAULT_GOAL_EVIDENCE_LIMIT, Goal,
+    AddGoalLink, BridgeError, BridgeResult, CreateGoal, DEFAULT_GOAL_EVIDENCE_LIMIT,
     GoalChecklistItem, GoalDirection, GoalEvidenceSource, GoalFilter, GoalKind, GoalLinkKind,
     GoalStatus, RecordGoalEvidence, UpdateGoal,
 };
+pub use bridge_core::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty};
-
-/// Enforces non-admin creation restrictions (draft-only, no pre-ticked checklist items).
-///
-/// # Errors
-/// Returns [`BridgeError::Forbidden`] if a non-admin requests a non-`draft` status or pre-ticked
-/// qualitative checklist items.
-pub fn authorize_goal_create(
-    is_admin: bool,
-    status: Option<GoalStatus>,
-    kind: GoalKind,
-    checklist: &[GoalChecklistItem],
-) -> BridgeResult<GoalStatus> {
-    let target_status = status.unwrap_or(GoalStatus::Draft);
-    if !is_admin {
-        if target_status != GoalStatus::Draft {
-            return Err(BridgeError::Forbidden);
-        }
-        if kind == GoalKind::Checklist && checklist.iter().any(|item| item.done) {
-            return Err(BridgeError::Forbidden);
-        }
-    }
-    Ok(target_status)
-}
-
-/// Enforces non-admin update restrictions:
-/// - Only admins may transition to `active`, `met`, or `archived`.
-/// - Only admins may tick, untick, add-as-done, or remove-done qualitative checklist items.
-/// - Once a goal leaves `draft`, only admins may modify metric definitions, `verify_suite`,
-///   `baseline_value`, or `target_value`.
-///
-/// # Errors
-/// Returns [`BridgeError::Forbidden`] if a non-admin attempts a restricted change.
-pub fn authorize_goal_update(
-    is_admin: bool,
-    existing: &Goal,
-    patch: &UpdateGoal,
-) -> BridgeResult<()> {
-    if is_admin {
-        return Ok(());
-    }
-    if let Some(next_status) = patch.status
-        && next_status != existing.status
-        && (matches!(
-            next_status,
-            GoalStatus::Active | GoalStatus::Met | GoalStatus::Archived
-        ) || (existing.status != GoalStatus::Draft && next_status == GoalStatus::Draft)
-            || matches!(existing.status, GoalStatus::Met | GoalStatus::Archived))
-    {
-        return Err(BridgeError::Forbidden);
-    }
-    let touches_definition = patch.metric_name.is_some()
-        || patch.clear_metric_name
-        || patch.metric_unit.is_some()
-        || patch.clear_metric_unit
-        || patch.direction.is_some()
-        || patch.verify_suite.is_some()
-        || patch.clear_verify_suite
-        || patch.baseline_value.is_some()
-        || patch.clear_baseline_value
-        || patch.target_value.is_some()
-        || patch.clear_target_value
-        || patch.daily_turn_budget.is_some()
-        || patch.stop_after_flat_checkins.is_some();
-    if existing.status != GoalStatus::Draft && touches_definition {
-        return Err(BridgeError::Forbidden);
-    }
-    if let Some(ref next_items) = patch.checklist {
-        let altered_done_state = existing.checklist.iter().any(|old| {
-            let matching = next_items
-                .iter()
-                .find(|n| !n.id.trim().is_empty() && n.id.trim() == old.id);
-            match matching {
-                Some(n) => n.done != old.done,
-                None => old.done,
-            }
-        }) || next_items.iter().any(|n| {
-            n.done
-                && !existing
-                    .checklist
-                    .iter()
-                    .any(|old| old.id == n.id.trim() && old.done)
-        });
-        if altered_done_state {
-            return Err(BridgeError::Forbidden);
-        }
-    }
-    Ok(())
-}
-
-/// Enforces evidence trust boundaries: non-admins may only record `hypothesis` entries.
-///
-/// # Errors
-/// Returns [`BridgeError::Forbidden`] if a non-admin submits `hub_measured`, or
-/// [`BridgeError::InvalidInput`] if `checklist` is submitted directly.
-pub fn authorize_goal_evidence(is_admin: bool, source: GoalEvidenceSource) -> BridgeResult<()> {
-    match source {
-        GoalEvidenceSource::Hypothesis => Ok(()),
-        GoalEvidenceSource::HubMeasured if is_admin => Ok(()),
-        GoalEvidenceSource::HubMeasured => Err(BridgeError::Forbidden),
-        GoalEvidenceSource::Checklist => Err(BridgeError::InvalidInput(
-            "checklist evidence is recorded automatically when updating checklist items"
-                .to_string(),
-        )),
-    }
-}
 
 fn goal_kind_schema() -> Value {
     json!({ "type": "string", "enum": ["numeric", "checklist"] })
@@ -377,11 +273,6 @@ pub(crate) async fn handle_goal_upsert(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let existing = state
-            .store
-            .get_goal(goal_id)
-            .await?
-            .ok_or_else(|| BridgeError::NotFound(format!("goal '{goal_id}'")))?;
         let patch = UpdateGoal {
             title: args.title,
             statement: args.statement,
@@ -404,10 +295,9 @@ pub(crate) async fn handle_goal_upsert(
             thread_id: args.thread_id,
             clear_thread_id: args.clear_thread_id,
         };
-        authorize_goal_update(caller.role.is_admin(), &existing, &patch)?;
         let goal = state
             .store
-            .update_goal(&existing.id, patch, &caller.agent_id)
+            .update_goal(goal_id, patch, &caller.agent_id, caller.role.is_admin())
             .await?;
         return serde_json::to_value(goal).map_err(|err| BridgeError::Storage(err.to_string()));
     }
@@ -536,7 +426,7 @@ pub(crate) async fn handle_goal_evidence_record(
 
 #[cfg(test)]
 mod tests {
-    use bridge_core::GoalCheckinCadence;
+    use bridge_core::{Goal, GoalCheckinCadence};
 
     use super::*;
 
@@ -709,6 +599,40 @@ mod tests {
             ),
             Err(BridgeError::Forbidden)
         ));
+        // Title, statement, and checkin_cadence are locked once activated.
+        assert!(matches!(
+            authorize_goal_update(
+                false,
+                &active,
+                &UpdateGoal {
+                    title: Some("Renamed goal".to_string()),
+                    ..Default::default()
+                }
+            ),
+            Err(BridgeError::Forbidden)
+        ));
+        assert!(matches!(
+            authorize_goal_update(
+                false,
+                &active,
+                &UpdateGoal {
+                    statement: Some("Relaxed constraints".to_string()),
+                    ..Default::default()
+                }
+            ),
+            Err(BridgeError::Forbidden)
+        ));
+        assert!(matches!(
+            authorize_goal_update(
+                false,
+                &active,
+                &UpdateGoal {
+                    checkin_cadence: Some(GoalCheckinCadence::Every6h),
+                    ..Default::default()
+                }
+            ),
+            Err(BridgeError::Forbidden)
+        ));
         let met = sample_numeric_goal(GoalStatus::Met);
         assert!(matches!(
             authorize_goal_update(
@@ -734,6 +658,24 @@ mod tests {
         );
 
         let chk = sample_checklist_goal();
+        // Deleting unticked items or rewriting text of ticked items is forbidden after draft.
+        let shrunk = vec![GoalChecklistItem {
+            id: "chk-1".to_string(),
+            text: "Rewritten requirement".to_string(),
+            done: false,
+            proof: None,
+        }];
+        assert!(matches!(
+            authorize_goal_update(
+                false,
+                &chk,
+                &UpdateGoal {
+                    checklist: Some(shrunk),
+                    ..Default::default()
+                }
+            ),
+            Err(BridgeError::Forbidden)
+        ));
         let ticked = vec![GoalChecklistItem {
             id: "chk-1".to_string(),
             text: "Verify tailscale runner".to_string(),

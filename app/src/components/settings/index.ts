@@ -1,5 +1,5 @@
 export { AgentsSettingsSection } from './agents-settings-section';
-export { AppearanceSettingsSection } from './appearance-settings-section';
+export { AppearanceSettingsSection, ThemeSegmentedControl } from './appearance-settings-section';
 export { ChangelogSettingsSection } from './changelog-settings-section';
 export { DispatchConfigEditorSection } from './dispatch-config-editor';
 export { McpSettingsSection } from './mcp-settings-section';

@@ -233,6 +233,7 @@ impl BridgeStore for MockStore {
             created_at: now_rfc3339(),
             revoked_at: None,
             model: input.model.clone(),
+            member_id: None,
         };
         self.lock_data()?
             .tokens

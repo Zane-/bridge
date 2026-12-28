@@ -785,6 +785,38 @@ pub struct TokenRecord {
     /// Admin-bound model identifier, if any (used for cross-model review checks).
     #[serde(default)]
     pub model: Option<String>,
+    /// Member who owns this token; `None` for the hub owner's own tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+}
+
+/// A collaborator on this hub. The hub owner is not a member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// Unique member ID.
+    pub id: String,
+    /// Name shown to other people.
+    pub display_name: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC revocation timestamp, if revoked.
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+}
+
+/// A member's role on one project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMembership {
+    /// Member holding the role.
+    pub member_id: String,
+    /// Project the role applies to.
+    pub project_slug: String,
+    /// Granted project role.
+    pub role: super::MemberRole,
+    /// RFC 3339 UTC timestamp when the member joined the project.
+    pub created_at: String,
+    /// RFC 3339 UTC timestamp of the last role change.
+    pub updated_at: String,
 }
 
 /// Public metadata for an uploaded file or image attachment.

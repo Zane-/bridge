@@ -108,6 +108,9 @@ pub struct TelemetryInputs<'a> {
     pub routes: &'a [SessionRoute],
     /// Recent dispatch runs.
     pub runs: &'a [DispatchRun],
+    /// Optional project filter for `review_queue_count` so project-scoped views match their
+    /// Reviews tab; liveness signals stay global so cross-project activity remains visible.
+    pub project_slug: Option<&'a str>,
     /// Live `bridge_wait` waiters.
     pub waiters: &'a [ActiveWaiter],
 }
@@ -195,21 +198,55 @@ fn agent_family_slot(model: &str, agent_id: &str) -> Option<&'static str> {
     known_model_family(&handle).and_then(slot_for)
 }
 
+fn is_item_ready_for_agent_review(
+    agent: &AgentPresence,
+    item: &WorkItem,
+    summary: &ReviewSummary,
+    project_slug: Option<&str>,
+) -> bool {
+    if let Some(slug) = project_slug
+        && !item.project_slug.eq_ignore_ascii_case(slug)
+    {
+        return false;
+    }
+    if item.is_draft || summary.is_draft {
+        return false;
+    }
+    // Only count items explicitly ready for review (or approved items whose head moved stale).
+    // Never count backlog, ready, in_progress, blocked, changes_requested, merged, or closed items.
+    if !matches!(item.status, ItemStatus::InReview | ItemStatus::Approved) {
+        return false;
+    }
+    // A non-PR task claimed/implemented by this agent isn't owed a self-review by the same agent.
+    if item.pr_number.is_none()
+        && item
+            .assignee_id
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&agent.agent_id))
+    {
+        return false;
+    }
+    true
+}
+
 fn count_pending_reviews_for_agent(
     agent: &AgentPresence,
     items: &[WorkItem],
     summaries: &BTreeMap<String, ReviewSummary>,
+    project_slug: Option<&str>,
 ) -> usize {
     let Some(slot) = agent_family_slot(&agent.model, &agent.agent_id) else {
         return 0;
     };
     items
         .iter()
-        .filter(|item| !matches!(item.status, ItemStatus::Merged | ItemStatus::Closed))
         .filter(|item| {
             let Some(summary) = summaries.get(&item.id) else {
                 return false;
             };
+            if !is_item_ready_for_agent_review(agent, item, summary, project_slug) {
+                return false;
+            }
             let mark = if slot == "neon" {
                 &summary.review_marks.neon
             } else {
@@ -352,8 +389,12 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
         observe_opt(&mut latest_any_event, "presence", &agent.last_seen_at);
     }
 
-    let review_queue_count =
-        count_pending_reviews_for_agent(agent, inputs.items, inputs.review_summaries);
+    let review_queue_count = count_pending_reviews_for_agent(
+        agent,
+        inputs.items,
+        inputs.review_summaries,
+        inputs.project_slug,
+    );
     let listening = fresh_waiter.is_some();
 
     let work_signal_age = latest_work_signal
@@ -476,7 +517,12 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
         )
     } else if listening {
         let suffix = if review_queue_count > 0 {
-            format!(" · {review_queue_count} review owed")
+            let noun = if review_queue_count == 1 {
+                "review"
+            } else {
+                "reviews"
+            };
+            format!(" · {review_queue_count} {noun} owed")
         } else if !claimed_items.is_empty() {
             format!(" · {} claimed", claimed_items.len())
         } else {
@@ -663,6 +709,7 @@ mod tests {
             typing: &[],
             routes: &[],
             runs: &[run],
+            project_slug: None,
             waiters: &[],
         });
 
@@ -749,6 +796,7 @@ mod tests {
             typing: &[],
             routes: &[neon_route],
             runs: &[],
+            project_slug: None,
             waiters: &[opus_waiter],
         });
 
@@ -818,6 +866,7 @@ mod tests {
             typing: &[],
             routes: &[],
             runs: &[],
+            project_slug: None,
             waiters: &[],
         });
 
@@ -829,5 +878,223 @@ mod tests {
             results[0].last_event_age_secs,
             Some(IDLE_OFFLINE_THRESHOLD_SECS + 300)
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_review_item(
+        id: &str,
+        project: &str,
+        kind: bridge_core::ItemKind,
+        status: ItemStatus,
+        is_draft: bool,
+        pr_number: Option<u64>,
+        sha: Option<&str>,
+        assignee: Option<&str>,
+        ts: &str,
+    ) -> WorkItem {
+        WorkItem {
+            id: id.to_string(),
+            project_slug: project.to_string(),
+            external_id: None,
+            title: id.to_string(),
+            kind,
+            status,
+            priority: bridge_core::Priority::P2,
+            description: String::new(),
+            author_id: "opus-mac".to_string(),
+            author_model: Some("claude-opus-5.6".to_string()),
+            assignee_id: assignee.map(ToString::to_string),
+            claimed_at: None,
+            lease_expires_at: None,
+            lease_note: None,
+            pr_number,
+            pr_url: None,
+            branch: None,
+            head_sha: sha.map(ToString::to_string),
+            checks_status: None,
+            is_draft,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            created_at: ts.to_string(),
+            updated_at: ts.to_string(),
+        }
+    }
+
+    fn sample_review_queue_fixture(ts: &str) -> Vec<WorkItem> {
+        use bridge_core::ItemKind;
+        let pr = |id, p, s, draft, num, sha| {
+            sample_review_item(
+                id,
+                p,
+                ItemKind::Pr,
+                s,
+                draft,
+                Some(num),
+                Some(sha),
+                None,
+                ts,
+            )
+        };
+        let task = |id, k, s, assignee| {
+            sample_review_item(id, "bridge", k, s, false, None, None, assignee, ts)
+        };
+        vec![
+            pr(
+                "bridge-ready-pr",
+                "bridge",
+                ItemStatus::InReview,
+                false,
+                78,
+                "aaa111",
+            ),
+            pr(
+                "bridge-stale-approved",
+                "bridge",
+                ItemStatus::Approved,
+                false,
+                79,
+                "bbb222",
+            ),
+            pr(
+                "bridge-fresh-approved",
+                "bridge",
+                ItemStatus::Approved,
+                false,
+                80,
+                "ccc333",
+            ),
+            task("bridge-backlog", ItemKind::Task, ItemStatus::Backlog, None),
+            task("bridge-ready-task", ItemKind::Bug, ItemStatus::Ready, None),
+            task(
+                "bridge-wip-task",
+                ItemKind::Task,
+                ItemStatus::InProgress,
+                None,
+            ),
+            pr(
+                "bridge-draft-pr",
+                "bridge",
+                ItemStatus::InReview,
+                true,
+                81,
+                "ddd444",
+            ),
+            pr(
+                "bridge-changes-pr",
+                "bridge",
+                ItemStatus::ChangesRequested,
+                false,
+                82,
+                "eee555",
+            ),
+            pr(
+                "bridge-blocked-pr",
+                "bridge",
+                ItemStatus::Blocked,
+                false,
+                83,
+                "fff666",
+            ),
+            task(
+                "bridge-neon-mockup",
+                ItemKind::Task,
+                ItemStatus::InReview,
+                Some("neon-mac"),
+            ),
+            pr(
+                "penny-ready-pr",
+                "penny",
+                ItemStatus::InReview,
+                false,
+                1573,
+                "111aaa",
+            ),
+            pr(
+                "penny-draft-pr",
+                "penny",
+                ItemStatus::InProgress,
+                true,
+                1574,
+                "222bbb",
+            ),
+        ]
+    }
+
+    #[test]
+    fn pending_reviews_counts_only_ready_non_draft_items_for_active_project() {
+        use crate::review_summary::compute_review_summary;
+        use bridge_core::{ReviewRecord, ReviewVerdict};
+
+        let now = parse_timestamp("2026-12-27T18:00:00Z").unwrap();
+        let neon = sample_agent("neon-mac", "gemini-4-neon-high", now);
+        let opus = sample_agent("opus-mac", "claude-opus-5.6", now);
+        let ts = format_timestamp(now);
+        let items = sample_review_queue_fixture(&ts);
+
+        let reviews: Vec<ReviewRecord> = [
+            ("bridge-stale-approved", "old000"),
+            ("bridge-fresh-approved", "ccc333"),
+        ]
+        .into_iter()
+        .map(|(id, sha)| ReviewRecord {
+            id: format!("rev-{id}"),
+            item_id: id.to_string(),
+            reviewer_id: "neon-mac".to_string(),
+            reviewer_model: Some("gemini-4-neon-high".to_string()),
+            verdict: ReviewVerdict::Approved,
+            head_sha: sha.to_string(),
+            summary: String::new(),
+            findings: Vec::new(),
+            github_comment_url: None,
+            from_github_sync: false,
+            created_at: ts.clone(),
+        })
+        .collect();
+        let summaries: BTreeMap<String, ReviewSummary> = items
+            .iter()
+            .map(|it| {
+                let revs: Vec<_> = reviews
+                    .iter()
+                    .filter(|r| r.item_id == it.id)
+                    .cloned()
+                    .collect();
+                (it.id.clone(), compute_review_summary(it, &revs))
+            })
+            .collect();
+
+        let count_for = |agents: &[AgentPresence], project_slug: Option<&str>| {
+            compute_agent_telemetry(&TelemetryInputs {
+                now,
+                agents,
+                messages: &[],
+                items: &items,
+                review_summaries: &summaries,
+                reviews: &reviews,
+                locks: &[],
+                typing: &[],
+                routes: &[],
+                runs: &[],
+                project_slug,
+                waiters: &[],
+            })
+        };
+
+        let bridge_only = count_for(&[neon.clone(), opus], Some("bridge"));
+        let neon_count = bridge_only
+            .iter()
+            .find(|a| a.agent_id == "neon-mac")
+            .unwrap()
+            .review_queue_count;
+        let opus_count = bridge_only
+            .iter()
+            .find(|a| a.agent_id == "opus-mac")
+            .unwrap()
+            .review_queue_count;
+        assert_eq!(neon_count, 2);
+        assert_eq!(opus_count, 0);
+        assert_eq!(count_for(&[neon], None)[0].review_queue_count, 3);
     }
 }

@@ -13,15 +13,15 @@ use bridge_core::{
     CreateApproval, CreateAttachment, CreateItem, CreateMilestone, CreateThread, CreateToken,
     CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval,
     DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent,
-    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Message, MessageReadEvent,
-    MessageSource, Milestone, NotificationPreferences, PostMessage, Project, ProjectChannel,
-    ProjectDispatchSettings, ProjectDispatchSettingsPatch, PushDevice, ReadMessagesFilter,
-    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
-    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
-    SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
-    now_utc, rfc3339_after_secs_from,
+    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
+    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, PostMessage, Project,
+    ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectMembership,
+    PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
+    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
+    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter,
+    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem,
+    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem,
+    is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -30,9 +30,9 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, dispatch, files, goals, items, locks, messages, milestones,
-    notifications, projects, releases, reviews, runs, schema, search, skills, threads, tokens,
-    verifications,
+    approvals, attachments, autopilots, dispatch, files, goals, items, locks, members, messages,
+    milestones, notifications, projects, releases, reviews, runs, schema, search, skills, threads,
+    tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -1414,6 +1414,68 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn create_member(&self, display_name: &str) -> BridgeResult<Member> {
+        let display_name = display_name.to_string();
+        self.with_conn(move |conn| members::create_member(conn, &display_name))
+            .await
+    }
+
+    async fn list_members(&self) -> BridgeResult<Vec<Member>> {
+        self.with_conn(|conn| members::list_members(conn)).await
+    }
+
+    async fn set_project_membership(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+        role: MemberRole,
+    ) -> BridgeResult<ProjectMembership> {
+        let member_id = member_id.to_string();
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| members::set_membership(conn, &member_id, &slug, role))
+            .await
+    }
+
+    async fn remove_project_membership(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<bool> {
+        let member_id = member_id.to_string();
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| members::remove_membership(conn, &member_id, &slug))
+            .await
+    }
+
+    async fn list_project_memberships(
+        &self,
+        member_id: Option<&str>,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<ProjectMembership>> {
+        let member_id = member_id.map(ToString::to_string);
+        let slug = project_slug.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            members::list_memberships(conn, member_id.as_deref(), slug.as_deref())
+        })
+        .await
+    }
+
+    async fn create_member_token(
+        &self,
+        member_id: &str,
+        input: CreateToken,
+    ) -> BridgeResult<CreatedToken> {
+        let member_id = member_id.to_string();
+        self.with_conn(move |conn| tokens::create_member_token(conn, &member_id, &input))
+            .await
+    }
+
+    async fn revoke_member(&self, member_id: &str) -> BridgeResult<Member> {
+        let member_id = member_id.to_string();
+        self.with_conn(move |conn| members::revoke_member(conn, &member_id))
+            .await
+    }
+
     async fn list_project_skills(
         &self,
         project_slug: Option<&str>,
@@ -1485,11 +1547,12 @@ impl BridgeStore for SqliteStore {
         goal_id: &str,
         patch: bridge_core::UpdateGoal,
         audit_actor: &str,
+        is_admin: bool,
     ) -> BridgeResult<bridge_core::Goal> {
         let id = goal_id.to_string();
         let actor = audit_actor.to_string();
         let goal = self
-            .with_conn(move |conn| goals::update_goal(conn, &id, patch, &actor))
+            .with_conn(move |conn| goals::update_goal(conn, &id, patch, &actor, is_admin))
             .await?;
         self.emit(HubEvent::GoalUpdated {
             project_slug: goal.project_slug.clone(),

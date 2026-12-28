@@ -4,7 +4,6 @@ import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
-import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon } from '@/components/icon';
 import { ApiError } from '@/lib/api';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -12,6 +11,7 @@ import { DESKTOP_BREAKPOINT, MIN_TOUCH_TARGET, radius, spacing, typography, useA
 import type { DispatchConfigDocumentResponse, DispatchConfigValidation } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
+import { TomlEditorModal } from './toml-editor-modal';
 
 const PROJECT_SNIPPET = `
 [projects.my-project]
@@ -122,6 +122,7 @@ export function DispatchConfigEditorSection() {
   } | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
   const [showReference, setShowReference] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
 
   const validateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -198,8 +199,8 @@ export function DispatchConfigEditorSection() {
   const lineCount = useMemo(() => (draft ? draft.split('\n').length : 1), [draft]);
 
   const handleSave = useCallback(
-    async (force = false) => {
-      if (!doc || saving) return;
+    async (force = false): Promise<boolean> => {
+      if (!doc || saving) return false;
       if (Platform.OS !== 'web') {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       }
@@ -237,19 +238,23 @@ export function DispatchConfigEditorSection() {
         );
         // Refresh bootstrap snapshot so Project Settings & Agent Roster immediately reflect changes.
         void refreshAll();
+        return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
           setConflictActive(true);
+          const conflictMsg =
+            'dispatch.toml was modified on disk since you loaded it. Reload to view disk changes or force overwrite.';
           setSaveNotice({
             tone: 'warning',
-            message:
-              'dispatch.toml was modified on disk since you loaded it. Reload to view disk changes or force overwrite.',
+            message: conflictMsg,
           });
+          showToast(conflictMsg, 'warning');
         } else {
           const msg = err instanceof Error ? err.message : 'Failed to save dispatch.toml';
           setSaveNotice({ tone: 'danger', message: msg });
           showToast(msg, 'danger');
         }
+        return false;
       } finally {
         setSaving(false);
       }
@@ -604,54 +609,81 @@ export function DispatchConfigEditorSection() {
           </View>
         ) : null}
 
-        {/* Editor box */}
-        <View style={{ gap: 6 }}>
+        {/* Read-only preview box + Popout Edit button */}
+        <View style={{ gap: 8 }}>
           <View
             style={{
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
               gap: spacing.sm,
             }}
           >
-            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              DISPATCH.TOML
-            </Text>
-            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-              {`${lineCount} lines · ${draft.length} chars`}
-            </Text>
+            <View style={{ gap: 2 }}>
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                DISPATCH.TOML
+              </Text>
+              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted, fontSize: 11.5 }]}>
+                {`${lineCount} lines · ${draft.length} chars`}
+              </Text>
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Edit dispatch.toml in full-screen modal"
+              onPress={() => setEditorOpen(true)}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                minHeight: 36,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.accent,
+                opacity: pressed ? 0.8 : 1,
+              })}
+            >
+              <Icon name="external-link" size={14} color={colors.onAccent} />
+              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                Edit
+              </Text>
+            </Pressable>
           </View>
 
-          <BridgeTextInput
-            value={draft}
-            onChangeText={handleChangeDraft}
-            multiline
-            autoCapitalize="none"
-            autoCorrect={false}
-            spellCheck={false}
-            textContentType="none"
-            placeholder="enabled = true"
-            placeholderTextColor={colors.textMuted}
-            style={[
-              typography.mono,
-              {
-                minHeight: isDesktop ? 460 : 340,
-                padding: spacing.md,
-                borderRadius: radius.sm,
-                borderWidth: 1,
-                borderColor:
-                  validation && !validation.valid
-                    ? colors.dangerBorder
-                    : isDirty
-                      ? colors.accentBorder
-                      : colors.border,
-                backgroundColor: colors.codeBg,
-                color: colors.text,
-                fontSize: isDesktop ? 13 : 12.5,
-                lineHeight: 19,
-              },
-            ]}
-          />
+          <ScrollView
+            nestedScrollEnabled
+            style={{
+              maxHeight: isDesktop ? 420 : 280,
+              borderRadius: radius.sm,
+              borderWidth: 1,
+              borderColor:
+                validation && !validation.valid
+                  ? colors.dangerBorder
+                  : isDirty
+                    ? colors.accentBorder
+                    : colors.border,
+              backgroundColor: colors.codeBg,
+            }}
+            contentContainerStyle={{
+              padding: spacing.md,
+            }}
+          >
+            <Text
+              selectable
+              style={[
+                typography.mono,
+                {
+                  color: draft ? colors.text : colors.textMuted,
+                  fontSize: isDesktop ? 13 : 12.5,
+                  lineHeight: 19,
+                },
+              ]}
+            >
+              {draft || 'enabled = true'}
+            </Text>
+          </ScrollView>
         </View>
 
         {/* Validation error callout */}
@@ -905,6 +937,36 @@ export function DispatchConfigEditorSection() {
           </Pressable>
         </View>
       </SettingsSectionCard>
+
+      <TomlEditorModal
+        visible={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        draft={draft}
+        onChangeDraft={handleChangeDraft}
+        validation={validation}
+        validating={validating}
+        saving={saving}
+        isDirty={isDirty}
+        dispatcherActive={Boolean(doc?.dispatcher_active)}
+        smartQuotesPresent={smartQuotesPresent}
+        onAppendProject={() => appendSnippet(PROJECT_SNIPPET, 'project')}
+        onAppendAgent={() => appendSnippet(AGENT_SNIPPET, 'agent')}
+        onFixSmartQuotes={() => {
+          handleChangeDraft(normalizeSmartQuotes(draft));
+          showToast('Converted smart quotes to ASCII quotes', 'info');
+        }}
+        onValidate={() => void runValidate(draft, true)}
+        onRevert={() => {
+          if (doc) {
+            setDraft(doc.content);
+            setValidation(doc.validation);
+            setSaveNotice(null);
+            setConflictActive(false);
+          }
+        }}
+        onCopy={() => void copyText(draft, 'Copied dispatch.toml')}
+        onSave={() => handleSave(false)}
+      />
     </View>
   );
 }

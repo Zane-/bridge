@@ -184,6 +184,25 @@ CREATE INDEX IF NOT EXISTS idx_api_tokens_prefix_active
     ON api_tokens (token_prefix)
     WHERE revoked_at IS NULL;
 
+CREATE TABLE IF NOT EXISTS members (
+    id TEXT PRIMARY KEY NOT NULL,
+    display_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS project_memberships (
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    role TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (member_id, project_slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_memberships_project
+    ON project_memberships (project_slug);
+
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,
@@ -585,12 +604,17 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures `api_tokens` gains the admin-bound `model` column.
+/// Ensures `api_tokens` gains the admin-bound `model` and owning `member_id` columns.
 fn ensure_token_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "api_tokens")?;
     if !columns.contains("model") {
         conn.execute("ALTER TABLE api_tokens ADD COLUMN model TEXT", [])
             .map_err(|err| map_sqlite_err("migrate api_tokens.model", &err))?;
+    }
+    if !columns.contains("member_id") {
+        // NULL marks the hub owner's tokens, so every existing token keeps its access.
+        conn.execute("ALTER TABLE api_tokens ADD COLUMN member_id TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate api_tokens.member_id", &err))?;
     }
     Ok(())
 }
@@ -1117,5 +1141,9 @@ mod tests {
 
         let token_cols = table_columns(&conn, "api_tokens").unwrap();
         assert!(token_cols.contains("model"), "missing api_tokens.model");
+        assert!(
+            token_cols.contains("member_id"),
+            "missing api_tokens.member_id"
+        );
     }
 }

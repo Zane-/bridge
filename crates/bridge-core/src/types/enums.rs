@@ -64,6 +64,51 @@ impl FromStr for AgentRole {
     }
 }
 
+/// A person's role on one project, ordered from least to most access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRole {
+    /// Reads the project.
+    Viewer,
+    /// Works in the project and attaches their own agents.
+    Contributor,
+    /// Manages the project's members and settings.
+    Admin,
+}
+
+impl MemberRole {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Contributor => "contributor",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+impl fmt::Display for MemberRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MemberRole {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Ok(Self::Viewer),
+            "contributor" => Ok(Self::Contributor),
+            "admin" => Ok(Self::Admin),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown member role: '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Classification of a [`super::WorkItem`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

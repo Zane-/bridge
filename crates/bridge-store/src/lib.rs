@@ -11,6 +11,7 @@ mod goals;
 mod helpers;
 mod items;
 mod locks;
+mod members;
 mod messages;
 mod milestones;
 mod notifications;

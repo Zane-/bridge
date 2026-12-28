@@ -526,10 +526,32 @@ pub fn compute_goal_progress(
             (Some(clamped), false)
         }
         GoalKind::Numeric => {
-            let (Some(b), Some(c), Some(t)) = (baseline, current, target) else {
+            let Some(c) = current else {
                 return (None, false);
             };
-            if !b.is_finite() || !c.is_finite() || !t.is_finite() || (t - b).abs() <= f64::EPSILON {
+            if !c.is_finite() {
+                return (None, false);
+            }
+            let Some(t) = target else {
+                return (None, false);
+            };
+            if !t.is_finite() {
+                return (None, false);
+            }
+            let Some(b) = baseline else {
+                // First reading already at or past target (baseline intentionally left unset).
+                let met = match direction {
+                    Some(GoalDirection::Lower) => c <= t,
+                    Some(GoalDirection::Higher) => c >= t,
+                    None => false,
+                };
+                return if met {
+                    (Some(100), false)
+                } else {
+                    (None, false)
+                };
+            };
+            if !b.is_finite() || (t - b).abs() <= f64::EPSILON {
                 return (None, false);
             }
             if let Some(dir) = direction {
@@ -555,9 +577,13 @@ pub fn compute_goal_progress(
             if !ratio.is_finite() {
                 return (None, uses_log);
             }
-            let pct = (ratio.clamp(0.0, 1.0) * 100.0).round();
+            let clamped_ratio = ratio.clamp(0.0, 1.0);
+            let pct = (clamped_ratio * 100.0).round();
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let rounded = (pct as u8).min(100);
+            let mut rounded = (pct as u8).min(100);
+            if clamped_ratio < 1.0 && rounded == 100 {
+                rounded = 99;
+            }
             (Some(rounded), uses_log)
         }
     }
@@ -619,6 +645,110 @@ pub fn validate_numeric_bounds(
     Ok(())
 }
 
+/// Enforces non-admin creation restrictions (draft-only, no pre-ticked checklist items).
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] if a non-admin requests a non-`draft` status or pre-ticked
+/// qualitative checklist items.
+pub fn authorize_goal_create(
+    is_admin: bool,
+    status: Option<GoalStatus>,
+    kind: GoalKind,
+    checklist: &[GoalChecklistItem],
+) -> BridgeResult<GoalStatus> {
+    let target_status = status.unwrap_or(GoalStatus::Draft);
+    if !is_admin {
+        if target_status != GoalStatus::Draft {
+            return Err(BridgeError::Forbidden);
+        }
+        if kind == GoalKind::Checklist && checklist.iter().any(|item| item.done) {
+            return Err(BridgeError::Forbidden);
+        }
+    }
+    Ok(target_status)
+}
+
+/// Returns `true` if `patch` alters any field other than `status`.
+fn patch_touches_goal_fields(patch: &UpdateGoal) -> bool {
+    patch.title.is_some()
+        || patch.statement.is_some()
+        || patch.metric_name.is_some()
+        || patch.clear_metric_name
+        || patch.metric_unit.is_some()
+        || patch.clear_metric_unit
+        || patch.direction.is_some()
+        || patch.verify_suite.is_some()
+        || patch.clear_verify_suite
+        || patch.baseline_value.is_some()
+        || patch.clear_baseline_value
+        || patch.target_value.is_some()
+        || patch.clear_target_value
+        || patch.checklist.is_some()
+        || patch.daily_turn_budget.is_some()
+        || patch.checkin_cadence.is_some()
+        || patch.stop_after_flat_checkins.is_some()
+        || patch.thread_id.is_some()
+        || patch.clear_thread_id
+}
+
+/// Enforces non-admin update restrictions atomically against the freshly read `existing` row:
+/// - In `draft`, non-admins may refine the proposal except setting non-`draft` status or ticking
+///   qualitative checklist items.
+/// - Once a goal leaves `draft`, non-admins may **only** pause an `active` goal (`active ->
+///   paused`); every other status change and every field edit (title, statement, cadence,
+///   checklist, metric definition, bounds, budget, stop threshold, thread) is admin-only.
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] if a non-admin attempts a restricted change.
+pub fn authorize_goal_update(
+    is_admin: bool,
+    existing: &Goal,
+    patch: &UpdateGoal,
+) -> BridgeResult<()> {
+    if is_admin {
+        return Ok(());
+    }
+    if existing.status == GoalStatus::Draft {
+        if let Some(next_status) = patch.status
+            && next_status != GoalStatus::Draft
+        {
+            return Err(BridgeError::Forbidden);
+        }
+        if let Some(ref next_items) = patch.checklist
+            && next_items.iter().any(|item| item.done)
+        {
+            return Err(BridgeError::Forbidden);
+        }
+        return Ok(());
+    }
+    if patch_touches_goal_fields(patch) {
+        return Err(BridgeError::Forbidden);
+    }
+    match patch.status {
+        None => Ok(()),
+        Some(next) if next == existing.status => Ok(()),
+        Some(GoalStatus::Paused) if existing.status == GoalStatus::Active => Ok(()),
+        Some(_) => Err(BridgeError::Forbidden),
+    }
+}
+
+/// Enforces evidence trust boundaries: non-admins may only record `hypothesis` entries.
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] if a non-admin submits `hub_measured`, or
+/// [`BridgeError::InvalidInput`] if `checklist` is submitted directly.
+pub fn authorize_goal_evidence(is_admin: bool, source: GoalEvidenceSource) -> BridgeResult<()> {
+    match source {
+        GoalEvidenceSource::Hypothesis => Ok(()),
+        GoalEvidenceSource::HubMeasured if is_admin => Ok(()),
+        GoalEvidenceSource::HubMeasured => Err(BridgeError::Forbidden),
+        GoalEvidenceSource::Checklist => Err(BridgeError::InvalidInput(
+            "checklist evidence is recorded automatically when updating checklist items"
+                .to_string(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,6 +766,31 @@ mod tests {
         );
         assert!(is_log);
         assert_eq!(pct, Some(40));
+
+        // Near-target value rounds to 99%, never premature 100%, until actually <= target.
+        assert_eq!(
+            compute_goal_progress(
+                GoalKind::Numeric,
+                Some(GoalDirection::Lower),
+                Some(420.0),
+                Some(4.28),
+                Some(4.2),
+                &[],
+            ),
+            (Some(99), true)
+        );
+        // Unset baseline where first reading already meets/beats target reads 100%.
+        assert_eq!(
+            compute_goal_progress(
+                GoalKind::Numeric,
+                Some(GoalDirection::Lower),
+                None,
+                Some(8.0),
+                Some(10.0),
+                &[],
+            ),
+            (Some(100), false)
+        );
     }
 
     #[test]

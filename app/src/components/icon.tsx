@@ -52,6 +52,7 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   settings: '⚙',
   edit: '✎',
   broadcast: '◉',
+  'theme-system': '◐',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

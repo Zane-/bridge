@@ -421,6 +421,7 @@ async fn a_finished_turn_frees_the_agent_and_its_task_is_not_offered_again() -> 
             agent_id: handouts(&server).await?[0].agent_id.clone(),
             next_status: Some(ItemStatus::Ready),
             force: false,
+            actor: None,
         })
         .await?;
 

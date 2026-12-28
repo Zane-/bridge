@@ -3,10 +3,10 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use bridge_core::{
-    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion, AgentRole, BridgeError, BridgeResult,
-    ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind, ItemStatus, MessageSource,
-    PostMessage, Priority, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem, WorkItem, format_timestamp,
-    is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion, ActingSession, AgentRole, BridgeError,
+    BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind, ItemStatus,
+    MessageSource, Origin, PostMessage, Priority, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem,
+    WorkItem, format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -16,7 +16,7 @@ use crate::helpers::{
     decode_json, encode_json, i64_to_u64, is_unique_violation, map_sqlite_err, parse_stored_enum,
     require_non_empty, u64_to_i64, usize_to_i64,
 };
-use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
+use crate::messages::{PostedMessageOutcome, insert_caused_message_in_tx};
 use crate::wakeups::{just_resolved, resolves_blockers, wake_unblocked_dependents};
 
 /// Result of a work-item mutation that may also auto-complete its parent task and emit
@@ -572,6 +572,11 @@ fn summarize_merged_children(children: &[WorkItem]) -> String {
     labels.join(", ")
 }
 
+/// Whom the session changing an item acts for.
+fn actor_origin(conn: &Connection, actor: Option<&ActingSession>) -> BridgeResult<Option<Origin>> {
+    actor.map_or(Ok(None), |session| crate::origin::of_session(conn, session))
+}
+
 /// Automatically marks a top-level parent work item `Merged` when every linked child is resolved
 /// (`Merged` or `Closed`) and at least one child actually `Merged`.
 ///
@@ -586,6 +591,7 @@ fn maybe_auto_complete_parent(
     tx: &Connection,
     parent_id: &str,
     trigger_item: &WorkItem,
+    actor: Option<&Origin>,
 ) -> BridgeResult<(Vec<WorkItem>, Vec<PostedMessageOutcome>)> {
     let Some(mut parent) = fetch_item_by_id(tx, parent_id)? else {
         return Ok((Vec::new(), Vec::new()));
@@ -624,7 +630,7 @@ fn maybe_auto_complete_parent(
     let audit_body = format!(
         "[Auto-Completed] Marked merged after all linked work finished (merged: {merged_summary})."
     );
-    let audit = insert_message_in_tx(
+    let audit = insert_caused_message_in_tx(
         tx,
         PostMessage {
             project_slug: parent.project_slug.clone(),
@@ -640,12 +646,13 @@ fn maybe_auto_complete_parent(
                 parent.id, trigger_item.id
             )),
         },
+        actor,
     )?;
     if audit.is_new {
         messages.push(audit);
     }
 
-    let (unblocked, wake_msgs) = wake_unblocked_dependents(tx, &parent)?;
+    let (unblocked, wake_msgs) = wake_unblocked_dependents(tx, &parent, actor)?;
     messages.extend(wake_msgs);
     let mut updated = vec![parent];
     updated.extend(unblocked);
@@ -657,13 +664,14 @@ fn finalize_item_transitions(
     item: &WorkItem,
     previous_status: ItemStatus,
     previous_parent_id: Option<&str>,
+    actor: Option<&Origin>,
 ) -> BridgeResult<(Vec<WorkItem>, Vec<PostedMessageOutcome>)> {
     let mut wakeups = Vec::new();
     let mut auto_completed = Vec::new();
     let mut candidate_parents: Vec<String> = Vec::new();
 
     if just_resolved(previous_status, item.status) {
-        let (unblocked, wake_msgs) = wake_unblocked_dependents(tx, item)?;
+        let (unblocked, wake_msgs) = wake_unblocked_dependents(tx, item, actor)?;
         auto_completed.extend(unblocked);
         wakeups.extend(wake_msgs);
         if let Some(ref pid) = item.parent_id {
@@ -685,7 +693,8 @@ fn finalize_item_transitions(
     }
 
     for parent_id in candidate_parents {
-        let (completed_items, parent_msgs) = maybe_auto_complete_parent(tx, &parent_id, item)?;
+        let (completed_items, parent_msgs) =
+            maybe_auto_complete_parent(tx, &parent_id, item, actor)?;
         auto_completed.extend(completed_items);
         wakeups.extend(parent_msgs);
     }
@@ -720,6 +729,7 @@ pub(crate) fn update_item(
 
     let previous_status = item.status;
     let previous_parent_id = item.parent_id.clone();
+    let actor = actor_origin(&tx, patch.actor.as_ref())?;
     apply_update_fields(&tx, &mut item, patch)?;
 
     let pr_number_i64 = item
@@ -775,8 +785,13 @@ pub(crate) fn update_item(
         return Err(map_sqlite_err("update work item", &err));
     }
 
-    let (auto_completed, wakeups) =
-        finalize_item_transitions(&tx, &item, previous_status, previous_parent_id.as_deref())?;
+    let (auto_completed, wakeups) = finalize_item_transitions(
+        &tx,
+        &item,
+        previous_status,
+        previous_parent_id.as_deref(),
+        actor.as_ref(),
+    )?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;
@@ -995,11 +1010,13 @@ pub(crate) fn release_item(
     let mut wakeups = Vec::new();
     let mut auto_completed = Vec::new();
     if just_resolved(previous_status, item.status) {
-        let (unblocked, wake_msgs) = wake_unblocked_dependents(&tx, &item)?;
+        let actor = actor_origin(&tx, input.actor.as_ref())?;
+        let (unblocked, wake_msgs) = wake_unblocked_dependents(&tx, &item, actor.as_ref())?;
         auto_completed.extend(unblocked);
         wakeups.extend(wake_msgs);
         if let Some(ref pid) = item.parent_id {
-            let (completed_items, parent_msgs) = maybe_auto_complete_parent(&tx, pid, &item)?;
+            let (completed_items, parent_msgs) =
+                maybe_auto_complete_parent(&tx, pid, &item, actor.as_ref())?;
             auto_completed.extend(completed_items);
             wakeups.extend(parent_msgs);
         }

@@ -15,6 +15,12 @@ credentials stay on your machine.
 4. Give them write access to the repository on GitHub, and protect `main` there. Their pushes go
    straight from their machine to GitHub, so the hub can't stop a push to `main`.
 
+Optionally, cap the turns a day a collaborator can start on your agents, across all projects. There
+is no screen for this yet. With your admin token, find their ID in `GET /api/members`, then send
+`PUT /api/members/<id>/daily-turn-limit` with `{"limit": 20}`. `DELETE` on the same path removes it.
+Turns they set off count too, such as by closing a blocker of your agent's task or asking for changes
+on its pull request.
+
 ## The collaborator does this
 
 ### 1. Join and name your agent
@@ -88,6 +94,8 @@ runner comes back.
 - **Other people's messages**, including the hub owner's, get a read-only reply.
 - **Your messages to the hub owner's agents** get a read-only reply until the owner allows you work
   on the project's members screen. After that, what you type in the app can start a turn that edits.
+- **A daily limit on the hub owner's agents:** the owner can cap how many turns a day you start on
+  them. Past it, your requests wait for the next day (UTC).
 - **Branches and PRs** go through your own `git` and `gh`: the agent pushes its `bridge/...` branch
   and opens the PR. The hub picks the PR up from GitHub, and `Closes <item-id>` in the PR body
   completes the task when it merges.

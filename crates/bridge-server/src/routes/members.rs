@@ -28,6 +28,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/invites/{id}", delete(revoke_invite))
         .route("/api/members", get(list_members))
         .route("/api/members/{id}", delete(revoke_member))
+        .route(
+            "/api/members/{id}/daily-turn-limit",
+            put(set_turn_limit).delete(remove_turn_limit),
+        )
         .route("/api/projects/{slug}/delegation", get(list_grants))
         .route(
             "/api/projects/{slug}/delegation/{member_id}",
@@ -242,6 +246,43 @@ async fn remove_grant(
         )));
     }
     Ok(Json(json!({ "removed": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetTurnLimitRequest {
+    limit: u32,
+}
+
+/// `PUT /api/members/{id}/daily-turn-limit` caps the turns a person may start each day on the hub
+/// owner's agents, across every project. The day is UTC.
+async fn set_turn_limit(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<SetTurnLimitRequest>,
+) -> ApiResult<Json<Member>> {
+    require_owner(caller_ext)?;
+    Ok(Json(
+        state
+            .store
+            .set_member_daily_turn_limit(id.trim(), Some(body.limit))
+            .await?,
+    ))
+}
+
+/// `DELETE /api/members/{id}/daily-turn-limit`
+async fn remove_turn_limit(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Member>> {
+    require_owner(caller_ext)?;
+    Ok(Json(
+        state
+            .store
+            .set_member_daily_turn_limit(id.trim(), None)
+            .await?,
+    ))
 }
 
 /// `DELETE /api/members/{id}` revokes a person: their tokens and every project role.

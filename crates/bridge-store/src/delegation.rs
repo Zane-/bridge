@@ -12,14 +12,12 @@
 
 use std::collections::BTreeSet;
 
-use bridge_core::{
-    ActingSession, BridgeError, BridgeResult, DelegationGrant, MessageSource, Origin, now_rfc3339,
-};
+use bridge_core::{ActingSession, BridgeError, BridgeResult, DelegationGrant, Origin, now_rfc3339};
 use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
 use crate::helpers::map_sqlite_err;
 use crate::members::require_active_member;
-use crate::origin::{for_new_message, member_of};
+use crate::origin::{member_of, of_session};
 
 const GRANT_SELECT: &str = "SELECT member_id, project_slug, created_at FROM delegation_grants";
 
@@ -69,12 +67,7 @@ pub(crate) fn for_others(conn: &Connection, session: &ActingSession) -> BridgeRe
     if !has_members(conn)? {
         return Ok(false);
     }
-    let source = if session.dispatched {
-        MessageSource::Dispatched
-    } else {
-        MessageSource::Mcp
-    };
-    let origin = for_new_message(conn, &session.agent_id, source, session.run_id.as_deref())?;
+    let origin = of_session(conn, session)?;
     Ok(origin.is_none_or(|origin| !origin.is_owner_only()))
 }
 
@@ -247,7 +240,7 @@ pub(crate) fn may_work(
     if !has_members(conn)? {
         return Ok(true);
     }
-    let Some(origin) = origin else {
+    let Some(origin) = origin.filter(|origin| !origin.unrecorded) else {
         return Ok(false);
     };
     let agent_owner = member_of(conn, agent_id)?;

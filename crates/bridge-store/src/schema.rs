@@ -189,7 +189,8 @@ CREATE TABLE IF NOT EXISTS members (
     id TEXT PRIMARY KEY NOT NULL,
     display_name TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    daily_turn_limit INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS project_memberships (
@@ -718,8 +719,21 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_token_columns(conn)?;
     ensure_goal_checkin_columns(conn)?;
     ensure_invite_columns(conn)?;
+    ensure_member_columns(conn)?;
     ensure_search_fts(conn)?;
     ensure_shared_projects(conn)?;
+    Ok(())
+}
+
+/// Ensures `members` tables written before turn limits gain the column, with no limit set.
+fn ensure_member_columns(conn: &Connection) -> BridgeResult<()> {
+    if !table_columns(conn, "members")?.contains("daily_turn_limit") {
+        conn.execute(
+            "ALTER TABLE members ADD COLUMN daily_turn_limit INTEGER",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("add members.daily_turn_limit", &err))?;
+    }
     Ok(())
 }
 

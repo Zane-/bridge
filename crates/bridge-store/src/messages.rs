@@ -7,7 +7,7 @@ use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole,
     BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
     ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
-    MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, PostMessage,
+    MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, Origin, PostMessage,
     ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
     WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
@@ -220,11 +220,29 @@ pub(crate) fn insert_message_in_tx(
 }
 
 /// [`insert_message_in_tx`] for a dispatched session that named the run it is serving.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn insert_session_message_in_tx(
     tx: &Connection,
     input: PostMessage,
     session_run_id: Option<&str>,
+) -> BridgeResult<PostedMessageOutcome> {
+    insert_in_tx(tx, input, session_run_id, None)
+}
+
+/// [`insert_message_in_tx`] for a hub message that an action by `actor` caused.
+pub(crate) fn insert_caused_message_in_tx(
+    tx: &Connection,
+    input: PostMessage,
+    actor: Option<&Origin>,
+) -> BridgeResult<PostedMessageOutcome> {
+    insert_in_tx(tx, input, None, actor)
+}
+
+#[allow(clippy::too_many_lines)]
+fn insert_in_tx(
+    tx: &Connection,
+    input: PostMessage,
+    session_run_id: Option<&str>,
+    actor: Option<&Origin>,
 ) -> BridgeResult<PostedMessageOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let channel = require_non_empty("channel", &input.channel)?.to_string();
@@ -265,7 +283,9 @@ pub(crate) fn insert_session_message_in_tx(
     };
 
     let origin = if input.source == MessageSource::System {
-        crate::origin::for_hub_message(tx, &project_slug, &author_id, external_ref.as_deref())?
+        let base =
+            crate::origin::for_hub_message(tx, &project_slug, &author_id, external_ref.as_deref())?;
+        crate::origin::caused_by(base, actor.cloned())
     } else {
         crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?
     };

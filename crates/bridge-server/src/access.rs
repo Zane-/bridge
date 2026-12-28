@@ -53,6 +53,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/invites/{id}", OwnerOnly),
     (Method::GET, "/api/members", OwnerOnly),
     (Method::DELETE, "/api/members/{id}", OwnerOnly),
+    (Method::PUT, "/api/members/{id}/daily-turn-limit", OwnerOnly),
+    (Method::DELETE, "/api/members/{id}/daily-turn-limit", OwnerOnly),
     (Method::PUT, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
     (Method::DELETE, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
 

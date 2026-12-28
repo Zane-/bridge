@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
 
-const MEMBER_SELECT: &str = "SELECT id, display_name, created_at, revoked_at FROM members";
+const MEMBER_SELECT: &str =
+    "SELECT id, display_name, created_at, revoked_at, daily_turn_limit FROM members";
 
 const MEMBERSHIP_SELECT: &str =
     "SELECT member_id, project_slug, role, created_at, updated_at FROM project_memberships";
@@ -17,6 +18,7 @@ fn row_to_member(row: &Row<'_>) -> rusqlite::Result<Member> {
         display_name: row.get(1)?,
         created_at: row.get(2)?,
         revoked_at: row.get(3)?,
+        daily_turn_limit: row.get(4)?,
     })
 }
 
@@ -86,6 +88,7 @@ pub(crate) fn create_member(conn: &Connection, display_name: &str) -> BridgeResu
         display_name: require_non_empty("display_name", display_name)?.to_string(),
         created_at: now_rfc3339(),
         revoked_at: None,
+        daily_turn_limit: None,
     };
     conn.execute(
         "INSERT INTO members (id, display_name, created_at, revoked_at) VALUES (?1, ?2, ?3, NULL)",
@@ -104,6 +107,35 @@ pub(crate) fn list_members(conn: &Connection) -> BridgeResult<Vec<Member>> {
     stmt.query_map([], row_to_member)
         .and_then(Iterator::collect)
         .map_err(|err| map_sqlite_err("list members", &err))
+}
+
+/// See `BridgeStore::set_member_daily_turn_limit`.
+pub(crate) fn set_daily_turn_limit(
+    conn: &mut Connection,
+    member_id: &str,
+    limit: Option<u32>,
+) -> BridgeResult<Member> {
+    // Talking is always allowed, so a limit can't be used to mute someone.
+    if limit == Some(0) {
+        return Err(BridgeError::InvalidInput(
+            "a daily turn limit must be at least 1".to_string(),
+        ));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_daily_turn_limit tx", &err))?;
+    let member = require_active_member(&tx, member_id)?;
+    tx.execute(
+        "UPDATE members SET daily_turn_limit = ?1 WHERE id = ?2",
+        params![limit, member.id],
+    )
+    .map_err(|err| map_sqlite_err("set daily turn limit", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_daily_turn_limit tx", &err))?;
+    Ok(Member {
+        daily_turn_limit: limit,
+        ..member
+    })
 }
 
 /// See `BridgeStore::list_member_sign_in_handles`. Redeeming an invite mints the member's first

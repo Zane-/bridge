@@ -335,6 +335,10 @@ pub struct UpdateItem {
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+    /// The session making the change, so wakeups it causes are counted against whoever it acts
+    /// for; never deserialized from external API payloads.
+    #[serde(skip)]
+    pub actor: Option<ActingSession>,
 }
 
 /// Input for [`BridgeStore::create_milestone`].
@@ -479,6 +483,9 @@ pub struct ReleaseItem {
     /// When `true`, allow releasing a lease held by another agent.
     #[serde(default)]
     pub force: bool,
+    /// The session making the release, as in [`UpdateItem::actor`].
+    #[serde(skip)]
+    pub actor: Option<ActingSession>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Required by serde `skip_serializing_if`.
@@ -623,6 +630,10 @@ pub const GOAL_BUDGET_CLAIM_REASON: &str = "goal_budget";
 /// Why a `worktree_edit` claim is refused while another editing turn is on the same PR or item. The
 /// dispatcher holds the turn.
 pub const WORK_BUSY_CLAIM_REASON: &str = "work_busy";
+
+/// Why a claim on the hub owner's agent is refused when everyone who asked for the turn has used
+/// their daily turn limit. The dispatcher holds the turn.
+pub const MEMBER_LIMIT_CLAIM_REASON: &str = "member_limit";
 
 /// Record-first atomic claim input for [`BridgeStore::claim_dispatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2109,6 +2120,19 @@ pub trait BridgeStore: Send + Sync {
     /// Lists members, including revoked ones, in creation order.
     async fn list_members(&self) -> BridgeResult<Vec<crate::Member>> {
         Ok(Vec::new())
+    }
+
+    /// Sets how many turns a day a member may start on the hub owner's agents; `None` removes
+    /// the limit.
+    async fn set_member_daily_turn_limit(
+        &self,
+        member_id: &str,
+        limit: Option<u32>,
+    ) -> BridgeResult<crate::Member> {
+        let _ = (member_id, limit);
+        Err(crate::BridgeError::Storage(
+            "set_member_daily_turn_limit is not implemented for this store".to_string(),
+        ))
     }
 
     /// The lowercased handles active members signed up under by redeeming an invite. A message

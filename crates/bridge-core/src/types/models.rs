@@ -807,6 +807,9 @@ pub struct Member {
     /// RFC 3339 UTC revocation timestamp, if revoked.
     #[serde(default)]
     pub revoked_at: Option<String>,
+    /// Turns a day this person may start on the hub owner's agents; `None` means no limit.
+    #[serde(default)]
+    pub daily_turn_limit: Option<u32>,
 }
 
 /// A member's role on one project.

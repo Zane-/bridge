@@ -160,7 +160,14 @@ async fn a_batch_takes_its_least_access() {
     let with_member = claim(&store, "opus-mac", "b", owner, &[member]).await;
     assert_eq!(with_member.origin, Some(owner_and(&sam)));
     let with_unrecorded = claim(&store, "neon-mac", "c", latest, &[member, system]).await;
-    assert_eq!(with_unrecorded.origin, None);
+    let expected = Origin {
+        unrecorded: true,
+        ..owner_and(&sam)
+    };
+    assert_eq!(with_unrecorded.origin, Some(expected));
+    // With no member to name, there is nothing to keep.
+    let nobody = claim(&store, "neon-mac", "e", system, &[]).await;
+    assert_eq!(nobody.origin, None);
     let missing = claim(&store, "neon-mac", "d", 9_999, &[]).await;
     assert_eq!(missing.origin, None);
 }

@@ -450,6 +450,8 @@ export interface RedeemedInvite {
 export interface MyAccount {
   agent_id: string;
   role: AgentRole;
+  /** The token this session signed in with. */
+  current_token_id: string | null;
   /** `null` for the hub owner. */
   member: {
     id: string;

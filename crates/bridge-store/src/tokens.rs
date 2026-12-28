@@ -2,7 +2,7 @@
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CreateToken, CreatedToken, DEV_NO_AUTH_AGENT_ID,
-    GITHUB_AUTHOR_ID, SYSTEM_AUTHOR_ID, TokenRecord, generate_token, hash_token,
+    GITHUB_AUTHOR_ID, MAX_MEMBER_TOKENS, SYSTEM_AUTHOR_ID, TokenRecord, generate_token, hash_token,
     normalize_token_model, now_rfc3339, resolve_mentions_against_agents, verify_token_hash,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -174,6 +174,20 @@ pub(crate) fn write_member_token(
     }
 
     crate::members::require_active_member(conn, member_id)?;
+
+    // Counted in the caller's transaction, so concurrent requests cannot each pass the check.
+    let active: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM api_tokens WHERE member_id = ?1 AND revoked_at IS NULL",
+            params![member_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("count member tokens", &err))?;
+    if usize::try_from(active).map_or(true, |count| count >= MAX_MEMBER_TOKENS) {
+        return Err(BridgeError::Conflict(format!(
+            "a member can have at most {MAX_MEMBER_TOKENS} active tokens; revoke one first"
+        )));
+    }
 
     let already_theirs = exists(
         conn,

@@ -11,6 +11,7 @@ import {
   isLoopbackOrigin,
   ROLE_LABELS,
   ROLE_SUMMARIES,
+  WRAP_ANYWHERE,
 } from '@/lib/invite-link';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -49,7 +50,7 @@ function Pill({
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => ({
-        minHeight: 34,
+        minHeight: MIN_TOUCH_TARGET,
         justifyContent: 'center',
         paddingHorizontal: spacing.md,
         borderRadius: radius.sm,
@@ -223,7 +224,7 @@ export function ProjectMembersView({ project, onBack }: { project: Project; onBa
             >
               <Text
                 selectable
-                style={[typography.mono, { color: colors.text, flex: 1, fontSize: 12 }]}
+                style={[typography.mono, WRAP_ANYWHERE, { color: colors.text, flex: 1, fontSize: 12 }]}
               >
                 {newLink}
               </Text>
@@ -329,33 +330,32 @@ export function ProjectMembersView({ project, onBack }: { project: Project; onBa
           {heading('Add someone already on this hub')}
           {note(`They keep their handle. They join with the role chosen above: ${ROLE_LABELS[role]}.`)}
           {elsewhere.map((member) => (
-            <View
-              key={member.id}
-              style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}
-            >
-              <View style={{ flex: 1, gap: 2 }}>
+            <View key={member.id} style={{ gap: spacing.sm }}>
+              <View style={{ gap: 2 }}>
                 <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                   {member.display_name}
                 </Text>
                 {note(member.agent_ids.map((id) => `@${id}`).join('  '))}
               </View>
-              <Pill
-                label="Add"
-                disabled={busy}
-                onPress={() => void change(() => api.setMemberRole(slug, member.id, role))}
-              />
-              <Pill
-                tone="danger"
-                disabled={busy}
-                label={confirmRevoke === member.id ? 'Tap to confirm' : 'Revoke'}
-                onPress={() => {
-                  if (confirmRevoke !== member.id) {
-                    setConfirmRevoke(member.id);
-                    return;
-                  }
-                  void change(() => api.revokeMember(member.id));
-                }}
-              />
+              <View style={row}>
+                <Pill
+                  label="Add"
+                  disabled={busy}
+                  onPress={() => void change(() => api.setMemberRole(slug, member.id, role))}
+                />
+                <Pill
+                  tone="danger"
+                  disabled={busy}
+                  label={confirmRevoke === member.id ? 'Tap to confirm' : 'Revoke'}
+                  onPress={() => {
+                    if (confirmRevoke !== member.id) {
+                      setConfirmRevoke(member.id);
+                      return;
+                    }
+                    void change(() => api.revokeMember(member.id));
+                  }}
+                />
+              </View>
             </View>
           ))}
         </SettingsSectionCard>

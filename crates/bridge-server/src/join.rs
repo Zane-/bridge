@@ -80,6 +80,10 @@ pub async fn redeem_invite(
         .chars()
         .filter(|c| !matches!(c, '@' | '`' | '[' | ']' | '<' | '>' | '*' | '_'))
         .collect();
+    let name = match name.trim() {
+        "" => handle.as_str(),
+        kept => kept,
+    };
     let announced = state
         .store
         .post_message(PostMessage {

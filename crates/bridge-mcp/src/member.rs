@@ -20,7 +20,7 @@ use crate::reach::ProjectReach;
 pub struct MemberScope {
     /// Member that owns the token.
     pub member_id: String,
-    /// The member's name as the hub owner recorded it.
+    /// The member's own label. They may have chosen it, so it never names an agent.
     pub display_name: String,
     /// Role per project slug.
     pub roles: BTreeMap<String, MemberRole>,
@@ -203,7 +203,6 @@ fn is_no_milestone(key: &str, value: &Value) -> bool {
 /// Refuses values a member may not send, whichever project they are working in.
 fn check_values(
     handle: &str,
-    scope: &MemberScope,
     fields: &[(String, Value)],
     locked: &[&str],
     filters: &[&str],
@@ -214,8 +213,10 @@ fn check_values(
             // Handles are case-sensitive in the store, so `Sam` would be a second agent beside `sam`.
             is_blank(value) || value.as_str().map(str::trim) == Some(handle.trim())
         } else if key == "display_name" {
-            // Mentions resolve against display names, so another name would capture them.
-            names(value, &[handle, &scope.display_name])
+            // Mentions resolve against display names, so any other name would capture them. That
+            // includes the member's own, which they chose when they joined: it may match the hub
+            // owner or another agent.
+            names(value, &[handle])
         } else if key == "source" {
             // `web` is the app's message source; `hypothesis` is unmeasured goal evidence.
             names(value, &["web", "hypothesis"])
@@ -433,11 +434,11 @@ pub async fn authorize_member(
 ) -> BridgeResult<()> {
     let allowed = match access {
         MemberAccess::OwnData => {
-            check_values(handle, scope, fields, locked, &[])?;
+            check_values(handle, fields, locked, &[])?;
             true
         }
         MemberAccess::Project(from, needed) => {
-            check_values(handle, scope, fields, locked, &[])?;
+            check_values(handle, fields, locked, &[])?;
             let (projects, anchored) = reached_projects(store, from, fields).await?;
             let mut projects = projects.into_iter();
             match (anchored, projects.next(), projects.next()) {
@@ -446,7 +447,7 @@ pub async fn authorize_member(
             }
         }
         MemberAccess::MemberProjects(needed) => {
-            check_values(handle, scope, fields, locked, LIST_FILTER_KEYS)?;
+            check_values(handle, fields, locked, LIST_FILTER_KEYS)?;
             let named: Vec<_> = fields
                 .iter()
                 .filter(|(key, value)| !is_no_milestone(key, value))

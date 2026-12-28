@@ -174,6 +174,61 @@ async fn unusable_codes_are_refused_without_saying_which_handles_exist() -> Resu
 }
 
 #[tokio::test]
+async fn a_name_cannot_take_over_mentions_of_someone_else() -> Result<()> {
+    let (server, owner) = server_with_projects().await?;
+    let code = invite(&server, &owner, "viewer").await?;
+    let joined = server
+        .post_expect_json(
+            "/api/invites/redeem",
+            None,
+            json!({ "code": code, "handle": "sam", "display_name": "Owner" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let sam = joined["token"].as_str();
+
+    assert_eq!(
+        server
+            .post_status("/api/agents", sam, json!({ "display_name": "Owner" }))
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    server
+        .post_expect_json("/api/agents", sam, json!({}), StatusCode::OK)
+        .await?;
+    let posted = server
+        .post_expect_json(
+            "/api/messages",
+            Some(&owner),
+            json!({ "project_slug": "alpha", "channel": "general", "body": "@owner" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(posted["mentions"], json!(["owner"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_name_with_nothing_printable_is_announced_as_the_handle() -> Result<()> {
+    let (server, owner) = server_with_projects().await?;
+    let code = invite(&server, &owner, "viewer").await?;
+    server
+        .post_expect_json(
+            "/api/invites/redeem",
+            None,
+            json!({ "code": code, "handle": "sam", "display_name": "@@ **" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let messages = server
+        .get_json("/api/messages?project=alpha&channel=general", Some(&owner))
+        .await?;
+    let messages = serde_json::to_string(&messages)?;
+    assert!(messages.contains("**sam** joined as viewer"), "{messages}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn members_connect_their_own_agents_and_revoke_only_their_own_tokens() -> Result<()> {
     let (server, owner) = server_with_projects().await?;
     let sam = join(
@@ -206,6 +261,12 @@ async fn members_connect_their_own_agents_and_revoke_only_their_own_tokens() -> 
     );
 
     let me = server.get_json("/api/me", sam).await?;
+    // Names the token in use, so the app can offer to revoke every other one.
+    assert_eq!(me["current_token_id"], me["member"]["tokens"][0]["id"]);
+    assert_eq!(
+        server.get_json("/api/me", Some(agent)).await?["current_token_id"],
+        created["record"]["id"]
+    );
     let handles: Vec<&Value> = me["member"]["tokens"]
         .as_array()
         .into_iter()

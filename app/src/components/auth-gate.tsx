@@ -29,6 +29,7 @@ export function AuthGate() {
 
   const [urlInput, setUrlInput] = useState(serverUrl || '');
   const [joining, setJoining] = useState(launchInviteCode !== null);
+  const [holdingToken, setHoldingToken] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -153,7 +154,7 @@ export function AuthGate() {
             )}
 
             {joining ? (
-              <JoinPanel serverUrl={urlInput} />
+              <JoinPanel serverUrl={urlInput} onHoldingToken={setHoldingToken} />
             ) : (
               <>
             <View style={{ gap: 6 }}>
@@ -232,15 +233,21 @@ export function AuthGate() {
               </>
             )}
 
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setJoining((value) => !value)}
-              style={{ minHeight: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' }}
-            >
-              <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
-                {joining ? 'I already have a token' : 'Join with an invite'}
-              </Text>
-            </Pressable>
+            {holdingToken ? null : (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setJoining((value) => !value)}
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
+                  {joining ? 'I already have a token' : 'Join with an invite'}
+                </Text>
+              </Pressable>
+            )}
           </View>
         </View>
       </ScrollView>

@@ -3,16 +3,15 @@
 use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
-use bridge_core::{
-    AgentRole, BridgeError, CreateToken, MAX_MEMBER_HANDLE_LEN, MAX_MEMBER_TOKENS, TokenRecord,
-};
+use bridge_core::{AgentRole, BridgeError, CreateToken, MAX_MEMBER_HANDLE_LEN, TokenRecord};
 use bridge_mcp::{McpCaller, MemberScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::{extract_bearer_token, extract_session_cookie_from_headers};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
@@ -39,10 +38,26 @@ async fn active_tokens(state: &AppState, member_id: &str) -> ApiResult<Vec<Token
     Ok(tokens)
 }
 
+/// The ID of the token this request was made with. A web client only holds it in a cookie it
+/// cannot read, so it cannot tell which of the member's tokens is its own.
+async fn current_token_id(state: &AppState, headers: &HeaderMap) -> ApiResult<Option<String>> {
+    let Some(token) = extract_bearer_token(headers.get(header::AUTHORIZATION))
+        .or_else(|| extract_session_cookie_from_headers(headers))
+    else {
+        return Ok(None);
+    };
+    Ok(state
+        .store
+        .authenticate_token(token)
+        .await?
+        .map(|record| record.id))
+}
+
 /// `GET /api/me`. `member` is `null` for the hub owner's own tokens.
 async fn get_me(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
     let member = match caller.member.as_deref() {
@@ -60,6 +75,7 @@ async fn get_me(
     Ok(Json(json!({
         "agent_id": caller.agent_id,
         "role": caller.role,
+        "current_token_id": current_token_id(&state, &headers).await?,
         "member": member,
     })))
 }
@@ -80,11 +96,6 @@ async fn create_agent_token(
 ) -> ApiResult<impl IntoResponse> {
     let caller = extract_caller(caller_ext)?;
     let scope = require_member(&caller)?;
-    if active_tokens(&state, &scope.member_id).await?.len() >= MAX_MEMBER_TOKENS {
-        return Err(ApiError(BridgeError::Conflict(format!(
-            "you already have {MAX_MEMBER_TOKENS} active tokens; revoke one first"
-        ))));
-    }
     let handle = body.handle.trim().to_ascii_lowercase();
     if handle.len() > MAX_MEMBER_HANDLE_LEN {
         return Err(ApiError(BridgeError::InvalidInput(format!(

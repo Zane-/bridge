@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { Platform, type TextStyle } from 'react-native';
 
 import type { MemberRole } from '@/types/bridge';
 
@@ -37,6 +37,15 @@ export function isLoopbackOrigin(origin: string): boolean {
   return /^https?:\/\/(localhost|127\.|\[::1\])/i.test(origin);
 }
 
+/**
+ * Lets a token or invite link break mid-word, so it fits a phone screen. Native text already does;
+ * on web an unbroken string would widen its row instead.
+ */
+export const WRAP_ANYWHERE = {
+  minWidth: 0,
+  ...(Platform.OS === 'web' ? { wordBreak: 'break-all' } : null),
+} as TextStyle;
+
 export const ROLE_LABELS: Record<MemberRole, string> = {
   viewer: 'Viewer',
   contributor: 'Contributor',
@@ -44,7 +53,7 @@ export const ROLE_LABELS: Record<MemberRole, string> = {
 };
 
 export const ROLE_SUMMARIES: Record<MemberRole, string> = {
-  viewer: 'Can read the project: tasks, reviews, chat and files.',
+  viewer: 'Can read the project (tasks, reviews, chat and files), also with their own agents.',
   contributor: 'Can also chat, create and claim tasks, review, and bring their own agents.',
   admin: 'The same access as a contributor today.',
 };

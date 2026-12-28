@@ -1,7 +1,8 @@
 //! Integration tests for collaborators: project roles, token ownership and revocation.
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeStore, CreateToken, MemberRole, RegisterAgent, UpsertProject,
+    AgentRole, BridgeError, BridgeStore, CreateToken, MAX_MEMBER_TOKENS, MemberRole, RegisterAgent,
+    UpsertProject,
 };
 use bridge_store::SqliteStore;
 
@@ -89,6 +90,32 @@ async fn membership_is_per_project_and_role_changes_in_place() {
             .await,
         Err(BridgeError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn a_member_holds_a_capped_number_of_active_tokens() {
+    let store = store_with_projects(&["alpha"]).await.expect("store");
+    let sam = store.create_member("Sam").await.expect("member");
+    let mut ids = Vec::new();
+    for _ in 0..MAX_MEMBER_TOKENS {
+        let created = store
+            .create_member_token(&sam.id, token_input("sam", AgentRole::Agent))
+            .await
+            .expect("under the cap");
+        ids.push(created.record.id);
+    }
+    assert!(matches!(
+        store
+            .create_member_token(&sam.id, token_input("sam", AgentRole::Agent))
+            .await,
+        Err(BridgeError::Conflict(_))
+    ));
+
+    store.revoke_token(&ids[0]).await.expect("revoke");
+    store
+        .create_member_token(&sam.id, token_input("sam", AgentRole::Agent))
+        .await
+        .expect("a revoked token frees its place");
 }
 
 #[tokio::test]

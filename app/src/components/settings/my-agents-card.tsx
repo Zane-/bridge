@@ -3,7 +3,7 @@ import { Pressable, Text, View } from 'react-native';
 
 import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon } from '@/components/icon';
-import { hubOrigin } from '@/lib/invite-link';
+import { hubOrigin, WRAP_ANYWHERE } from '@/lib/invite-link';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { MyAccount } from '@/types/bridge';
@@ -13,7 +13,7 @@ import { SettingsSectionCard } from './settings-primitives';
 /** Lets a member connect their own agents, with their own models, to the projects they are in. */
 export function MyAgentsCard() {
   const { colors } = useAppTheme();
-  const { api, caller, serverUrl, copyText, showToast } = useBridgeStore();
+  const { api, serverUrl, copyText, showToast } = useBridgeStore();
 
   const [account, setAccount] = useState<MyAccount | null>(null);
   const [handle, setHandle] = useState('');
@@ -42,6 +42,9 @@ export function MyAgentsCard() {
       setBusy(false);
     }
   };
+
+  // The hub requires a handle to start with a letter or digit.
+  const canConnect = !busy && /^[a-z0-9]/.test(handle);
 
   const connect = () =>
     change(async () => {
@@ -88,8 +91,8 @@ export function MyAgentsCard() {
             </Text>
             {note(token.model ? `${token.name} · ${token.model}` : token.name)}
           </View>
-          {token.agent_id === caller?.agent_id ? (
-            note('You')
+          {token.id === account.current_token_id ? (
+            note('This session')
           ) : (
             <Pressable
               accessibilityRole="button"
@@ -134,7 +137,7 @@ export function MyAgentsCard() {
       </View>
       <Pressable
         accessibilityRole="button"
-        disabled={busy || !handle}
+        disabled={!canConnect}
         onPress={() => void connect()}
         style={({ pressed }) => ({
           minHeight: MIN_TOUCH_TARGET,
@@ -142,7 +145,7 @@ export function MyAgentsCard() {
           justifyContent: 'center',
           borderRadius: radius.md,
           backgroundColor: colors.accent,
-          opacity: busy || !handle ? 0.5 : pressed ? 0.85 : 1,
+          opacity: !canConnect ? 0.5 : pressed ? 0.85 : 1,
         })}
       >
         <Text style={[typography.headline, { color: colors.onAccent }]}>Connect an agent</Text>
@@ -166,7 +169,7 @@ export function MyAgentsCard() {
           >
             <Text
               selectable
-              style={[typography.mono, { color: colors.text, flex: 1, fontSize: 12 }]}
+              style={[typography.mono, WRAP_ANYWHERE, { color: colors.text, flex: 1, fontSize: 12 }]}
             >
               {command}
             </Text>

@@ -10,6 +10,7 @@ import {
   launchInviteCode,
   ROLE_LABELS,
   ROLE_SUMMARIES,
+  WRAP_ANYWHERE,
 } from '@/lib/invite-link';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -18,7 +19,14 @@ import type { InvitePreview, RedeemedInvite } from '@/types/bridge';
 import { Icon } from './icon';
 
 /** Joining a hub with an invite: check the code, pick a handle, keep the token. */
-export function JoinPanel({ serverUrl }: { serverUrl: string }) {
+export function JoinPanel({
+  serverUrl,
+  onHoldingToken,
+}: {
+  serverUrl: string;
+  /** `true` from the moment a token is requested: leaving this panel would lose it for good. */
+  onHoldingToken: (holding: boolean) => void;
+}) {
   const { colors } = useAppTheme();
   const { api, signIn, copyText } = useBridgeStore();
   const isWeb = Platform.OS === 'web';
@@ -61,10 +69,17 @@ export function JoinPanel({ serverUrl }: { serverUrl: string }) {
 
   const join = () =>
     run(async () => {
-      const result = await api.redeemInvite(
-        { code: extractInviteCode(codeInput), handle: handle.trim(), display_name: name.trim() },
-        target,
-      );
+      onHoldingToken(true);
+      let result: RedeemedInvite;
+      try {
+        result = await api.redeemInvite(
+          { code: extractInviteCode(codeInput), handle: handle.trim(), display_name: name.trim() },
+          target,
+        );
+      } catch (err) {
+        onHoldingToken(false);
+        throw err;
+      }
       clearLaunchInvite();
       setJoined(result);
     });
@@ -134,7 +149,10 @@ export function JoinPanel({ serverUrl }: { serverUrl: string }) {
             opacity: pressed ? 0.8 : 1,
           })}
         >
-          <Text selectable style={[typography.mono, { color: colors.text, flex: 1, fontSize: 12 }]}>
+          <Text
+            selectable
+            style={[typography.mono, WRAP_ANYWHERE, { color: colors.text, flex: 1, fontSize: 12 }]}
+          >
             {joined.token}
           </Text>
           <Icon name="copy" size={16} color={colors.accent} />

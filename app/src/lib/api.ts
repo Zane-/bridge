@@ -90,7 +90,9 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMyProfileInput,
   UpsertProjectInput,
+  UserProfile,
   VerificationRun,
   WorkItem,
   WorkQueueStatus,
@@ -299,6 +301,14 @@ export function createBridgeApi(config: ApiClientConfig) {
     revokeMember: (memberId: string) =>
       request<unknown>('DELETE', `/api/members/${encodeURIComponent(memberId)}`),
 
+    /** `null` removes the limit. */
+    setDailyTurnLimit: (memberId: string, limit: number | null) =>
+      request<unknown>(
+        limit === null ? 'DELETE' : 'PUT',
+        `/api/members/${encodeURIComponent(memberId)}/daily-turn-limit`,
+        limit === null ? undefined : { limit },
+      ),
+
     setMemberRole: (project: string, memberId: string, role: MemberRole) =>
       request<ProjectMembership>(
         'PUT',
@@ -322,6 +332,9 @@ export function createBridgeApi(config: ApiClientConfig) {
       ),
 
     getMyAccount: () => request<MyAccount>('GET', '/api/me'),
+
+    updateMyProfile: (payload: UpdateMyProfileInput) =>
+      request<UserProfile>('PATCH', '/api/me/profile', payload),
 
     createMyAgentToken: (payload: { handle: string; model?: string }) =>
       request<CreatedAgentToken>('POST', '/api/me/agents', payload),
@@ -391,7 +404,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       filename: string;
       content_type?: string;
       data_base64: string;
-    }) => request<AttachmentMeta>('POST', '/api/attachments', payload),
+    }) => request<AttachmentMeta>('POST', '/api/attachments', payload, { timeoutMs: 180_000 }),
 
     setAttachmentArchived: (id: string, archived: boolean) =>
       request<AttachmentMeta>('PATCH', `/api/attachments/${encodeURIComponent(id)}`, { archived }),

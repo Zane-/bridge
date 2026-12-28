@@ -124,6 +124,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     items,
     milestones,
     agents,
+    humanMembersById,
     approvals,
     reviewsByItem,
     reviewSummaries,
@@ -370,6 +371,11 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     );
   }, [items, item?.blocked_by]);
 
+  const openBlockerItems = useMemo(
+    () => blockerItems.filter((b) => b.status !== 'merged' && b.status !== 'closed'),
+    [blockerItems],
+  );
+
   const reviews = useMemo(() => {
     const cached = reviewsByItem[itemId] ?? [];
     const byId = new Map<string, ReviewRecord>();
@@ -411,6 +417,21 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   }, [itemApprovalIndex, itemMessages, loadApprovalById]);
 
   const summary = item ? reviewSummaries[item.id] : undefined;
+  const isPrItem = Boolean(
+    item && (item.kind === 'pr' || item.pr_number != null || Boolean(item.head_sha)),
+  );
+  const isManuallyBlocked = Boolean(
+    item && item.status === 'blocked' && openBlockerItems.length === 0,
+  );
+  const latestBlockerNote = useMemo(() => {
+    for (let i = itemMessages.length - 1; i >= 0; i -= 1) {
+      const m = itemMessages[i];
+      if (m && m.author_id.toLowerCase() !== 'bridge' && m.body.trim().length > 0) {
+        return m;
+      }
+    }
+    return itemMessages[itemMessages.length - 1] ?? null;
+  }, [itemMessages]);
   const prUrl = sanitizeHttpUrl(item?.pr_url);
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
@@ -509,6 +530,20 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     if (!item || isReadOnly) return;
     const current = item.acceptance_criteria ?? [];
     void saveAcList(current.filter((c) => c.id !== acId));
+  };
+
+  const handleQuickStatusChange = async (nextStatus: ItemStatus, toastLabel: string) => {
+    if (!item || busyAction || isReadOnly) return;
+    setBusyAction(true);
+    try {
+      const updated = await updateItem(item.id, { status: nextStatus });
+      setFetchedItem(updated);
+      showToast(toastLabel, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update status', 'danger');
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleClaimOrRelease = async () => {
@@ -752,7 +787,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const checksDotColor = useMemo(() => {
     if (
       verificationSummary?.status === 'failed' ||
-      ((summary?.gate_blockers?.length ?? 0) > 0 && !summary?.merge_gate_passed)
+      (isPrItem && (summary?.gate_blockers?.length ?? 0) > 0 && !summary?.merge_gate_passed) ||
+      isManuallyBlocked
     ) {
       return colors.danger;
     }
@@ -763,16 +799,283 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
       return colors.warning;
     }
     if (
-      summary?.merge_gate_passed ||
+      (isPrItem && summary?.merge_gate_passed) ||
       verificationSummary?.status === 'verified' ||
       (acList.length > 0 && acDoneCount === acList.length)
     ) {
       return colors.success;
     }
     return null;
-  }, [acDoneCount, acIncomplete, acList.length, activeItemRunsCount, colors, summary, verificationSummary]);
+  }, [
+    acDoneCount,
+    acIncomplete,
+    acList.length,
+    activeItemRunsCount,
+    colors,
+    isManuallyBlocked,
+    isPrItem,
+    summary,
+    verificationSummary,
+  ]);
 
   const discussionCount = itemMessages.length + reviews.length;
+
+  const renderBlockedTaskCard = () => {
+    if (!item || item.status !== 'blocked') return null;
+    const noteAuthor = latestBlockerNote
+      ? latestBlockerNote.author_display ||
+        findAgent(latestBlockerNote.author_id)?.display_name ||
+        latestBlockerNote.author_id
+      : null;
+    const notePreview = latestBlockerNote
+      ? latestBlockerNote.body.replace(/\s+/g, ' ').trim()
+      : null;
+
+    if (openBlockerItems.length > 0) {
+      return (
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: radius.md,
+            borderCurve: 'continuous',
+            borderWidth: 1,
+            borderColor: colors.border,
+            padding: spacing.md,
+            gap: spacing.sm,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.xs,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Icon name="clock" size={14} color={colors.textSecondary} />
+              <Text style={[typography.headline, { color: colors.text }]}>
+                Waiting on dependencies
+              </Text>
+            </View>
+            <Badge
+              label={`${openBlockerItems.length} open`}
+              tone="neutral"
+            />
+          </View>
+          <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
+            Unblocks automatically once these upstream items finish:
+          </Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            {openBlockerItems.map((b) => (
+              <Pressable
+                key={b.id}
+                accessibilityRole="button"
+                onPress={() => router.push(`/item/${encodeURIComponent(b.id)}`)}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingHorizontal: spacing.sm,
+                  paddingVertical: 6,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  maxWidth: '100%',
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[typography.caption, { color: colors.text, fontWeight: '600', flexShrink: 1 }]}
+                >
+                  {b.title}
+                </Text>
+                <Badge label={formatStatusLabel(b.status)} tone="neutral" />
+                <Icon name="chevron-right" size={12} color={colors.textMuted} />
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      );
+    }
+
+    return (
+      <View
+        style={{
+          backgroundColor: colors.surface,
+          borderRadius: radius.md,
+          borderCurve: 'continuous',
+          borderWidth: 1,
+          borderColor: colors.warningBorder,
+          padding: spacing.md,
+          gap: spacing.sm,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: spacing.xs,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Icon name="alert" size={14} color={colors.warning} />
+            <Text style={[typography.headline, { color: colors.warning }]}>
+              Blocked — Needs You
+            </Text>
+          </View>
+          <Badge label="Operator decision" tone="warning" />
+        </View>
+
+        {notePreview ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => handleSelectTab('discussion')}
+            style={({ pressed }) => ({
+              backgroundColor: colors.canvas,
+              borderRadius: radius.sm,
+              borderWidth: 1,
+              borderColor: colors.borderSubtle,
+              padding: spacing.sm,
+              gap: 4,
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: spacing.xs,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                {`Latest note · ${noteAuthor}`}
+              </Text>
+              {latestBlockerNote ? (
+                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                  {formatRelativeTime(latestBlockerNote.created_at)}
+                </Text>
+              ) : null}
+            </View>
+            <Text
+              numberOfLines={3}
+              style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}
+            >
+              {notePreview}
+            </Text>
+          </Pressable>
+        ) : (
+          <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
+            This task is manually marked Blocked with no open upstream dependencies. Unblock, defer, or close it below.
+          </Text>
+        )}
+
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+          {!isReadOnly ? (
+            <>
+              <Pressable
+                accessibilityRole="button"
+                disabled={busyAction}
+                onPress={() => void handleQuickStatusChange('ready', 'Unblocked — moved to Ready')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: 6,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.accentSoft,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  opacity: busyAction || pressed ? 0.72 : 1,
+                })}
+              >
+                <Icon name="check" size={12} color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                  Move to Ready
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={busyAction}
+                onPress={() => void handleQuickStatusChange('backlog', 'Moved to Backlog')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: 6,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  opacity: busyAction || pressed ? 0.72 : 1,
+                })}
+              >
+                <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                  Move to Backlog
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={busyAction}
+                onPress={() => void handleQuickStatusChange('closed', 'Marked task done')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: 6,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.successSoft,
+                  borderWidth: 1,
+                  borderColor: colors.successBorder,
+                  opacity: busyAction || pressed ? 0.72 : 1,
+                })}
+              >
+                <Icon name="check-circle" size={12} color={colors.success} />
+                <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
+                  Mark Done
+                </Text>
+              </Pressable>
+            </>
+          ) : null}
+
+          {itemMessages.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => handleSelectTab('discussion')}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: 6,
+                borderRadius: radius.sm,
+                backgroundColor: colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: colors.border,
+                opacity: pressed ? 0.78 : 1,
+              })}
+            >
+              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                {`Discussion (${itemMessages.length})`}
+              </Text>
+              <Icon name="chevron-right" size={12} color={colors.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+    );
+  };
 
   return (
     <ComposerBubbleMenuProvider>
@@ -1487,10 +1790,12 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                       </Pressable>
                     </View>
                   </View>
+                ) : !isPrItem && item.status === 'blocked' ? (
+                  renderBlockedTaskCard()
                 ) : null}
 
-                {/* At-a-glance Merge Gate Summary Card with quick jumps to Files / Checks */}
-                {summary ? (
+                {/* At-a-glance Merge Gate Summary Card (PRs) or Blocked Action Card (non-PR tasks) */}
+                {isPrItem && summary ? (
                   <View
                     style={{
                       backgroundColor: colors.surface,
@@ -1590,6 +1895,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                       </Pressable>
                     </View>
                   </View>
+                ) : !isPrItem && item.status === 'blocked' ? (
+                  renderBlockedTaskCard()
                 ) : null}
 
                 {/* Description */}
@@ -1611,6 +1918,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                       <RichText content={item.description} />
                     </View>
                   </View>
+                ) : !isPrItem && item.status === 'blocked' ? (
+                  renderBlockedTaskCard()
                 ) : null}
 
                 {/* Lease / Ownership Bar */}
@@ -2082,16 +2391,20 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   ) : (
                     itemMessages.map((m) => {
                       const agent = findAgent(m.author_id);
-                      const isAdmin = m.author_role === 'admin';
+                      const humanMember = humanMembersById.get(m.author_id.toLowerCase());
+                      const isHuman =
+                        m.author_role === 'admin' ||
+                        Boolean(humanMember) ||
+                        (m.source === 'web' && !agent);
                       const resolved = resolveInlineApproval(m, itemApprovalIndex);
                       return (
                         <View
                           key={m.seq}
                           style={{
-                            backgroundColor: isAdmin ? colors.humanSoft : colors.surface,
+                            backgroundColor: isHuman ? colors.humanSoft : colors.surface,
                             borderRadius: radius.md,
                             borderWidth: 1,
-                            borderColor: isAdmin ? colors.humanBorder : colors.border,
+                            borderColor: isHuman ? colors.humanBorder : colors.border,
                             padding: spacing.md,
                             gap: spacing.xs,
                           }}
@@ -2106,9 +2419,12 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                           >
                             <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs, flex: 1, minWidth: 0 }}>
                               <Text style={[typography.headline, { color: colors.text }]}>
-                                {m.author_display || agent?.display_name || m.author_id}
+                                {m.author_display ||
+                                  humanMember?.display_name ||
+                                  agent?.display_name ||
+                                  m.author_id}
                               </Text>
-                              {isAdmin ? <Badge label="Human" tone="accent" icon="shield" /> : null}
+                              {isHuman ? <Badge label="Human" tone="accent" icon="shield" /> : null}
                               <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
                                 {formatRelativeTime(m.created_at)}
                               </Text>
@@ -2137,8 +2453,8 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             {/* ======================== CHECKS TAB ======================== */}
             {activeTab === 'checks' ? (
               <View style={{ gap: spacing.lg }}>
-                {/* Server-computed Head-Bound Merge Gate Card */}
-                {summary ? (
+                {/* Server-computed Head-Bound Merge Gate Card (PRs) or Blocked Action Card (non-PR tasks) */}
+                {isPrItem && summary ? (
                   <View
                     style={{
                       backgroundColor: colors.surface,
@@ -2206,7 +2522,64 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                         {`All merge gates passing on exact head ${shortSha(item.head_sha, 8)}`}
                       </Text>
                     ) : null}
+
+                    {isManuallyBlocked && !isReadOnly ? (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          gap: spacing.xs,
+                          paddingTop: spacing.xs,
+                          borderTopWidth: 1,
+                          borderTopColor: colors.borderSubtle,
+                        }}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={busyAction}
+                          onPress={() => void handleQuickStatusChange('in_review', 'Unblocked — moved to In Review')}
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 6,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.accentSoft,
+                            borderWidth: 1,
+                            borderColor: colors.accentBorder,
+                            opacity: busyAction || pressed ? 0.72 : 1,
+                          })}
+                        >
+                          <Icon name="check" size={12} color={colors.accent} />
+                          <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                            Move to In Review
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={busyAction}
+                          onPress={() => void handleQuickStatusChange('closed', 'Closed PR item')}
+                          style={({ pressed }) => ({
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 6,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.surfaceRaised,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            opacity: busyAction || pressed ? 0.72 : 1,
+                          })}
+                        >
+                          <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                            Close
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
                   </View>
+                ) : !isPrItem && item.status === 'blocked' ? (
+                  renderBlockedTaskCard()
                 ) : null}
 
                 {/* Proof-Linked Acceptance Criteria Checklist */}
@@ -2401,10 +2774,10 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   ) : null}
                 </View>
 
-                {/* Hub-Executed Verified Runs Panel */}
+                {/* Hub-Executed Verified Runs Panel (PRs or items with a linked commit SHA) */}
                 {item.head_sha ? (
                   <VerificationPanel projectSlug={item.project_slug} sha={item.head_sha} />
-                ) : (
+                ) : isPrItem ? (
                   <View
                     style={{
                       backgroundColor: colors.surface,
@@ -2423,7 +2796,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                       No commit SHA linked yet — verification suites attach to the PR&apos;s exact head commit.
                     </Text>
                   </View>
-                )}
+                ) : null}
 
                 {/* Live & Scoped Agent Sessions + 1-Tap Assign & Run */}
                 {itemRuns.length > 0 ||

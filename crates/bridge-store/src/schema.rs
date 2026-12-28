@@ -212,6 +212,16 @@ CREATE TABLE IF NOT EXISTS delegation_grants (
     PRIMARY KEY (member_id, project_slug)
 );
 
+-- Whom a member lets hand work to their own agents. `grantee_id` is a member ID, or `owner` for
+-- the hub owner.
+CREATE TABLE IF NOT EXISTS member_work_grants (
+    owner_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    grantee_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, project_slug, grantee_id)
+);
+
 CREATE TABLE IF NOT EXISTS delegated_branches (
     project_slug TEXT NOT NULL,
     branch TEXT NOT NULL,
@@ -251,7 +261,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     size_bytes INTEGER NOT NULL,
     data BLOB NOT NULL,
     created_at TEXT NOT NULL,
-    archived_at TEXT
+    archived_at TEXT,
+    blob_path TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
@@ -696,6 +707,15 @@ CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_round
 CREATE INDEX IF NOT EXISTS idx_goal_checkins_pending_run
     ON goal_checkins (verification_run_id)
     WHERE status = 'awaiting_measurement';
+
+CREATE TABLE IF NOT EXISTS user_profiles (
+    handle TEXT PRIMARY KEY NOT NULL,
+    display_name TEXT,
+    avatar_content_type TEXT,
+    avatar_data BLOB,
+    avatar_version TEXT,
+    updated_at TEXT NOT NULL
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -882,12 +902,16 @@ fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures `attachments` gains the soft-archive `archived_at` column.
+/// Ensures `attachments` gains the soft-archive `archived_at` and disk-backed `blob_path` columns.
 fn ensure_attachments_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "attachments")?;
     if !columns.contains("archived_at") {
         conn.execute("ALTER TABLE attachments ADD COLUMN archived_at TEXT", [])
             .map_err(|err| map_sqlite_err("migrate attachments.archived_at", &err))?;
+    }
+    if !columns.contains("blob_path") {
+        conn.execute("ALTER TABLE attachments ADD COLUMN blob_path TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate attachments.blob_path", &err))?;
     }
     Ok(())
 }

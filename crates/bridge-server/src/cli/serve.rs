@@ -19,8 +19,9 @@ use tracing::{debug, info, warn};
 use crate::auth::{AuthConfig, validate_startup_security};
 use crate::cli::{
     CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_HOST, CLI_DEFAULT_PORT,
-    CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ServeArgs, default_data_db_path,
-    default_dispatch_config_path, non_empty_env, resolve_discord_bot_token, resolve_project_slug,
+    CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES,
+    ServeArgs, default_data_db_path, default_dispatch_config_path, non_empty_env,
+    resolve_discord_bot_token, resolve_project_slug,
 };
 use crate::hooks::{
     BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks, GitHubBridgeStatus,
@@ -91,6 +92,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         SqliteStore::open(&cfg.db_path)
             .with_context(|| format!("failed to open SQLite DB '{}'", cfg.db_path.display()))?,
     );
+    if let Some(gib) = args.max_attachment_storage_gib {
+        store.set_max_attachment_storage_bytes(gib.saturating_mul(1024 * 1024 * 1024));
+    } else if let Some(raw_bytes) = non_empty_env(ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES)
+        && let Ok(parsed) = raw_bytes.trim().parse::<u64>()
+    {
+        store.set_max_attachment_storage_bytes(parsed);
+    }
     // Before anything posts: projects naming no repo share the default one.
     store
         .set_default_repo(cfg.github.default_repo.clone())

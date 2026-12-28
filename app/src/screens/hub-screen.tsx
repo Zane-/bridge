@@ -18,11 +18,12 @@ import { ModalHeader } from '@/components/modal-header';
 import { formatClockTime } from '@/lib/format';
 import {
   AgentsSettingsSection,
+  AgentSetupSection,
   AppearanceSettingsSection,
   ChangelogSettingsSection,
   DispatchConfigEditorSection,
-  McpSettingsSection,
   NotificationsSettingsSection,
+  ProfileEditorModal,
   ProjectSettingsSection,
   SessionSettingsSection,
   SETTINGS_CATEGORIES,
@@ -69,6 +70,7 @@ export function HubScreen() {
 
   // Mobile starts on the grouped index (null) and drills into modules; desktop defaults to Project.
   const [selectedModule, setSelectedModule] = useState<SettingsModuleId | null>(null);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
   const desktopModule: SettingsModuleId = selectedModule ?? 'project';
   const activeMeta = useMemo(
     () => SETTINGS_MODULES.find((m) => m.id === (isDesktop ? desktopModule : selectedModule)) ?? null,
@@ -247,17 +249,22 @@ export function HubScreen() {
           />
         );
       case 'agents':
-        return <AgentsSettingsSection />;
+        return <AgentsSettingsSection onOpenAgentSetup={() => setSelectedModule('mcp')} />;
       case 'notifications':
         return <NotificationsSettingsSection />;
       case 'appearance':
         return <AppearanceSettingsSection />;
       case 'mcp':
-        return <McpSettingsSection />;
+        return <AgentSetupSection />;
       case 'dispatch-config':
         return <DispatchConfigEditorSection />;
       case 'session':
-        return <SessionSettingsSection onSignedOut={handleSignedOut} />;
+        return (
+          <SessionSettingsSection
+            onSignedOut={handleSignedOut}
+            onOpenAgentSetup={() => setSelectedModule('mcp')}
+          />
+        );
       case 'changelog':
         return <ChangelogSettingsSection onOpenTour={handleOpenTour} />;
     }
@@ -335,9 +342,12 @@ export function HubScreen() {
             {/* Live Hub Connection Status Card */}
             {renderConnectionCard(true)}
 
-            {/* Compact account badge */}
-            <View
-              style={{
+            {/* Compact account badge — tap to customize profile */}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Edit profile"
+              onPress={() => setProfileModalOpen(true)}
+              style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: spacing.sm,
@@ -346,24 +356,45 @@ export function HubScreen() {
                 backgroundColor: colors.surfaceRaised,
                 borderWidth: 1,
                 borderColor: colors.borderSubtle,
-              }}
+                opacity: pressed ? 0.8 : 1,
+              })}
             >
               <Avatar
-                name={caller?.agent_id || 'Bridge'}
+                name={caller?.display_name || caller?.agent_id || 'Bridge'}
                 agentId={caller?.agent_id}
+                avatarUrl={caller?.avatar_url}
                 size={36}
                 statusColor={connectionMeta.dotColor}
                 isAdmin={caller?.role === 'admin'}
               />
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
-                  {caller?.agent_id || 'Bridge'}
+                  {caller?.display_name || caller?.agent_id || 'Bridge'}
                 </Text>
                 <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                  {activeProject?.name || 'Workspace'}
+                  {caller?.display_name &&
+                  caller.agent_id &&
+                  caller.display_name.toLowerCase() !== caller.agent_id.toLowerCase()
+                    ? `@${caller.agent_id} · ${activeProject?.name || 'Workspace'}`
+                    : activeProject?.name || 'Workspace'}
                 </Text>
               </View>
-            </View>
+              <View
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.surface,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <Icon name="edit" size={13} color={colors.textSecondary} />
+              </View>
+            </Pressable>
 
             {SETTINGS_CATEGORIES.map((cat) => {
               const mods = SETTINGS_MODULES.filter(
@@ -494,9 +525,12 @@ export function HubScreen() {
           {/* Live Hub Connection Status Card */}
           {renderConnectionCard(false)}
 
-          {/* Compact Identity & Workspace Header */}
-          <View
-            style={{
+          {/* Compact Identity & Workspace Header — tap Edit to customize avatar & display name */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Customize profile"
+            onPress={() => setProfileModalOpen(true)}
+            style={({ pressed }) => ({
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
@@ -507,12 +541,14 @@ export function HubScreen() {
               backgroundColor: colors.surface,
               borderWidth: 1,
               borderColor: colors.border,
-            }}
+              opacity: pressed ? 0.85 : 1,
+            })}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1, minWidth: 0 }}>
               <Avatar
-                name={caller?.agent_id || 'Bridge'}
+                name={caller?.display_name || caller?.agent_id || 'Bridge'}
                 agentId={caller?.agent_id}
+                avatarUrl={caller?.avatar_url}
                 size={44}
                 statusColor={connectionMeta.dotColor}
                 isAdmin={caller?.role === 'admin'}
@@ -520,21 +556,44 @@ export function HubScreen() {
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
                   <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
-                    {caller?.agent_id || 'Bridge'}
+                    {caller?.display_name || caller?.agent_id || 'Bridge'}
                   </Text>
                   {caller?.role ? (
                     <Badge
-                      label={caller.role}
-                      tone={caller.role === 'admin' ? 'accent' : 'neutral'}
+                      label={caller.role === 'admin' ? 'admin' : 'human'}
+                      tone="accent"
                     />
                   ) : null}
                 </View>
                 <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-                  {activeProject?.name || 'Workspace'}
+                  {caller?.display_name &&
+                  caller.agent_id &&
+                  caller.display_name.toLowerCase() !== caller.agent_id.toLowerCase()
+                    ? `@${caller.agent_id} · ${activeProject?.name || 'Workspace'}`
+                    : activeProject?.name || 'Workspace'}
                 </Text>
               </View>
             </View>
-          </View>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: 6,
+                borderRadius: radius.full,
+                backgroundColor: colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: colors.border,
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="edit" size={13} color={colors.textSecondary} />
+              <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                Edit
+              </Text>
+            </View>
+          </Pressable>
 
           {/* Workspace */}
           <SettingsGroup title="Workspace">
@@ -558,6 +617,14 @@ export function HubScreen() {
               value={agentsSummary}
               showChevron
               onPress={() => setSelectedModule('agents')}
+            />
+            <SettingsRow
+              icon="terminal"
+              iconTone="warning"
+              title="Agent Setup"
+              value="Connect"
+              showChevron
+              onPress={() => setSelectedModule('mcp')}
             />
           </SettingsGroup>
 
@@ -590,16 +657,9 @@ export function HubScreen() {
 
           {/* Developer & Connection */}
           <SettingsGroup title="Developer & Connection">
-            <SettingsRow
-              isFirst
-              icon="terminal"
-              iconTone="warning"
-              title="MCP Config"
-              showChevron
-              onPress={() => setSelectedModule('mcp')}
-            />
             {caller?.role === 'admin' ? (
               <SettingsRow
+                isFirst
                 icon="settings"
                 iconTone="accent"
                 title="Dispatch Config (TOML)"
@@ -609,6 +669,7 @@ export function HubScreen() {
               />
             ) : null}
             <SettingsRow
+              isFirst={caller?.role !== 'admin'}
               icon="lock"
               iconTone="neutral"
               title="Session & Server"
@@ -640,6 +701,10 @@ export function HubScreen() {
           </SettingsGroup>
         </ScrollView>
       )}
+      <ProfileEditorModal
+        visible={profileModalOpen}
+        onClose={() => setProfileModalOpen(false)}
+      />
     </View>
   );
 }

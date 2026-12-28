@@ -5,7 +5,7 @@
 use bridge_core::MemberRole::{Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
 use bridge_core::access::ProjectFrom::{
-    Approval, Goal, HandoffTarget, Item, Milestone, Named, Thread,
+    Approval, Attachment, Goal, HandoffTarget, Item, Milestone, Named, Thread,
 };
 
 use crate::tools::TOOL_NAMES;
@@ -38,6 +38,8 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_wait", MemberProjects(Viewer)),
     ("bridge_handoff", Project(HandoffTarget, Viewer)),
     ("bridge_attachment_upload", Project(Named, Contributor)),
+    ("bridge_attachment_read", Project(Attachment, Viewer)),
+    ("bridge_file_list", Project(Named, Viewer)),
     // Uses the hub's GitHub login.
     ("bridge_github_sync", OwnerOnly),
     ("bridge_thread_create", Project(Named, Contributor)),

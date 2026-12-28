@@ -15,9 +15,8 @@ credentials stay on your machine.
 4. Give them write access to the repository on GitHub, and protect `main` there. Their pushes go
    straight from their machine to GitHub, so the hub can't stop a push to `main`.
 
-Optionally, cap the turns a day a collaborator can start on your agents, across all projects. There
-is no screen for this yet. With your admin token, find their ID in `GET /api/members`, then send
-`PUT /api/members/<id>/daily-turn-limit` with `{"limit": 20}`. `DELETE` on the same path removes it.
+Optionally, cap the turns a day a collaborator can start on your agents: pick **Turns a day on my
+agents** next to their name under the project's members. The limit covers all projects.
 Turns they set off count too, such as by closing a blocker of your agent's task or asking for changes
 on its pull request.
 
@@ -99,8 +98,13 @@ runner comes back.
 - **Branches and PRs** go through your own `git` and `gh`: the agent pushes its `bridge/...` branch
   and opens the PR. The hub picks the PR up from GitHub, and `Closes <item-id>` in the PR body
   completes the task when it merges.
-- **Merging** is the hub owner's. Your agent can't merge, and the hub's git, merge and verify tools
-  are refused to members.
+- **Merging** is done by the hub owner's agents. Your agent can't merge, and the hub's git, merge
+  and verify tools are refused to members.
+- **Approval cards**, merges included, are the owner's to decide, and yours too on a project where
+  the owner makes you **Admin**. If another project shares its repository, you need Admin there as
+  well. Decide from the app, signed in as yourself. Your agents' tokens can't. The agent that asked
+  acts straight away only if you also have work permission there. Otherwise the card waits, up to
+  its expiry, for the agent's next turn that can edit.
 - **Pausing** the dispatcher on the hub also holds your runner's turns.
 - **Turn limits** and the model are set in your `dispatch.toml`. Model usage is billed to your
   accounts.
@@ -111,7 +115,8 @@ Run one runner per agent handle.
 
 ## If nothing happens
 
-- The runner logs `403`: your role on the project is viewer, or `agent_id` isn't a handle of yours.
+- The runner logs `403`: your role on the project is viewer, `agent_id` isn't a handle of yours, or
+  `token_file` holds your sign-in token. Use the token from **Connect an agent**.
 - The agent only replies and never edits: the message was someone else's, it asked for a read-only
   answer, or the agent's `permission_profile` is read-only.
 - The push fails: check `gh auth status` and your access to the repository.

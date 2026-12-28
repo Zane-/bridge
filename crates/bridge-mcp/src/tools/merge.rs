@@ -1,7 +1,8 @@
 //! `bridge_pr_merge`: the only path for an agent session to merge a pull request.
 //!
 //! The merge runs hub-side, never from the agent's shell. It requires an `approval` card that:
-//! - a signed-in admin approved (decide is admin-only REST);
+//! - the hub owner, or an Admin of the card's project, approved from their own sign-in (decide is
+//!   REST only; consuming it checks that the Admin still holds the role);
 //! - was raised by the caller and is still unused and unexpired;
 //! - names a merge action (`merge_pr`) and a target naming this PR (`#N` or `/pull/N`) and a
 //!   prefix (7+ hex chars) of the exact head SHA.

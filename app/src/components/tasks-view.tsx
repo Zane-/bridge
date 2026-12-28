@@ -9,6 +9,7 @@ import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { Icon, type IconName } from '@/components/icon';
 import { ListFilterHeader } from '@/components/list-filter-header';
+import { WorkQueueDropdown } from '@/components/work-queue-dropdown';
 import { formatRelativeTime, formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
@@ -315,6 +316,7 @@ export function TasksView({
         placeholder="Search tasks, PRs, milestones…"
         clearLabel="Clear task search"
         filterSections={filterSections}
+        secondaryControl={<WorkQueueDropdown readyCount={countsByFilter.ready} />}
         summary={`${visibleItems.length} shown · ${countsByFilter.open} open · ${countsByFilter.done} done`}
         rightAction={
           canWrite ? (

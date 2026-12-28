@@ -4,6 +4,7 @@ use std::str::FromStr;
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::HeaderMap;
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState,
     BridgeError, CreateApproval, DecideApproval, MemberRole, MessageSource, ThreadFollow,
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{require_admin, require_write};
 use crate::error::ApiResult;
+use crate::routes::me::require_signed_in;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
 
@@ -156,18 +158,24 @@ pub struct DecideApprovalBody {
     pub note: Option<String>,
 }
 
-/// `POST /api/approvals/{id}/decide` (signed-in `Admin` ONLY)
+/// `POST /api/approvals/{id}/decide`: the hub owner, or a signed-in member who is Admin on the
+/// card's project (see [`bridge_core::BridgeStore::list_member_approval_projects`]).
 ///
 /// Atomically records the operator decision AND appends the immutable audit message inside the
 /// same database transaction.
 pub async fn decide_approval(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<DecideApprovalBody>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
-    require_admin(&caller)?;
+    if caller.member.is_some() {
+        require_signed_in(&state, &caller, &headers).await?;
+    } else {
+        require_admin(&caller)?;
+    }
 
     let (decided, audit_msg) = state
         .store

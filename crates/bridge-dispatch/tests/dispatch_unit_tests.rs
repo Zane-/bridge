@@ -2896,3 +2896,97 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn drivers_mirror_rtk_prefixes_strictly_without_wildcard_access() {
+    let cwd = Path::new("/tmp/bridge-rtk-test");
+
+    // 1. Agy read-only settings: allows rtk-wrapped read commands, denies dangerous rtk proxies.
+    let ro_json: serde_json::Value =
+        serde_json::from_str(&bridge_dispatch::build_agy_read_only_settings_json(cwd))
+            .expect("valid agy ro settings");
+    let ro_allow: Vec<&str> = ro_json["permissions"]["allow"]
+        .as_array()
+        .expect("allow")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let ro_deny: Vec<&str> = ro_json["permissions"]["deny"]
+        .as_array()
+        .expect("deny")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(ro_allow.contains(&"command(rtk git show)"));
+    assert!(ro_allow.contains(&"command(rtk git status)"));
+    assert!(ro_allow.contains(&"command(rtk gh pr diff)"));
+    assert!(ro_allow.contains(&"command(rtk rg)"));
+    assert!(!ro_allow.contains(&"command(rtk)"));
+    assert!(!ro_allow.contains(&"command(rtk cargo)"));
+    assert!(ro_deny.contains(&"command(rtk git log --output)"));
+    assert!(ro_deny.contains(&"command(rtk git diff --no-index)"));
+    assert!(ro_deny.contains(&"command(rtk env)"));
+    assert!(ro_deny.contains(&"command(rtk read)"));
+    assert!(ro_deny.contains(&"command(rtk curl)"));
+
+    // 2. Agy worktree_edit settings: allows rtk-wrapped build/git/push-bridge, denies rtk push main/merge/env.
+    let wt_json: serde_json::Value =
+        serde_json::from_str(&bridge_dispatch::build_agy_worktree_edit_settings_json(cwd))
+            .expect("valid agy wt settings");
+    let wt_allow: Vec<&str> = wt_json["permissions"]["allow"]
+        .as_array()
+        .expect("allow")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let wt_deny: Vec<&str> = wt_json["permissions"]["deny"]
+        .as_array()
+        .expect("deny")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(wt_allow.contains(&"command(rtk git show)"));
+    assert!(wt_allow.contains(&"command(rtk cargo)"));
+    assert!(wt_allow.contains(&"command(rtk git push origin bridge/)"));
+    assert!(!wt_allow.contains(&"command(rtk)"));
+    assert!(wt_deny.contains(&"command(rtk gh pr merge)"));
+    assert!(wt_deny.contains(&"command(rtk git push origin main)"));
+    assert!(wt_deny.contains(&"command(rtk git push --force)"));
+    assert!(wt_deny.contains(&"command(rtk bash)"));
+    assert!(wt_deny.contains(&"command(rtk env)"));
+    assert!(wt_deny.contains(&"command(rtk read)"));
+
+    // 3. ClaudeDriver mirrors Bash(...) allow & disallow lists with rtk prefix and never grants Bash(rtk:*).
+    let mut req = make_shared_target_request(
+        cwd.to_path_buf(),
+        PermissionProfile::WorktreeEdit,
+        PathBuf::from("/tmp/shared-target"),
+    );
+    req.allowed_tools = bridge_dispatch::DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let spec = ClaudeDriver::new(None)
+        .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+        .expect("claude spec");
+    let allow_pos = spec
+        .args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .expect("--allowedTools");
+    let deny_pos = spec
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("--disallowedTools");
+    let claude_allow: Vec<&str> = spec.args[allow_pos + 1].split(',').collect();
+    let claude_deny: Vec<&str> = spec.args[deny_pos + 1].split(',').collect();
+    assert!(claude_allow.contains(&"Bash(rtk git show:*)"));
+    assert!(claude_allow.contains(&"Bash(rtk cargo:*)"));
+    assert!(claude_allow.contains(&"Bash(rtk git push origin bridge/*)"));
+    assert!(!claude_allow.contains(&"Bash(rtk:*)"));
+    assert!(claude_deny.contains(&"Bash(rtk gh pr merge:*)"));
+    assert!(claude_deny.contains(&"Bash(rtk git push --force*)"));
+    assert!(claude_deny.contains(&"Bash(rtk env:*)"));
+    assert!(claude_deny.contains(&"Bash(rtk read:*)"));
+}

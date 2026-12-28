@@ -332,11 +332,19 @@ export interface ProjectFile {
   refs: FileRef[];
 }
 
+export interface AttachmentStorageUsage {
+  used_bytes: number;
+  limit_bytes: number;
+  project_used_bytes?: number;
+  max_file_bytes: number;
+}
+
 export interface ProjectFilesResponse {
   files: ProjectFile[];
   total: number;
   counts: Partial<Record<FileKind, number>>;
   archived_total?: number;
+  storage?: AttachmentStorageUsage | null;
 }
 
 export interface GitHubBridgeStatus {
@@ -365,9 +373,26 @@ export interface AuthStatus {
   dev_no_auth: boolean;
 }
 
+export interface UserProfile {
+  handle: string;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  updated_at: string;
+}
+
+export interface UpdateMyProfileInput {
+  display_name?: string;
+  avatar_base64?: string;
+  remove_avatar?: boolean;
+}
+
 export interface CallerInfo {
   agent_id: string;
   role: AgentRole;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  /** Projects whose approval cards a member may decide; empty for the hub owner. */
+  approves_in?: string[];
 }
 
 export interface TokenRecord {
@@ -406,6 +431,8 @@ export interface MemberSummary {
   display_name: string;
   created_at: string;
   revoked_at?: string | null;
+  /** Turns a day they may start on the owner's agents; absent or null means no limit. */
+  daily_turn_limit?: number | null;
   projects: ProjectMembership[];
   agent_ids: string[];
 }
@@ -450,6 +477,8 @@ export interface RedeemedInvite {
 export interface MyAccount {
   agent_id: string;
   role: AgentRole;
+  display_name?: string | null;
+  avatar_url?: string | null;
   /** The token this session signed in with. */
   current_token_id: string | null;
   /** `null` for the hub owner. */
@@ -1030,9 +1059,17 @@ export interface AgentTelemetryResponse {
   agents: AgentTelemetry[];
 }
 
+export interface ProjectMemberProfile {
+  handle: string;
+  display_name: string;
+  role: string;
+  avatar_url?: string | null;
+}
+
 export interface BootstrapResponse {
   projects: Project[];
   active_project?: string | null;
+  project_members?: ProjectMemberProfile[];
   agents: AgentPresence[];
   items: WorkItem[];
   milestones?: Milestone[];
@@ -1313,6 +1350,10 @@ export type HubEvent =
         evidence_id: string;
         source: GoalEvidenceSource;
       };
+    }
+  | {
+      type: 'user_profile_updated';
+      data: UserProfile;
     };
 
 export type DiffSource = 'local_git' | 'github';

@@ -13,8 +13,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::routes::extract_caller;
 use crate::state::AppState;
 
-/// Maximum JSON request body for `/api/attachments` (12 MiB to hold up to 8 MiB base64 payload).
-pub const MAX_ATTACHMENT_UPLOAD_BODY_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum JSON request body for `/api/attachments` (70 MiB to hold up to 50 MiB base64 payload).
+pub const MAX_ATTACHMENT_UPLOAD_BODY_BYTES: usize = 70 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct UploadAttachmentRequest {

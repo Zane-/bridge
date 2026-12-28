@@ -15,15 +15,15 @@ use std::time::Duration;
 use bridge_core::{
     AgentActivity, AgentRole, ApprovalFilter, ApprovalRequest, ApprovalState, BridgeResult,
     BridgeStore, CreateAttachment, DAILY_REPORT_EXTERNAL_REF_PREFIX, ItemFilter, ItemKind,
-    ItemStatus, MessageSource, PostMessage, Project, ProjectFilesQuery, SYSTEM_AUTHOR_ID, WorkItem,
-    format_timestamp, redact_secrets,
+    ItemStatus, MemberRole, MessageSource, PostMessage, Project, ProjectFilesQuery,
+    SYSTEM_AUTHOR_ID, WorkItem, format_timestamp, redact_secrets,
 };
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan, civil};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::health_watchdog::{find_problems, has_viewers};
+use crate::health_watchdog::find_problems;
 
 /// Local hour the report is due when none is configured.
 pub const DEFAULT_DAILY_REPORT_HOUR: i8 = 7;
@@ -249,11 +249,15 @@ async fn build_report(
         })
         .await?;
     // Members who only view a project may not see agent runs, and they can read its files.
-    let has_viewers = has_viewers(store, &project.slug).await?;
+    let has_viewers = store
+        .list_project_memberships(None, Some(&project.slug))
+        .await?
+        .iter()
+        .any(|m| m.role == MemberRole::Viewer);
     let health: Vec<String> = find_problems(store, now)
         .await?
         .into_iter()
-        .filter(|p| p.project_slug == project.slug && !(has_viewers && p.about_agent))
+        .filter(|p| p.project_slug == project.slug)
         .map(|p| p.text)
         .collect();
     let activity = if has_viewers {

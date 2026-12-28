@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_core::{
-    AgentRole, BridgeResult, BridgeStore, DispatchRun, DispatchRunState,
+    AgentDispatchSettings, AgentRole, BridgeResult, BridgeStore, DispatchRun, DispatchRunState,
     HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, ItemStatus, MemberRole, MessageSource,
     PostMessage, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, format_timestamp,
 };
@@ -24,37 +24,63 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const FAILURE_FRESH_HOURS: i64 = 24;
 /// Revisions sent back without an approval in between before a change counts as stuck.
 const STUCK_ROUNDS: usize = 3;
+/// Runs read per agent.
 const RECENT_RUNS: usize = 200;
 
-/// Text a CLI prints when its credentials are missing, expired or refused.
+/// Text a CLI prints when its credentials are missing, expired or refused, as [`plain_words`].
 const SIGN_IN_MARKERS: &[&str] = &[
     "please run /login",
     "not logged in",
+    "not signed in",
     "please sign in",
+    "sign in required",
     "login required",
-    "authentication_error",
+    "authentication error",
+    "authentication failed",
+    "authentication required",
+    "unauthenticated",
+    "not authenticated",
+    "reauthenticate",
+    "re authenticate",
     "api error: 401",
     "401 unauthorized",
-    "unauthenticated",
+    "http 401",
+    "status 401",
     "invalid api key",
-    "invalid x-api-key",
+    "invalid x api key",
+    "invalid grant",
+    "token expired",
     "token has expired",
+    "token revoked",
     "token has been revoked",
+    "session expired",
     "session has expired",
+    "credentials expired",
+    "credentials have expired",
 ];
 
-/// Text a CLI prints when the provider refuses a turn over a usage or rate limit.
+/// Text a CLI prints when the provider refuses a turn over a usage or rate limit, as
+/// [`plain_words`].
 const RATE_LIMIT_MARKERS: &[&str] = &[
     "rate limit",
-    "rate_limit",
     "api error: 429",
+    "http 429",
+    "status 429",
     "too many requests",
     "usage limit",
     "session limit",
     "weekly limit",
     "hit your limit",
     "quota exceeded",
-    "resource_exhausted",
+    "quota limit",
+    "out of quota",
+    "insufficient quota",
+    "exceeded your current quota",
+    "exhausted your quota",
+    "exhausted your capacity",
+    "capacity exhausted",
+    "resource exhausted",
+    "resourceexhausted",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,10 +89,15 @@ enum Failure {
     RateLimit,
 }
 
+/// Lowercases `text` and spaces out `_` and `-`, so `RATE_LIMIT` and `rate-limit` read alike.
+fn plain_words(text: &str) -> String {
+    text.to_ascii_lowercase().replace(['_', '-'], " ")
+}
+
 fn classify_failure(error: &str) -> Option<Failure> {
-    let error = error.to_ascii_lowercase();
+    let error = plain_words(error);
     // These quote the refused command, which may itself mention logging in.
-    if error.contains("denied_actions") {
+    if error.contains("denied actions") {
         return None;
     }
     let has = |markers: &[&str]| markers.iter().any(|m| error.contains(m));
@@ -79,47 +110,84 @@ fn classify_failure(error: &str) -> Option<Failure> {
     }
 }
 
+/// Who may read about a problem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Audience {
+    /// Everyone on the project.
+    Project,
+    /// Members who may see the project's agent runs, which leaves out viewers.
+    RunReaders,
+    /// The hub owner alone.
+    Owner,
+}
+
 /// Something the owner should look at.
 pub(crate) struct Problem {
+    /// Where to announce it, which [`route`] may move away from where it happened.
     pub(crate) project_slug: String,
     channel: String,
     /// Names one episode, so it is announced once.
     episode: String,
     pub(crate) text: String,
-    /// `true` when it reveals agent runs, which project viewers may not see.
-    pub(crate) about_agent: bool,
+    audience: Audience,
 }
 
-/// Returns everything that is wrong as of `now`.
+/// Returns everything that is wrong as of `now`, each under a project where it may be read.
 pub(crate) async fn find_problems(
     store: &dyn BridgeStore,
     now: Timestamp,
 ) -> BridgeResult<Vec<Problem>> {
-    let runs = store.list_dispatch_runs(None, None, RECENT_RUNS).await?;
+    let settings = store.list_agent_dispatch_settings().await?;
+    let runs = recent_runs(store, &settings).await?;
     let mut problems = failed_agents(&runs, now);
-    problems.extend(capped_agents(store, &runs, now).await?);
+    problems.extend(capped_agents(store, &settings, &runs, now).await?);
     problems.extend(review_loops(store).await?);
-    Ok(problems)
+    route(store, problems).await
 }
 
-/// Agents whose latest finished turn failed to sign in or was rate limited. `runs` is newest first.
-fn failed_agents(runs: &[DispatchRun], now: Timestamp) -> Vec<Problem> {
-    let fresh_after = format_timestamp(now.checked_sub(FAILURE_FRESH_HOURS.hours()).unwrap_or(now));
-    let mut latest = BTreeMap::new();
-    for run in runs {
-        if matches!(
-            run.state,
-            DispatchRunState::Succeeded | DispatchRunState::Failed
-        ) {
-            latest
-                .entry(run.agent_id.to_ascii_lowercase())
-                .or_insert(run);
-        }
+/// Each agent's latest runs, newest first, by lowercase handle. Read per agent, so a busy one
+/// cannot crowd out a quiet one.
+async fn recent_runs(
+    store: &dyn BridgeStore,
+    settings: &[AgentDispatchSettings],
+) -> BridgeResult<BTreeMap<String, Vec<DispatchRun>>> {
+    let latest = store.list_dispatch_runs(None, None, RECENT_RUNS).await?;
+    let agents: BTreeSet<String> = settings
+        .iter()
+        .map(|s| &s.agent_id)
+        .chain(latest.iter().map(|r| &r.agent_id))
+        .map(|agent| agent.to_ascii_lowercase())
+        .collect();
+    let mut runs = BTreeMap::new();
+    for agent in agents {
+        let recent = store
+            .list_dispatch_runs(None, Some(&agent), RECENT_RUNS)
+            .await?;
+        runs.insert(agent, recent);
     }
-    latest
-        .into_values()
-        .filter_map(|run| {
-            let at = run.finished_at.as_deref().unwrap_or(&run.started_at);
+    Ok(runs)
+}
+
+fn ended_at(run: &DispatchRun) -> &str {
+    run.finished_at.as_deref().unwrap_or(&run.started_at)
+}
+
+/// Agents whose last turn to finish failed to sign in or was rate limited.
+fn failed_agents(runs: &BTreeMap<String, Vec<DispatchRun>>, now: Timestamp) -> Vec<Problem> {
+    let fresh_after = format_timestamp(now.checked_sub(FAILURE_FRESH_HOURS.hours()).unwrap_or(now));
+    runs.values()
+        .filter_map(|runs| {
+            // Turns overlap, so the last to start is not always the last to finish.
+            let run = runs
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.state,
+                        DispatchRunState::Succeeded | DispatchRunState::Failed
+                    )
+                })
+                .max_by_key(|r| (ended_at(r), r.started_at.as_str()))?;
+            let at = ended_at(run);
             if run.state != DispatchRunState::Failed || at < fresh_after.as_str() {
                 return None;
             }
@@ -145,7 +213,7 @@ fn failed_agents(runs: &[DispatchRun], now: Timestamp) -> Vec<Problem> {
                 channel: "general".to_string(),
                 episode: format!("{kind}:{agent}:{}", day(at)),
                 text,
-                about_agent: true,
+                audience: Audience::RunReaders,
             })
         })
         .collect()
@@ -154,37 +222,39 @@ fn failed_agents(runs: &[DispatchRun], now: Timestamp) -> Vec<Problem> {
 /// Agents that have used today's turns, so the dispatcher holds any further ones.
 async fn capped_agents(
     store: &dyn BridgeStore,
-    runs: &[DispatchRun],
+    settings: &[AgentDispatchSettings],
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
     now: Timestamp,
 ) -> BridgeResult<Vec<Problem>> {
     let now = format_timestamp(now);
     let today = day(&now);
     let day_start = format!("{today}T00:00:00.000Z");
     let mut problems = Vec::new();
-    for settings in store.list_agent_dispatch_settings().await? {
+    for settings in settings {
         let cap = settings.daily_turn_cap.unwrap_or(0);
         if cap == 0 || settings.enabled == Some(false) {
             continue;
         }
-        let agent = settings.agent_id;
-        if store.count_daily_dispatch_runs(&agent, &day_start).await? < cap {
+        let agent = &settings.agent_id;
+        if store.count_daily_dispatch_runs(agent, &day_start).await? < cap {
             continue;
         }
         let Some(run) = runs
-            .iter()
-            .find(|r| r.agent_id.eq_ignore_ascii_case(&agent))
+            .get(&agent.to_ascii_lowercase())
+            .and_then(|runs| runs.first())
         else {
             continue;
         };
         problems.push(Problem {
             project_slug: run.project_slug.clone(),
             channel: "general".to_string(),
-            episode: format!("turn-cap:{agent}:{today}"),
+            // A raised cap can be used up on the same day.
+            episode: format!("turn-cap:{agent}:{today}:{cap}"),
             text: format!(
                 "**{agent}** has used all {cap} of today's turns. New turns are held until \
                  00:00 UTC; raise the cap in Settings to run them now."
             ),
-            about_agent: true,
+            audience: Audience::Owner,
         });
     }
     Ok(problems)
@@ -218,7 +288,7 @@ async fn review_loops(store: &dyn BridgeStore) -> BridgeResult<Vec<Problem>> {
                 item_line(&item),
                 sent_back.len()
             ),
-            about_agent: false,
+            audience: Audience::Project,
         });
     }
     Ok(problems)
@@ -252,33 +322,43 @@ fn day(at: &str) -> &str {
     at.get(..10).unwrap_or(at)
 }
 
-/// Whether anyone can read `project_slug` without being allowed to see its agent runs.
-pub(crate) async fn has_viewers(store: &dyn BridgeStore, project_slug: &str) -> BridgeResult<bool> {
-    Ok(store
-        .list_project_memberships(None, Some(project_slug))
+/// Puts each problem under a project where everyone may read it. Agent trouble in a project with
+/// members goes to one without any if possible, since only the owner can act on it. Problems with
+/// nowhere to go are logged and dropped.
+async fn route(store: &dyn BridgeStore, problems: Vec<Problem>) -> BridgeResult<Vec<Problem>> {
+    if problems.is_empty() {
+        return Ok(problems);
+    }
+    let memberships = store.list_project_memberships(None, None).await?;
+    let owner_only = |slug: &str| !memberships.iter().any(|m| m.project_slug == slug);
+    let has_viewers = |slug: &str| {
+        memberships
+            .iter()
+            .any(|m| m.project_slug == slug && m.role == MemberRole::Viewer)
+    };
+    let private = store
+        .list_projects()
         .await?
-        .iter()
-        .any(|m| m.role == MemberRole::Viewer))
-}
-
-/// Where to announce `problem`: its own project, or for agent trouble in a project with viewers,
-/// another project without any.
-async fn alert_target(
-    store: &dyn BridgeStore,
-    problem: &Problem,
-) -> BridgeResult<Option<(String, String)>> {
-    if !problem.about_agent || !has_viewers(store, &problem.project_slug).await? {
-        return Ok(Some((
-            problem.project_slug.clone(),
-            problem.channel.clone(),
-        )));
-    }
-    for project in store.list_projects().await? {
-        if !has_viewers(store, &project.slug).await? {
-            return Ok(Some((project.slug, "general".to_string())));
+        .into_iter()
+        .map(|p| p.slug)
+        .find(|slug| owner_only(slug));
+    let mut routed = Vec::new();
+    for mut problem in problems {
+        let slug = &problem.project_slug;
+        if problem.audience != Audience::Project && !owner_only(slug) {
+            if let Some(private) = &private {
+                problem.project_slug.clone_from(private);
+            } else if problem.audience == Audience::Owner || has_viewers(slug) {
+                warn!(
+                    episode = %problem.episode,
+                    "not announcing agent trouble: every project has members who may not see it"
+                );
+                continue;
+            }
         }
+        routed.push(problem);
     }
-    Ok(None)
+    Ok(routed)
 }
 
 /// Announces each problem that has not been announced yet, returning how many were posted.
@@ -295,19 +375,12 @@ pub async fn publish_health_alerts(store: &dyn BridgeStore, now: Timestamp) -> B
         {
             continue;
         }
-        let Some((project_slug, channel)) = alert_target(store, &problem).await? else {
-            warn!(
-                episode = %problem.episode,
-                "not announcing agent trouble: every project has viewers"
-            );
-            continue;
-        };
         let mentions = owner_handles(store).await?;
         let greeting: String = mentions.iter().flat_map(|h| ["@", h, " "]).collect();
         store
             .post_message(PostMessage {
-                project_slug,
-                channel,
+                project_slug: problem.project_slug,
+                channel: problem.channel,
                 author_id: SYSTEM_AUTHOR_ID.to_string(),
                 author_display: Some("Bridge".to_string()),
                 // The router starts turns only for hub messages with the `Agent` role.
@@ -365,6 +438,18 @@ mod tests {
                 Some(Failure::RateLimit),
             ),
             ("429 RESOURCE_EXHAUSTED", Some(Failure::RateLimit)),
+            (
+                "rpc error: code = ResourceExhausted desc = try later",
+                Some(Failure::RateLimit),
+            ),
+            (
+                "You have exhausted your capacity on this model",
+                Some(Failure::RateLimit),
+            ),
+            ("rate-limit reached", Some(Failure::RateLimit)),
+            ("oauth2: \"invalid_grant\"", Some(Failure::SignIn)),
+            ("authentication_failed", Some(Failure::SignIn)),
+            ("Please re-authenticate", Some(Failure::SignIn)),
             (
                 "agy turn aborted on denied_actions: command(gh auth) not logged in",
                 None,

@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use bridge_core::{
     AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun, CreateItem,
@@ -39,14 +41,14 @@ async fn server_with(projects: &[&str]) -> Result<TestServer> {
     Ok(server)
 }
 
-/// Runs one turn for `opus-mac` that succeeds, or fails with `error`.
-async fn turn(server: &TestServer, seq: i64, error: Option<&str>) -> Result<()> {
+/// Starts a turn on `penny` and returns its run ID.
+async fn start(server: &TestServer, agent: &str, seq: i64) -> Result<String> {
     let claim = server
         .store
         .claim_dispatch(ClaimDispatch {
-            agent_id: "opus-mac".to_string(),
+            agent_id: agent.to_string(),
             project_slug: "penny".to_string(),
-            scope_key: "channel:general".to_string(),
+            scope_key: format!("thread:{seq}"),
             reply_channel: "general".to_string(),
             runtime: "mock".to_string(),
             cwd: "/tmp/penny".to_string(),
@@ -63,12 +65,16 @@ async fn turn(server: &TestServer, seq: i64, error: Option<&str>) -> Result<()> 
             streams_events: false,
         })
         .await?;
-    let failed = error.is_some();
+    Ok(claim.run.context("claimed")?.id)
+}
+
+/// Ends a run, as failed when there is an `error`.
+async fn finish(server: &TestServer, run_id: String, error: Option<&str>) -> Result<()> {
     server
         .store
         .complete_dispatch_run(CompleteDispatchRun {
-            run_id: claim.run.context("claimed")?.id,
-            run_state: if failed {
+            run_id,
+            run_state: if error.is_some() {
                 DispatchRunState::Failed
             } else {
                 DispatchRunState::Succeeded
@@ -84,6 +90,39 @@ async fn turn(server: &TestServer, seq: i64, error: Option<&str>) -> Result<()> 
             worktree_branch: None,
             usage: None,
         })
+        .await?;
+    Ok(())
+}
+
+/// Runs one whole turn for `opus-mac`.
+async fn turn(server: &TestServer, seq: i64, error: Option<&str>) -> Result<()> {
+    let run_id = start(server, "opus-mac", seq).await?;
+    finish(server, run_id, error).await
+}
+
+async fn set_cap(server: &TestServer, agent: &str, cap: u64) -> Result<()> {
+    server
+        .store
+        .upsert_agent_dispatch_settings(
+            AgentDispatchSettings {
+                agent_id: agent.to_string(),
+                daily_turn_cap: Some(cap),
+                ..AgentDispatchSettings::default()
+            },
+            "zane",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn add_member(server: &TestServer, slug: &str, role: MemberRole) -> Result<()> {
+    let member = server
+        .store
+        .create_member(&format!("{role:?} on {slug}"))
+        .await?;
+    server
+        .store
+        .set_project_membership(&member.id, slug, role)
         .await?;
     Ok(())
 }
@@ -132,19 +171,40 @@ async fn a_later_successful_turn_clears_the_failure() -> Result<()> {
 }
 
 #[tokio::test]
-async fn an_agent_at_its_daily_cap_is_announced() -> Result<()> {
+async fn the_last_turn_to_finish_counts_not_the_last_to_start() -> Result<()> {
     let server = server_with(&["penny"]).await?;
-    server
-        .store
-        .upsert_agent_dispatch_settings(
-            AgentDispatchSettings {
-                agent_id: "opus-mac".to_string(),
-                daily_turn_cap: Some(2),
-                ..AgentDispatchSettings::default()
-            },
-            "zane",
-        )
-        .await?;
+    let slow = start(&server, "opus-mac", 1).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    turn(&server, 2, Some("OAuth token has expired")).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    finish(&server, slow, None).await?;
+
+    assert_eq!(publish(&server).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_busy_agent_does_not_hide_a_quiet_one() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    set_cap(&server, "neon-mac", 1).await?;
+    let run_id = start(&server, "neon-mac", 1).await?;
+    finish(&server, run_id, Some("invalid_grant")).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for seq in 2..=202 {
+        turn(&server, seq, None).await?;
+    }
+
+    assert_eq!(publish(&server).await?, 2);
+    let posted = alerts(&server, "penny").await?;
+    assert!(posted[0].body.contains("**neon-mac** cannot sign in"));
+    assert!(posted[1].body.contains("**neon-mac** has used all 1"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_at_its_daily_cap_is_announced_for_each_cap_it_reaches() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    set_cap(&server, "opus-mac", 2).await?;
     turn(&server, 1, None).await?;
     assert_eq!(publish(&server).await?, 0);
 
@@ -152,6 +212,11 @@ async fn an_agent_at_its_daily_cap_is_announced() -> Result<()> {
     assert_eq!(publish(&server).await?, 1);
     let posted = alerts(&server, "penny").await?;
     assert!(posted[0].body.contains("all 2 of today's turns"));
+
+    set_cap(&server, "opus-mac", 3).await?;
+    assert_eq!(publish(&server).await?, 0);
+    turn(&server, 3, None).await?;
+    assert_eq!(publish(&server).await?, 1);
     Ok(())
 }
 
@@ -194,18 +259,38 @@ async fn three_revisions_sent_back_is_announced_as_stuck() -> Result<()> {
 }
 
 #[tokio::test]
-async fn agent_trouble_is_not_announced_where_viewers_can_read_it() -> Result<()> {
-    let server = server_with(&["penny", "private"]).await?;
-    let member = server.store.create_member("Sam").await?;
-    server
-        .store
-        .set_project_membership(&member.id, "penny", MemberRole::Viewer)
-        .await?;
+async fn agent_trouble_goes_to_a_project_without_members() -> Result<()> {
+    let server = server_with(&["alpha", "penny", "private"]).await?;
+    add_member(&server, "alpha", MemberRole::Contributor).await?;
+    add_member(&server, "penny", MemberRole::Viewer).await?;
     turn(&server, 1, Some("Please run /login")).await?;
 
     assert_eq!(publish(&server).await?, 1);
+    assert_eq!(alerts(&server, "alpha").await?.len(), 0);
     assert_eq!(alerts(&server, "penny").await?.len(), 0);
     assert_eq!(alerts(&server, "private").await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_such_a_project_members_only_hear_of_runs_they_may_see() -> Result<()> {
+    let server = server_with(&["alpha", "penny"]).await?;
+    add_member(&server, "alpha", MemberRole::Contributor).await?;
+    add_member(&server, "penny", MemberRole::Contributor).await?;
+    set_cap(&server, "opus-mac", 1).await?;
+    turn(&server, 1, Some("Please run /login")).await?;
+
+    // The turn cap is the owner's setting, so only the failed run is announced.
+    assert_eq!(publish(&server).await?, 1);
+    let posted = alerts(&server, "penny").await?;
+    assert!(posted[0].body.contains("cannot sign in"));
+    assert_eq!(alerts(&server, "alpha").await?.len(), 0);
+
+    let server = server_with(&["alpha", "penny"]).await?;
+    add_member(&server, "alpha", MemberRole::Contributor).await?;
+    add_member(&server, "penny", MemberRole::Viewer).await?;
+    turn(&server, 1, Some("Please run /login")).await?;
+    assert_eq!(publish(&server).await?, 0);
     Ok(())
 }
 

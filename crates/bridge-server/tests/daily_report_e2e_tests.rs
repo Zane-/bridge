@@ -282,5 +282,11 @@ async fn a_project_with_viewers_leaves_agent_runs_out() -> Result<()> {
     }
     let posted = announcements(&server, "penny").await?;
     assert!(!posted[0].body.contains("agent turn"), "{}", posted[0].body);
+
+    // The owner still hears of the failure, in a project nobody else can read.
+    server.store.upsert_project(project("private")).await?;
+    publish_due_reports(store, now, &zone, hour, &mut BTreeSet::new()).await;
+    let texts = reports(&server, "private").await?;
+    assert!(texts[0].contains("cannot sign in"), "{}", texts[0]);
     Ok(())
 }

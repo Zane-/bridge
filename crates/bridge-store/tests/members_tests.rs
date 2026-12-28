@@ -1,6 +1,8 @@
 //! Integration tests for collaborators: project roles, token ownership and revocation.
 
-use bridge_core::{AgentRole, BridgeError, BridgeStore, CreateToken, MemberRole, UpsertProject};
+use bridge_core::{
+    AgentRole, BridgeError, BridgeStore, CreateToken, MemberRole, RegisterAgent, UpsertProject,
+};
 use bridge_store::SqliteStore;
 
 fn token_input(agent_id: &str, role: AgentRole) -> CreateToken {
@@ -55,6 +57,13 @@ async fn membership_is_per_project_and_role_changes_in_place() {
         .expect("list beta");
     assert_eq!(beta.len(), 1);
     assert_eq!(beta[0].role, MemberRole::Contributor);
+    assert_eq!(
+        store
+            .list_project_memberships(Some(&format!(" {} ", sam.id)), Some(" beta "))
+            .await
+            .expect("list with padded filters"),
+        beta
+    );
 
     assert!(
         store
@@ -159,9 +168,20 @@ async fn revoking_a_member_revokes_their_tokens_and_roles_only() {
 async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
     let store = store_with_projects(&["alpha"]).await.expect("store");
     store
-        .create_token(token_input("zane", AgentRole::Admin))
+        .create_token(token_input("owner", AgentRole::Admin))
         .await
         .expect("owner token");
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "opus-mac".to_string(),
+            display_name: "Tuppence Beresford".to_string(),
+            model: String::new(),
+            environment: String::new(),
+            capabilities: Vec::new(),
+            avatar_url: None,
+        })
+        .await
+        .expect("agent with a display name");
     let sam = store.create_member("Sam").await.expect("sam");
     let kim = store.create_member("Kim").await.expect("kim");
 
@@ -171,13 +191,21 @@ async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
             .await,
         Err(BridgeError::InvalidInput(_))
     ));
-    assert!(matches!(
-        store
-            .create_member_token(&sam.id, token_input("s\u{430}m", AgentRole::Agent))
-            .await,
-        Err(BridgeError::InvalidInput(_))
-    ));
-    for taken in ["ZANE", "bridge", "all"] {
+    for malformed in ["s\u{430}m", ".", "..", "a..b", "sam.bot", "-sam", "_sam"] {
+        assert!(
+            matches!(
+                store
+                    .create_member_token(&sam.id, token_input(malformed, AgentRole::Agent))
+                    .await,
+                Err(BridgeError::InvalidInput(_))
+            ),
+            "{malformed}"
+        );
+    }
+    // `Tuppence` is free as a handle, but mentioning it reaches `opus-mac`.
+    for taken in [
+        "OWNER", "Bridge", "GitHub", "Zane", "all", "opus-mac", "Tuppence",
+    ] {
         assert!(
             matches!(
                 store

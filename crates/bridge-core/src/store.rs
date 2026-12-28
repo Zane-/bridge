@@ -26,6 +26,12 @@ pub const THREAD_OP_EXTERNAL_REF_PREFIX: &str = "thread_op:";
 /// Reserved author handle for messages Bridge itself generates (e.g. blocker wakeups).
 pub const SYSTEM_AUTHOR_ID: &str = "bridge";
 
+/// Fallback author handle for GitHub-synced PRs whose author is unknown.
+pub const GITHUB_AUTHOR_ID: &str = "github";
+
+/// Default operator handle injected when `--dev-no-auth` is enabled on loopback.
+pub const DEV_NO_AUTH_AGENT_ID: &str = "zane";
+
 /// Prefix for `[Unblocked]` wakeup messages: `wakeup:<dependent_item_id>:<closed_blocker_id>`.
 pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 

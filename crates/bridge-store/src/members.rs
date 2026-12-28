@@ -161,7 +161,10 @@ pub(crate) fn list_memberships(
         ))
         .map_err(|err| map_sqlite_err("prepare list_memberships", &err))?;
     let rows: Vec<(ProjectMembership, String)> = stmt
-        .query_map(params![member_id, project_slug], row_to_membership)
+        .query_map(
+            params![member_id.map(str::trim), project_slug.map(str::trim)],
+            row_to_membership,
+        )
         .and_then(Iterator::collect)
         .map_err(|err| map_sqlite_err("list memberships", &err))?;
     rows.into_iter().map(with_role).collect()

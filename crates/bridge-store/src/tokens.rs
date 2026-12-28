@@ -1,8 +1,9 @@
 //! API bearer token persistence, constant-time authentication, and revocation.
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, CreateToken, CreatedToken, SYSTEM_AUTHOR_ID, TokenRecord,
-    generate_token, hash_token, normalize_token_model, now_rfc3339, verify_token_hash,
+    AgentRole, BridgeError, BridgeResult, CreateToken, CreatedToken, DEV_NO_AUTH_AGENT_ID,
+    GITHUB_AUTHOR_ID, SYSTEM_AUTHOR_ID, TokenRecord, generate_token, hash_token,
+    normalize_token_model, now_rfc3339, resolve_mentions_against_agents, verify_token_hash,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
@@ -14,8 +15,51 @@ const TOKEN_SELECT: &str = "
     FROM api_tokens
 ";
 
-/// Handles that address the hub or everyone, so no member may hold them.
-const RESERVED_HANDLES: [&str; 2] = [SYSTEM_AUTHOR_ID, "all"];
+/// Handles that address the hub, everyone, or a built-in identity, so no member may hold them.
+const RESERVED_HANDLES: [&str; 4] = [
+    SYSTEM_AUTHOR_ID,
+    GITHUB_AUTHOR_ID,
+    DEV_NO_AUTH_AGENT_ID,
+    "all",
+];
+
+/// Every column that records who did something, or whom something belongs to, by handle.
+///
+/// A handle found in any of them is taken: its next holder would inherit that history.
+const HANDLE_COLUMNS: [(&str, &str); 32] = [
+    ("agents", "agent_id"),
+    ("api_tokens", "agent_id"),
+    ("approvals", "decided_by"),
+    ("approvals", "requester_id"),
+    ("approvals", "used_by"),
+    ("attachments", "uploader_id"),
+    ("autopilot_rules", "created_by"),
+    ("autopilot_rules", "target_agent"),
+    ("dispatch_agent_settings", "agent_id"),
+    ("dispatch_agent_settings", "updated_by"),
+    ("dispatch_control", "updated_by"),
+    ("dispatch_project_settings", "lead_agent"),
+    ("dispatch_project_settings", "updated_by"),
+    ("dispatch_runs", "agent_id"),
+    ("dispatch_runs", "cancel_requested_by"),
+    ("dispatch_runs", "trigger_author_id"),
+    ("forum_threads", "author_id"),
+    ("message_reads", "reader_id"),
+    ("messages", "author_id"),
+    ("milestones", "created_by"),
+    ("notification_prefs", "agent_id"),
+    ("project_channels", "created_by"),
+    ("project_skills", "created_by"),
+    ("push_devices", "agent_id"),
+    ("release_reads", "agent_id"),
+    ("resource_locks", "holder_id"),
+    ("reviews", "reviewer_id"),
+    ("session_routes", "agent_id"),
+    ("thread_follows", "agent_id"),
+    ("verification_runs", "requested_by"),
+    ("work_items", "assignee_id"),
+    ("work_items", "author_id"),
+];
 
 fn row_to_token(row: &Row<'_>) -> BridgeResult<TokenRecord> {
     let role_raw: String = row
@@ -90,12 +134,16 @@ pub(crate) fn create_member_token(
             "a member token cannot have the hub admin role".to_string(),
         ));
     }
-    if !agent_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    // The same shape `extract_mentions` accepts, so every member handle can be mentioned.
+    if !agent_id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !agent_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return Err(BridgeError::InvalidInput(
-            "a member handle may only use ASCII letters, digits, '-', '_' and '.'".to_string(),
+            "a member handle must start with an ASCII letter or digit and may only use ASCII \
+             letters, digits, '-' and '_'"
+                .to_string(),
         ));
     }
     if RESERVED_HANDLES
@@ -115,15 +163,7 @@ pub(crate) fn create_member_token(
         "SELECT 1 FROM api_tokens WHERE LOWER(agent_id) = LOWER(?1) AND member_id = ?2",
         &[agent_id, member_id],
     )?;
-    if !already_theirs
-        && exists(
-            &tx,
-            "SELECT 1 FROM api_tokens WHERE LOWER(agent_id) = LOWER(?1)
-             UNION ALL SELECT 1 FROM agents WHERE LOWER(agent_id) = LOWER(?1)
-             UNION ALL SELECT 1 FROM messages WHERE LOWER(author_id) = LOWER(?1)",
-            &[agent_id],
-        )?
-    {
+    if !already_theirs && handle_in_use(&tx, agent_id)? {
         return Err(handle_taken(agent_id));
     }
 
@@ -131,6 +171,20 @@ pub(crate) fn create_member_token(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_member_token tx", &err))?;
     Ok(created)
+}
+
+/// Returns `true` if the handle is recorded anywhere, or if mentioning it reaches an existing agent
+/// through that agent's display name.
+fn handle_in_use(conn: &Connection, handle: &str) -> BridgeResult<bool> {
+    let recorded = HANDLE_COLUMNS
+        .map(|(table, column)| format!("SELECT 1 FROM {table} WHERE LOWER({column}) = LOWER(?1)"))
+        .join(" UNION ALL ");
+    if exists(conn, &recorded, &[handle])? {
+        return Ok(true);
+    }
+    let handle = handle.to_ascii_lowercase();
+    let agents = crate::projects::list_agents(conn)?;
+    Ok(resolve_mentions_against_agents(std::slice::from_ref(&handle), &agents) != [handle])
 }
 
 fn handle_taken(agent_id: &str) -> BridgeError {
@@ -289,4 +343,85 @@ pub(crate) fn revoke_token(conn: &mut Connection, token_id: &str) -> BridgeResul
         revoked_at: Some(revoked_at),
         ..existing
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    fn is_handle_column(name: &str) -> bool {
+        name.ends_with("_by")
+            || matches!(
+                name,
+                "agent_id"
+                    | "assignee_id"
+                    | "author_id"
+                    | "holder_id"
+                    | "lead_agent"
+                    | "reader_id"
+                    | "requester_id"
+                    | "reviewer_id"
+                    | "target_agent"
+                    | "trigger_author_id"
+                    | "uploader_id"
+            )
+    }
+
+    /// Reads `(table, column, required)` for every ordinary table in the live schema.
+    fn schema_columns(conn: &Connection) -> Vec<(String, String, bool)> {
+        conn.prepare(
+            "SELECT m.name, c.name, c.\"notnull\" OR c.pk
+             FROM sqlite_master m JOIN pragma_table_info(m.name) c
+             WHERE m.type = 'table' AND INSTR(m.name, '_fts') = 0",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// Reads the schema rather than `HANDLE_COLUMNS`, so a new table that records a handle fails
+    /// here until it is listed.
+    #[test]
+    fn a_handle_recorded_in_any_table_is_taken() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_schema(&conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let member = crate::members::create_member(&mut conn, "Sam").unwrap();
+
+        let columns = schema_columns(&conn);
+        let mut checked = 0;
+        for (table, column, _) in columns.iter().filter(|(_, c, _)| is_handle_column(c)) {
+            let handle = format!("handle-{checked}");
+            let others: Vec<&str> = columns
+                .iter()
+                .filter(|(t, c, required)| t == table && c != column && *required)
+                .map(|(_, c, _)| c.as_str())
+                .collect();
+            let names = [&[column.as_str()], others.as_slice()].concat().join(", ");
+            let values = ", '1'".repeat(others.len());
+            conn.execute(
+                &format!("INSERT OR REPLACE INTO {table} ({names}) VALUES (?1{values})"),
+                params![handle],
+            )
+            .unwrap();
+
+            let input = CreateToken {
+                name: "Sam".to_string(),
+                agent_id: handle.to_uppercase(),
+                role: AgentRole::Agent,
+                model: None,
+            };
+            let result = create_member_token(&mut conn, &member.id, &input);
+            assert!(
+                matches!(result, Err(BridgeError::Conflict(_))),
+                "{table}.{column}: {result:?}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, HANDLE_COLUMNS.len());
+    }
 }

@@ -87,8 +87,9 @@ pub use model_family::{
 };
 pub use origin::Origin;
 pub use runs::{
-    AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
-    RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,
+    AgentActivity, AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS,
+    MAX_STEER_CHARS, RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate,
+    UsdCost, redact_secrets,
 };
 pub use skill::{
     CreateProjectSkill, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, MAX_SKILL_BODY_CHARS,
@@ -101,8 +102,8 @@ pub use store::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AcquireLock, ApprovalFilter, AuthorModelPatch, BridgeStore,
     ChatSearchQuery, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval,
     CreateAttachment, CreateItem, CreateMilestone, CreateThread, CreateToken, CreatedToken,
-    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_LEASE_SECS,
-    DEFAULT_LOCK_TTL_SECS, DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT,
+    DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS,
+    DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS, DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT,
     DEFAULT_SEARCH_LIMIT, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DEV_NO_AUTH_AGENT_ID,
     DecideApproval, DispatchRouteFilter, DispatchRunFilter, GITHUB_AUTHOR_ID, ItemFilter,
     MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_DECISION_OPTIONS, MAX_DECISION_OTHER_CHARS,

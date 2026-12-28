@@ -1,10 +1,13 @@
 //! Run events: per-run event log, run queries, cancel requests, reply linking, and per-agent
 //! aggregates for live streaming and replay.
 
+use std::collections::BTreeMap;
+
 use bridge_core::{
-    AgentRunStats, BridgeError, BridgeResult, DispatchRun, DispatchRunFilter, DispatchRunState,
-    EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, Message, RunEvent, RunEventData,
-    RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost, now_rfc3339, parse_timestamp,
+    AgentActivity, AgentRunStats, BridgeError, BridgeResult, DispatchRun, DispatchRunFilter,
+    DispatchRunState, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, Message,
+    RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost, now_rfc3339,
+    parse_timestamp,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
@@ -414,6 +417,53 @@ pub(crate) fn link_run_reply(
     )
     .map_err(|err| map_sqlite_err("link run reply", &err))?;
     fetch_run_by_id(conn, &run_id)
+}
+
+pub(crate) fn project_agent_activity(
+    conn: &Connection,
+    project_slug: &str,
+    since_iso: &str,
+    until_iso: &str,
+) -> BridgeResult<Vec<AgentActivity>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT agent_id, state, cost_micros, error FROM dispatch_runs
+             WHERE project_slug = ?1 AND started_at >= ?2 AND started_at < ?3
+               AND state NOT IN ('queued', 'retired')
+             ORDER BY started_at, rowid",
+        )
+        .map_err(|err| map_sqlite_err("prepare project_agent_activity", &err))?;
+    let rows = stmt
+        .query_map(params![project_slug, since_iso, until_iso], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query project_agent_activity", &err))?;
+
+    let mut agents = BTreeMap::<String, AgentActivity>::new();
+    for row in rows {
+        let (agent_id, run_state, micros, error) =
+            row.map_err(|err| map_sqlite_err("decode project_agent_activity row", &err))?;
+        let activity = agents
+            .entry(agent_id.clone())
+            .or_insert_with(|| AgentActivity {
+                agent_id,
+                ..AgentActivity::default()
+            });
+        activity.turns += 1;
+        activity.cost_usd.0 = activity.cost_usd.0.saturating_add(micros.unwrap_or(0));
+        if matches!(run_state.as_str(), "failed" | "timed_out") {
+            activity.failed += 1;
+            if error.is_some() {
+                activity.last_error = error;
+            }
+        }
+    }
+    Ok(agents.into_values().collect())
 }
 
 pub(crate) fn agent_run_stats(

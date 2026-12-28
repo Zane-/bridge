@@ -7,22 +7,23 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRunStats, ApprovalFilter,
-    ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ChatSearchHit,
-    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
-    CreateApproval, CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread,
-    CreateToken, CreatedInvite, CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
-    DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunFilter, ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
-    MAX_TYPING_TTL_SECS, Member, MemberRole, Message, MessageReadEvent, MessageSource, Milestone,
-    NotificationPreferences, Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
-    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
-    SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
-    now_utc, rfc3339_after_secs_from,
+    AcquireLock, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence, AgentRunStats,
+    ApprovalFilter, ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore,
+    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
+    CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
+    CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
+    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
+    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent,
+    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
+    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
+    Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite,
+    ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
+    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
+    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
+    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
+    UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -1085,6 +1086,19 @@ impl BridgeStore for SqliteStore {
     async fn link_run_reply(&self, message: &Message) -> BridgeResult<Option<DispatchRun>> {
         let msg = message.clone();
         self.with_conn(move |conn| runs::link_run_reply(conn, &msg))
+            .await
+    }
+
+    async fn project_agent_activity(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<AgentActivity>> {
+        let project = project_slug.to_string();
+        let since = since_iso.to_string();
+        let until = until_iso.to_string();
+        self.with_conn(move |conn| runs::project_agent_activity(conn, &project, &since, &until))
             .await
     }
 

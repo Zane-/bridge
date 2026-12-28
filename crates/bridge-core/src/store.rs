@@ -38,6 +38,10 @@ pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 /// Prefix for `[Auto-Completed]` audit messages posted when all linked work finishes.
 pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
 
+/// Prefix for daily report announcements: `daily-report:<project_slug>:<date>`. Only the hub may
+/// post it, so nobody can take a day's ref and block that report.
+pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
+
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
 pub fn thread_op_external_ref(thread_id: &str) -> String {
@@ -1638,6 +1642,17 @@ pub trait BridgeStore: Send + Sync {
     async fn link_run_reply(&self, message: &Message) -> BridgeResult<Option<DispatchRun>> {
         let _ = message;
         Ok(None)
+    }
+
+    /// Totals each agent's runs in a project started in `[since_iso, until_iso)`, by agent handle.
+    async fn project_agent_activity(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<crate::AgentActivity>> {
+        let _ = (project_slug, since_iso, until_iso);
+        Ok(Vec::new())
     }
 
     /// Aggregates an agent's runs started at or after `since_iso`.

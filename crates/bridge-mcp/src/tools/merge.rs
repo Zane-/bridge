@@ -24,7 +24,8 @@
 //! the card path works (see `BridgeStore::goal_holding_pr`).
 //!
 //! Delegated work needs a card too: see `BridgeStore::is_delegated_pr`. Approvals from members'
-//! agents, or from sessions acting for a member, don't count towards auto-merge.
+//! agents, or from sessions acting for a member, don't count towards auto-merge, and such a
+//! session can't auto-merge anything.
 
 use std::collections::BTreeMap;
 
@@ -412,10 +413,11 @@ async fn merge_with_card(
 const AUTO_MERGE_AUDIT_CHANNEL: &str = "merges";
 
 /// Resolves the auto-merge project and verifies the human-controlled gates: the project's
-/// admin-only `auto_merge` opt-in is on, global dispatch is not paused, and the PR is not a
-/// goal's.
+/// admin-only `auto_merge` opt-in is on, global dispatch is not paused, the session is not acting
+/// for someone else, and the PR is not a goal's.
 async fn auto_merge_project(
     state: &McpState,
+    caller: &McpCaller,
     args: &PrMergeArgs,
 ) -> BridgeResult<(String, Vec<VerifySuite>)> {
     let project = args
@@ -445,6 +447,13 @@ async fn auto_merge_project(
     if state.store.get_dispatch_control().await?.paused {
         return Err(BridgeError::Conflict(
             "auto-merge is suspended while dispatch is paused; raise a merge_pr approval card instead"
+                .to_string(),
+        ));
+    }
+    // Asking for a merge is work too: whoever the session serves must not get one without a card.
+    if state.store.is_acting_for_others(caller.session()).await? {
+        return Err(BridgeError::Conflict(
+            "auto-merge: this session is acting for someone other than the hub owner; raise a merge_pr approval card and pass its approval_id"
                 .to_string(),
         ));
     }
@@ -543,7 +552,7 @@ async fn auto_merge(
     head_sha: &str,
     source: MessageSource,
 ) -> BridgeResult<Value> {
-    let (project, suites) = auto_merge_project(state, args).await?;
+    let (project, suites) = auto_merge_project(state, caller, args).await?;
     let item = state
         .store
         .find_item_by_pr(&project, args.pr_number)

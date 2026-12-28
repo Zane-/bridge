@@ -60,7 +60,7 @@ fn has_members(conn: &Connection) -> BridgeResult<bool> {
 }
 
 /// Whether the session is acting for anyone but the hub owner, or for nobody on record.
-fn for_others(conn: &Connection, session: &ActingSession) -> BridgeResult<bool> {
+pub(crate) fn for_others(conn: &Connection, session: &ActingSession) -> BridgeResult<bool> {
     if !has_members(conn)? {
         return Ok(false);
     }
@@ -134,7 +134,8 @@ pub(crate) fn disqualified_approvers(
 /// Whether any of a PR's work was done for someone other than the hub owner.
 ///
 /// That is: a member's handle authored it, a session acting for others handled its branch, or an
-/// edit run a member started worked on that branch, the PR or one of its tasks. `head_branch` is
+/// edit run a member started worked on that branch, the PR, one of its tasks or a task's parent.
+/// `head_branch` is
 /// the PR's live branch, so renaming the branch on a work item hides nothing. Without it the PR
 /// can't be checked, so it counts.
 pub(crate) fn delegated_pr(
@@ -159,9 +160,14 @@ pub(crate) fn delegated_pr(
          branches AS (
              SELECT branch FROM own UNION SELECT ?3
          ),
-         tasks AS (
+         linked AS (
              SELECT id FROM work_items WHERE project_slug = ?1 AND pr_number = ?2
              UNION SELECT item_id FROM pr_task_refs WHERE project_slug = ?1 AND pr_number = ?2
+         ),
+         tasks AS (
+             SELECT id FROM linked
+             UNION SELECT parent_id FROM work_items
+             WHERE id IN (SELECT id FROM linked) AND parent_id IS NOT NULL
          )
          SELECT 1 FROM own
          JOIN api_tokens t ON LOWER(t.agent_id) = LOWER(own.author_id)

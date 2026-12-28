@@ -2374,6 +2374,15 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Whether the session is acting for anyone but the hub owner, or for nobody on record, on a
+    /// hub that has members. Such a session may not merge without a human-approved card.
+    async fn is_acting_for_others(&self, session: ActingSession) -> BridgeResult<bool> {
+        let _ = session;
+        Err(crate::BridgeError::Storage(
+            "is_acting_for_others is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Records `branch` as delegated work when the session is acting for anyone but the hub owner.
     async fn note_delegated_branch(
         &self,

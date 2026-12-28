@@ -1718,6 +1718,11 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn is_acting_for_others(&self, session: ActingSession) -> BridgeResult<bool> {
+        self.with_conn(move |conn| delegation::for_others(conn, &session))
+            .await
+    }
+
     async fn note_delegated_branch(
         &self,
         project_slug: &str,

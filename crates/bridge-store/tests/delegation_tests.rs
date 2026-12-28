@@ -256,6 +256,16 @@ async fn pr(store: &SqliteStore, number: u64, branch: Option<&str>, author: &str
     store.create_item(item).await.unwrap().id
 }
 
+/// Adds a task, optionally under `parent_id`, and returns its ID.
+async fn task(store: &SqliteStore, parent_id: Option<&str>) -> String {
+    let item: CreateItem = serde_json::from_value(json!({
+        "project_slug": "bridge", "title": "Task", "kind": "task", "author_id": "opus-mac",
+        "parent_id": parent_id
+    }))
+    .unwrap();
+    store.create_item(item).await.unwrap().id
+}
+
 /// Whether PR `number`, live on `bridge/opus-mac/<name>`, is delegated work.
 async fn delegated(store: &SqliteStore, number: u64, name: &str) -> bool {
     let branch = format!("bridge/opus-mac/{name}");
@@ -348,6 +358,37 @@ async fn a_pr_is_delegated_when_a_member_is_behind_any_of_its_work() {
     // The live branch decides, and a PR without one can't be checked.
     assert!(delegated(&store, 6, "two").await);
     assert!(store.is_delegated_pr("bridge", 1, "").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_members_run_on_a_parent_task_holds_its_prs() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store.set_delegation_grant(&sam, "bridge").await.unwrap();
+
+    // PR 1's own item sits under one task; PR 2 only names a subtask of another.
+    let first = task(&store, None).await;
+    let item: CreateItem = serde_json::from_value(json!({
+        "project_slug": "bridge", "title": "PR", "kind": "pr", "author_id": "opus-mac",
+        "pr_number": 1, "parent_id": first
+    }))
+    .unwrap();
+    store.create_item(item).await.unwrap();
+    let second = task(&store, None).await;
+    let subtask = task(&store, Some(&second)).await;
+    pr(&store, 2, Some("bridge/opus-mac/two"), "opus-mac").await;
+    store
+        .record_pr_task_refs("bridge", 2, &[subtask])
+        .await
+        .unwrap();
+    assert!(!delegated(&store, 1, "one").await);
+    assert!(!delegated(&store, 2, "two").await);
+
+    edit_run(&store, "sam", &format!("item:{first}"), None).await;
+    assert!(delegated(&store, 1, "one").await);
+    edit_run(&store, "sam", &format!("item:{second}"), None).await;
+    assert!(delegated(&store, 2, "two").await);
 }
 
 #[tokio::test]

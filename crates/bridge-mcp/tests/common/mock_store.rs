@@ -163,6 +163,10 @@ impl BridgeStore for MockStore {
     }
 
     // The mock has no members, so nothing is ever delegated.
+    async fn is_acting_for_others(&self, _session: ActingSession) -> BridgeResult<bool> {
+        Ok(false)
+    }
+
     async fn note_delegated_branch(
         &self,
         _project_slug: &str,

@@ -29,7 +29,8 @@ fn gh_ok(stdout: String) -> CommandOutput {
 fn pr_view(head: &str) -> CommandOutput {
     gh_ok(
         json!({
-            "number": 7, "state": "OPEN", "mergedAt": null, "headRefOid": head, "isDraft": false
+            "number": 7, "state": "OPEN", "mergedAt": null, "headRefOid": head, "isDraft": false,
+            "headRefName": "bridge/opus-mac/feature"
         })
         .to_string(),
     )
@@ -632,20 +633,21 @@ async fn claim_for_sam(
     Ok(outcome["run"]["id"].as_str().context("run id")?.to_string())
 }
 
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
-    let srv = TestServer::spawn(
-        AuthConfig::default(),
-        vec![
-            // The refused auto-merge reads the live PR, then the card path merges it.
-            pr_view(SHA),
-            pr_view(SHA),
-            pr_view(SHA),
-            gh_ok(String::new()),
-        ],
-    )
-    .await?;
+/// The owner's PR #7 awaiting review, auto-merge on, and a member `sam` holding a work grant.
+struct MemberPr {
+    srv: TestServer,
+    admin: String,
+    opus: String,
+    neon: String,
+    gem: String,
+    opus_sid: String,
+    gem_sid: String,
+    review: Value,
+    auto_args: Value,
+}
+
+async fn server_with_member_and_pr(responses: Vec<CommandOutput>) -> Result<MemberPr> {
+    let srv = TestServer::spawn(AuthConfig::default(), responses).await?;
     let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
     let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
     let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await?;
@@ -699,6 +701,39 @@ async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
         "reviewer_model": "gemini-3-pro"
     });
     let auto_args = json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA });
+    Ok(MemberPr {
+        srv,
+        admin,
+        opus,
+        neon,
+        gem,
+        opus_sid,
+        gem_sid,
+        review,
+        auto_args,
+    })
+}
+
+#[tokio::test]
+async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
+    // The refused auto-merge reads the live PR, then the card path merges it.
+    let MemberPr {
+        srv,
+        admin,
+        opus,
+        neon,
+        gem,
+        opus_sid,
+        gem_sid,
+        review,
+        auto_args,
+    } = server_with_member_and_pr(vec![
+        pr_view(SHA),
+        pr_view(SHA),
+        pr_view(SHA),
+        gh_ok(String::new()),
+    ])
+    .await?;
 
     // An approval given in a turn a member started does not count.
     // Read-only turns cannot submit reviews at all, so this is one with the member's work grant.
@@ -751,6 +786,47 @@ async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
     .await?;
     assert!(!err, "an approved card merges delegated work: {merged}");
     assert_eq!(merged["merged"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_acting_for_a_member_cannot_auto_merge() -> Result<()> {
+    // Only the owner's auto-merge reaches GitHub.
+    let MemberPr {
+        srv,
+        opus,
+        gem,
+        opus_sid,
+        gem_sid,
+        review,
+        auto_args,
+        ..
+    } = server_with_member_and_pr(vec![pr_view(SHA), pr_view(SHA), gh_ok(String::new())]).await?;
+
+    let (err, body) = call(&srv, &gem, &gem_sid, "bridge_review_submit", review).await?;
+    assert!(!err, "review: {body}");
+
+    // The member's work grant lets the run start; it does not let the run merge.
+    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit").await?;
+    let (err, body) = call_in_run(
+        &srv,
+        &opus,
+        (&work, "worktree_edit"),
+        "bridge_pr_merge",
+        auto_args.clone(),
+    )
+    .await?;
+    assert!(
+        err && body
+            .to_string()
+            .contains("this session is acting for someone other than the hub owner"),
+        "{body}"
+    );
+
+    // Having a member on the hub does not hold back the owner's own work.
+    let (err, merged) = call(&srv, &opus, &opus_sid, "bridge_pr_merge", auto_args).await?;
+    assert!(!err, "the owner's PR still auto-merges: {merged}");
+    assert_eq!(merged["auto_merge"], true);
     Ok(())
 }
 

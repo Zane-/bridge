@@ -1,6 +1,7 @@
 //! Runtime drivers (`ClaudeDriver`, `AgyDriver`, `MockDriver`) with honest capability
 //! declarations, stdin-only prompt delivery, strict MCP isolation, and wall-clock timeouts.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -192,6 +193,10 @@ pub struct DriverTurnRequest {
     pub allowed_tools: Vec<String>,
     /// Extra CLI flags.
     pub extra_args: Vec<String>,
+    /// Optional shared per-project `CARGO_TARGET_DIR` injected ONLY for `WorktreeEdit` turns
+    /// on Rust repositories so isolated worktrees share one compiled target cache instead of
+    /// multiplying multi-gigabyte `target/` directories per worktree.
+    pub shared_cargo_target_dir: Option<PathBuf>,
     /// Live hooks: operator cancel signal and stdout line streaming.
     pub hooks: TurnHooks,
 }
@@ -233,6 +238,9 @@ pub struct CommandSpec {
     pub cwd: PathBuf,
     /// Prompt written strictly to child `stdin`.
     pub stdin_prompt: String,
+    /// Explicit non-secret environment variables injected after clearing the parent environment
+    /// (for example, shared `CARGO_TARGET_DIR` for isolated Rust worktrees).
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 /// Runtime-agnostic contract for invoking an agent CLI on one routed turn.
@@ -442,11 +450,22 @@ impl ClaudeDriver {
 
         push_extra_args_filtering_effort(&mut args, &req.extra_args, effort_override.is_some());
 
+        let mut env_overrides = BTreeMap::new();
+        if req.permission_profile == PermissionProfile::WorktreeEdit
+            && let Some(ref target_dir) = req.shared_cargo_target_dir
+        {
+            let target_str = target_dir.to_string_lossy().to_string();
+            args.push("--add-dir".to_string());
+            args.push(target_str.clone());
+            env_overrides.insert("CARGO_TARGET_DIR".to_string(), target_str);
+        }
+
         Ok(CommandSpec {
             program: self.binary.clone(),
             args,
             cwd: req.cwd.clone(),
             stdin_prompt: req.prompt.clone(),
+            env_overrides,
         })
     }
 }
@@ -574,15 +593,16 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
 
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns.
 /// Confines file reads/writes strictly to the isolated git worktree `cwd` (plus its linked
-/// `.git` common dir when provided so `git add`/`commit`/`push` succeed), enables the
-/// `bridge-dispatched-edit` MCP server, allows local build/test and `bridge/*` branch push
-/// commands, and hard-denies raw shells (`bash`/`sh`), `cat`, `gh pr merge`, secrets,
+/// `.git` common dir and any explicit `extra_rw_dirs` such as a shared `CARGO_TARGET_DIR`),
+/// enables the `bridge-dispatched-edit` MCP server, allows local build/test and `bridge/*` branch
+/// push commands, and hard-denies raw shells (`bash`/`sh`), `cat`, `gh pr merge`, secrets,
 /// main-branch pushes, force-pushes, `launchctl`, and web fetches.
 #[must_use]
-pub fn build_agy_worktree_edit_settings_json_with_options(
+pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
     cwd: &Path,
     git_common_dir: Option<&Path>,
     _allow_approval_gated_merge: bool,
+    extra_rw_dirs: &[&Path],
 ) -> String {
     let cwd_str = cwd.to_string_lossy();
     let env_path = cwd.join(".env");
@@ -716,6 +736,11 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
             ));
         }
     }
+    for extra_dir in extra_rw_dirs {
+        let dir_str = extra_dir.to_string_lossy();
+        allow.push(format!("read_file({dir_str})"));
+        allow.push(format!("write_file({dir_str})"));
+    }
     json!({
         "agentMode": "",
         "toolPermission": "request-review",
@@ -727,6 +752,22 @@ pub fn build_agy_worktree_edit_settings_json_with_options(
         }
     })
     .to_string()
+}
+
+/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
+/// without extra read-write cache directories.
+#[must_use]
+pub fn build_agy_worktree_edit_settings_json_with_options(
+    cwd: &Path,
+    git_common_dir: Option<&Path>,
+    allow_approval_gated_merge: bool,
+) -> String {
+    build_agy_worktree_edit_settings_json_with_extra_dirs(
+        cwd,
+        git_common_dir,
+        allow_approval_gated_merge,
+        &[],
+    )
 }
 
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
@@ -848,10 +889,17 @@ impl AgyDriver {
             args.push("--add-dir".to_string());
             args.push(git_dir.to_string_lossy().to_string());
         }
+        let mut env_overrides = BTreeMap::new();
         if req.permission_profile == PermissionProfile::WorktreeEdit {
             for nm_dir in crate::worktree::resolve_symlinked_node_modules_dirs(&req.cwd) {
                 args.push("--add-dir".to_string());
                 args.push(nm_dir.to_string_lossy().to_string());
+            }
+            if let Some(ref target_dir) = req.shared_cargo_target_dir {
+                let target_str = target_dir.to_string_lossy().to_string();
+                args.push("--add-dir".to_string());
+                args.push(target_str.clone());
+                env_overrides.insert("CARGO_TARGET_DIR".to_string(), target_str);
             }
         }
 
@@ -890,6 +938,7 @@ impl AgyDriver {
             args,
             cwd: req.cwd.clone(),
             stdin_prompt: String::new(),
+            env_overrides,
         })
     }
 }
@@ -922,11 +971,16 @@ impl AgentDriver for AgyDriver {
             PermissionProfile::ReadReviewReply => {
                 build_agy_read_only_settings_json_with_git_dir(&req.cwd, git_common_dir.as_deref())
             }
-            PermissionProfile::WorktreeEdit => build_agy_worktree_edit_settings_json_with_options(
-                &req.cwd,
-                git_common_dir.as_deref(),
-                req.allow_approval_gated_merge,
-            ),
+            PermissionProfile::WorktreeEdit => {
+                let extra_rw: Vec<&Path> =
+                    req.shared_cargo_target_dir.as_deref().into_iter().collect();
+                build_agy_worktree_edit_settings_json_with_extra_dirs(
+                    &req.cwd,
+                    git_common_dir.as_deref(),
+                    req.allow_approval_gated_merge,
+                    &extra_rw,
+                )
+            }
         };
         let mcp_server_name = match req.permission_profile {
             PermissionProfile::ReadReviewReply => "bridge-dispatched",
@@ -1520,6 +1574,9 @@ pub async fn execute_command_spec_with_hooks(
 ) -> Result<String, DriverError> {
     let mut cmd = Command::new(&spec.program);
     configure_sanitized_env(&mut cmd);
+    for (k, v) in &spec.env_overrides {
+        cmd.env(k, v);
+    }
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
@@ -1718,6 +1775,7 @@ mod exit_error_tests {
             ],
             cwd: std::env::temp_dir(),
             stdin_prompt: String::new(),
+            env_overrides: std::collections::BTreeMap::new(),
         };
         let err = execute_command_spec(&spec, 30).await.err();
         assert!(

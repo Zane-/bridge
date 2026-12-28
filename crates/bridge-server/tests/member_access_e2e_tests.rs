@@ -821,6 +821,11 @@ async fn every_list_holds_only_the_members_projects() -> Result<()> {
         assert!(text.contains("\"project_slug\""), "{path} is empty: {text}");
     }
 
+    // `none` asks for unscheduled items rather than naming a milestone.
+    let unscheduled = hub.read("/api/items?milestone_id=none").await?;
+    assert_no_leak(&hub, "unscheduled items", &unscheduled);
+    assert!(unscheduled.contains("secret-alpha"), "{unscheduled}");
+
     let reads = hub
         .server
         .get_json("/api/messages/reads", Some(&hub.sam))
@@ -865,6 +870,10 @@ async fn every_list_holds_only_the_members_projects() -> Result<()> {
         assert_no_leak(&hub, name, &text);
         assert!(text.contains("secret-alpha"), "{name}: {text}");
     }
+    let unscheduled = json!({ "milestone_id": "none" });
+    let (is_error, text) = hub.tool(&session, "bridge_item_list", unscheduled).await?;
+    assert!(!is_error && text.contains("secret-alpha"), "{text}");
+    assert_no_leak(&hub, "unscheduled items tool", &text);
     Ok(())
 }
 

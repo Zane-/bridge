@@ -192,6 +192,14 @@ fn names(value: &Value, allowed: &[&str]) -> bool {
         })
 }
 
+/// Item lists take `milestone_id=none` to mean unscheduled items, so there it names no row.
+fn is_no_milestone(key: &str, value: &Value) -> bool {
+    key == "milestone_id"
+        && value
+            .as_str()
+            .is_some_and(|text| text.trim().eq_ignore_ascii_case("none"))
+}
+
 /// Refuses values a member may not send, whichever project they are working in.
 fn check_values(
     handle: &str,
@@ -389,7 +397,12 @@ pub async fn authorize_member(
         }
         MemberAccess::MemberProjects(needed) => {
             check_values(handle, scope, fields, locked, LIST_FILTER_KEYS)?;
-            let (projects, _) = reached_projects(store, ProjectFrom::Named, fields).await?;
+            let named: Vec<_> = fields
+                .iter()
+                .filter(|(key, value)| !is_no_milestone(key, value))
+                .cloned()
+                .collect();
+            let (projects, _) = reached_projects(store, ProjectFrom::Named, &named).await?;
             let reach = scope.reach(needed);
             projects.iter().all(|project| reach.includes(project))
         }

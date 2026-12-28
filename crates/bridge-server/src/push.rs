@@ -1027,26 +1027,31 @@ struct Recipient {
     badge: Option<u32>,
 }
 
-/// The projects of every handle a member holds. A handle that isn't here is the owner's.
+/// The projects of every handle a member has held. A handle that isn't here is the owner's.
 async fn member_reaches(store: &dyn BridgeStore) -> BridgeResult<BTreeMap<String, ProjectReach>> {
     let memberships = store.list_project_memberships(None, None).await?;
-    Ok(store
-        .list_tokens()
-        .await?
+    let mut projects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for token in store.list_tokens().await? {
+        let Some(member_id) = token.member_id else {
+            continue;
+        };
+        // Listed even with no live token, or the handle would pass for the owner's.
+        let reached = projects
+            .entry(token.agent_id.to_ascii_lowercase())
+            .or_default();
+        // Revoking a member revokes their tokens too.
+        if token.revoked_at.is_none() {
+            reached.extend(
+                memberships
+                    .iter()
+                    .filter(|membership| membership.member_id == member_id)
+                    .map(|membership| membership.project_slug.clone()),
+            );
+        }
+    }
+    Ok(projects
         .into_iter()
-        .filter_map(|token| {
-            let member_id = token.member_id?;
-            // A revoked member has no memberships left, so their reach is empty.
-            let projects = memberships
-                .iter()
-                .filter(|membership| membership.member_id == member_id)
-                .map(|membership| membership.project_slug.clone())
-                .collect();
-            Some((
-                token.agent_id.to_ascii_lowercase(),
-                ProjectReach::Only(projects),
-            ))
-        })
+        .map(|(handle, reached)| (handle, ProjectReach::Only(reached)))
         .collect())
 }
 
@@ -1189,14 +1194,14 @@ mod tests {
             .set_project_membership(&sam.id, "alpha", MemberRole::Viewer)
             .await
             .expect("membership");
-        let token = CreateToken {
+        let token = || CreateToken {
             name: "sam".to_string(),
             agent_id: "Sam".to_string(),
             role: AgentRole::Agent,
             model: None,
         };
-        store
-            .create_member_token(&sam.id, token)
+        let first = store
+            .create_member_token(&sam.id, token())
             .await
             .expect("member token");
         device(&store, "owner").await;
@@ -1210,6 +1215,23 @@ mod tests {
         );
         assert_eq!(reached(&store, Audience::Project("beta")).await, [owner()]);
         assert_eq!(reached(&store, Audience::Owner).await, [owner()]);
+
+        // With no live token the handle hears nothing, and still isn't taken for the owner's.
+        store
+            .revoke_token(&first.record.id)
+            .await
+            .expect("revoke token");
+        assert_eq!(reached(&store, Audience::Project("alpha")).await, [owner()]);
+        assert_eq!(reached(&store, Audience::Owner).await, [owner()]);
+
+        store
+            .create_member_token(&sam.id, token())
+            .await
+            .expect("replacement token");
+        assert_eq!(
+            reached(&store, Audience::Project("alpha")).await,
+            [owner(), member()]
+        );
 
         store.revoke_member(&sam.id).await.expect("revoke");
         assert_eq!(reached(&store, Audience::Project("alpha")).await, [owner()]);

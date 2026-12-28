@@ -3,10 +3,11 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use bridge_core::{
-    ActingSession, AgentRole, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
+    ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
     CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HandOutTask, MemberRole,
     MessageSource, Origin, PermissionProfile, PostMessage, ReadMessagesFilter, ReviewVerdict,
-    SessionRoute, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpsertProject,
+    SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
+    UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -195,7 +196,7 @@ async fn a_session_shared_before_the_first_member_is_not_resumed_after() {
 }
 
 #[tokio::test]
-async fn an_overtaken_run_cannot_put_its_session_back() {
+async fn an_overtaken_run_leaves_the_route_alone() {
     let store = SqliteStore::open_in_memory().unwrap();
     project(&store).await;
     let first = post(&store, "zane", MessageSource::Web).await;
@@ -221,10 +222,34 @@ async fn an_overtaken_run_cannot_put_its_session_back() {
     )
     .await;
 
-    let route = finish(&store, &first.run.unwrap().id, Some("old")).await;
-    assert_eq!(route.session_id, "");
+    let claimed = second.route.unwrap();
+    let first = first.run.unwrap().id;
+
+    let err = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: first.clone(),
+            cwd: "/tmp/elsewhere".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::ReadReviewReply,
+            clear_session_id: true,
+            session_id: Some("old".to_string()),
+            expected_agent_id: None,
+        })
+        .await
+        .expect_err("an overtaken run can't move the route");
+    assert!(matches!(err, BridgeError::Conflict(_)));
+
+    // Still the second run's: working, with nothing of the first's on it.
+    let route = finish(&store, &first, Some("old")).await;
+    assert_eq!(route.state, SessionState::Working);
+    assert_eq!(route.session_id, claimed.session_id);
+    assert_eq!(route.cwd, claimed.cwd);
+    assert_eq!(route.turn_count, 0);
+
     let route = finish(&store, &second.run.unwrap().id, Some("new")).await;
+    assert_eq!(route.state, SessionState::Idle);
     assert_eq!(route.session_id, "new");
+    assert_eq!(route.turn_count, 1);
 }
 
 /// Whether `agent` gets an edit session for one new message from each author. Each call needs its

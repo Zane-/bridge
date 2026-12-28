@@ -1226,6 +1226,20 @@ pub(crate) fn claim_dispatch(
     })
 }
 
+/// Whether a later run has claimed the route since `run_id` did, as happens when the route is
+/// reset or the run retired. The route, and its record of whom the session served, then belong to
+/// the later run, so the overtaken one must leave it alone.
+fn overtaken(conn: &Connection, route_id: &str, run_id: &str) -> BridgeResult<bool> {
+    let latest: String = conn
+        .query_row(
+            "SELECT id FROM dispatch_runs WHERE route_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![route_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("read latest run for route", &err))?;
+    Ok(latest != run_id)
+}
+
 pub(crate) fn update_dispatch_run_workspace(
     conn: &mut Connection,
     input: &UpdateDispatchRunWorkspace,
@@ -1264,6 +1278,12 @@ pub(crate) fn update_dispatch_run_workspace(
     let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
+    // An error, not the route: the caller would adopt the later run's session from it.
+    if overtaken(&tx, &route.id, &run_id)? {
+        return Err(BridgeError::Conflict(format!(
+            "dispatch run '{run_id}' was overtaken by a later run on its route"
+        )));
+    }
 
     let worktree_branch = input
         .worktree_branch
@@ -1381,18 +1401,16 @@ pub(crate) fn complete_dispatch_run(
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
 
-    // A run that was overtaken, after its route was reset, must not put its session back: the
-    // route's record of whom the session served now belongs to the later run.
-    let latest_run: String = tx
-        .query_row(
-            "SELECT id FROM dispatch_runs WHERE route_id = ?1 ORDER BY rowid DESC LIMIT 1",
-            params![route.id],
-            |row| row.get(0),
-        )
-        .map_err(|err| map_sqlite_err("read latest run for route", &err))?;
-    let next_session_id = if latest_run != run_id {
-        route.session_id.clone()
-    } else if input.clear_session_id {
+    // The run's own record is complete; an overtaken run changes nothing on the route.
+    if overtaken(&tx, &route.id, &run_id)? {
+        let updated_run = fetch_run_by_id(&tx, &run_id)?
+            .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit overtaken complete_dispatch_run tx", &err))?;
+        return Ok((updated_run, route, events));
+    }
+
+    let next_session_id = if input.clear_session_id {
         String::new()
     } else {
         input

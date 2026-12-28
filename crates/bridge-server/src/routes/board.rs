@@ -255,17 +255,26 @@ pub async fn post_message(
         ));
     }
 
+    let source = body.source.unwrap_or(MessageSource::Web);
+    let author_display = body.author_display.or_else(|| {
+        if source == MessageSource::Web {
+            caller.member.as_deref().map(|m| m.display_name.clone())
+        } else {
+            None
+        }
+    });
+
     let msg = state
         .store
         .post_message(PostMessage {
             project_slug: body.project_slug,
             channel,
             author_id,
-            author_display: body.author_display,
+            author_display,
             author_role,
             body: body.body,
             mentions: body.mentions,
-            source: body.source.unwrap_or(MessageSource::Web),
+            source,
             external_ref: body.external_ref,
         })
         .await?;

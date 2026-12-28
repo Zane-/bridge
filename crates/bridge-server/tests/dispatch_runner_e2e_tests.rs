@@ -962,39 +962,60 @@ async fn a_goal_with_agent_edits_off_keeps_peer_turns_read_only() -> Result<()> 
             )
             .await?;
         assert!(set.status().is_success(), "{}", set.status());
-        let seq = server
-            .store
-            .post_message(PostMessage {
-                project_slug: "penny".to_string(),
-                channel: format!("thread:{}", thread.id),
-                author_id: "neon-mac".to_string(),
-                author_display: None,
-                author_role: Some(AgentRole::Agent),
-                body: "@opus-mac your turn".to_string(),
-                mentions: vec!["opus-mac".to_string()],
-                source: MessageSource::Mcp,
-                external_ref: None,
-            })
-            .await?
-            .seq;
-        runner
-            .run(RunOptions {
-                dry_run: false,
-                once: true,
-                since_seq: Some(seq - 1),
-            })
-            .await?;
-        let calls = mock.recorded_calls();
-        let last = calls.last().context("a dispatched turn")?;
-        assert_eq!(
-            last.permission_profile, expected,
-            "agent_edits={agent_edits}"
-        );
+        // Both a peer and the hub's own work wakeups can ask for edits.
+        for (author, source, external_ref) in [
+            ("neon-mac", MessageSource::Mcp, None),
+            (
+                "bridge",
+                MessageSource::System,
+                Some(format!("autopilot-work:rule:creq:{agent_edits}")),
+            ),
+        ] {
+            let seq = ping_opus(&server, &thread.id, author, source, external_ref).await?;
+            runner
+                .run(RunOptions {
+                    dry_run: false,
+                    once: true,
+                    since_seq: Some(seq - 1),
+                })
+                .await?;
+            let calls = mock.recorded_calls();
+            let last = calls.last().context("a dispatched turn")?;
+            assert_eq!(
+                last.permission_profile, expected,
+                "agent_edits={agent_edits}, author={author}"
+            );
+        }
     }
-    assert_eq!(mock.recorded_calls().len(), 2);
+    assert_eq!(mock.recorded_calls().len(), 4);
 
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
+}
+
+/// Posts a message asking `opus-mac` for a turn in the thread, returning its seq.
+async fn ping_opus(
+    server: &TestServer,
+    thread_id: &str,
+    author: &str,
+    source: MessageSource,
+    external_ref: Option<String>,
+) -> Result<i64> {
+    let posted = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: format!("thread:{thread_id}"),
+            author_id: author.to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "@opus-mac your turn".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source,
+            external_ref,
+        })
+        .await?;
+    Ok(posted.seq)
 }
 
 async fn seed_penny(server: &TestServer) -> Result<()> {

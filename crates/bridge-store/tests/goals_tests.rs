@@ -1006,45 +1006,59 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
     let strict = store.create_goal(checklist_goal("Strict")).await.unwrap();
     assert!(open.autonomy.agent_edits && !open.autonomy.auto_merge);
 
+    let new_item = |kind: ItemKind, pr_number: u64| CreateItem {
+        project_slug: "bridge".to_string(),
+        external_id: None,
+        title: "Shared".to_string(),
+        kind,
+        status: Some(ItemStatus::Ready),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: "neon-mac".to_string(),
+        author_model: None,
+        pr_number: Some(pr_number),
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        parent_id: None,
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        milestone_id: None,
+        from_github_sync: false,
+    };
     let task = store
-        .create_item(CreateItem {
-            project_slug: "bridge".to_string(),
-            external_id: None,
-            title: "Shared".to_string(),
-            kind: ItemKind::Task,
-            status: Some(ItemStatus::Ready),
-            priority: Priority::P1,
-            description: String::new(),
-            author_id: "neon-mac".to_string(),
-            author_model: None,
-            pr_number: Some(9),
-            pr_url: None,
-            branch: None,
-            head_sha: None,
-            checks_status: None,
-            is_draft: false,
-            parent_id: None,
-            blocked_by: Vec::new(),
-            acceptance_criteria: Vec::new(),
-            external_readonly: false,
-            milestone_id: None,
-            from_github_sync: false,
-        })
+        .create_item(new_item(ItemKind::Task, 9))
         .await
         .unwrap();
-    let thread = store
-        .create_thread(CreateThread {
-            project_slug: "bridge".to_string(),
-            title: "Plan".to_string(),
-            category: None,
-            body: String::new(),
-            author_id: "zane".to_string(),
-            author_model: None,
-            tags: Vec::new(),
-            pinned: false,
-        })
+    // PR 11 has its own item and only names the task, so nothing links that item to the goal.
+    let pr_item = store.create_item(new_item(ItemKind::Pr, 11)).await.unwrap();
+    store
+        .record_pr_task_refs("bridge", 11, std::slice::from_ref(&task.id))
         .await
         .unwrap();
+    let unrelated = store.create_item(new_item(ItemKind::Pr, 12)).await.unwrap();
+    let new_thread = |title: &str| CreateThread {
+        project_slug: "bridge".to_string(),
+        title: title.to_string(),
+        category: None,
+        body: String::new(),
+        author_id: "zane".to_string(),
+        author_model: None,
+        tags: Vec::new(),
+        pinned: false,
+    };
+    let thread = store.create_thread(new_thread("Plan")).await.unwrap();
+    let own_thread = store.create_thread(new_thread("Check-ins")).await.unwrap();
+    let set_own_thread = |patch: UpdateGoal| store.update_goal(&strict.id, patch, "agent", false);
+    set_own_thread(UpdateGoal {
+        thread_id: Some(own_thread.id.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     for (goal, kind, target) in [
         (&open, GoalLinkKind::Item, &task.id),
         (&strict, GoalLinkKind::Item, &task.id),
@@ -1064,7 +1078,10 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
     let scopes = [
         format!("item:{}", task.id),
         "pr:9".to_string(),
+        format!("item:{}", pr_item.id),
+        "pr:11".to_string(),
         format!("thread:{}", thread.id),
+        format!("thread:{}", own_thread.id),
     ];
     let allows = |scope: String| {
         let store = &store;
@@ -1097,6 +1114,27 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
     }
     assert!(allows("channel:general".to_string()).await);
     assert!(allows("pr:10".to_string()).await);
+    assert!(allows(format!("item:{}", unrelated.id)).await);
+
+    // An agent can unlink the goal's work, but that does not lift the setting.
+    for (kind, target) in [
+        (GoalLinkKind::Item, &task.id),
+        (GoalLinkKind::Thread, &thread.id),
+    ] {
+        store
+            .remove_goal_link(&strict.id, kind, target)
+            .await
+            .unwrap();
+    }
+    set_own_thread(UpdateGoal {
+        clear_thread_id: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for scope in &scopes {
+        assert!(!allows(scope.clone()).await, "{scope} after unlinking");
+    }
 
     // Auto-merge needs every goal behind the PR to opt in.
     let opt_in = UpdateGoalAutonomy {

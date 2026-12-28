@@ -898,8 +898,9 @@ pub(crate) fn set_goal_autonomy(
     Ok(goal)
 }
 
-/// A scope is a goal's when its task or PR was ever a goal task, or its thread is a goal's thread.
-/// Channel scopes belong to no goal.
+/// A scope is a goal's when its item was ever a goal task, its PR was ever tied to one, or its
+/// thread was ever a goal's thread. An item tied to a goal's PR counts too, so the PR's own item
+/// follows the PR. Channel scopes belong to no goal.
 pub(crate) fn goal_scope_allows_agent_edits(
     conn: &Connection,
     project_slug: &str,
@@ -909,16 +910,20 @@ pub(crate) fn goal_scope_allows_agent_edits(
         return Ok(true);
     };
     let goal_ids = match kind {
-        "item" => "SELECT goal_id FROM goal_item_holds WHERE item_id = ?2",
+        "item" => {
+            "SELECT goal_id FROM goal_item_holds WHERE item_id = ?2
+             UNION SELECT h.goal_id FROM pr_task_refs mine
+             JOIN pr_task_refs peer
+               ON peer.project_slug = mine.project_slug AND peer.pr_number = mine.pr_number
+             JOIN goal_item_holds h ON h.item_id = peer.item_id
+             WHERE mine.project_slug = ?1 AND mine.item_id = ?2"
+        }
         "pr" => {
             "SELECT h.goal_id FROM pr_task_refs r
              JOIN goal_item_holds h ON h.item_id = r.item_id
              WHERE r.project_slug = ?1 AND r.pr_number = CAST(?2 AS INTEGER)"
         }
-        "thread" => {
-            "SELECT goal_id FROM goal_links WHERE target_kind = 'thread' AND target_id = ?2
-             UNION SELECT id FROM goals WHERE thread_id = ?2"
-        }
+        "thread" => "SELECT goal_id FROM goal_thread_holds WHERE thread_id = ?2",
         _ => return Ok(true),
     };
     let sql = format!(

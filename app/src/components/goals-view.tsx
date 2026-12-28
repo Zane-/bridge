@@ -391,9 +391,14 @@ export function GoalsView({
   };
 
   const handleOpenSettings = () => {
-    gearRef.current?.measureInWindow((_x, y, _w, h) => {
-      setSettingsTop(Number.isFinite(y) && h > 0 ? y + h + 6 : 106);
-    });
+    const fallbackTop = 106;
+    if (typeof gearRef.current?.measureInWindow === 'function') {
+      gearRef.current.measureInWindow((_x, y, _w, h) => {
+        setSettingsTop(Number.isFinite(y) && h > 0 ? y + h + 6 : fallbackTop);
+      });
+    } else {
+      setSettingsTop(fallbackTop);
+    }
   };
 
   const handleAutonomyChange = async (goal: Goal, patch: UpdateGoalAutonomyInput) => {
@@ -566,6 +571,13 @@ export function GoalsView({
     const projectSettings = projectDispatchSettings.find(
       (p) => p.project_slug.toLowerCase() === projectSlug.toLowerCase(),
     );
+    // Mirrors the dispatcher: dispatch.toml must allow agent edits and no live setting may cap them.
+    const projectAgentEdits =
+      projectSettings?.max_permission_profile !== 'read_review_reply' &&
+      (projectSettings?.local
+        ? projectSettings.local.allow_agent_worktree_edit &&
+          (projectSettings.allow_agent_worktree_edit ?? true)
+        : projectSettings?.allow_agent_worktree_edit ?? false);
 
     const pickerCandidates: { id: string; title: string; subtitle: string }[] =
       linkKind === 'milestone'
@@ -642,7 +654,7 @@ export function GoalsView({
               <GoalSettingsModal
                 topOffset={settingsTop}
                 autonomy={goal.autonomy}
-                projectAgentEdits={projectSettings?.allow_agent_worktree_edit !== false}
+                projectAgentEdits={projectAgentEdits}
                 projectAutoMerge={projectSettings?.auto_merge === true}
                 saving={mutating}
                 onChange={(patch) => void handleAutonomyChange(goal, patch)}

@@ -956,10 +956,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Records, permanently, which work items have belonged to a goal and which items each PR has
-/// been tied to, so auto-merge can refuse goal PRs. Both tables are append-only: unlinking or
-/// deleting a goal, re-parenting a task, or moving a PR number never releases a hold. Triggers
-/// cover every write path; the two trailing inserts backfill rows written before they existed.
+/// Records, permanently, which work items and threads have belonged to a goal and which items each
+/// PR has been tied to, so a goal's autonomy settings cannot be shed. The tables are append-only:
+/// unlinking or deleting a goal, re-parenting a task, or moving a PR number never releases a hold.
+/// Triggers cover every write path; the trailing inserts backfill rows written before they existed.
 /// One level of parents is enough: `items::validate_parent_id` rejects anything deeper.
 fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
     conn.execute_batch(
@@ -967,6 +967,12 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
             item_id TEXT NOT NULL,
             goal_id TEXT NOT NULL,
             PRIMARY KEY (item_id, goal_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS goal_thread_holds (
+            thread_id TEXT NOT NULL,
+            goal_id TEXT NOT NULL,
+            PRIMARY KEY (thread_id, goal_id)
         );
 
         CREATE TABLE IF NOT EXISTS pr_task_refs (
@@ -981,6 +987,24 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
             INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
             SELECT id, new.goal_id FROM work_items
             WHERE id = new.target_id OR parent_id = new.target_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_thread_link_ai AFTER INSERT ON goal_links
+        WHEN new.target_kind = 'thread' BEGIN
+            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+            VALUES (new.target_id, new.goal_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_goal_ai AFTER INSERT ON goals
+        WHEN new.thread_id IS NOT NULL BEGIN
+            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+            VALUES (new.thread_id, new.id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_goal_au AFTER UPDATE OF thread_id ON goals
+        WHEN new.thread_id IS NOT NULL BEGIN
+            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+            VALUES (new.thread_id, new.id);
         END;
 
         CREATE TRIGGER IF NOT EXISTS goal_holds_item_ai AFTER INSERT ON work_items BEGIN
@@ -1002,6 +1026,10 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
         SELECT w.id, l.goal_id FROM goal_links l
         JOIN work_items w ON w.id = l.target_id OR w.parent_id = l.target_id
         WHERE l.target_kind = 'item';
+
+        INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+        SELECT target_id, goal_id FROM goal_links WHERE target_kind = 'thread'
+        UNION SELECT thread_id, id FROM goals WHERE thread_id IS NOT NULL;
 
         INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
         SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;",
@@ -1194,18 +1222,23 @@ mod tests {
         // Recreate a database written by a hub that had goals but no holds.
         conn.execute_batch(
             "DROP TRIGGER goal_holds_link_ai;
+             DROP TRIGGER goal_holds_thread_link_ai;
+             DROP TRIGGER goal_holds_goal_ai;
+             DROP TRIGGER goal_holds_goal_au;
              DROP TRIGGER goal_holds_item_ai;
              DROP TRIGGER goal_holds_item_au;
              DROP TABLE goal_item_holds;
+             DROP TABLE goal_thread_holds;
              DROP TABLE pr_task_refs;
-             INSERT INTO goals (id, project_slug, title, created_by, created_at, updated_at)
-             VALUES ('g', 'bridge', 'Goal', 'zane', '', '');
+             INSERT INTO goals (id, project_slug, title, thread_id, agent_edits, created_by,
+                                created_at, updated_at)
+             VALUES ('g', 'bridge', 'Goal', 'own', 0, 'zane', '', '');
              INSERT INTO work_items (id, project_slug, title, kind, status, priority, author_id,
                                      parent_id, pr_number, created_at, updated_at)
              VALUES ('task', 'bridge', 't', 'task', 'ready', 'P1', 'zane', NULL, NULL, '', ''),
                     ('sub', 'bridge', 's', 'pr', 'ready', 'P1', 'zane', 'task', 7, '', '');
              INSERT INTO goal_links (goal_id, target_kind, target_id, created_by, created_at)
-             VALUES ('g', 'item', 'task', 'zane', '');",
+             VALUES ('g', 'item', 'task', 'zane', ''), ('g', 'thread', 'linked', 'zane', '');",
         )
         .unwrap();
 
@@ -1215,6 +1248,14 @@ mod tests {
             crate::goals::goal_holding_pr(&conn, "bridge", 7).unwrap(),
             Some("g".to_string())
         );
+        conn.execute_batch("DELETE FROM goal_links; UPDATE goals SET thread_id = NULL;")
+            .unwrap();
+        for scope in ["thread:own", "thread:linked", "item:sub"] {
+            assert!(
+                !crate::goals::goal_scope_allows_agent_edits(&conn, "bridge", scope).unwrap(),
+                "{scope}"
+            );
+        }
     }
 
     #[test]

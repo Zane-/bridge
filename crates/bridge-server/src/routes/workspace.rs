@@ -7,13 +7,13 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use bridge_core::{
     AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
-    CreatedToken, DispatchRouteFilter, ItemFilter, Project, ReadMessagesFilter, RegisterAgent,
+    CreatedToken, DispatchRunFilter, MemberRole, Project, ReadMessagesFilter, RegisterAgent,
     ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
     validate_http_url,
 };
 use bridge_mcp::{
-    McpCaller, authorize_project_codepaths, authorize_project_default_branch,
-    authorize_project_repo,
+    McpCaller, ProjectReach, authorize_project_codepaths, authorize_project_default_branch,
+    authorize_project_repo, reach,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
 use crate::review_summary::ReviewSummary;
 use crate::routes::telemetry::{
-    LoadedTelemetryContext, compute_agent_telemetry_with_loaded, compute_review_summaries_map,
+    TelemetrySignals, compute_agent_telemetry_with_loaded, load_signals,
 };
 use crate::routes::{clean_opt, extract_caller, resolve_actor};
 use crate::snippets::{ConfigSnippetsResponse, build_config_snippets};
@@ -55,39 +55,98 @@ const PENDING_APPROVALS_BOOTSTRAP_LIMIT: usize = 200;
 
 async fn load_bootstrap_approvals(
     state: &AppState,
+    reach: &ProjectReach,
     active_project: Option<&str>,
 ) -> ApiResult<(
     Vec<bridge_core::ApprovalRequest>,
     Vec<bridge_core::ApprovalRequest>,
     usize,
 )> {
-    let approvals = state
-        .store
-        .list_approvals(ApprovalFilter {
+    let store = state.store.as_ref();
+    let approvals = reach::list_approvals(
+        store,
+        reach,
+        ApprovalFilter {
             project_slug: active_project.map(ToString::to_string),
             channel: None,
             state: None,
             limit: Some(50),
-        })
-        .await?;
-    let pending_approvals = state
-        .store
-        .list_approvals(ApprovalFilter {
+        },
+    )
+    .await?;
+    let pending_approvals = reach::list_approvals(
+        store,
+        reach,
+        ApprovalFilter {
             project_slug: None,
             channel: None,
             state: Some(ApprovalState::Pending),
             limit: Some(PENDING_APPROVALS_BOOTSTRAP_LIMIT),
-        })
-        .await?;
+        },
+    )
+    .await?;
     let pending_approvals_total = if pending_approvals.len() < PENDING_APPROVALS_BOOTSTRAP_LIMIT {
         pending_approvals.len()
     } else {
-        state.store.count_pending_approvals().await?
+        reach::count_pending_approvals(store, reach).await?
     };
     Ok((approvals, pending_approvals, pending_approvals_total))
 }
 
+/// What bootstrap says about the dispatcher. Its settings, routes and waiters are the owner's, so
+/// a member only learns whether it is paused, plus the runs `GET /api/runs` would give them.
+async fn load_bootstrap_dispatch(
+    state: &AppState,
+    caller: &McpCaller,
+    signals: &TelemetrySignals,
+    active_project: Option<&str>,
+) -> ApiResult<Value> {
+    let owner = caller.member.is_none();
+    let mut control = state.store.get_dispatch_control().await?;
+    let (agent_settings, project_settings) = if owner {
+        (
+            state.store.list_agent_dispatch_settings().await?,
+            state
+                .dispatch_baseline
+                .annotate(state.store.list_project_dispatch_settings().await?),
+        )
+    } else {
+        control.updated_at = String::new();
+        control.updated_by = None;
+        control.cursor_seq = None;
+        (Vec::new(), Vec::new())
+    };
+    let routes: Vec<&bridge_core::SessionRoute> = signals
+        .routes
+        .iter()
+        .filter(|r| active_project.is_none_or(|p| r.project_slug == p))
+        .collect();
+    let runs = caller.reach(MemberRole::Contributor);
+    let run_filter = |active_only, limit| DispatchRunFilter {
+        project_slug: active_project.map(ToString::to_string),
+        active_only,
+        limit: Some(limit),
+        ..Default::default()
+    };
+    let active_runs =
+        reach::query_dispatch_runs(state.store.as_ref(), &runs, run_filter(true, 100)).await?;
+    let recent_runs =
+        reach::query_dispatch_runs(state.store.as_ref(), &runs, run_filter(false, 24)).await?;
+
+    Ok(json!({
+        "control": control,
+        "routes": routes,
+        "waiters": signals.waiters,
+        "agent_settings": agent_settings,
+        "project_settings": project_settings,
+        "active_runs": active_runs,
+        "recent_runs": recent_runs,
+    }))
+}
+
 /// `GET /api/bootstrap?project=<slug>`
+///
+/// A member gets only their own projects.
 #[allow(clippy::too_many_lines)]
 pub async fn get_bootstrap(
     State(state): State<AppState>,
@@ -96,14 +155,16 @@ pub async fn get_bootstrap(
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
     let requested = clean_opt(query.project);
+    let reach = caller.reach(MemberRole::Viewer);
 
-    let projects: Vec<Project> = state
+    let mut projects: Vec<Project> = state
         .store
         .list_projects()
         .await?
         .into_iter()
         .map(redact_project)
         .collect();
+    reach.retain(&mut projects, |project| &project.slug);
     let active_project_obj = requested
         .as_deref()
         .and_then(|slug| projects.iter().find(|p| p.slug == slug))
@@ -116,34 +177,23 @@ pub async fn get_bootstrap(
         .and_then(|p| p.discord_channel_id.as_deref());
 
     // Fetch global snapshots once (single batch review query) and reuse for both bootstrap and telemetry.
-    let agents = state.store.list_agents().await?;
-    let all_items = state.store.list_items(ItemFilter::default()).await?;
-    let all_reviews = state.store.list_all_reviews().await?;
-    let all_review_summaries = compute_review_summaries_map(&all_items, &all_reviews);
-    let all_locks = state.store.list_locks(None).await?;
-    let all_typing = state.store.list_typing(None, None).await?;
-    let control = state.store.get_dispatch_control().await?;
-    let all_routes = state
-        .store
-        .list_session_routes(DispatchRouteFilter::default())
-        .await?;
-    let waiters = state.store.list_active_waiters(None).await?;
-
+    let signals = load_signals(&state, &caller).await?;
     let agent_telemetry = compute_agent_telemetry_with_loaded(
         &state,
-        &LoadedTelemetryContext {
-            agents: &agents,
-            items: &all_items,
-            reviews: &all_reviews,
-            review_summaries: &all_review_summaries,
-            locks: &all_locks,
-            typing: &all_typing,
-            routes: &all_routes,
-            project_slug: active_project.as_deref(),
-            waiters: &waiters,
-        },
+        &signals.context(&caller, active_project.as_deref()),
     )
     .await?;
+    let dispatch =
+        load_bootstrap_dispatch(&state, &caller, &signals, active_project.as_deref()).await?;
+    let TelemetrySignals {
+        agents,
+        items: all_items,
+        reviews: all_reviews,
+        review_summaries: all_review_summaries,
+        locks: all_locks,
+        typing: all_typing,
+        ..
+    } = signals;
 
     let items: Vec<bridge_core::WorkItem> = all_items
         .into_iter()
@@ -178,68 +228,37 @@ pub async fn get_bootstrap(
                 .is_none_or(|p| t.project_slug == p)
         })
         .collect();
-    let routes: Vec<bridge_core::SessionRoute> = all_routes
-        .into_iter()
-        .filter(|r| {
-            active_project
-                .as_deref()
-                .is_none_or(|p| r.project_slug == p)
-        })
-        .collect();
-    let agent_settings = state.store.list_agent_dispatch_settings().await?;
-    let project_settings = state
-        .dispatch_baseline
-        .annotate(state.store.list_project_dispatch_settings().await?);
-    let active_runs = state
-        .store
-        .query_dispatch_runs(bridge_core::DispatchRunFilter {
-            project_slug: active_project.clone(),
-            active_only: true,
-            limit: Some(100),
-            ..Default::default()
-        })
-        .await?;
-    let recent_runs = state
-        .store
-        .query_dispatch_runs(bridge_core::DispatchRunFilter {
-            project_slug: active_project.clone(),
-            active_only: false,
-            limit: Some(24),
-            ..Default::default()
-        })
-        .await?;
-    let dispatch = json!({
-        "control": control,
-        "routes": routes,
-        "waiters": waiters,
-        "agent_settings": agent_settings,
-        "project_settings": project_settings,
-        "active_runs": active_runs,
-        "recent_runs": recent_runs,
-    });
-
-    let messages = state
-        .store
-        .read_messages(ReadMessagesFilter {
+    let messages = reach::read_messages(
+        state.store.as_ref(),
+        &reach,
+        ReadMessagesFilter {
             project_slug: active_project.clone(),
             limit: Some(BOOTSTRAP_MESSAGE_LIMIT),
             ..Default::default()
-        })
-        .await?;
-    let threads = state
-        .store
-        .list_threads(ThreadFilter {
+        },
+    )
+    .await?;
+    let threads = reach::list_threads(
+        state.store.as_ref(),
+        &reach,
+        ThreadFilter {
             project_slug: active_project.clone(),
             ..Default::default()
-        })
-        .await?;
+        },
+    )
+    .await?;
     let latest_seq = state.store.latest_seq().await?;
     let (approvals, pending_approvals, pending_approvals_total) =
-        load_bootstrap_approvals(&state, active_project.as_deref()).await?;
-    let followed_thread_ids = state
-        .store
-        .list_followed_threads(&caller.agent_id, active_project.as_deref())
-        .await?;
+        load_bootstrap_approvals(&state, &reach, active_project.as_deref()).await?;
+    // A member with no project has none to scope this to, and follows outlive a lost role.
+    let followed_thread_ids = if reach.is_all() || active_project.is_some() {
+        state
+            .store
+            .list_followed_threads(&caller.agent_id, active_project.as_deref())
+            .await?
+    } else {
+        Vec::new()
+    };
     let custom_channels: Vec<String> = if let Some(ref slug) = active_project {
         state
             .store
@@ -256,9 +275,14 @@ pub async fn get_bootstrap(
         None => Vec::new(),
     };
     let notification_prefs = state.store.get_notification_prefs(&caller.agent_id).await?;
-    let bridges = state
-        .bridges
-        .snapshot_for_project(active_repo, active_discord);
+    // The hub's GitHub and Discord connections are the owner's.
+    let bridges = if reach.is_all() {
+        state
+            .bridges
+            .snapshot_for_project(active_repo, active_discord)
+    } else {
+        BridgesStatusResponse::default()
+    };
     let auth = AuthStatus {
         required: state.auth.is_auth_required(),
         dev_no_auth: state.auth.dev_no_auth,
@@ -299,14 +323,17 @@ pub async fn list_projects(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
 ) -> ApiResult<Json<Vec<Project>>> {
-    let _caller = extract_caller(caller_ext)?;
-    let projects = state
+    let caller = extract_caller(caller_ext)?;
+    let mut projects: Vec<Project> = state
         .store
         .list_projects()
         .await?
         .into_iter()
         .map(redact_project)
         .collect();
+    caller
+        .reach(MemberRole::Viewer)
+        .retain(&mut projects, |project| &project.slug);
     Ok(Json(projects))
 }
 

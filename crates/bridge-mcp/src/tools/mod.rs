@@ -244,21 +244,21 @@ pub(crate) async fn dispatch_tool(
     let raw_args = arguments.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let outcome = match name {
         "bridge_register" => work::handle_register(state, caller, raw_args).await,
-        "bridge_who" => work::handle_who(state, raw_args).await,
+        "bridge_who" => work::handle_who(state, caller, raw_args).await,
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
         "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
         "bridge_item_update" => work::handle_item_update(state, raw_args).await,
-        "bridge_item_list" => work::handle_item_list(state, raw_args).await,
+        "bridge_item_list" => work::handle_item_list(state, caller, raw_args).await,
         "bridge_item_get" => work::handle_item_get(state, raw_args).await,
         "bridge_claim" => work::handle_claim(state, caller, raw_args).await,
         "bridge_release" => work::handle_release(state, caller, raw_args).await,
         "bridge_review_submit" => review_lock::handle_review_submit(state, caller, raw_args).await,
-        "bridge_review_queue" => review_lock::handle_review_queue(state, raw_args).await,
+        "bridge_review_queue" => review_lock::handle_review_queue(state, caller, raw_args).await,
         "bridge_lock_acquire" => review_lock::handle_lock_acquire(state, caller, raw_args).await,
         "bridge_lock_release" => review_lock::handle_lock_release(state, caller, raw_args).await,
         "bridge_post" => messaging::handle_post(state, caller, raw_args).await,
-        "bridge_read" => messaging::handle_read(state, raw_args).await,
+        "bridge_read" => messaging::handle_read(state, caller, raw_args).await,
         "bridge_ack" => messaging::handle_ack(state, caller, raw_args).await,
         "bridge_typing" => messaging::handle_typing(state, caller, raw_args).await,
         "bridge_wait" => messaging::handle_wait(state, caller, raw_args).await,
@@ -268,14 +268,14 @@ pub(crate) async fn dispatch_tool(
         }
         "bridge_github_sync" => review_lock::handle_github_sync(state, raw_args).await,
         "bridge_thread_create" => forum::handle_thread_create(state, caller, raw_args).await,
-        "bridge_thread_list" => forum::handle_thread_list(state, raw_args).await,
+        "bridge_thread_list" => forum::handle_thread_list(state, caller, raw_args).await,
         "bridge_thread_get" => forum::handle_thread_get(state, raw_args).await,
         "bridge_thread_update" => forum::handle_thread_update(state, raw_args).await,
         "bridge_approval_request" => {
             approvals::handle_approval_request(state, caller, raw_args).await
         }
         "bridge_approval_get" => approvals::handle_approval_get(state, raw_args).await,
-        "bridge_approval_list" => approvals::handle_approval_list(state, raw_args).await,
+        "bridge_approval_list" => approvals::handle_approval_list(state, caller, raw_args).await,
         "bridge_approval_consume" => {
             approvals::handle_approval_consume(state, caller, raw_args).await
         }

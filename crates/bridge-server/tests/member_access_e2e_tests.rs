@@ -2,8 +2,10 @@
 
 mod common;
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, ensure};
-use bridge_core::access::MemberAccess::{self, OwnData, Project};
+use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, Project};
 use bridge_core::access::ProjectFrom;
 use bridge_core::{AgentRole, CreateToken, MemberRole, ReadMessagesFilter};
 use bridge_mcp::access::TOOL_ACCESS;
@@ -209,6 +211,8 @@ impl Hub {
     ) -> Result<StatusCode> {
         let from = match access {
             Project(from, _) => Some(from),
+            // A list is pointed at a project by filtering on it.
+            MemberProjects(_) => Some(ProjectFrom::Named),
             _ => None,
         };
         let id = from.map_or_else(|| "missing".to_string(), |from| rows.id(from));
@@ -262,6 +266,12 @@ impl Hub {
     async fn tool_is_forbidden(&self, session: &str, name: &str, arguments: Value) -> Result<bool> {
         let (is_error, text) = self.tool(session, name, arguments).await?;
         Ok(is_error && text.contains("forbidden"))
+    }
+
+    /// The body of a `GET` the member is allowed to make.
+    async fn read(&self, path: &str) -> Result<String> {
+        let body = self.server.get_json(path, Some(&self.sam)).await?;
+        Ok(body.to_string())
     }
 
     async fn message_count(&self, slug: &str) -> Result<usize> {
@@ -462,6 +472,22 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         link(json!({ "target_kind": "item", "target_id": "missing" })),
         link(json!({ "target_id": alpha.item })),
         link(json!({ "target_kind": "goal", "target_id": alpha.item })),
+        // A list that names rows is held to their project.
+        (
+            Method::POST,
+            "/api/messages/ack".to_string(),
+            Some(json!({ "seqs": [alpha.seq, beta.seq] })),
+        ),
+        (
+            Method::GET,
+            format!("/api/messages?channel={beta_channel}"),
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/messages/ack".to_string(),
+            Some(json!({ "seqs": [alpha.seq], "reader_id": "owner-bot" })),
+        ),
         (Method::DELETE, format!("{links}/item/{}", beta.item), None),
         (
             Method::DELETE,
@@ -612,18 +638,6 @@ async fn a_member_works_in_their_project_and_loses_it_with_the_role() -> Result<
     let unlinked = hub.status(Method::DELETE, &unlink, None).await?;
     assert_eq!(unlinked, StatusCode::OK);
 
-    // Lists and streams stay closed until they filter by membership.
-    for path in [
-        "/api/bootstrap",
-        "/api/items",
-        "/api/events",
-        "/api/search?q=hello",
-        "/mcp",
-    ] {
-        let status = hub.status(Method::GET, path, None).await?;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-    }
-
     let login = hub
         .server
         .post_json("/api/auth/session", None, json!({ "token": hub.sam }))
@@ -662,5 +676,289 @@ async fn a_member_works_in_their_project_and_loses_it_with_the_role() -> Result<
         .status(Method::GET, &format!("/api/items/{}", hub.alpha.item), None)
         .await?;
     assert_eq!(gone, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// Adds to every list a project holds. Each row's text carries `secret-<slug>`, and the dispatched
+/// run is scoped `run-<slug>`. Returns the seq of the chat message.
+async fn fill(hub: &Hub, slug: &str) -> Result<i64> {
+    let (server, owner) = (&hub.server, hub.owner.as_str());
+    let mark = format!("secret-{slug}");
+    let item = created_id(
+        server,
+        owner,
+        "/api/items",
+        json!({ "project_slug": slug, "title": format!("{mark} task"), "kind": "task" }),
+    )
+    .await?;
+    for (path, body) in [
+        (
+            "/api/items".to_string(),
+            json!({
+                "project_slug": slug, "title": format!("{mark} change"), "kind": "pr",
+                "status": "in_review", "head_sha": "a".repeat(40)
+            }),
+        ),
+        (format!("/api/items/{item}/claim"), json!({})),
+        (
+            "/api/threads".to_string(),
+            json!({ "project_slug": slug, "title": format!("{mark} thread") }),
+        ),
+        (
+            "/api/approvals".to_string(),
+            json!({ "project_slug": slug, "title": format!("{mark} card"), "action_kind": "probe", "target": "z" }),
+        ),
+        (
+            "/api/locks".to_string(),
+            json!({ "project_slug": slug, "resource": mark }),
+        ),
+    ] {
+        created(server, owner, &path, body, "").await?;
+    }
+    let seq = say(hub, slug, &format!("{mark} chat @sam")).await?;
+    // Posting clears the author's indicator, so this follows the message.
+    let typing = json!({ "project_slug": slug, "channel": "general", "status": mark });
+    created(server, owner, "/api/typing", typing, "").await?;
+    // Authors leave no receipt on their own messages, so another agent reads it.
+    let (_, runner) = server.mint_token("runner", AgentRole::Agent).await?;
+    let ack = json!({ "seqs": [seq] });
+    created(server, &runner, "/api/messages/ack", ack, "").await?;
+
+    let claim = json!({
+        "agent_id": "runner", "project_slug": slug, "scope_key": format!("run-{slug}"),
+        "reply_channel": "general", "runtime": "claude", "cwd": "/tmp/work",
+        "permission_profile": "worktree_edit", "preassigned_session_id": format!("sess-{slug}"),
+        "trigger_seq": seq, "trigger_source": "web", "trigger_author_id": "owner-bot",
+        "trigger_author_role": "admin", "worker_id": "worker", "streams_events": true
+    });
+    let claimed = created(server, &runner, "/api/dispatch/claim", claim, "/claimed").await?;
+    ensure!(claimed == true, "no run claimed in {slug}");
+    Ok(seq)
+}
+
+async fn say(hub: &Hub, slug: &str, body: &str) -> Result<i64> {
+    let message = json!({ "project_slug": slug, "channel": "general", "body": body });
+    let seq = created(&hub.server, &hub.owner, "/api/messages", message, "/seq").await?;
+    seq.as_i64().context("seq is not a number")
+}
+
+/// Fails if `text` shows anything of `beta`, which the member is not in.
+fn assert_no_leak(hub: &Hub, what: &str, text: &str) {
+    let beta = &hub.beta;
+    for hidden in [
+        "\"beta\"",
+        "secret-beta",
+        "run-beta",
+        &beta.item,
+        &beta.thread,
+        &beta.attachment,
+        &beta.approval,
+        &beta.milestone,
+        &beta.goal,
+    ] {
+        assert!(!text.contains(hidden), "{what} shows {hidden}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn every_list_holds_only_the_members_projects() -> Result<()> {
+    let hub = hub().await?;
+    let gamma_seq = fill(&hub, "gamma").await?;
+    let alpha_seq = fill(&hub, "alpha").await?;
+    // Newest, so a limit applied before filtering would give beta the whole page.
+    let beta_seq = fill(&hub, "beta").await?;
+
+    let mut lists = 0;
+    for (method, path, access) in ROUTE_ACCESS {
+        // The live stream has its own test.
+        if *method != Method::GET || !matches!(access, MemberProjects(_)) || *path == "/api/events"
+        {
+            continue;
+        }
+        let url = if *path == "/api/search" {
+            "/api/search?q=secret"
+        } else {
+            path
+        };
+        assert_no_leak(&hub, url, &hub.read(url).await?);
+        lists += 1;
+    }
+    assert!(lists >= 10, "only {lists} lists checked");
+
+    for path in [
+        "/api/bootstrap",
+        "/api/items",
+        "/api/review-queue",
+        "/api/locks",
+        "/api/messages",
+        "/api/threads",
+        "/api/approvals",
+        "/api/search?q=secret",
+        "/api/typing",
+    ] {
+        let text = hub.read(path).await?;
+        assert!(text.contains("secret-alpha"), "{path}: {text}");
+        assert!(text.contains("secret-gamma"), "{path}: {text}");
+    }
+    // Runs take the contributor role, and the member only views gamma.
+    for path in ["/api/runs", "/api/bootstrap"] {
+        let text = hub.read(path).await?;
+        assert!(text.contains("run-alpha"), "{path}: {text}");
+        assert!(!text.contains("run-gamma"), "{path}: {text}");
+    }
+
+    for path in [
+        "/api/messages?limit=1",
+        "/api/items?limit=1",
+        "/api/review-queue?limit=1",
+        "/api/threads?limit=1",
+        "/api/approvals?limit=1",
+        "/api/search?q=secret&limit=1",
+        "/api/runs?limit=1",
+    ] {
+        let text = hub.read(path).await?;
+        assert_no_leak(&hub, path, &text);
+        assert!(text.contains("\"project_slug\""), "{path} is empty: {text}");
+    }
+
+    // `none` asks for unscheduled items rather than naming a milestone.
+    let unscheduled = hub.read("/api/items?milestone_id=none").await?;
+    assert_no_leak(&hub, "unscheduled items", &unscheduled);
+    assert!(unscheduled.contains("secret-alpha"), "{unscheduled}");
+
+    let reads = hub
+        .server
+        .get_json("/api/messages/reads", Some(&hub.sam))
+        .await?;
+    let read: Vec<i64> = reads
+        .as_array()
+        .context("reads")?
+        .iter()
+        .filter_map(|receipt| receipt["seq"].as_i64())
+        .collect();
+    assert!(
+        read.contains(&alpha_seq) && read.contains(&gamma_seq),
+        "{reads}"
+    );
+    assert!(!read.contains(&beta_seq), "{reads}");
+
+    let bootstrap = hub
+        .server
+        .get_json("/api/bootstrap", Some(&hub.sam))
+        .await?;
+    // One card seeded in alpha and in gamma, and one more filled into each.
+    assert_eq!(bootstrap["pending_approvals_total"], 4);
+    for owners in ["routes", "agent_settings", "project_settings"] {
+        assert_eq!(bootstrap["dispatch"][owners], json!([]), "{owners}");
+    }
+    let releases = hub.server.get_json("/api/releases", Some(&hub.sam)).await?;
+    assert_eq!(releases["pending_approvals_total"], 4);
+
+    let session = hub.server.mcp_initialize(&hub.sam).await?;
+    for (name, access) in TOOL_ACCESS {
+        // An ack writes; it lists nothing.
+        if !matches!(access, MemberProjects(_)) || name == "bridge_ack" {
+            continue;
+        }
+        let arguments = if name == "bridge_wait" {
+            json!({ "since_seq": 0, "timeout_secs": 1 })
+        } else {
+            json!({})
+        };
+        let (is_error, text) = hub.tool(&session, name, arguments).await?;
+        assert!(!is_error, "{name}: {text}");
+        assert_no_leak(&hub, name, &text);
+        assert!(text.contains("secret-alpha"), "{name}: {text}");
+    }
+    let unscheduled = json!({ "milestone_id": "none" });
+    let (is_error, text) = hub.tool(&session, "bridge_item_list", unscheduled).await?;
+    assert!(!is_error && text.contains("secret-alpha"), "{text}");
+    assert_no_leak(&hub, "unscheduled items tool", &text);
+    Ok(())
+}
+
+/// Reads a live stream until `sentinel` arrives, returning everything it sent up to then.
+async fn read_until(stream: &mut reqwest::Response, sentinel: &str) -> Result<String> {
+    let mut seen = String::new();
+    while !seen.contains(sentinel) {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.chunk())
+            .await
+            .with_context(|| format!("no {sentinel} in {seen}"))??
+            .with_context(|| format!("the stream ended before {sentinel}: {seen}"))?;
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    Ok(seen)
+}
+
+/// Everything a live stream still sends before the hub closes it.
+async fn read_to_end(stream: &mut reqwest::Response) -> Result<String> {
+    let mut seen = String::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.chunk())
+        .await
+        .with_context(|| format!("the stream is still open: {seen}"))??
+    {
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    Ok(seen)
+}
+
+#[tokio::test]
+async fn live_streams_follow_the_members_roles() -> Result<()> {
+    let hub = hub().await?;
+    let mut streams = [
+        hub.server.open_sse("/api/events", &hub.sam).await?,
+        hub.server.open_sse("/mcp", &hub.sam).await?,
+    ];
+    // What must stay hidden goes first, so a leak would arrive ahead of the sentinel.
+    fill(&hub, "beta").await?;
+    fill(&hub, "gamma").await?;
+    fill(&hub, "alpha").await?;
+    say(&hub, "alpha", "sentinel-one").await?;
+    for stream in &mut streams {
+        let seen = read_until(stream, "sentinel-one").await?;
+        assert_no_leak(&hub, "live stream", &seen);
+        assert!(seen.contains("secret-alpha") && seen.contains("secret-gamma"));
+        assert!(!seen.contains("run-gamma"), "{seen}");
+    }
+
+    let mut replay = hub.server.open_sse("/api/events?since=0", &hub.sam).await?;
+    say(&hub, "alpha", "sentinel-replay").await?;
+    let seen = read_until(&mut replay, "sentinel-replay").await?;
+    assert_no_leak(&hub, "replay", &seen);
+    assert!(seen.contains("secret-alpha chat"), "{seen}");
+
+    hub.server
+        .store
+        .remove_project_membership(&hub.member_id, "alpha")
+        .await?;
+    say(&hub, "alpha", "after-removal").await?;
+    say(&hub, "gamma", "sentinel-two").await?;
+    for stream in &mut streams {
+        let seen = read_until(stream, "sentinel-two").await?;
+        assert!(!seen.contains("after-removal"), "{seen}");
+    }
+
+    hub.server.store.revoke_member(&hub.member_id).await?;
+    say(&hub, "gamma", "after-revoke").await?;
+    for stream in &mut streams {
+        let seen = read_to_end(stream).await?;
+        assert!(!seen.contains("after-revoke"), "{seen}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_members_wait_wakes_only_for_their_projects() -> Result<()> {
+    let hub = hub().await?;
+    let session = hub.server.mcp_initialize(&hub.sam).await?;
+    let wait = hub
+        .server
+        .spawn_mcp_wait(&hub.sam, &session, json!({ "timeout_secs": 20 }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fill(&hub, "beta").await?;
+    say(&hub, "alpha", "sentinel-wait").await?;
+    let woken = wait.await??.to_string();
+    assert_no_leak(&hub, "bridge_wait", &woken);
+    assert!(woken.contains("sentinel-wait"), "{woken}");
     Ok(())
 }

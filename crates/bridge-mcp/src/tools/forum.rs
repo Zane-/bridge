@@ -1,14 +1,15 @@
 //! Tool schemas and handlers for rich project context and project-organized forum threads.
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT, PostMessage,
-    ReadMessagesFilter, ThreadFilter, UpdateThread, extract_mentions, redact_webhook_url,
-    thread_channel, thread_op_external_ref,
+    BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT, MemberRole,
+    PostMessage, ReadMessagesFilter, ThreadFilter, UpdateThread, extract_mentions,
+    redact_webhook_url, thread_channel, thread_op_external_ref,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
+use crate::reach;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty, resolve_self_actor};
 
@@ -232,17 +233,20 @@ struct ThreadListArgs {
     limit: Option<usize>,
 }
 
-pub(crate) async fn handle_thread_list(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_thread_list(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ThreadListArgs = parse_args(raw)?;
-    let threads = state
-        .store
-        .list_threads(ThreadFilter {
-            project_slug: args.project_slug,
-            category: args.category.map(|c| c.trim().to_ascii_lowercase()),
-            tag: args.tag,
-            limit: args.limit,
-        })
-        .await?;
+    let filter = ThreadFilter {
+        project_slug: args.project_slug,
+        category: args.category.map(|c| c.trim().to_ascii_lowercase()),
+        tag: args.tag,
+        limit: args.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let threads = reach::list_threads(state.store.as_ref(), &reach, filter).await?;
 
     Ok(json!({
         "count": threads.len(),

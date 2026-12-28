@@ -12,10 +12,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
-    ApprovalRequest, ApprovalState, BridgeStore, HubEvent, ItemFilter, ItemStatus, Message,
-    NotificationPreferences, PushDevice, SessionRoute, SessionState, THREAD_OP_EXTERNAL_REF_PREFIX,
-    WorkItem,
+    ApprovalRequest, ApprovalState, BridgeResult, BridgeStore, HubEvent, ItemFilter, ItemStatus,
+    Message, NotificationPreferences, PushDevice, SessionRoute, SessionState,
+    THREAD_OP_EXTERNAL_REF_PREFIX, WorkItem,
 };
+use bridge_mcp::{ProjectReach, reach};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::DecodePrivateKey;
@@ -381,7 +382,13 @@ impl PushService {
             };
         }
 
-        let badge = u32::try_from(store.count_pending_approvals().await.unwrap_or(0)).ok();
+        let badge = match member_reaches(store).await {
+            Ok(members) => {
+                let reach = members.get(&agent_id.to_ascii_lowercase());
+                badge_for(store, reach.unwrap_or(&ProjectReach::All)).await
+            }
+            Err(_) => None,
+        };
         let payload = PushPayload {
             category: PushCategory::Test,
             title: "Bridge Notifications Ready".to_string(),
@@ -932,8 +939,8 @@ async fn handle_hub_event(
             if !push.status.configured {
                 return;
             }
-            dispatch_for_all_recipients(store, push, |recipient, prefs, badge| {
-                let _ = recipient;
+            let audience = Audience::Project(&item.project_slug);
+            dispatch_for_all_recipients(store, push, audience, |_recipient, prefs, badge| {
                 classify_item_transition_push(item, prev, prefs, badge)
             })
             .await;
@@ -943,9 +950,14 @@ async fn handle_hub_event(
             if !push.status.configured {
                 return;
             }
-            dispatch_for_all_recipients(store, push, |_recipient, prefs, badge| {
-                classify_session_transition_push(route, prev, prefs, badge)
-            })
+            dispatch_for_all_recipients(
+                store,
+                push,
+                Audience::Owner,
+                |_recipient, prefs, badge| {
+                    classify_session_transition_push(route, prev, prefs, badge)
+                },
+            )
             .await;
         }
         HubEvent::ApprovalUpdated(approval) => {
@@ -956,7 +968,8 @@ async fn handle_hub_event(
             if !seen_pending_approvals.insert(approval.id.clone()) || !push.status.configured {
                 return;
             }
-            dispatch_for_all_recipients(store, push, |recipient, prefs, badge| {
+            // Only the owner can decide a card.
+            dispatch_for_all_recipients(store, push, Audience::Owner, |recipient, prefs, badge| {
                 classify_approval_push(approval, recipient, prefs, badge)
             })
             .await;
@@ -980,7 +993,8 @@ async fn handle_hub_event(
                 (BTreeSet::new(), None)
             };
 
-            dispatch_for_all_recipients(store, push, |recipient, prefs, badge| {
+            let audience = Audience::Project(&msg.project_slug);
+            dispatch_for_all_recipients(store, push, audience, |recipient, prefs, badge| {
                 let follows = followers.contains(&recipient.to_ascii_lowercase());
                 classify_message_push(
                     msg,
@@ -997,20 +1011,62 @@ async fn handle_hub_event(
     }
 }
 
-async fn dispatch_for_all_recipients<F>(
-    store: &dyn BridgeStore,
-    push: &PushService,
-    make_payload: F,
-) where
-    F: Fn(&str, &NotificationPreferences, Option<u32>) -> Option<PushPayload>,
-{
-    let devices = match store.list_push_devices(None).await {
-        Ok(list) if !list.is_empty() => list,
-        _ => return,
-    };
+/// Who may hear about an event.
+#[derive(Debug, Clone, Copy)]
+enum Audience<'a> {
+    /// The hub owner only: it asks for something only they can do.
+    Owner,
+    /// The owner, and members of this project.
+    Project(&'a str),
+}
 
+/// One handle's registered iOS devices and the badge they should show.
+struct Recipient {
+    agent_id: String,
+    devices: Vec<PushDevice>,
+    badge: Option<u32>,
+}
+
+/// The projects of every handle a member has held. A handle that isn't here is the owner's.
+async fn member_reaches(store: &dyn BridgeStore) -> BridgeResult<BTreeMap<String, ProjectReach>> {
+    let memberships = store.list_project_memberships(None, None).await?;
+    let mut projects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for token in store.list_tokens().await? {
+        let Some(member_id) = token.member_id else {
+            continue;
+        };
+        // Listed even with no live token, or the handle would pass for the owner's.
+        let reached = projects
+            .entry(token.agent_id.to_ascii_lowercase())
+            .or_default();
+        // Revoking a member revokes their tokens too.
+        if token.revoked_at.is_none() {
+            reached.extend(
+                memberships
+                    .iter()
+                    .filter(|membership| membership.member_id == member_id)
+                    .map(|membership| membership.project_slug.clone()),
+            );
+        }
+    }
+    Ok(projects
+        .into_iter()
+        .map(|(handle, reached)| (handle, ProjectReach::Only(reached)))
+        .collect())
+}
+
+async fn badge_for(store: &dyn BridgeStore, reach: &ProjectReach) -> Option<u32> {
+    let pending = reach::count_pending_approvals(store, reach).await;
+    u32::try_from(pending.unwrap_or(0)).ok()
+}
+
+/// The registered iOS devices `audience` covers, by handle.
+async fn recipients(
+    store: &dyn BridgeStore,
+    audience: Audience<'_>,
+) -> BridgeResult<Vec<Recipient>> {
     let mut by_agent: BTreeMap<String, Vec<PushDevice>> = BTreeMap::new();
-    for dev in devices {
+    for dev in store.list_push_devices(None).await? {
         if dev.platform.eq_ignore_ascii_case("ios") {
             by_agent
                 .entry(dev.agent_id.to_ascii_lowercase())
@@ -1019,12 +1075,51 @@ async fn dispatch_for_all_recipients<F>(
         }
     }
     if by_agent.is_empty() {
-        return;
+        return Ok(Vec::new());
     }
 
-    let badge = u32::try_from(store.count_pending_approvals().await.unwrap_or(0)).ok();
+    let members = member_reaches(store).await?;
+    let mut found = Vec::with_capacity(by_agent.len());
+    for (agent_id, devices) in by_agent {
+        let reach = members.get(&agent_id).unwrap_or(&ProjectReach::All);
+        let covered = match audience {
+            Audience::Owner => reach.is_all(),
+            Audience::Project(project) => reach.includes(project),
+        };
+        if covered {
+            found.push(Recipient {
+                badge: badge_for(store, reach).await,
+                agent_id,
+                devices,
+            });
+        }
+    }
+    Ok(found)
+}
 
-    for (agent_id, agent_devices) in by_agent {
+async fn dispatch_for_all_recipients<F>(
+    store: &dyn BridgeStore,
+    push: &PushService,
+    audience: Audience<'_>,
+    make_payload: F,
+) where
+    F: Fn(&str, &NotificationPreferences, Option<u32>) -> Option<PushPayload>,
+{
+    // With membership unknown, sending nothing is the only safe choice.
+    let found = match recipients(store, audience).await {
+        Ok(found) => found,
+        Err(err) => {
+            warn!(error = %err, "skipped a push whose recipients could not be checked");
+            return;
+        }
+    };
+
+    for Recipient {
+        agent_id,
+        devices,
+        badge,
+    } in found
+    {
         let prefs = store
             .get_notification_prefs(&agent_id)
             .await
@@ -1032,7 +1127,7 @@ async fn dispatch_for_all_recipients<F>(
         let Some(payload) = make_payload(&agent_id, &prefs, badge) else {
             continue;
         };
-        for device in &agent_devices {
+        for device in &devices {
             if let Err(err) = push.send_to_device(store, device, &payload).await {
                 warn!(
                     agent = %agent_id,
@@ -1042,5 +1137,103 @@ async fn dispatch_for_all_recipients<F>(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge_core::{AgentRole, CreateToken, MemberRole};
+    use bridge_store::SqliteStore;
+    use serde_json::from_value;
+
+    use super::*;
+
+    async fn device(store: &SqliteStore, agent_id: &str) {
+        let input = from_value(json!({
+            "agent_id": agent_id,
+            "platform": "ios",
+            "device_token": format!("{agent_id}-device"),
+            "bundle_id": "com.example.bridge",
+        }))
+        .expect("device input");
+        store
+            .register_push_device(input)
+            .await
+            .expect("register device");
+    }
+
+    /// Each recipient of `audience` with the badge they would be shown.
+    async fn reached(store: &SqliteStore, audience: Audience<'_>) -> Vec<(String, Option<u32>)> {
+        recipients(store, audience)
+            .await
+            .expect("recipients")
+            .into_iter()
+            .map(|recipient| (recipient.agent_id, recipient.badge))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_members_devices_hear_only_about_their_projects() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        for slug in ["alpha", "beta"] {
+            let project = from_value(json!({ "slug": slug, "name": slug })).expect("project");
+            store.upsert_project(project).await.expect("add project");
+            let card = from_value(json!({
+                "project_slug": slug,
+                "channel": "general",
+                "requester_id": "builder",
+                "action_kind": "deploy",
+                "target": slug,
+                "title": "Deploy",
+            }))
+            .expect("approval input");
+            store.create_approval(card).await.expect("add approval");
+        }
+        let sam = store.create_member("Sam").await.expect("member");
+        store
+            .set_project_membership(&sam.id, "alpha", MemberRole::Viewer)
+            .await
+            .expect("membership");
+        let token = || CreateToken {
+            name: "sam".to_string(),
+            agent_id: "Sam".to_string(),
+            role: AgentRole::Agent,
+            model: None,
+        };
+        let first = store
+            .create_member_token(&sam.id, token())
+            .await
+            .expect("member token");
+        device(&store, "owner").await;
+        device(&store, "sam").await;
+
+        let owner = || ("owner".to_string(), Some(2));
+        let member = || ("sam".to_string(), Some(1));
+        assert_eq!(
+            reached(&store, Audience::Project("alpha")).await,
+            [owner(), member()]
+        );
+        assert_eq!(reached(&store, Audience::Project("beta")).await, [owner()]);
+        assert_eq!(reached(&store, Audience::Owner).await, [owner()]);
+
+        // With no live token the handle hears nothing, and still isn't taken for the owner's.
+        store
+            .revoke_token(&first.record.id)
+            .await
+            .expect("revoke token");
+        assert_eq!(reached(&store, Audience::Project("alpha")).await, [owner()]);
+        assert_eq!(reached(&store, Audience::Owner).await, [owner()]);
+
+        store
+            .create_member_token(&sam.id, token())
+            .await
+            .expect("replacement token");
+        assert_eq!(
+            reached(&store, Audience::Project("alpha")).await,
+            [owner(), member()]
+        );
+
+        store.revoke_member(&sam.id).await.expect("revoke");
+        assert_eq!(reached(&store, Audience::Project("alpha")).await, [owner()]);
     }
 }

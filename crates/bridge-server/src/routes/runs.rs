@@ -7,10 +7,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
     AgentRole, AgentRunStats, BridgeError, DispatchRun, DispatchRunFilter, DispatchRunState,
-    MAX_STEER_CHARS, Message, MessageSource, PostMessage, RunEvent, RunEventInput, SteerMode,
-    format_timestamp, now_utc,
+    MAX_STEER_CHARS, MemberRole, Message, MessageSource, PostMessage, RunEvent, RunEventInput,
+    SteerMode, format_timestamp, now_utc,
 };
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, reach};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::require_write;
@@ -60,21 +60,20 @@ pub async fn list_runs(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<RunListQuery>,
 ) -> ApiResult<Json<RunListResponse>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let run_state = clean_opt(query.state)
         .map(|s| s.parse::<DispatchRunState>())
         .transpose()?;
-    let runs = state
-        .store
-        .query_dispatch_runs(DispatchRunFilter {
-            project_slug: clean_opt(query.project),
-            agent_id: clean_opt(query.agent_id),
-            scope_key: clean_opt(query.scope_key),
-            state: run_state,
-            active_only: query.active.unwrap_or(false),
-            limit: query.limit,
-        })
-        .await?;
+    let filter = DispatchRunFilter {
+        project_slug: clean_opt(query.project),
+        agent_id: clean_opt(query.agent_id),
+        scope_key: clean_opt(query.scope_key),
+        state: run_state,
+        active_only: query.active.unwrap_or(false),
+        limit: query.limit,
+    };
+    let reach = caller.reach(MemberRole::Contributor);
+    let runs = reach::query_dispatch_runs(state.store.as_ref(), &reach, filter).await?;
     Ok(Json(RunListResponse { runs }))
 }
 

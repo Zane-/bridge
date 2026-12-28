@@ -1,3 +1,4 @@
+import { Directory, File, Paths } from 'expo-file-system';
 import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -13,6 +14,12 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BridgeTextInput } from '@/components/bridge-text-input';
+import {
+  formatFileRefLabel,
+  isPdfFile,
+  sanitizeCacheSegment,
+  sanitizeDownloadFilename,
+} from '@/lib/project-files';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { FileKind, FileRef, ProjectFile } from '@/types/bridge';
@@ -118,23 +125,25 @@ function kindMeta(kind: KindFilter) {
   return KIND_META.find((c) => c.key === kind) ?? KIND_META[KIND_META.length - 1]!;
 }
 
-function formatRefLabel(ref: FileRef): string {
-  const ch = ref.channel.startsWith('thread:')
-    ? `thread:${ref.channel.slice('thread:'.length, 'thread:'.length + 8)}`
-    : ref.channel.startsWith('item:')
-      ? `item:${ref.channel.slice('item:'.length, 'item:'.length + 8)}`
-      : `#${ref.channel}`;
-  return ref.message_seq != null ? `${ch} · #${ref.message_seq}` : `${ch} · OP`;
-}
-
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
+}
+
+function triggerWebBlobDownload(blobUrl: string, filename: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = blobUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
 }
 
 interface AuthenticatedFileModalProps {
   item: ProjectFile;
   url: string;
   authHeaders?: Record<string, string>;
+  initialWebBlobUrl?: string | null;
+  popupBlocked?: boolean;
   onCopyText: (text: string, label?: string) => Promise<void>;
   onToast: (message: string, tone?: 'info' | 'success' | 'warning' | 'danger') => void;
   onClose: () => void;
@@ -144,6 +153,8 @@ function AuthenticatedFileModal({
   item,
   url,
   authHeaders,
+  initialWebBlobUrl = null,
+  popupBlocked = false,
   onCopyText,
   onToast,
   onClose,
@@ -152,6 +163,7 @@ function AuthenticatedFileModal({
   const insets = useSafeAreaInsets();
   const textPreviewable = isTextPreviewableFile(item);
   const markdown = isMarkdownFile(item);
+  const pdf = isPdfFile(item);
 
   const [content, setContent] = useState<string | null>(null);
   const [truncated, setTruncated] = useState(false);
@@ -159,6 +171,29 @@ function AuthenticatedFileModal({
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'formatted' | 'raw'>(markdown ? 'formatted' : 'raw');
   const [downloading, setDownloading] = useState(false);
+  const [localFileUri, setLocalFileUri] = useState<string | null>(null);
+  const [nativeError, setNativeError] = useState<string | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+
+  // Revoke any pre-fetched web blob URL shortly after closing so newly opened tabs can read it.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !initialWebBlobUrl) return undefined;
+    return () => {
+      setTimeout(() => URL.revokeObjectURL(initialWebBlobUrl), 60_000);
+    };
+  }, [initialWebBlobUrl]);
+
+  useEffect(() => {
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
+    setLocalFileUri(null);
+    setNativeError(null);
+    setDownloading(false);
+    return () => {
+      downloadAbortRef.current?.abort();
+      downloadAbortRef.current = null;
+    };
+  }, [item.id, url]);
 
   const loadContent = useCallback(
     async (signal?: AbortSignal) => {
@@ -227,6 +262,10 @@ function AuthenticatedFileModal({
 
   const handleWebDownload = async () => {
     if (Platform.OS !== 'web' || downloading) return;
+    if (initialWebBlobUrl) {
+      triggerWebBlobDownload(initialWebBlobUrl, item.filename);
+      return;
+    }
     setDownloading(true);
     try {
       const res = await fetch(url, {
@@ -238,17 +277,75 @@ function AuthenticatedFileModal({
       }
       const blob = await res.blob();
       const blobUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = blobUrl;
-      anchor.download = item.filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
+      triggerWebBlobDownload(blobUrl, item.filename);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not download file', 'warning');
     } finally {
       setDownloading(false);
+    }
+  };
+
+  const handleWebOpenPdf = () => {
+    if (Platform.OS !== 'web' || !initialWebBlobUrl) return;
+    const opened = window.open(initialWebBlobUrl, '_blank', 'noopener,noreferrer');
+    if (!opened) {
+      onToast('Popup blocked by browser — use Download instead', 'warning');
+    }
+  };
+
+  const handleNativeOpenOrShare = async () => {
+    if (Platform.OS === 'web' || downloading) return;
+    setNativeError(null);
+
+    const openLocalFile = async (file: File) => {
+      if (Platform.OS === 'ios') {
+        await Share.share({
+          url: file.uri,
+          title: item.filename,
+        });
+      } else {
+        await file.preview({
+          title: item.filename,
+          mimeType: item.content_type || undefined,
+        });
+      }
+    };
+
+    if (localFileUri) {
+      try {
+        await openLocalFile(new File(localFileUri));
+      } catch (err) {
+        setNativeError(err instanceof Error ? err.message : 'Could not open file');
+      }
+      return;
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    downloadAbortRef.current = controller;
+    setDownloading(true);
+    try {
+      const safeId = sanitizeCacheSegment(item.id);
+      const safeName = sanitizeDownloadFilename(item.filename);
+      const destDir = new Directory(Paths.cache, 'bridge-files', safeId);
+      destDir.create({ intermediates: true, idempotent: true });
+      const destFile = new File(destDir, safeName);
+      const downloaded = await File.downloadFileAsync(url, destFile, {
+        headers: authHeaders,
+        idempotent: true,
+        signal: controller?.signal,
+      });
+      if (controller?.signal.aborted) return;
+      setLocalFileUri(downloaded.uri);
+      await openLocalFile(downloaded);
+    } catch (err) {
+      if (controller?.signal.aborted || isAbortError(err)) return;
+      setNativeError(err instanceof Error ? err.message : 'Could not download file');
+    } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+        setDownloading(false);
+      }
     }
   };
 
@@ -459,8 +556,126 @@ function AuthenticatedFileModal({
                   { color: colors.textSecondary, textAlign: 'center', lineHeight: 20 },
                 ]}
               >
-                Binary and PDF attachments require an authenticated hub session. Open this file from Bridge Web to download or view it in-browser.
+                {Platform.OS === 'web'
+                  ? popupBlocked && pdf
+                    ? 'Your browser blocked the new tab while loading this PDF. Use Open PDF or Download below.'
+                    : 'This file cannot be previewed inline. Download it to view or save a copy.'
+                  : Platform.OS === 'ios'
+                    ? 'Download this attachment with your Bridge credentials to preview it in Quick Look, Save to Files, or share it.'
+                    : 'Download this attachment with your Bridge credentials to open it with another app.'}
               </Text>
+
+              {Platform.OS === 'web' && pdf && initialWebBlobUrl ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    justifyContent: 'center',
+                    gap: spacing.sm,
+                    marginTop: spacing.xs,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open ${item.filename}`}
+                    onPress={handleWebOpenPdf}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      minHeight: MIN_TOUCH_TARGET,
+                      paddingHorizontal: spacing.lg,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.accent,
+                      opacity: pressed ? 0.8 : 1,
+                    })}
+                  >
+                    <Icon name="external-link" size={14} color={colors.onAccent} />
+                    <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+                      Open PDF
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Download ${item.filename}`}
+                    onPress={() => void handleWebDownload()}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      minHeight: MIN_TOUCH_TARGET,
+                      paddingHorizontal: spacing.lg,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.accentSoft,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      opacity: pressed ? 0.8 : 1,
+                    })}
+                  >
+                    <Icon name="file" size={14} color={colors.accent} />
+                    <Text style={[typography.subhead, { color: colors.accent, fontWeight: '700' }]}>
+                      Download
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
+              {Platform.OS !== 'web' ? (
+                <View style={{ alignItems: 'center', gap: spacing.xs, marginTop: spacing.xs }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      Platform.OS === 'ios'
+                        ? localFileUri
+                          ? `Share ${item.filename}`
+                          : `Download and share ${item.filename}`
+                        : localFileUri
+                          ? `Open ${item.filename}`
+                          : `Download and open ${item.filename}`
+                    }
+                    disabled={downloading}
+                    onPress={() => void handleNativeOpenOrShare()}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.xs,
+                      minHeight: MIN_TOUCH_TARGET,
+                      paddingHorizontal: spacing.lg,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.accent,
+                      opacity: downloading || pressed ? 0.72 : 1,
+                    })}
+                  >
+                    {downloading ? (
+                      <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Downloading file" />
+                    ) : (
+                      <Icon name="external-link" size={14} color={colors.onAccent} />
+                    )}
+                    <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+                      {downloading
+                        ? 'Downloading…'
+                        : Platform.OS === 'ios'
+                          ? localFileUri
+                            ? 'Share File'
+                            : 'Download & Share'
+                          : localFileUri
+                            ? 'Open File'
+                            : 'Download & Open'}
+                    </Text>
+                  </Pressable>
+                  {nativeError ? (
+                    <Text
+                      selectable
+                      style={[
+                        typography.caption,
+                        { color: colors.danger, textAlign: 'center' },
+                      ]}
+                    >
+                      {nativeError}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
             </View>
           ) : loading ? (
             <View style={{ paddingVertical: spacing.xl, alignItems: 'center' }}>
@@ -598,11 +813,20 @@ export function FilesViewModal({
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
   const [openHtml, setOpenHtml] = useState<{ url: string; title: string } | null>(null);
-  const [openFile, setOpenFile] = useState<{ item: ProjectFile; url: string } | null>(null);
+  const [openFile, setOpenFile] = useState<{
+    item: ProjectFile;
+    url: string;
+    initialWebBlobUrl?: string | null;
+    popupBlocked?: boolean;
+  } | null>(null);
   const [openingBinaryId, setOpeningBinaryId] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const visibleRef = useRef(visible);
+  const scopeKeyRef = useRef(scopeKey);
+  visibleRef.current = visible;
+  scopeKeyRef.current = scopeKey;
 
   const authHeaders = useMemo<Record<string, string> | undefined>(() => {
     const token = authToken?.trim();
@@ -769,6 +993,20 @@ export function FilesViewModal({
   const remainingCount = Math.max(0, total - items.length);
 
   const handleOpenWebBinary = async (item: ProjectFile, fullUrl: string) => {
+    const isPdf = isPdfFile(item);
+    const startedScope = scopeKey;
+    // Pre-open a blank tab synchronously during user activation so async auth fetch cannot trip popup blockers.
+    let popup: Window | null = null;
+    let popupWasBlocked = false;
+    if (isPdf) {
+      popup = window.open('about:blank', '_blank');
+      if (popup) {
+        popup.opener = null;
+      } else {
+        popupWasBlocked = true;
+      }
+    }
+
     setOpeningBinaryId(item.id);
     try {
       const res = await fetch(fullUrl, {
@@ -780,19 +1018,45 @@ export function FilesViewModal({
       }
       const blob = await res.blob();
       const blobUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = blobUrl;
-      if (item.content_type.toLowerCase() === 'application/pdf') {
-        anchor.target = '_blank';
-        anchor.rel = 'noopener noreferrer';
-      } else {
-        anchor.download = item.filename;
+      if (isPdf) {
+        if (popup) {
+          if (popup.closed) {
+            URL.revokeObjectURL(blobUrl);
+            return;
+          }
+          try {
+            popup.location.replace(blobUrl);
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+            return;
+          } catch {
+            try {
+              popup.close();
+            } catch {}
+            popupWasBlocked = true;
+          }
+        }
+        if (popupWasBlocked) {
+          if (!visibleRef.current || scopeKeyRef.current !== startedScope) {
+            URL.revokeObjectURL(blobUrl);
+            return;
+          }
+          setOpenFile({
+            item,
+            url: fullUrl,
+            initialWebBlobUrl: blobUrl,
+            popupBlocked: true,
+          });
+          return;
+        }
       }
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
+      triggerWebBlobDownload(blobUrl, item.filename);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
     } catch (err) {
+      if (popup && !popup.closed) {
+        try {
+          popup.close();
+        } catch {}
+      }
       showToast(err instanceof Error ? err.message : 'Could not open file', 'warning');
     } finally {
       setOpeningBinaryId((prev) => (prev === item.id ? null : prev));
@@ -1337,7 +1601,7 @@ export function FilesViewModal({
                                 { color: colors.accent, fontWeight: '600', fontSize: 11 },
                               ]}
                             >
-                              {formatRefLabel(ref)}
+                              {formatFileRefLabel(ref)}
                             </Text>
                           </Pressable>
                         ))}
@@ -1473,6 +1737,8 @@ export function FilesViewModal({
             item={openFile.item}
             url={openFile.url}
             authHeaders={authHeaders}
+            initialWebBlobUrl={openFile.initialWebBlobUrl}
+            popupBlocked={openFile.popupBlocked}
             onCopyText={copyText}
             onToast={showToast}
             onClose={() => setOpenFile(null)}

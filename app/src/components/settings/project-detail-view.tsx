@@ -13,6 +13,7 @@ import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { formatRelativeTime } from '@/lib/format';
+import { summarizeEffectiveSkills } from '@/lib/project-skills';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -122,10 +123,7 @@ export function ProjectDetailView({
       .listProjectSkills(project.slug)
       .then((res) => {
         if (cancelled) return;
-        setSkillsSummary({
-          active: res.skills.filter((s) => s.enabled).length,
-          total: res.skills.length,
-        });
+        setSkillsSummary(summarizeEffectiveSkills(res.skills));
       })
       .catch(() => {
         if (!cancelled) setSkillsSummary(null);

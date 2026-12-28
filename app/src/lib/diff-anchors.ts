@@ -496,3 +496,41 @@ export function indexReviewFindingsOnDiff(
     oldHeadCount,
   };
 }
+
+export interface DiffStaleness {
+  /** True when the server marked the diff stale OR the displayed diff head differs from `item.head_sha`. */
+  stale: boolean;
+  /** True when `diff.head_sha` differs from `item.head_sha` (meaning Submit Approval targets a different head than displayed). */
+  headMismatch: boolean;
+  /** Newest known head SHA to display in stale warnings. */
+  latestHeadSha: string | null;
+}
+
+/**
+ * Determines whether a loaded PR diff is stale relative to both the server's `diff.stale` flag
+ * and the current work item's `head_sha` (covering the window before a reload completes).
+ */
+export function resolveDiffStaleness(
+  diff: {
+    item_id: string;
+    head_sha: string;
+    stale: boolean;
+    current_head_sha?: string | null;
+  } | null,
+  itemId: string,
+  itemHeadSha?: string | null,
+): DiffStaleness {
+  if (!diff || diff.item_id !== itemId) {
+    return { stale: false, headMismatch: false, latestHeadSha: null };
+  }
+  const normalizedDiffHead = diff.head_sha.trim().toLowerCase();
+  const normalizedItemHead = itemHeadSha?.trim().toLowerCase() ?? '';
+  const headMismatch = Boolean(
+    normalizedDiffHead && normalizedItemHead && normalizedDiffHead !== normalizedItemHead,
+  );
+  const stale = Boolean(diff.stale || headMismatch);
+  const latestHeadSha = headMismatch
+    ? (itemHeadSha?.trim() || diff.current_head_sha?.trim() || null)
+    : (diff.current_head_sha?.trim() || (diff.stale ? itemHeadSha?.trim() || null : null));
+  return { stale, headMismatch, latestHeadSha };
+}

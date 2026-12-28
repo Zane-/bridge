@@ -598,6 +598,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_message_role_columns(conn)?;
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
+    ensure_goal_merge_holds(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_control_columns(conn)?;
     ensure_dispatch_run_columns(conn)?;
@@ -939,6 +940,57 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
+/// Records, permanently, which work items have belonged to a goal and which items each PR has
+/// been tied to, so auto-merge can refuse goal PRs. Both tables are append-only: unlinking or
+/// deleting a goal, re-parenting a task, or moving a PR number never releases a hold. Triggers
+/// cover every write path; the two trailing inserts backfill rows written before they existed.
+fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS goal_item_holds (
+            item_id TEXT PRIMARY KEY NOT NULL,
+            goal_id TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS pr_task_refs (
+            project_slug TEXT NOT NULL,
+            pr_number INTEGER NOT NULL,
+            item_id TEXT NOT NULL,
+            PRIMARY KEY (project_slug, pr_number, item_id)
+        );
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_link_ai AFTER INSERT ON goal_links
+        WHEN new.target_kind = 'item' BEGIN
+            INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+            SELECT id, new.goal_id FROM work_items
+            WHERE id = new.target_id OR parent_id = new.target_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_item_ai AFTER INSERT ON work_items BEGIN
+            INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+            SELECT new.id, goal_id FROM goal_item_holds WHERE item_id = new.parent_id;
+            INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
+            SELECT new.project_slug, new.pr_number, new.id WHERE new.pr_number IS NOT NULL;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_item_au
+        AFTER UPDATE OF parent_id, pr_number ON work_items BEGIN
+            INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+            SELECT new.id, goal_id FROM goal_item_holds WHERE item_id = new.parent_id;
+            INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
+            SELECT new.project_slug, new.pr_number, new.id WHERE new.pr_number IS NOT NULL;
+        END;
+
+        INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+        SELECT w.id, l.goal_id FROM goal_links l
+        JOIN work_items w ON w.id = l.target_id OR w.parent_id = l.target_id
+        WHERE l.target_kind = 'item';
+
+        INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
+        SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;",
+    )
+    .map_err(|err| map_sqlite_err("init goal merge holds", &err))
+}
+
 /// Ensures legacy `session_routes` tables gain Phase 2 worktree metadata columns idempotently.
 fn ensure_session_route_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "session_routes")?;
@@ -1099,6 +1151,36 @@ mod tests {
         init_schema(&conn).unwrap();
 
         assert_eq!(crate::origin::of_message(&conn, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn goal_links_from_before_holds_are_backfilled() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        // Recreate a database written by a hub that had goals but no holds.
+        conn.execute_batch(
+            "DROP TRIGGER goal_holds_link_ai;
+             DROP TRIGGER goal_holds_item_ai;
+             DROP TRIGGER goal_holds_item_au;
+             DROP TABLE goal_item_holds;
+             DROP TABLE pr_task_refs;
+             INSERT INTO goals (id, project_slug, title, created_by, created_at, updated_at)
+             VALUES ('g', 'bridge', 'Goal', 'zane', '', '');
+             INSERT INTO work_items (id, project_slug, title, kind, status, priority, author_id,
+                                     parent_id, pr_number, created_at, updated_at)
+             VALUES ('task', 'bridge', 't', 'task', 'ready', 'P1', 'zane', NULL, NULL, '', ''),
+                    ('sub', 'bridge', 's', 'pr', 'ready', 'P1', 'zane', 'task', 7, '', '');
+             INSERT INTO goal_links (goal_id, target_kind, target_id, created_by, created_at)
+             VALUES ('g', 'item', 'task', 'zane', '');",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        assert_eq!(
+            crate::goals::goal_holding_pr(&conn, "bridge", 7).unwrap(),
+            Some("g".to_string())
+        );
     }
 
     #[test]

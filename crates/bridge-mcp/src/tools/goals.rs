@@ -121,7 +121,7 @@ pub(crate) fn goal_tool_definitions() -> Vec<ToolDefinition> {
         goal_upsert_tool_definition(),
         mk(
             "bridge_goal_link",
-            "Add or remove a same-project many-to-many link between a goal and a milestone, work item, or forum thread.",
+            "Add or remove a same-project many-to-many link between a goal and a milestone, work item, or forum thread. Linking a work item makes PRs for it and its subtasks need an approval card to merge; removing the link does not lift that.",
             json!({
                 "type": "object",
                 "properties": {

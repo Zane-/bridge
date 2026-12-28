@@ -1303,6 +1303,35 @@ impl GitHubBridge {
         Ok(())
     }
 
+    /// Remembers every task the PR's branch or body names, subtasks included. Parent linking
+    /// only picks one top-level task, which would let a goal's subtask PR pass as unrelated.
+    async fn record_referenced_tasks(
+        &self,
+        project_slug: &str,
+        pr: &GhPullRequest,
+    ) -> BridgeResult<()> {
+        let mut refs = parse::extract_closing_item_refs(&pr.body);
+        refs.extend(parse::extract_linked_item_ref(&pr.head_ref_name, &pr.body));
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let project_items = self
+            .store
+            .list_items(ItemFilter {
+                project_slug: Some(project_slug.to_string()),
+                ..Default::default()
+            })
+            .await?;
+        for ref_token in refs {
+            if let Some(task) = match_unique_task_target(&project_items, &ref_token, None, false) {
+                self.store
+                    .record_pr_task_ref(project_slug, pr.number, &task.id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn upsert_pr(
         &self,
         project_slug: &str,
@@ -1311,6 +1340,7 @@ impl GitHubBridge {
     ) -> BridgeResult<WorkItem> {
         let checks_status = summarize_checks_status(&pr.status_check_rollup);
         let author_model = detect_author_model(&pr.body, &pr.head_ref_name);
+        self.record_referenced_tasks(project_slug, pr).await?;
 
         if let Some(existing) = self.store.find_item_by_pr(project_slug, pr.number).await? {
             let (mut patch, reopened) = build_pr_update_patch(&existing, pr, checks_status);

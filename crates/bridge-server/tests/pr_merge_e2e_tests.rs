@@ -463,3 +463,197 @@ async fn auto_merge_is_admin_opt_in_and_requires_cross_model_approval_at_head() 
     assert!(audited, "missing [PR Auto-Merged] audit in #merges");
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn goal_prs_need_a_card_even_with_auto_merge_on() -> Result<()> {
+    let srv = TestServer::spawn(
+        AuthConfig::default(),
+        vec![pr_view(SHA), pr_view(SHA), gh_ok(String::new())],
+    )
+    .await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let opus_sid = srv.mcp_initialize(&opus).await?;
+    let neon_sid = srv.mcp_initialize(&neon).await?;
+    let on = srv
+        .patch_json(
+            "/api/dispatch/projects/penny",
+            Some(&admin),
+            json!({ "auto_merge": true }),
+        )
+        .await?;
+    assert_eq!(on.status(), StatusCode::OK);
+
+    let (err, task) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_item_create",
+        json!({ "project_slug": "penny", "title": "Goal task", "kind": "task" }),
+    )
+    .await?;
+    assert!(!err, "task create: {task}");
+    let task_id = task["id"].as_str().context("task id")?.to_string();
+    let (err, goal) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_goal_upsert",
+        json!({ "project_slug": "penny", "title": "Goal", "kind": "checklist" }),
+    )
+    .await?;
+    assert!(!err, "goal create: {goal}");
+    let goal_id = goal["id"].as_str().context("goal id")?.to_string();
+    let link = |action: &str| json!({ "action": action, "goal_id": goal_id, "target_kind": "item", "target_id": task_id });
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_goal_link", link("add")).await?;
+    assert!(!err, "link: {body}");
+
+    // The PR's item only reaches the goal through its parent task.
+    let (err, item) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_item_create",
+        json!({
+            "project_slug": "penny", "title": "Goal PR", "kind": "pr", "status": "in_review",
+            "pr_number": 7, "head_sha": SHA, "author_model": "gemini-3-pro",
+            "parent_id": task_id
+        }),
+    )
+    .await?;
+    assert!(!err, "item create: {item}");
+    let item_id = item["id"].as_str().context("item id")?.to_string();
+    let (err, body) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_review_submit",
+        json!({ "item_id": item_id, "head_sha": SHA, "verdict": "approved",
+                "summary": "lgtm", "reviewer_model": "claude-opus-5-5" }),
+    )
+    .await?;
+    assert!(!err, "review submit: {body}");
+
+    let auto_args = json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA });
+    let refused = |body: &Value| body.to_string().contains("merge_pr approval card");
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(err && refused(&body), "goal PR must not auto-merge: {body}");
+
+    // Unlinking the goal and detaching the PR from the task changes nothing.
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_goal_link", link("remove")).await?;
+    assert!(!err, "unlink: {body}");
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_item_update",
+        json!({ "item_id": item_id, "clear_parent": true }),
+    )
+    .await?;
+    assert!(!err, "detach: {body}");
+    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_pr_merge", auto_args).await?;
+    assert!(err && refused(&body), "hold must survive unlinking: {body}");
+    assert!(
+        srv.gh_runner.calls().is_empty(),
+        "no GitHub calls for a refused auto-merge"
+    );
+
+    let target = format!("acme/penny PR #7 @ {}", &SHA[..12]);
+    let card = approved_merge_card(&srv, &neon, &admin, &target).await?;
+    let (err, merged) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_pr_merge",
+        json!({ "approval_id": card, "pr_number": 7, "head_sha": SHA }),
+    )
+    .await?;
+    assert!(!err, "an approved card merges a goal PR: {merged}");
+    assert_eq!(merged["merged"], true);
+    Ok(())
+}
+
+/// Parent linking only picks top-level tasks, so a goal subtask named by the PR's branch never
+/// becomes the PR item's parent. The hold has to follow the reference itself.
+#[tokio::test]
+async fn synced_pr_naming_a_goal_subtask_needs_a_card() -> Result<()> {
+    let srv = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let neon_sid = srv.mcp_initialize(&neon).await?;
+    let on = srv
+        .patch_json(
+            "/api/dispatch/projects/penny",
+            Some(&admin),
+            json!({ "auto_merge": true }),
+        )
+        .await?;
+    assert_eq!(on.status(), StatusCode::OK);
+
+    let mut ids = Vec::new();
+    for title in ["Parent", "Goal subtask"] {
+        let mut args = json!({ "project_slug": "penny", "title": title, "kind": "task" });
+        if let Some(parent) = ids.first() {
+            args["parent_id"] = json!(parent);
+        }
+        let (err, item) = call(&srv, &neon, &neon_sid, "bridge_item_create", args).await?;
+        assert!(!err, "item create: {item}");
+        ids.push(item["id"].as_str().context("item id")?.to_string());
+    }
+    let subtask = ids[1].clone();
+    let (err, goal) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_goal_upsert",
+        json!({ "project_slug": "penny", "title": "Goal", "kind": "checklist" }),
+    )
+    .await?;
+    assert!(!err, "goal create: {goal}");
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_goal_link",
+        json!({ "action": "add", "goal_id": goal["id"], "target_kind": "item", "target_id": subtask }),
+    )
+    .await?;
+    assert!(!err, "link: {body}");
+
+    srv.gh_runner.push(gh_ok(
+        json!({
+            "number": 7, "title": "Feature", "url": "https://github.com/acme/penny/pull/7",
+            "headRefName": format!("bridge/neon-mac/item-{}", &subtask[..8]),
+            "headRefOid": SHA, "isDraft": false, "state": "OPEN", "mergedAt": null,
+            "body": "", "statusCheckRollup": [], "comments": [], "reviews": []
+        })
+        .to_string(),
+    ));
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_github_sync",
+        json!({ "project_slug": "penny", "pr_numbers": [7] }),
+    )
+    .await?;
+    assert!(!err, "sync: {body}");
+
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_pr_merge",
+        json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA }),
+    )
+    .await?;
+    assert!(
+        err && body.to_string().contains("goal PRs never auto-merge"),
+        "goal subtask PR must not auto-merge: {body}"
+    );
+    Ok(())
+}

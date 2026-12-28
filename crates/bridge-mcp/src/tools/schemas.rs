@@ -531,14 +531,18 @@ fn attachment_upload_tool_definition() -> ToolDefinition {
 fn attachment_read_tool_definition() -> ToolDefinition {
     tool(
         "bridge_attachment_read",
-        "Read a Bridge file or image attachment by ID or `/api/attachments/<id>` URL. Returns UTF-8 text (with offset_chars/max_chars pagination) for HTML/markdown/text/JSON/code files, a native MCP image content block for PNG/JPEG/WebP/GIF images, or metadata (plus optional bounded base64) for binary files.",
+        "Read a Bridge file or image attachment by ID or `/api/attachments/<id>` URL (up to 50 MiB). Returns UTF-8 text (with offset_chars/max_chars pagination) for HTML/markdown/text/JSON/code files, a native MCP image content block for PNG/JPEG/WebP/GIF images, chunked base64 (offset_bytes/max_bytes) for binary files, or a local gitignored `staged_path` when `stage_to_workspace: true` is passed from a hub-local or worktree_edit session.",
         json!({
             "type": "object",
             "properties": {
                 "attachment_id": { "type": "string", "description": "Attachment UUID or `/api/attachments/<id>` URL from a message or bridge_file_list." },
                 "offset_chars": { "type": "integer", "minimum": 0, "description": "Character offset for paginating large text attachments (default 0)." },
                 "max_chars": { "type": "integer", "minimum": 1, "maximum": 262_144, "description": "Maximum UTF-8 characters to return (default 65536, max 262144)." },
-                "include_base64": { "type": "boolean", "description": "For non-image binary attachments (e.g. PDF), include raw data_base64 up to 4 MiB." }
+                "include_base64": { "type": "boolean", "description": "For non-image binary attachments (e.g. PDF, EPUB), return a base64 chunk (use offset_bytes/max_bytes to paginate up to 4 MiB per call)." },
+                "offset_bytes": { "type": "integer", "minimum": 0, "description": "Byte offset for paginating binary attachments with include_base64=true (default 0)." },
+                "max_bytes": { "type": "integer", "minimum": 1, "maximum": 4_194_304, "description": "Maximum raw bytes to return per include_base64=true call (default 1048576, max 4194304)." },
+                "stage_to_workspace": { "type": "boolean", "description": "Stage a read-ready copy of any attachment (up to 50 MiB) into a gitignored `.bridge-attachments/` directory inside this worktree_edit workspace (or `~/.cache/bridge/attachments/` for interactive hub-local sessions) and return `staged_path` without consuming context tokens." },
+                "branch": { "type": "string", "description": "Optional current git worktree branch name to disambiguate `stage_to_workspace: true` when multiple concurrent worktree_edit sessions are active for the same agent." }
             },
             "required": ["attachment_id"],
             "additionalProperties": false

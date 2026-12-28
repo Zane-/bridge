@@ -332,11 +332,19 @@ export interface ProjectFile {
   refs: FileRef[];
 }
 
+export interface AttachmentStorageUsage {
+  used_bytes: number;
+  limit_bytes: number;
+  project_used_bytes?: number;
+  max_file_bytes: number;
+}
+
 export interface ProjectFilesResponse {
   files: ProjectFile[];
   total: number;
   counts: Partial<Record<FileKind, number>>;
   archived_total?: number;
+  storage?: AttachmentStorageUsage | null;
 }
 
 export interface GitHubBridgeStatus {

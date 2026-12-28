@@ -261,7 +261,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     size_bytes INTEGER NOT NULL,
     data BLOB NOT NULL,
     created_at TEXT NOT NULL,
-    archived_at TEXT
+    archived_at TEXT,
+    blob_path TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
@@ -901,12 +902,16 @@ fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures `attachments` gains the soft-archive `archived_at` column.
+/// Ensures `attachments` gains the soft-archive `archived_at` and disk-backed `blob_path` columns.
 fn ensure_attachments_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "attachments")?;
     if !columns.contains("archived_at") {
         conn.execute("ALTER TABLE attachments ADD COLUMN archived_at TEXT", [])
             .map_err(|err| map_sqlite_err("migrate attachments.archived_at", &err))?;
+    }
+    if !columns.contains("blob_path") {
+        conn.execute("ALTER TABLE attachments ADD COLUMN blob_path TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate attachments.blob_path", &err))?;
     }
     Ok(())
 }

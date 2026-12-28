@@ -83,8 +83,11 @@ pub const DEFAULT_MESSAGE_LIMIT: usize = 50;
 /// Upper bound on messages returned by a single [`BridgeStore::read_messages`] call.
 pub const MAX_MESSAGE_LIMIT: usize = 500;
 
-/// Maximum raw byte size of a single uploaded attachment (8 MiB).
-pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum raw byte size of a single uploaded attachment (50 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+
+/// Default total byte quota across all stored attachments on the Hub (50 GiB).
+pub const DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
 /// Default expiry TTL for new approval cards (24 hours).
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 86_400;
@@ -1879,6 +1882,16 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "delete_attachment is not implemented for this store".to_string(),
         ))
+    }
+
+    /// Returns Hub-wide attachment storage usage and configured limits.
+    async fn attachment_storage_usage(&self) -> BridgeResult<crate::AttachmentStorageUsage> {
+        Ok(crate::AttachmentStorageUsage {
+            used_bytes: 0,
+            limit_bytes: DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
+            project_used_bytes: 0,
+            max_file_bytes: MAX_ATTACHMENT_BYTES as u64,
+        })
     }
 
     /// Lists the files shared in a project, or in one of its channels, threads or items.

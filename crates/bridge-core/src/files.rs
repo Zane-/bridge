@@ -37,7 +37,12 @@ impl FileKind {
     pub fn from_content_type(content_type: &str) -> Self {
         match content_type {
             "text/html" => Self::Mockup,
-            "text/markdown" | "text/plain" | "application/pdf" => Self::Document,
+            "text/markdown"
+            | "text/plain"
+            | "application/pdf"
+            | "application/epub+zip"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/x-mobipocket-ebook" => Self::Document,
             "application/json" | "text/csv" => Self::Data,
             other if other.starts_with("image/") => Self::Image,
             _ => Self::Other,
@@ -123,6 +128,20 @@ pub struct ProjectFilesQuery {
     pub archived: bool,
 }
 
+/// Hub-wide attachment storage usage and enforced limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentStorageUsage {
+    /// Total bytes stored across all attachments on the Hub (active + archived).
+    pub used_bytes: u64,
+    /// Maximum total bytes allowed across all stored attachments on the Hub.
+    pub limit_bytes: u64,
+    /// Bytes stored by the queried project (active + archived).
+    #[serde(default)]
+    pub project_used_bytes: u64,
+    /// Maximum size in bytes for any single attachment upload.
+    pub max_file_bytes: u64,
+}
+
 /// One page of the files index, newest upload first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectFilesResponse {
@@ -135,6 +154,9 @@ pub struct ProjectFilesResponse {
     /// Total archived files matching the active channel/search scope (for the Archive tab badge).
     #[serde(default)]
     pub archived_total: usize,
+    /// Hub-wide attachment storage usage and quota limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<AttachmentStorageUsage>,
 }
 
 /// Returns the attachment IDs linked anywhere in `text`, in order of appearance.

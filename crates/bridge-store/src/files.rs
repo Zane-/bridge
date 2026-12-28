@@ -10,6 +10,7 @@ use bridge_core::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::attachments;
 use crate::helpers::{i64_to_u64, map_sqlite_err, require_non_empty};
 
 type RefMap = BTreeMap<String, Vec<FileRef>>;
@@ -175,6 +176,7 @@ fn load_files(
 pub(crate) fn list_project_files(
     conn: &Connection,
     query: &ProjectFilesQuery,
+    max_attachment_storage_bytes: u64,
 ) -> BridgeResult<ProjectFilesResponse> {
     let project = require_non_empty("project_slug", &query.project_slug)?;
     let channel = query
@@ -247,10 +249,13 @@ pub(crate) fn list_project_files(
         }
     }
 
+    let storage = attachments::storage_usage(conn, max_attachment_storage_bytes, Some(project))?;
+
     Ok(ProjectFilesResponse {
         files: page,
         total,
         counts,
         archived_total,
+        storage: Some(storage),
     })
 }

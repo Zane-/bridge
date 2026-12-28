@@ -1,7 +1,12 @@
 //! MCP tool handlers for uploading, reading, and listing project file & image attachments.
 
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
 use bridge_core::{
-    BridgeError, BridgeResult, CreateAttachment, FileKind, MAX_ATTACHMENT_BYTES, ProjectFilesQuery,
+    BridgeError, BridgeResult, CreateAttachment, DispatchRun, DispatchRunFilter, DispatchRunState,
+    FileKind, MAX_ATTACHMENT_BYTES, PermissionProfile, ProjectFilesQuery, StoredAttachment,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +25,9 @@ fn clean_opt(value: Option<String>) -> Option<String> {
 const DEFAULT_READ_MAX_CHARS: usize = 65_536;
 /// Hard ceiling on characters returned in a single `bridge_attachment_read` call.
 const MAX_READ_CHARS: usize = 262_144;
-/// Maximum raw byte size allowed when returning an inline base64 image or binary payload over MCP.
+/// Default raw byte chunk returned when `include_base64: true` is passed for binary attachments.
+const DEFAULT_READ_MAX_BYTES: usize = 1024 * 1024;
+/// Maximum raw byte size allowed when returning an inline base64 image or binary chunk over MCP.
 const MAX_INLINE_BASE64_BYTES: usize = 4 * 1024 * 1024;
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -265,10 +272,242 @@ struct AttachmentReadArgs {
     max_chars: Option<usize>,
     #[serde(default)]
     include_base64: Option<bool>,
+    #[serde(default)]
+    offset_bytes: Option<usize>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default)]
+    stage_to_workspace: Option<bool>,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+fn sanitize_staged_leaf(filename: &str) -> String {
+    let leaf = filename
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', '_']);
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn write_staged_file(
+    dir: &Path,
+    write_gitignore: bool,
+    attachment_id: &str,
+    filename: &str,
+    data: &[u8],
+) -> BridgeResult<PathBuf> {
+    fs::create_dir_all(dir)
+        .map_err(|err| BridgeError::Storage(format!("create staged attachment dir: {err}")))?;
+    #[cfg(unix)]
+    if !write_gitignore {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    if write_gitignore {
+        let gitignore = dir.join(".gitignore");
+        if !gitignore.exists() {
+            let _ = fs::write(&gitignore, "*\n");
+        }
+    }
+
+    let safe_name = format!("{attachment_id}-{}", sanitize_staged_leaf(filename));
+    let final_path = dir.join(&safe_name);
+    let tmp_path = dir.join(format!(".{safe_name}.tmp"));
+    let mut file = File::create(&tmp_path)
+        .map_err(|err| BridgeError::Storage(format!("create staged attachment file: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_data()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(BridgeError::Storage(format!(
+            "write staged attachment file: {err}"
+        )));
+    }
+    fs::rename(&tmp_path, &final_path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        BridgeError::Storage(format!("finalize staged attachment file: {err}"))
+    })?;
+    Ok(final_path)
+}
+
+fn is_active_run_state(state: DispatchRunState) -> bool {
+    matches!(state, DispatchRunState::Claimed | DispatchRunState::Running)
+}
+
+async fn resolve_active_worktree_run(
+    state: &McpState,
+    caller: &McpCaller,
+    project_slug: &str,
+    branch_hint: Option<&str>,
+) -> BridgeResult<DispatchRun> {
+    if let Some(run_id) = caller.dispatched_run_id.as_deref() {
+        let run = state
+            .store
+            .get_dispatch_run(run_id)
+            .await?
+            .ok_or_else(|| BridgeError::NotFound(format!("dispatch run {run_id}")))?;
+        if !run.agent_id.eq_ignore_ascii_case(&caller.agent_id) {
+            return Err(BridgeError::Forbidden);
+        }
+        if !is_active_run_state(run.state) {
+            return Err(BridgeError::Conflict(format!(
+                "dispatch run {run_id} is not active"
+            )));
+        }
+        return Ok(run);
+    }
+
+    // Drivers with static MCP server configs (without per-run headers) resolve their active
+    // worktree_edit run by agent + project, optionally disambiguated by current git branch.
+    let mut active: Vec<DispatchRun> = state
+        .store
+        .query_dispatch_runs(DispatchRunFilter {
+            agent_id: Some(caller.agent_id.clone()),
+            project_slug: Some(project_slug.to_string()),
+            limit: Some(20),
+            ..DispatchRunFilter::default()
+        })
+        .await?
+        .into_iter()
+        .filter(|r| {
+            is_active_run_state(r.state) && r.permission_profile == PermissionProfile::WorktreeEdit
+        })
+        .collect();
+
+    if active.is_empty() && caller.held_to.is_none() {
+        active = state
+            .store
+            .query_dispatch_runs(DispatchRunFilter {
+                agent_id: Some(caller.agent_id.clone()),
+                limit: Some(20),
+                ..DispatchRunFilter::default()
+            })
+            .await?
+            .into_iter()
+            .filter(|r| {
+                is_active_run_state(r.state)
+                    && r.permission_profile == PermissionProfile::WorktreeEdit
+            })
+            .collect();
+    }
+
+    if let Some(hint) = branch_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        active.retain(|r| r.worktree_branch.as_deref() == Some(hint));
+    }
+
+    match active.len() {
+        0 => Err(BridgeError::NotFound(format!(
+            "active worktree_edit dispatch run for '{}'",
+            caller.agent_id
+        ))),
+        1 => Ok(active.remove(0)),
+        _ => {
+            let branches: Vec<&str> = active
+                .iter()
+                .filter_map(|r| r.worktree_branch.as_deref())
+                .collect();
+            Err(BridgeError::InvalidInput(format!(
+                "multiple active worktree_edit sessions found for '{}'; pass branch=<your current git branch> (active: {})",
+                caller.agent_id,
+                branches.join(", ")
+            )))
+        }
+    }
+}
+
+async fn resolve_stage_dir(
+    state: &McpState,
+    caller: &McpCaller,
+    project_slug: &str,
+    branch_hint: Option<&str>,
+) -> BridgeResult<(PathBuf, bool)> {
+    if caller.member.is_some() {
+        return Err(BridgeError::Forbidden);
+    }
+    if caller.dispatched {
+        if caller.dispatched_profile != Some(PermissionProfile::WorktreeEdit) {
+            return Err(BridgeError::InvalidInput(
+                "stage_to_workspace requires a worktree_edit dispatched session (read_review_reply sessions cannot write into shared checkouts); use include_base64=true with offset_bytes/max_bytes instead"
+                    .to_string(),
+            ));
+        }
+        let run = resolve_active_worktree_run(state, caller, project_slug, branch_hint).await?;
+        let route = state
+            .store
+            .get_session_route(&run.route_id)
+            .await?
+            .ok_or_else(|| BridgeError::NotFound(format!("session route {}", run.route_id)))?;
+        let cwd = route.cwd.trim();
+        let cwd_path = PathBuf::from(cwd);
+        if cwd.is_empty() || !cwd_path.is_dir() {
+            return Err(BridgeError::InvalidInput(
+                "dispatched session has no active local workspace directory".to_string(),
+            ));
+        }
+        return Ok((cwd_path.join(".bridge-attachments"), true));
+    }
+
+    let cache_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || std::env::temp_dir().join("bridge-attachments"),
+            |home| PathBuf::from(home).join(".cache/bridge/attachments"),
+        );
+    Ok((cache_dir, false))
+}
+
+async fn handle_stage_to_workspace(
+    state: &McpState,
+    caller: &McpCaller,
+    stored: StoredAttachment,
+    branch_hint: Option<&str>,
+) -> BridgeResult<ToolCallResult> {
+    let (stage_dir, write_gitignore) =
+        resolve_stage_dir(state, caller, &stored.meta.project_slug, branch_hint).await?;
+    let id = stored.meta.id.clone();
+    let filename = stored.meta.filename.clone();
+    let size_bytes = stored.data.len();
+    let data = stored.data;
+    let staged_path = tokio::task::spawn_blocking(move || {
+        write_staged_file(&stage_dir, write_gitignore, &id, &filename, &data)
+    })
+    .await
+    .map_err(|err| BridgeError::Storage(format!("join attachment stager: {err}")))??;
+
+    Ok(ToolCallResult::ok_json(&json!({
+        "attachment": stored.meta,
+        "encoding": "staged",
+        "staged_path": staged_path.to_string_lossy(),
+        "size_bytes": size_bytes,
+        "note": "Staged read-ready copy on local disk (gitignored). Pass staged_path directly to local scripts/tools and do not commit it.",
+    })))
 }
 
 pub(super) async fn handle_attachment_read(
     state: &McpState,
+    caller: &McpCaller,
     raw_args: Value,
 ) -> BridgeResult<ToolCallResult> {
     let args: AttachmentReadArgs = parse_args(raw_args)?;
@@ -277,6 +516,10 @@ pub(super) async fn handle_attachment_read(
         normalize_attachment_id(&args.attachment_id),
     )?;
     let stored = state.store.get_attachment(&id).await?;
+
+    if args.stage_to_workspace == Some(true) {
+        return handle_stage_to_workspace(state, caller, stored, args.branch.as_deref()).await;
+    }
 
     if stored.meta.is_image {
         if stored.data.len() <= MAX_INLINE_BASE64_BYTES {
@@ -296,7 +539,7 @@ pub(super) async fn handle_attachment_read(
             "attachment": stored.meta,
             "encoding": "image_too_large",
             "note": format!(
-                "Image is {} bytes (exceeds {MAX_INLINE_BASE64_BYTES}-byte inline MCP image limit).",
+                "Image is {} bytes (exceeds {MAX_INLINE_BASE64_BYTES}-byte inline MCP image limit). Pass stage_to_workspace=true in a hub-local or worktree_edit session to stage it on disk.",
                 stored.data.len()
             ),
         })));
@@ -331,16 +574,25 @@ pub(super) async fn handle_attachment_read(
     }
 
     if args.include_base64 == Some(true) {
-        if stored.data.len() > MAX_INLINE_BASE64_BYTES {
-            return Err(BridgeError::InvalidInput(format!(
-                "binary attachment is {} bytes, exceeding the {MAX_INLINE_BASE64_BYTES}-byte inline base64 limit",
-                stored.data.len()
-            )));
-        }
+        let total_bytes = stored.data.len();
+        let offset = args.offset_bytes.unwrap_or(0).min(total_bytes);
+        let max_bytes = args
+            .max_bytes
+            .unwrap_or(DEFAULT_READ_MAX_BYTES)
+            .clamp(1, MAX_INLINE_BASE64_BYTES);
+        let end = offset.saturating_add(max_bytes).min(total_bytes);
+        let slice = &stored.data[offset..end];
+        let returned_bytes = slice.len();
+        let truncated = end < total_bytes;
         return Ok(ToolCallResult::ok_json(&json!({
             "attachment": stored.meta,
             "encoding": "base64",
-            "data_base64": encode_base64(&stored.data),
+            "data_base64": encode_base64(slice),
+            "offset_bytes": offset,
+            "returned_bytes": returned_bytes,
+            "total_bytes": total_bytes,
+            "truncated": truncated,
+            "next_offset_bytes": truncated.then_some(end),
         })));
     }
 
@@ -348,7 +600,7 @@ pub(super) async fn handle_attachment_read(
         "attachment": stored.meta,
         "encoding": "binary",
         "note": format!(
-            "Binary attachment ({}, {} bytes). Pass include_base64=true (up to {} bytes) to retrieve raw base64 bytes.",
+            "Binary attachment ({}, {} bytes). Pass stage_to_workspace=true (recommended for hub-local or worktree_edit sessions) to get a gitignored local file path, or include_base64=true with offset_bytes/max_bytes (up to {} bytes per call) to read raw base64 chunks.",
             stored.meta.content_type,
             stored.data.len(),
             MAX_INLINE_BASE64_BYTES

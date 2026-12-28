@@ -162,9 +162,10 @@ async fn revoke_agent_token(
     Ok(Json(state.store.revoke_token(id).await?))
 }
 
-/// The caller as a member signed in as themselves. A grant opens their machine to someone else, so
-/// the tokens they made for their agents don't count, and nor does a dispatched session.
-async fn require_signed_in<'a>(
+/// The caller as a member signed in as themselves, for what a person alone may do, like deciding a
+/// card or opening their machine to someone else: the tokens they made for their agents don't
+/// count, and nor does a dispatched session.
+pub(crate) async fn require_signed_in<'a>(
     state: &AppState,
     caller: &'a McpCaller,
     headers: &HeaderMap,

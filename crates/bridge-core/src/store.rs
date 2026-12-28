@@ -2183,6 +2183,13 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The projects whose approval cards a member may decide: those they are Admin on, along
+    /// with every project sharing their repository or checkout.
+    async fn list_member_approval_projects(&self, member_id: &str) -> BridgeResult<Vec<String>> {
+        let _ = member_id;
+        Ok(Vec::new())
+    }
+
     /// The ID of the token a member signs in with, if they joined through an invite. Their other
     /// tokens are their agents'.
     async fn member_sign_in_token_id(&self, member_id: &str) -> BridgeResult<Option<String>> {

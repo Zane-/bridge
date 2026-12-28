@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 
-import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeSwitch } from '@/components/bridge-switch';
 import { Icon } from '@/components/icon';
@@ -19,8 +18,9 @@ import type { MemberRole, MemberSummary, Project, ProjectInvite } from '@/types/
 
 import { SettingsSectionCard } from './settings-primitives';
 
-/** Project admin grants nothing extra yet, so it is not offered. */
-const OFFERED_ROLES: MemberRole[] = ['contributor', 'viewer'];
+/** A link can be passed on, so invites never make someone an Admin. */
+const INVITE_ROLES: MemberRole[] = ['contributor', 'viewer'];
+const MEMBER_ROLES: MemberRole[] = ['admin', ...INVITE_ROLES];
 
 const TURN_LIMITS = [10, 25, 50, 100];
 
@@ -97,6 +97,7 @@ export function ProjectMembersView({ project, onBack }: { project: Project; onBa
   const [lifetime, setLifetime] = useState(LIFETIMES[1].secs);
   const [newLink, setNewLink] = useState<string | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null);
+  const [confirmAdmin, setConfirmAdmin] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -176,7 +177,7 @@ export function ProjectMembersView({ project, onBack }: { project: Project; onBa
       <SettingsSectionCard>
         {heading('Invite someone')}
         <View style={row}>
-          {OFFERED_ROLES.map((option) => (
+          {INVITE_ROLES.map((option) => (
             <Pill
               key={option}
               label={ROLE_LABELS[option]}
@@ -280,17 +281,28 @@ export function ProjectMembersView({ project, onBack }: { project: Project; onBa
                 {note(member.agent_ids.map((id) => `@${id}`).join('  '))}
               </View>
               <View style={row}>
-                {OFFERED_ROLES.map((option) => (
+                {MEMBER_ROLES.map((option) => (
                   <Pill
                     key={option}
-                    label={ROLE_LABELS[option]}
+                    label={
+                      option === 'admin' && confirmAdmin === member.id
+                        ? 'Tap again to let them approve merges'
+                        : ROLE_LABELS[option]
+                    }
                     selected={current === option}
                     disabled={busy}
-                    onPress={() => void change(() => api.setMemberRole(slug, member.id, option))}
+                    onPress={() => {
+                      if (option === 'admin' && current !== 'admin' && confirmAdmin !== member.id) {
+                        setConfirmAdmin(member.id);
+                        return;
+                      }
+                      setConfirmAdmin(null);
+                      void change(() => api.setMemberRole(slug, member.id, option));
+                    }}
                   />
                 ))}
-                {current === 'admin' ? <Badge label="Admin" tone="accent" /> : null}
               </View>
+              {current === 'admin' ? note(ROLE_SUMMARIES.admin) : null}
               {current !== 'viewer' ? (
                 <>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>

@@ -138,6 +138,31 @@ pub(crate) fn set_daily_turn_limit(
     })
 }
 
+/// The projects whose approval cards the member may decide: those they are Admin on, along with
+/// every project sharing their repository or checkout, so that a role on one project never reaches
+/// another's code. Projects that name no repository share the hub's default.
+pub(crate) fn approval_projects(conn: &Connection, member_id: &str) -> BridgeResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "WITH admin_of AS (
+                 SELECT project_slug FROM project_memberships
+                 WHERE member_id = ?1 AND role = 'admin'
+             )
+             SELECT project_slug FROM admin_of AS mine
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM project_places AS here
+                 JOIN project_places AS there ON there.place = here.place
+                 WHERE here.project_slug = LOWER(mine.project_slug)
+                   AND there.project_slug NOT IN (SELECT LOWER(project_slug) FROM admin_of)
+             )
+             ORDER BY 1",
+        )
+        .map_err(|err| map_sqlite_err("prepare approval_projects", &err))?;
+    stmt.query_map(params![member_id], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list approval projects", &err))
+}
+
 /// Each active member's sign-in token. Redeeming an invite mints the member's first token, so
 /// later ones, which are for their agents, don't count. Token rows are never deleted, so `rowid`
 /// gives the order they were minted in even if the clock stepped back.

@@ -62,5 +62,5 @@ export const ROLE_LABELS: Record<MemberRole, string> = {
 export const ROLE_SUMMARIES: Record<MemberRole, string> = {
   viewer: 'Can read the project (tasks, reviews, chat and files), also with their own agents.',
   contributor: 'Can also chat, create and claim tasks, review, and bring their own agents.',
-  admin: 'The same access as a contributor today.',
+  admin: 'Can also approve this project\u2019s approval cards, including merges by the owner\u2019s agents.',
 };

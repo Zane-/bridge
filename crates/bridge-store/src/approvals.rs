@@ -1067,6 +1067,30 @@ fn resolve_decision_picks(
     })
 }
 
+/// Refuses a member's decision that their role doesn't cover. The hub owner's handles pass.
+fn check_member_decider(
+    conn: &Connection,
+    handle: &str,
+    card: &ApprovalRequest,
+) -> BridgeResult<()> {
+    let Some(member) = crate::origin::member_of(conn, handle)? else {
+        return Ok(());
+    };
+    if card.kind != ApprovalKind::Approval {
+        return Err(BridgeError::Conflict(
+            "only the hub owner answers decision cards".to_string(),
+        ));
+    }
+    if !crate::members::approval_projects(conn, &member)?.contains(&card.project_slug) {
+        return Err(BridgeError::Conflict(format!(
+            "'{handle}' can't decide cards on '{}': it takes the Admin role there and on every \
+             project that shares its repository or checkout",
+            card.project_slug
+        )));
+    }
+    Ok(())
+}
+
 /// Atomically records the admin decision AND writes the immutable audit message inside the
 /// same `BEGIN IMMEDIATE` transaction so a decision can never commit without its audit record.
 pub(crate) fn decide_approval(
@@ -1097,6 +1121,7 @@ pub(crate) fn decide_approval(
             existing.state
         )));
     }
+    check_member_decider(&tx, &decided_by, &existing)?;
     if check_expired_strict(existing.expires_at.as_deref(), now_ts)? {
         tx.execute(
             "UPDATE approvals SET state = 'expired', updated_at = ?1 WHERE id = ?2",
@@ -1208,6 +1233,10 @@ pub(crate) fn consume_approval(
         return Err(BridgeError::Conflict(format!(
             "approval '{id}' has expired and can no longer be consumed"
         )));
+    }
+    // A role taken back since the decision takes the approval with it.
+    if let Some(decider) = existing.decided_by.as_deref() {
+        check_member_decider(&tx, decider, &existing)?;
     }
 
     let changed = tx

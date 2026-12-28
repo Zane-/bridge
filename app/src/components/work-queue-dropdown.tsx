@@ -6,6 +6,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   useWindowDimensions,
   View,
@@ -92,9 +93,12 @@ export function WorkQueueDropdown({
   const [open, setOpen] = useState(false);
   const [selectedHours, setSelectedHours] = useState<number>(4);
   const [durationOpen, setDurationOpen] = useState(false);
+  const [durationAnchor, setDurationAnchor] = useState<AnchorRect | null>(null);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
   const triggerRef = useRef<React.ComponentRef<typeof View>>(null);
+  const durationTriggerRef = useRef<React.ComponentRef<typeof View>>(null);
   const progress = useSharedValue(0);
+  const durationProgress = useSharedValue(0);
 
   const refresh = useCallback(() => {
     if (!isAdmin) return;
@@ -127,15 +131,57 @@ export function WorkQueueDropdown({
     }
   }, [animateOpen, open, refresh]);
 
+  const closeDurationMenu = useCallback(() => {
+    if (reducedMotion) {
+      setDurationOpen(false);
+      return;
+    }
+    durationProgress.set(withTiming(0, { duration: 120, easing: EASE_OUT }));
+    setTimeout(() => setDurationOpen(false), 110);
+  }, [durationProgress, reducedMotion]);
+
+  useEffect(() => {
+    if (!durationOpen) return;
+    if (reducedMotion) {
+      durationProgress.set(1);
+    } else {
+      durationProgress.set(0);
+      durationProgress.set(withSpring(1, { duration: 200, dampingRatio: 0.88 }));
+    }
+  }, [durationOpen, durationProgress, reducedMotion]);
+
+  const handleToggleDurationMenu = () => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    if (durationOpen) {
+      closeDurationMenu();
+      return;
+    }
+    const node = durationTriggerRef.current;
+    if (node && typeof node.measureInWindow === 'function') {
+      node.measureInWindow((x, y, width, height) => {
+        setDurationAnchor({ x, y, width, height });
+        setDurationOpen(true);
+      });
+    } else {
+      const fallbackX = anchor ? anchor.x + 80 : 120;
+      const fallbackY = anchor ? anchor.y + anchor.height + 100 : 240;
+      setDurationAnchor({ x: fallbackX, y: fallbackY, width: 92, height: 30 });
+      setDurationOpen(true);
+    }
+  };
+
   const closeMenu = useCallback(() => {
     setDurationOpen(false);
+    durationProgress.set(0);
     if (reducedMotion) {
       setOpen(false);
       return;
     }
     progress.set(withTiming(0, { duration: 140, easing: EASE_OUT }));
     setTimeout(() => setOpen(false), 120);
-  }, [progress, reducedMotion]);
+  }, [durationProgress, progress, reducedMotion]);
 
   const handleOpen = () => {
     if (Platform.OS !== 'web') {
@@ -203,9 +249,24 @@ export function WorkQueueDropdown({
     Math.min(400, (openUpward ? spaceAbove : spaceBelow) - 24),
   );
 
+  const durationSpaceBelow = durationAnchor
+    ? winH - (durationAnchor.y + durationAnchor.height + 16)
+    : 260;
+  const durationSpaceAbove = durationAnchor ? durationAnchor.y - 24 : 260;
+  const durationOpenUpward = durationSpaceBelow < 220 && durationSpaceAbove > durationSpaceBelow;
+
   const popoverStyle = useAnimatedStyle(() => {
     const p = progress.get();
     const offset = openUpward ? (1 - p) * 8 : (1 - p) * -8;
+    return {
+      opacity: p,
+      transform: [{ translateY: offset }, { scale: 0.96 + 0.04 * p }],
+    };
+  });
+
+  const durationPopoverStyle = useAnimatedStyle(() => {
+    const p = durationProgress.get();
+    const offset = durationOpenUpward ? (1 - p) * 6 : (1 - p) * -6;
     return {
       opacity: p,
       transform: [{ translateY: offset }, { scale: 0.96 + 0.04 * p }],
@@ -447,51 +508,48 @@ export function WorkQueueDropdown({
                             {shift ? 'Stop in' : 'Run for'}
                           </Text>
 
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={`Duration: ${formatHoursLabel(selectedHours)}`}
-                            accessibilityState={{ expanded: durationOpen }}
-                            disabled={saving}
-                            onPress={() => {
-                              if (Platform.OS !== 'web') {
-                                void Haptics.selectionAsync().catch(() => {});
-                              }
-                              setDurationOpen((prev) => !prev);
-                            }}
-                            style={({ pressed }) => ({
-                              flexDirection: 'row',
-                              alignItems: 'center',
-                              gap: 4,
-                              minHeight: 30,
-                              paddingHorizontal: spacing.sm,
-                              borderRadius: radius.sm,
-                              borderCurve: 'continuous',
-                              backgroundColor: durationOpen ? colors.accentSoft : colors.canvas,
-                              borderWidth: 1,
-                              borderColor: durationOpen ? colors.accentBorder : colors.border,
-                              opacity: saving || pressed ? 0.78 : 1,
-                            })}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.caption,
-                                typography.tabular,
-                                {
-                                  color: durationOpen ? colors.accent : colors.text,
-                                  fontWeight: '700',
-                                  fontSize: 12.5,
-                                },
-                              ]}
+                          <View ref={durationTriggerRef} collapsable={false}>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Duration: ${formatHoursLabel(selectedHours)}`}
+                              accessibilityState={{ expanded: durationOpen }}
+                              disabled={saving}
+                              onPress={handleToggleDurationMenu}
+                              style={({ pressed }) => ({
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                minHeight: 30,
+                                paddingHorizontal: spacing.sm,
+                                borderRadius: radius.sm,
+                                borderCurve: 'continuous',
+                                backgroundColor: durationOpen ? colors.accentSoft : colors.canvas,
+                                borderWidth: 1,
+                                borderColor: durationOpen ? colors.accentBorder : colors.border,
+                                opacity: saving || pressed ? 0.78 : 1,
+                              })}
                             >
-                              {formatHoursLabel(selectedHours)}
-                            </Text>
-                            <Icon
-                              name={durationOpen ? 'chevron-up' : 'chevron-down'}
-                              size={11}
-                              color={durationOpen ? colors.accent : colors.textMuted}
-                            />
-                          </Pressable>
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  typography.caption,
+                                  typography.tabular,
+                                  {
+                                    color: durationOpen ? colors.accent : colors.text,
+                                    fontWeight: '700',
+                                    fontSize: 12.5,
+                                  },
+                                ]}
+                              >
+                                {formatHoursLabel(selectedHours)}
+                              </Text>
+                              <Icon
+                                name={durationOpen ? 'chevron-up' : 'chevron-down'}
+                                size={11}
+                                color={durationOpen ? colors.accent : colors.textMuted}
+                              />
+                            </Pressable>
+                          </View>
                         </View>
 
                         <Pressable
@@ -525,92 +583,15 @@ export function WorkQueueDropdown({
                         </Pressable>
                       </View>
 
-                      {durationOpen ? (
-                        <View
-                          style={{
-                            backgroundColor: colors.canvas,
-                            borderRadius: radius.md,
-                            borderCurve: 'continuous',
-                            borderWidth: 1,
-                            borderColor: colors.border,
-                            padding: 4,
-                            gap: 2,
-                          }}
-                        >
-                          {SHIFT_HOURS_OPTIONS.map((hours) => {
-                            const selected = hours === selectedHours;
-                            return (
-                              <Pressable
-                                key={hours}
-                                accessibilityRole="radio"
-                                accessibilityState={{ selected }}
-                                onPress={() => {
-                                  if (Platform.OS !== 'web') {
-                                    void Haptics.selectionAsync().catch(() => {});
-                                  }
-                                  setSelectedHours(hours);
-                                  setDurationOpen(false);
-                                }}
-                                style={({ pressed }) => ({
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: spacing.sm,
-                                  paddingHorizontal: spacing.sm,
-                                  paddingVertical: 7,
-                                  borderRadius: radius.sm,
-                                  borderCurve: 'continuous',
-                                  backgroundColor: selected
-                                    ? colors.accentSoft
-                                    : pressed
-                                      ? colors.surfaceRaised
-                                      : 'transparent',
-                                })}
-                              >
-                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                                  <View style={{ width: 14, alignItems: 'center' }}>
-                                    {selected ? (
-                                      <Icon name="check" size={12} color={colors.accent} />
-                                    ) : null}
-                                  </View>
-                                  <Text
-                                    style={[
-                                      typography.caption,
-                                      typography.tabular,
-                                      {
-                                        color: selected ? colors.accent : colors.text,
-                                        fontWeight: selected ? '700' : '500',
-                                        fontSize: 13,
-                                      },
-                                    ]}
-                                  >
-                                    {formatHoursLabel(hours)}
-                                  </Text>
-                                </View>
-                                <Text
-                                  style={[
-                                    typography.caption,
-                                    typography.tabular,
-                                    { color: colors.textMuted, fontSize: 11.5 },
-                                  ]}
-                                >
-                                  {`until ${formatTargetClock(hours)}`}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
-                        </View>
-                      ) : (
-                        <Text
-                          style={[
-                            typography.caption,
-                            typography.tabular,
-                            { color: colors.textMuted, fontSize: 11.5, paddingLeft: 20 },
-                          ]}
-                        >
-                          {`Stops around ${formatTargetClock(selectedHours)}`}
-                        </Text>
-                      )}
+                      <Text
+                        style={[
+                          typography.caption,
+                          typography.tabular,
+                          { color: colors.textMuted, fontSize: 11.5, paddingLeft: 20 },
+                        ]}
+                      >
+                        {`Stops around ${formatTargetClock(selectedHours)}`}
+                      </Text>
                     </View>
                   ) : null}
 
@@ -733,6 +714,113 @@ export function WorkQueueDropdown({
                 </ScrollView>
               </Pressable>
             </Animated.View>
+
+            {/* Floating Hours Dropdown (overlays without resizing the Work Queue card) */}
+            {durationOpen && durationAnchor ? (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Close duration menu"
+                  onPress={closeDurationMenu}
+                  style={[StyleSheet.absoluteFill, { zIndex: 15 }]}
+                />
+                <Animated.View
+                  style={[
+                    durationPopoverStyle,
+                    {
+                      position: 'absolute',
+                      zIndex: 20,
+                      left: Math.max(12, Math.min(durationAnchor.x, winW - 220 - 12)),
+                      width: 220,
+                      ...(durationOpenUpward
+                        ? { bottom: winH - durationAnchor.y + 6 }
+                        : { top: durationAnchor.y + durationAnchor.height + 6 }),
+                      backgroundColor: colors.surfaceRaised,
+                      borderRadius: radius.md,
+                      borderCurve: 'continuous',
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      padding: 4,
+                      gap: 2,
+                      ...(Platform.OS === 'web'
+                        ? { boxShadow: colors.shadowCard }
+                        : {
+                            shadowColor: '#000000',
+                            shadowOpacity: 0.36,
+                            shadowRadius: 16,
+                            shadowOffset: { width: 0, height: 8 },
+                            elevation: 14,
+                          }),
+                    },
+                  ]}
+                >
+                  <Pressable onPress={(e) => e.stopPropagation()} style={{ gap: 2 }}>
+                    {SHIFT_HOURS_OPTIONS.map((hours) => {
+                      const selected = hours === selectedHours;
+                      return (
+                        <Pressable
+                          key={hours}
+                          accessibilityRole="radio"
+                          accessibilityState={{ selected }}
+                          onPress={() => {
+                            if (Platform.OS !== 'web') {
+                              void Haptics.selectionAsync().catch(() => {});
+                            }
+                            setSelectedHours(hours);
+                            closeDurationMenu();
+                          }}
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: spacing.sm,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 8,
+                            borderRadius: radius.sm,
+                            borderCurve: 'continuous',
+                            backgroundColor: selected
+                              ? colors.accentSoft
+                              : pressed
+                                ? colors.surface
+                                : 'transparent',
+                          })}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <View style={{ width: 14, alignItems: 'center' }}>
+                              {selected ? (
+                                <Icon name="check" size={12} color={colors.accent} />
+                              ) : null}
+                            </View>
+                            <Text
+                              style={[
+                                typography.caption,
+                                typography.tabular,
+                                {
+                                  color: selected ? colors.accent : colors.text,
+                                  fontWeight: selected ? '700' : '500',
+                                  fontSize: 13,
+                                },
+                              ]}
+                            >
+                              {formatHoursLabel(hours)}
+                            </Text>
+                          </View>
+                          <Text
+                            style={[
+                              typography.caption,
+                              typography.tabular,
+                              { color: colors.textMuted, fontSize: 11.5 },
+                            ]}
+                          >
+                            {`until ${formatTargetClock(hours)}`}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </Pressable>
+                </Animated.View>
+              </>
+            ) : null}
           </Pressable>
         </Modal>
       ) : null}

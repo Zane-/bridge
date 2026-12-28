@@ -1719,6 +1719,7 @@ async fn turn_over_the_daily_cap_is_held_until_the_cap_is_raised_not_dropped() -
 
     let mut config = make_test_config(&server.base_url, 4);
     config.agents[0].daily_turn_cap = 1;
+    config.poll_interval_secs = 3;
     let runner = Arc::new(
         DispatcherRunner::with_tokens_and_drivers(
             config,
@@ -1781,15 +1782,21 @@ async fn turn_over_the_daily_cap_is_held_until_the_cap_is_raised_not_dropped() -
         })
     };
     let settle = || tokio::time::sleep(std::time::Duration::from_millis(300));
+    // Waits until `calls` turns have run and the dispatcher is done with message `cursor`. The
+    // cursor is saved on a poll tick, so this has to allow for several of them.
     let released = async |calls: usize, cursor: i64| -> Result<()> {
-        for _ in 0..100 {
+        for _ in 0..400 {
             let persisted = server.store.get_dispatch_control().await?.cursor_seq;
             if mock.recorded_calls().len() == calls && persisted.is_some_and(|seq| seq >= cursor) {
                 return Ok(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        anyhow::bail!("turn {calls} was not released");
+        anyhow::bail!(
+            "expected {calls} turns and a cursor of at least {cursor}, got {} turns and {:?}",
+            mock.recorded_calls().len(),
+            server.store.get_dispatch_control().await?.cursor_seq
+        );
     };
     settle().await;
     assert_eq!(mock.recorded_calls().len(), 1);
@@ -1810,6 +1817,7 @@ async fn turn_over_the_daily_cap_is_held_until_the_cap_is_raised_not_dropped() -
     // Raising the cap in `dispatch.toml` releases the held turn.
     let mut raised = make_test_config(&server.base_url, 4);
     raised.agents[0].daily_turn_cap = 2;
+    raised.poll_interval_secs = 3;
     raised.token_file = Some(token_dir.join("hub"));
     raised.agents[0].token_file = Some(token_dir.join("opus"));
     runner.reloader().reload(raised)?;
@@ -1854,7 +1862,9 @@ async fn turn_over_the_daily_cap_is_held_until_the_cap_is_raised_not_dropped() -
         .register_waiter("opus-mac", Some("penny"), None)
         .expect("register waiter");
     server.store.ack_messages("opus-mac", &[taken.seq]).await?;
-    settle().await;
+    // The listener must stay until the dispatcher has rechecked the held message and moved past
+    // it. A fixed wait is too short on a slow machine, and the message then runs as a turn too.
+    released(3, taken.seq).await?;
     server.store.release_waiter(&listener, 0);
     assert_eq!(set_cap(5).await?, reqwest::StatusCode::OK);
     let last = server

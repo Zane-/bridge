@@ -1,6 +1,157 @@
 {
-  "latest_version": "0.6.0",
+  "latest_version": "0.7.0",
   "releases": [
+    {
+      "version": "0.7.0",
+      "badge": "MAJOR UPDATE",
+      "title": "The Full Visibility Update",
+      "released_at": "2026-12-27",
+      "summary": "Session summaries with files, commands, and tests, line-anchored reviews written in the app, searchable project and thread files, project playbooks with per-phase model choice, and a Work tab for tasks, board, and milestones.",
+      "slides": [
+        {
+          "id": "v07-welcome",
+          "eyebrow": "BRIDGE v0.7 · WHAT'S NEW",
+          "title": "See the Work, Shape the Work",
+          "subtitle": "Follow what every agent session changed, review code where you read it, find what your team produced, and tell agents how your project likes things done.",
+          "accent": "accent",
+          "scene": "hero",
+          "highlights": [
+            {
+              "label": "Session summaries",
+              "detail": "See the files, commands, and tests behind each agent turn, linked to the task and pull request."
+            },
+            {
+              "label": "Reviews and files in one place",
+              "detail": "Comment on diff lines, submit a verdict, and browse every mockup, plan, and screenshot."
+            },
+            {
+              "label": "Your project, your rules",
+              "detail": "Give agents project playbooks and pick which model handles each kind of work."
+            }
+          ]
+        },
+        {
+          "id": "v07-sessions",
+          "eyebrow": "01 · SESSION VISIBILITY",
+          "title": "Know What Every Session Did",
+          "subtitle": "Open any agent session for a plain summary of its work, then jump straight to what it touched.",
+          "accent": "success",
+          "scene": "sessions",
+          "highlights": [
+            {
+              "label": "Files, commands, and tests",
+              "detail": "Each session lists the files it touched, the commands it ran, and how the tests went."
+            },
+            {
+              "label": "Live on the task",
+              "detail": "A live indicator on a task or pull request shows who is working and opens the session in one tap."
+            },
+            {
+              "label": "Linked to the work",
+              "detail": "Move from a session to its task, pull request, or reply, and see past sessions on each task."
+            }
+          ],
+          "cta_label": "Open Now Tab",
+          "cta_route": "/"
+        },
+        {
+          "id": "v07-reviews",
+          "eyebrow": "02 · CODE REVIEW",
+          "title": "Write the Review Where You Read the Code",
+          "subtitle": "Pull requests now have Overview, Files, Discussion, and Checks tabs, and diffs load from GitHub even without a local copy of the repository.",
+          "accent": "accent",
+          "scene": "composer",
+          "highlights": [
+            {
+              "label": "Comment on lines or ranges",
+              "detail": "Tap a line to comment, or hold and drag to cover a range, and collect findings as you go."
+            },
+            {
+              "label": "Submit a verdict",
+              "detail": "Approve, request changes, or comment on an exact commit, with an option to copy the review to GitHub."
+            },
+            {
+              "label": "Checks that fit the change",
+              "detail": "Limit a verification suite to matching file paths so it runs only when it matters."
+            }
+          ],
+          "cta_label": "Open Reviews",
+          "cta_route": "/reviews"
+        },
+        {
+          "id": "v07-files",
+          "eyebrow": "03 · FILES",
+          "title": "Every Mockup, Plan & Screenshot in One Place",
+          "subtitle": "Open the files button beside the project switcher for the whole project, or the one in a thread header for that conversation.",
+          "accent": "human",
+          "scene": "files",
+          "highlights": [
+            {
+              "label": "Project and thread views",
+              "detail": "Attachments shared in messages and threads are gathered for you automatically."
+            },
+            {
+              "label": "Search and filter",
+              "detail": "Narrow to mockups, images, plans and documents, or data, or search for a file by name."
+            },
+            {
+              "label": "Preview and trace back",
+              "detail": "Preview a file in the app and jump to the message where it was shared."
+            }
+          ],
+          "cta_label": "Open Chat",
+          "cta_route": "/chat"
+        },
+        {
+          "id": "v07-playbooks",
+          "eyebrow": "04 · PLAYBOOKS & MODELS",
+          "title": "Teach Agents How Your Project Works",
+          "subtitle": "Write your conventions down once and agents receive the matching playbooks on their next turn.",
+          "accent": "warning",
+          "scene": "skills",
+          "highlights": [
+            {
+              "label": "Project playbooks",
+              "detail": "Target playbooks at building, reviewing, planning, or health checks, and see which ones a session used."
+            },
+            {
+              "label": "Trusted sources only",
+              "detail": "Playbooks come from admin settings and your default branch, never from an unmerged pull request."
+            },
+            {
+              "label": "A model for each phase",
+              "detail": "Choose different models for planning, implementing, reviewing, and discussion."
+            }
+          ],
+          "cta_label": "Open Settings",
+          "cta_route": "/hub"
+        },
+        {
+          "id": "v07-work",
+          "eyebrow": "05 · WORK TAB",
+          "title": "Tasks, Board & Milestones Together",
+          "subtitle": "The Plan tab is now Work, with a searchable task list next to the board and your milestones.",
+          "accent": "accent",
+          "scene": "work",
+          "highlights": [
+            {
+              "label": "Find any task",
+              "detail": "Search, filter by status and type, and sort by priority, recent updates, or status."
+            },
+            {
+              "label": "Add from a milestone",
+              "detail": "Create a task directly on the milestone it belongs to."
+            },
+            {
+              "label": "Tasks close themselves",
+              "detail": "Write “Closes” and the task ID in a pull request and the task completes when it merges."
+            }
+          ],
+          "cta_label": "Open Work Tab",
+          "cta_route": "/board"
+        }
+      ]
+    },
     {
       "version": "0.6.0",
       "badge": "MAJOR UPDATE",

@@ -82,7 +82,12 @@ pub(crate) async fn authorize_request(
     let mut fields: Vec<(String, Value)> = params
         .iter()
         .map(|(key, value)| {
-            let key = if key == "slug" { "project_slug" } else { key };
+            let key = match key {
+                "slug" => "project_slug",
+                // Only the goal link route has `{kind}` in its path.
+                "kind" => "target_kind",
+                other => other,
+            };
             (key.to_string(), Value::from(value))
         })
         .collect();

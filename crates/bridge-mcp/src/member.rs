@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::access::{MemberAccess, ProjectFrom};
-use bridge_core::{BridgeError, BridgeResult, BridgeStore, MemberRole, ReadMessagesFilter};
+use bridge_core::{
+    BridgeError, BridgeResult, BridgeStore, GoalLinkKind, MemberRole, ReadMessagesFilter,
+};
 use serde_json::Value;
 
 /// Who a member token belongs to and what that person may touch. Loaded on every request, so a
@@ -89,6 +91,21 @@ const fn referenced_row(key: &str) -> Option<Row> {
     }
 }
 
+/// The kind of row a goal link's `target_id` points at, read from the `target_kind` beside it.
+fn link_target_row(fields: &[(String, Value)]) -> BridgeResult<Row> {
+    let mut kinds = fields.iter().filter(|(key, _)| key == "target_kind");
+    // Exactly one, so the kind checked here is the kind the handler uses.
+    let (Some((_, kind)), None) = (kinds.next(), kinds.next()) else {
+        return Err(BridgeError::Forbidden);
+    };
+    match kind.as_str().map(str::parse) {
+        Some(Ok(GoalLinkKind::Item)) => Ok(Row::Item),
+        Some(Ok(GoalLinkKind::Milestone)) => Ok(Row::Milestone),
+        Some(Ok(GoalLinkKind::Thread)) => Ok(Row::Thread),
+        _ => Err(BridgeError::Forbidden),
+    }
+}
+
 /// The row a bare `id` (REST path) stands for under a rule.
 const fn anchor_row(from: ProjectFrom) -> Option<Row> {
     match from {
@@ -137,7 +154,8 @@ fn check_values(
     for (key, value) in fields {
         let key = key.as_str();
         let allowed = if ACTOR_KEYS.contains(&key) {
-            names(value, &[handle])
+            // Handles are case-sensitive in the store, so `Sam` would be a second agent beside `sam`.
+            is_blank(value) || value.as_str().map(str::trim) == Some(handle.trim())
         } else if key == "display_name" {
             // Mentions resolve against display names, so another name would capture them.
             names(value, &[handle, &scope.display_name])
@@ -241,6 +259,10 @@ async fn reached_projects(
                 rows.push((Row::Item, id.to_string()));
             } else if let Some(id) = channel.strip_prefix("thread:") {
                 rows.push((Row::Thread, id.to_string()));
+            }
+        } else if key == "target_id" {
+            if let Some(id) = reference_id(value)? {
+                rows.push((link_target_row(fields)?, id));
             }
         } else {
             let (row, is_anchor) = if key == "id" {

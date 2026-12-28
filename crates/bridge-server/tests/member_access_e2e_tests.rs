@@ -220,7 +220,7 @@ impl Hub {
             .replace("{resource}", "r")
             .replace("{version}", "1")
             .replace("{kind}", "item")
-            .replace("{target_id}", "missing")
+            .replace("{target_id}", &rows.item)
             .replace("{agent_id}", "sam");
         let names_project = matches!(from, Some(ProjectFrom::Named | ProjectFrom::HandoffTarget));
         let body = if method == Method::GET || method == Method::DELETE {
@@ -387,6 +387,8 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         }
         (Method::POST, "/api/messages".to_string(), Some(body))
     };
+    let links = format!("/api/goals/{}/links", alpha.goal);
+    let link = |body: Value| (Method::POST, links.clone(), Some(body));
     let before = (
         hub.message_count("alpha").await?,
         hub.message_count("beta").await?,
@@ -448,6 +450,24 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
             Method::GET,
             "/api/handoff?project=alpha&project_slug=beta".to_string(),
             None,
+        ),
+        link(json!({ "target_kind": "item", "target_id": beta.item })),
+        link(json!({ "target_kind": "milestone", "target_id": beta.milestone })),
+        link(json!({ "target_kind": "thread", "target_id": beta.thread })),
+        // A row that doesn't exist answers the same as another project's.
+        link(json!({ "target_kind": "item", "target_id": "missing" })),
+        link(json!({ "target_id": alpha.item })),
+        link(json!({ "target_kind": "goal", "target_id": alpha.item })),
+        (Method::DELETE, format!("{links}/item/{}", beta.item), None),
+        (
+            Method::DELETE,
+            format!("{links}/item/{}?target_kind=thread", alpha.item),
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/agents".to_string(),
+            Some(json!({ "agent_id": "SAM" })),
         ),
     ];
     for (method, path, body) in refused {
@@ -514,6 +534,15 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         ("bridge_post", json!(["beta", "general", "hi"])),
         ("bridge_register", json!({ "display_name": "owner-bot" })),
         ("bridge_project_get", json!({ "slug": "beta" })),
+        (
+            "bridge_goal_link",
+            json!({ "action": "add", "goal_id": alpha.goal, "target_kind": "item", "target_id": beta.item }),
+        ),
+        (
+            "bridge_goal_link",
+            json!({ "action": "remove", "goal_id": alpha.goal, "target_kind": "thread", "target_id": beta.thread }),
+        ),
+        ("bridge_register", json!({ "agent_id": "SAM" })),
     ] {
         assert!(
             hub.tool_is_forbidden(&session, name, arguments.clone())
@@ -562,10 +591,22 @@ async fn a_member_works_in_their_project_and_loses_it_with_the_role() -> Result<
         ),
         ("bridge_item_get", json!({ "item_id": hub.alpha.item })),
         ("bridge_project_get", json!({ "slug": "alpha" })),
+        (
+            "bridge_goal_link",
+            json!({ "action": "add", "goal_id": hub.alpha.goal, "target_kind": "milestone", "target_id": hub.alpha.milestone }),
+        ),
     ] {
         let (is_error, text) = hub.tool(&session, name, arguments).await?;
         assert!(!is_error, "{name}: {text}");
     }
+
+    let links = format!("/api/goals/{}/links", hub.alpha.goal);
+    let body = json!({ "target_kind": "item", "target_id": hub.alpha.item });
+    let linked = hub.status(Method::POST, &links, Some(body)).await?;
+    assert_eq!(linked, StatusCode::CREATED);
+    let unlink = format!("{links}/item/{}", hub.alpha.item);
+    let unlinked = hub.status(Method::DELETE, &unlink, None).await?;
+    assert_eq!(unlinked, StatusCode::OK);
 
     // Lists and streams stay closed until they filter by membership.
     for path in [

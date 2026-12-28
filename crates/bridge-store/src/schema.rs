@@ -204,6 +204,13 @@ CREATE TABLE IF NOT EXISTS project_memberships (
 CREATE INDEX IF NOT EXISTS idx_project_memberships_project
     ON project_memberships (project_slug);
 
+CREATE TABLE IF NOT EXISTS delegation_grants (
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (member_id, project_slug)
+);
+
 CREATE TABLE IF NOT EXISTS project_invites (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

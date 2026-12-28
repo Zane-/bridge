@@ -592,6 +592,10 @@ pub struct DispatchRouteFilter {
     pub scope_key: Option<String>,
 }
 
+/// Why a `worktree_edit` claim is refused when the turn's people may only talk to the agent. The
+/// dispatcher claims again as `read_review_reply`.
+pub const TALK_ONLY_CLAIM_REASON: &str = "talk_only";
+
 /// Record-first atomic claim input for [`BridgeStore::claim_dispatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimDispatch {
@@ -1978,6 +1982,39 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "remove_project_membership is not implemented for this store".to_string(),
         ))
+    }
+
+    /// Lets a member hand work to the hub owner's agents on a project they can contribute to.
+    async fn set_delegation_grant(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<crate::DelegationGrant> {
+        let _ = (member_id, project_slug);
+        Err(crate::BridgeError::Storage(
+            "set_delegation_grant is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Takes a work grant back, returning `false` if there was none.
+    async fn remove_delegation_grant(
+        &self,
+        member_id: &str,
+        project_slug: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (member_id, project_slug);
+        Err(crate::BridgeError::Storage(
+            "remove_delegation_grant is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists a project's work grants.
+    async fn list_delegation_grants(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::DelegationGrant>> {
+        let _ = project_slug;
+        Ok(Vec::new())
     }
 
     /// Lists memberships, optionally narrowed to one member and/or one project.

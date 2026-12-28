@@ -824,6 +824,18 @@ pub struct ProjectMembership {
     pub updated_at: String,
 }
 
+/// Permission for a member to hand work to the hub owner's agents on one project. Without it they
+/// can only talk to them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationGrant {
+    /// Member who may delegate.
+    pub member_id: String,
+    /// Project the permission applies to.
+    pub project_slug: String,
+    /// RFC 3339 UTC timestamp when it was granted.
+    pub created_at: String,
+}
+
 /// An invitation to join one project with a given role. The invite code itself is never stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInvite {

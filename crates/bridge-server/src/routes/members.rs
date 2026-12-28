@@ -1,4 +1,4 @@
-//! REST handlers for project invites and members. All of them require the hub admin.
+//! REST handlers for project invites, members and work grants. All of them require the hub admin.
 //!
 //! There is no route that redeems an invite or mints a member token yet: member access rules are
 //! not enforced, so neither may exist.
@@ -9,7 +9,8 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, put};
 use bridge_core::{
-    CreateInvite, CreatedInvite, Member, MemberRole, ProjectInvite, ProjectMembership,
+    CreateInvite, CreatedInvite, DelegationGrant, Member, MemberRole, ProjectInvite,
+    ProjectMembership,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/invites/{id}", delete(revoke_invite))
         .route("/api/members", get(list_members))
         .route("/api/members/{id}", delete(revoke_member))
+        .route("/api/projects/{slug}/delegation", get(list_grants))
+        .route(
+            "/api/projects/{slug}/delegation/{member_id}",
+            put(set_grant).delete(remove_grant),
+        )
         .route(
             "/api/projects/{slug}/members/{member_id}",
             put(set_membership).delete(remove_membership),
@@ -192,6 +198,48 @@ async fn remove_membership(
     {
         return Err(ApiError::not_found(format!(
             "member '{member_id}' in project '{slug}'"
+        )));
+    }
+    Ok(Json(json!({ "removed": true })))
+}
+
+/// `GET /api/projects/{slug}/delegation`: who may hand work to the hub owner's agents here.
+async fn list_grants(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+) -> ApiResult<Json<Vec<DelegationGrant>>> {
+    require_owner(caller_ext)?;
+    require_project(&state, slug.trim()).await?;
+    Ok(Json(state.store.list_delegation_grants(slug.trim()).await?))
+}
+
+/// `PUT /api/projects/{slug}/delegation/{member_id}`
+async fn set_grant(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path((slug, member_id)): Path<(String, String)>,
+) -> ApiResult<Json<DelegationGrant>> {
+    require_owner(caller_ext)?;
+    Ok(Json(
+        state
+            .store
+            .set_delegation_grant(member_id.trim(), slug.trim())
+            .await?,
+    ))
+}
+
+/// `DELETE /api/projects/{slug}/delegation/{member_id}` puts the person back to talk only.
+async fn remove_grant(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path((slug, member_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    require_owner(caller_ext)?;
+    let (slug, member_id) = (slug.trim(), member_id.trim());
+    if !state.store.remove_delegation_grant(member_id, slug).await? {
+        return Err(ApiError::not_found(format!(
+            "work grant for member '{member_id}' in project '{slug}'"
         )));
     }
     Ok(Json(json!({ "removed": true })))

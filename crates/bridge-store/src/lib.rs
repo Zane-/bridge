@@ -5,6 +5,7 @@
 mod approvals;
 mod attachments;
 mod autopilots;
+mod delegation;
 mod dispatch;
 mod files;
 mod goals;

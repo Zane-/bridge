@@ -152,12 +152,24 @@ pub(crate) fn remove_membership(
     member_id: &str,
     project_slug: &str,
 ) -> BridgeResult<bool> {
-    let removed = conn
+    let (member_id, slug) = (member_id.trim(), project_slug.trim());
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin remove_membership tx", &err))?;
+    // Rejoining must not bring an old work grant back.
+    tx.execute(
+        "DELETE FROM delegation_grants WHERE member_id = ?1 AND project_slug = ?2",
+        params![member_id, slug],
+    )
+    .map_err(|err| map_sqlite_err("delete delegation grant", &err))?;
+    let removed = tx
         .execute(
             "DELETE FROM project_memberships WHERE member_id = ?1 AND project_slug = ?2",
-            params![member_id.trim(), project_slug.trim()],
+            params![member_id, slug],
         )
         .map_err(|err| map_sqlite_err("delete membership", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit remove_membership tx", &err))?;
     Ok(removed > 0)
 }
 
@@ -205,6 +217,11 @@ pub(crate) fn revoke_member(conn: &mut Connection, member_id: &str) -> BridgeRes
         params![revoked_at, member_id],
     )
     .map_err(|err| map_sqlite_err("revoke member tokens", &err))?;
+    tx.execute(
+        "DELETE FROM delegation_grants WHERE member_id = ?1",
+        params![member_id],
+    )
+    .map_err(|err| map_sqlite_err("delete member grants", &err))?;
     tx.execute(
         "DELETE FROM project_memberships WHERE member_id = ?1",
         params![member_id],

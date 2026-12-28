@@ -51,6 +51,11 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::PUT, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
     (Method::DELETE, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
 
+    // Only an agent's owner decides who may hand it work, and a project role does not.
+    (Method::GET, "/api/projects/{slug}/delegation", OwnerOnly),
+    (Method::PUT, "/api/projects/{slug}/delegation/{member_id}", OwnerOnly),
+    (Method::DELETE, "/api/projects/{slug}/delegation/{member_id}", OwnerOnly),
+
     // Skills are instructions fed to the owner's agents, so only the owner writes them. Reading
     // them runs `git fetch` in the hub's checkout, which the handler skips for members.
     (Method::GET, "/api/projects/{slug}/skills", Project(Named, Viewer)),
@@ -367,6 +372,7 @@ mod tests {
                 || path.starts_with("/api/tokens")
                 || path.contains("/invites")
                 || path.contains("/members")
+                || path.contains("/delegation")
             {
                 assert_eq!(*access, OwnerOnly, "{method} {path}");
             }

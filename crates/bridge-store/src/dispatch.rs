@@ -5,8 +5,8 @@ use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, MessageSource, PermissionProfile, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState, UpdateDispatchRunWorkspace,
-    UsdCost, now_rfc3339,
+    ProjectDispatchSettingsPatch, RunEvent, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
+    UpdateDispatchRunWorkspace, UsdCost, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -1076,6 +1076,7 @@ fn acquire_route_slot(
 /// 2. Upserts or loads the route for `(agent_id, project_slug, scope_key)` and refuses if already `working`.
 /// 3. Inserts the `dispatch_runs` claim row (protected by `UNIQUE(agent_id, trigger_seq)` when `trigger_seq > 0`).
 /// 4. Transitions the route to `working` (storing pre-assigned `session_id` if cold-starting or rotating).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn claim_dispatch(
     conn: &mut Connection,
     input: &ClaimDispatch,
@@ -1119,6 +1120,27 @@ pub(crate) fn claim_dispatch(
         }
     }
 
+    let origin = crate::origin::for_claim(
+        &tx,
+        &claim.agent_id,
+        claim.trigger_seq,
+        &input.coalesced_seqs,
+    )?;
+    // Refused rather than silently downgraded, so the dispatcher prepares a talk workspace and a
+    // dispatcher that doesn't know the reason runs nothing.
+    if claim.permission_profile == PermissionProfile::WorktreeEdit
+        && !crate::delegation::may_work(&tx, &claim.agent_id, &claim.project_slug, origin.as_ref())?
+    {
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit talk-only claim_dispatch tx", &err))?;
+        return Ok(ClaimDispatchOutcome {
+            claimed: false,
+            reason: Some(TALK_ONLY_CLAIM_REASON.to_string()),
+            route: None,
+            run: None,
+        });
+    }
+
     let route_id = match acquire_route_slot(&tx, &claim, &now)? {
         RouteClaimSlot::Acquired(id) => id,
         RouteClaimSlot::Busy(route) => {
@@ -1133,12 +1155,6 @@ pub(crate) fn claim_dispatch(
         }
     };
 
-    let origin = crate::origin::for_claim(
-        &tx,
-        &claim.agent_id,
-        claim.trigger_seq,
-        &input.coalesced_seqs,
-    )?;
     let origin_json = crate::origin::encode(origin.as_ref())?;
 
     let run_id = format!("drun-{}", Uuid::new_v4());
@@ -1209,6 +1225,17 @@ pub(crate) fn update_dispatch_run_workspace(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         && !existing_run.agent_id.eq_ignore_ascii_case(expected)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+
+    if input.permission_profile == PermissionProfile::WorktreeEdit
+        && !crate::delegation::may_work(
+            &tx,
+            &existing_run.agent_id,
+            &existing_run.project_slug,
+            existing_run.origin.as_ref(),
+        )?
     {
         return Err(BridgeError::Forbidden);
     }

@@ -204,6 +204,7 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
             patch(dispatch::update_project_settings),
         )
         .route("/api/dispatch/pause", post(dispatch::set_dispatch_paused))
+        .route("/api/dispatch/cursor", post(dispatch::set_dispatch_cursor))
         .route("/api/dispatch/waiters", get(dispatch::list_waiters))
         .route("/api/dispatch/routes", get(dispatch::list_routes))
         .route(

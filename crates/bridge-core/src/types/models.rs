@@ -708,6 +708,8 @@ pub enum HubEvent {
         /// Trust classification (`hub_measured`, `hypothesis`, or `checklist`).
         source: crate::goal::GoalEvidenceSource,
     },
+    /// Global dispatcher pause/resume control changed.
+    DispatchControlUpdated(DispatchControl),
 }
 
 impl HubEvent {
@@ -735,6 +737,7 @@ impl HubEvent {
             Self::GoalUpdated { .. } => "goal_updated",
             Self::GoalDeleted { .. } => "goal_deleted",
             Self::GoalEvidenceRecorded { .. } => "goal_evidence_recorded",
+            Self::DispatchControlUpdated(_) => "dispatch_control_updated",
         }
     }
 
@@ -759,7 +762,9 @@ impl HubEvent {
             Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
             Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
-            Self::ReviewSubmitted(_) | Self::AgentUpdated(_) => None,
+            Self::ReviewSubmitted(_) | Self::AgentUpdated(_) | Self::DispatchControlUpdated(_) => {
+                None
+            }
         }
     }
 }
@@ -1040,6 +1045,10 @@ pub struct DispatchControl {
     /// Operator handle that last toggled pause state, if any.
     #[serde(default)]
     pub updated_by: Option<String>,
+    /// Persisted high-water message `seq` processed by the dispatcher, so messages sent while
+    /// paused or across Hub restarts are never silently dropped.
+    #[serde(default)]
+    pub cursor_seq: Option<i64>,
 }
 
 /// Result of an atomic record-first [`crate::BridgeStore::claim_dispatch`] attempt.

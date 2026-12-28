@@ -1216,3 +1216,161 @@ async fn runner_post_claim_rotation_and_setup_failure_sync_workspace_to_hub() ->
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn messages_sent_while_paused_or_across_dispatcher_restart_are_guaranteed_delivered()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+
+    let post_human = |channel: &str, body: &str| PostMessage {
+        project_slug: "penny".to_string(),
+        channel: channel.to_string(),
+        author_id: "zane".to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Admin),
+        body: body.to_string(),
+        mentions: vec!["opus-mac".to_string()],
+        source: MessageSource::Web,
+        external_ref: None,
+    };
+
+    // Seed a historical message BEFORE the dispatcher has ever run (must NOT be replayed on first boot).
+    let historical = server
+        .store
+        .post_message(post_human("general", "@opus-mac ancient message"))
+        .await?;
+
+    // 1. Start live runner #1 (continuous SSE + polling, no since_seq override).
+    let runner1 = Arc::new(DispatcherRunner::with_tokens_and_drivers(
+        make_test_config(&server.base_url, 4),
+        &admin_tok,
+        &agent_tokens,
+        &drivers,
+        false,
+    )?);
+    let (stop1_tx, stop1_rx) = tokio::sync::watch::channel(false);
+    let handle1 = {
+        let r = Arc::clone(&runner1);
+        tokio::spawn(async move { r.run_until_shutdown(RunOptions::default(), stop1_rx).await })
+    };
+    // Wait until runner #1 persists its initial baseline cursor.
+    for _ in 0..40 {
+        if server.store.get_dispatch_control().await?.cursor_seq == Some(historical.seq) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        server.store.get_dispatch_control().await?.cursor_seq,
+        Some(historical.seq)
+    );
+    assert_eq!(mock.recorded_calls().len(), 0);
+
+    // 2. Pause dispatch globally, then send a message while paused.
+    server
+        .post_expect_json(
+            "/api/dispatch/pause",
+            Some(&admin_tok),
+            json!({ "paused": true }),
+            reqwest::StatusCode::OK,
+        )
+        .await?;
+    let m_paused = server
+        .store
+        .post_message(post_human("general", "@opus-mac sent while paused"))
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(mock.recorded_calls().len(), 0);
+    // Persisted cursor MUST stay frozen before m_paused!
+    assert_eq!(
+        server.store.get_dispatch_control().await?.cursor_seq,
+        Some(historical.seq)
+    );
+
+    // 3. Shut down runner #1 (simulating Hub deploy restart during pause) and post another message
+    //    while completely offline in a different channel so both dispatch independently.
+    let _ = stop1_tx.send(true);
+    handle1.await??;
+    let m_offline = server
+        .store
+        .post_message(post_human("reviews", "@opus-mac sent while restarting #99"))
+        .await?;
+
+    // 4. Start brand-new runner #2 with since_seq = None (resumes from persisted cursor_seq),
+    //    then unpause globally — BOTH m_paused and m_offline MUST deliver immediately via SSE!
+    let runner2 = Arc::new(DispatcherRunner::with_tokens_and_drivers(
+        make_test_config(&server.base_url, 4),
+        &admin_tok,
+        &agent_tokens,
+        &drivers,
+        false,
+    )?);
+    let (stop2_tx, stop2_rx) = tokio::sync::watch::channel(false);
+    let handle2 = {
+        let r = Arc::clone(&runner2);
+        tokio::spawn(async move { r.run_until_shutdown(RunOptions::default(), stop2_rx).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(mock.recorded_calls().len(), 0);
+
+    server
+        .post_expect_json(
+            "/api/dispatch/pause",
+            Some(&admin_tok),
+            json!({ "paused": false }),
+            reqwest::StatusCode::OK,
+        )
+        .await?;
+    for _ in 0..60 {
+        if mock.recorded_calls().len() >= 2
+            && server.store.get_dispatch_control().await?.cursor_seq == Some(m_offline.seq)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let _ = stop2_tx.send(true);
+    handle2.await??;
+
+    let calls = mock.recorded_calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected both paused and offline messages delivered"
+    );
+    let runs = server
+        .store
+        .list_dispatch_runs(Some("penny"), Some("opus-mac"), 10)
+        .await?;
+    let seqs: Vec<i64> = runs.iter().map(|r| r.trigger_seq).collect();
+    assert!(
+        seqs.contains(&m_paused.seq),
+        "missed paused message: {seqs:?}"
+    );
+    assert!(
+        seqs.contains(&m_offline.seq),
+        "missed offline message: {seqs:?}"
+    );
+    assert!(
+        !seqs.contains(&historical.seq),
+        "replayed historical message: {seqs:?}"
+    );
+    assert_eq!(
+        server.store.get_dispatch_control().await?.cursor_seq,
+        Some(m_offline.seq)
+    );
+    Ok(())
+}

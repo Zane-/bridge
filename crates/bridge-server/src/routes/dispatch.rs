@@ -206,6 +206,23 @@ pub async fn set_dispatch_paused(
     Ok(Json(control))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetDispatchCursorRequest {
+    pub cursor_seq: i64,
+}
+
+/// `POST /api/dispatch/cursor` (authenticated write; persists dispatcher high-water cursor)
+pub async fn set_dispatch_cursor(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<SetDispatchCursorRequest>,
+) -> ApiResult<Json<DispatchControl>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let control = state.store.set_dispatch_cursor(body.cursor_seq).await?;
+    Ok(Json(control))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct WaitersQuery {
     #[serde(default)]

@@ -72,6 +72,7 @@ struct PendingTrigger {
 #[derive(Debug, Default)]
 struct ScopeQueueState {
     running: bool,
+    active_seq: Option<i64>,
     pending: Option<PendingTrigger>,
 }
 
@@ -382,6 +383,22 @@ pub struct DispatcherRunner {
     dry_run: bool,
 }
 
+struct CursorState {
+    poll: i64,
+    persisted: i64,
+    seen_sse: BTreeSet<i64>,
+}
+
+impl CursorState {
+    const fn new(start: i64) -> Self {
+        Self {
+            poll: start,
+            persisted: start,
+            seen_sse: BTreeSet::new(),
+        }
+    }
+}
+
 impl DispatcherRunner {
     /// Constructs a [`DispatcherRunner`] from `config`, reading configured bearer token files.
     ///
@@ -530,30 +547,15 @@ impl DispatcherRunner {
             );
         }
 
-        if !self.dry_run {
-            let retired = self
-                .hub
-                .retire_stale_runs(Some(&self.worker_id), None)
-                .await
-                .unwrap_or_else(|err| {
-                    warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
-                    0
-                });
-            if retired > 0 {
-                info!(worker_id = %self.worker_id, retired, "retired stale in-flight dispatch runs");
-            }
-        }
+        self.retire_stale_at_startup().await;
 
-        let mut poll_cursor = match opts.since_seq {
-            Some(seq) => seq,
-            None => self.fetch_latest_seq().await?,
-        };
-        let mut seen_sse_seqs: BTreeSet<i64> = BTreeSet::new();
+        let mut cursor = CursorState::new(self.resolve_start_cursor(opts.since_seq).await?);
+        let (requeue_tx, mut requeue_rx) = mpsc::unbounded_channel::<i64>();
         info!(
             worker_id = %self.worker_id,
             hub = %initial.config.hub_url,
             dry_run = self.dry_run,
-            start_cursor = poll_cursor,
+            start_cursor = cursor.poll,
             agents = initial.agents.len(),
             "bridge dispatcher ready"
         );
@@ -561,26 +563,35 @@ impl DispatcherRunner {
         let mut tasks = JoinSet::new();
         if opts.once {
             let (stats, _) = self
-                .poll_since(&mut poll_cursor, &mut seen_sse_seqs, &mut tasks)
+                .poll_since(&mut cursor, &mut tasks, &requeue_tx)
                 .await?;
-            drain_tasks(&mut tasks).await;
+            self.finish_shutdown(&mut tasks, &mut requeue_rx, &mut cursor)
+                .await;
             return Ok(stats);
         }
 
         let (tx, mut rx) = mpsc::channel::<SseSignal>(256);
         let sse_handle = spawn_sse_reconnect_loop(self.hub.clone(), tx);
 
-        let mut current_poll_secs = initial.config.poll_interval_secs.max(3);
-        let mut ticker = tokio::time::interval(Duration::from_secs(current_poll_secs));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+        // Immediately catch up any messages posted while paused or across a Hub restart.
         let mut totals = DispatchStats::default();
+        self.poll_and_accumulate(
+            "startup catch-up",
+            &mut cursor,
+            &mut tasks,
+            &requeue_tx,
+            &mut totals,
+        )
+        .await;
+
+        let mut current_poll_secs = initial.config.poll_interval_secs.max(3);
+        let mut ticker = make_poll_ticker(current_poll_secs);
+
         loop {
             let desired_poll_secs = self.current_snapshot().config.poll_interval_secs.max(3);
             if desired_poll_secs != current_poll_secs {
                 current_poll_secs = desired_poll_secs;
-                ticker = tokio::time::interval(Duration::from_secs(current_poll_secs));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker = make_poll_ticker(current_poll_secs);
             }
             if *shutdown_rx.borrow() {
                 info!(worker_id = %self.worker_id, "shutting down bridge dispatcher");
@@ -593,44 +604,189 @@ impl DispatcherRunner {
                         break;
                     }
                 }
+                Some(seq) = requeue_rx.recv() => {
+                    self.rewind_cursor_for_seq(seq, &mut cursor).await;
+                }
                 Some(signal) = rx.recv() => {
-                    match signal {
-                        SseSignal::Event(ev) => {
-                            if let HubEvent::MessagePosted(msg) = *ev
-                                && msg.seq > poll_cursor
-                                && seen_sse_seqs.insert(msg.seq)
-                            {
-                                // Never advance `poll_cursor` from SSE: if messages were missed across
-                                // a disconnect, the contiguous catch-up poll must still observe them,
-                                // while `seen_sse_seqs` + Hub `already_claimed` prevent duplicates.
-                                totals.accumulate(&self.handle_message(&msg, &mut tasks).await);
-                            }
-                        }
-                        SseSignal::Reconnected => {
-                            match self.poll_since(&mut poll_cursor, &mut seen_sse_seqs, &mut tasks).await {
-                                Ok((stats, _)) => totals.accumulate(&stats),
-                                Err(err) => warn!(error = %err, "post-reconnect catch-up poll failed"),
-                            }
-                        }
-                    }
+                    self.handle_sse_signal(signal, &mut cursor, &mut tasks, &requeue_tx, &mut totals).await;
                 }
                 _ = ticker.tick() => {
-                    match self.poll_since(&mut poll_cursor, &mut seen_sse_seqs, &mut tasks).await {
-                        Ok((stats, _)) => totals.accumulate(&stats),
-                        Err(err) => warn!(error = %err, "dispatcher catch-up poll failed"),
-                    }
+                    self.poll_and_accumulate("dispatcher catch-up", &mut cursor, &mut tasks, &requeue_tx, &mut totals).await;
                 }
                 Some(res) = tasks.join_next(), if !tasks.is_empty() => {
                     if let Err(err) = res {
                         warn!(error = %err, "dispatch turn task failed");
                     }
+                    self.sync_persisted_cursor(&mut cursor).await;
                 }
             }
         }
 
         sse_handle.abort();
-        drain_tasks(&mut tasks).await;
+        self.finish_shutdown(&mut tasks, &mut requeue_rx, &mut cursor)
+            .await;
         Ok(totals)
+    }
+
+    async fn finish_shutdown(
+        &self,
+        tasks: &mut JoinSet<()>,
+        requeue_rx: &mut mpsc::UnboundedReceiver<i64>,
+        cursor: &mut CursorState,
+    ) {
+        drain_tasks(tasks).await;
+        while let Ok(seq) = requeue_rx.try_recv() {
+            self.rewind_cursor_for_seq(seq, cursor).await;
+        }
+        self.sync_persisted_cursor(cursor).await;
+    }
+
+    async fn retire_stale_at_startup(&self) {
+        if self.dry_run {
+            return;
+        }
+        let retired = self
+            .hub
+            .retire_stale_runs(Some(&self.worker_id), None)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
+                0
+            });
+        if retired > 0 {
+            info!(
+                worker_id = %self.worker_id,
+                retired,
+                "retired stale in-flight dispatch runs"
+            );
+        }
+    }
+
+    async fn poll_and_accumulate(
+        &self,
+        label: &str,
+        cursor: &mut CursorState,
+        tasks: &mut JoinSet<()>,
+        requeue_tx: &mpsc::UnboundedSender<i64>,
+        totals: &mut DispatchStats,
+    ) {
+        match self.poll_since(cursor, tasks, requeue_tx).await {
+            Ok((stats, _)) => totals.accumulate(&stats),
+            Err(err) => warn!(error = %err, "{label} poll failed"),
+        }
+    }
+
+    async fn resolve_start_cursor(&self, explicit_since: Option<i64>) -> Result<i64> {
+        if let Some(seq) = explicit_since {
+            return Ok(seq);
+        }
+        if let Ok(hub_snap) = self.hub.get_dispatch_status(None).await
+            && let Some(saved) = hub_snap.control.cursor_seq
+        {
+            return Ok(saved);
+        }
+        // First-ever run on a DB with no saved cursor: start from current head so historical chat
+        // is never replayed, and persist the baseline cursor so subsequent restarts catch up.
+        let latest = self.fetch_latest_seq().await?;
+        if !self.dry_run
+            && let Err(err) = self.hub.set_dispatch_cursor(latest).await
+        {
+            warn!(error = %err, cursor = latest, "failed to persist initial dispatch cursor");
+        }
+        Ok(latest)
+    }
+
+    async fn safe_persisted_cursor(&self, poll_cursor: i64) -> i64 {
+        let guard = self.scopes.lock().await;
+        let min_inflight = guard
+            .values()
+            .flat_map(|s| {
+                s.active_seq
+                    .into_iter()
+                    .chain(s.pending.as_ref().map(|p| p.message.seq))
+            })
+            .min();
+        match min_inflight {
+            Some(seq) => poll_cursor.min(seq.saturating_sub(1)),
+            None => poll_cursor,
+        }
+    }
+
+    async fn sync_persisted_cursor(&self, cursor: &mut CursorState) {
+        if self.dry_run {
+            return;
+        }
+        let safe = self.safe_persisted_cursor(cursor.poll).await;
+        if safe == cursor.persisted {
+            return;
+        }
+        match self.hub.set_dispatch_cursor(safe).await {
+            Ok(_) => cursor.persisted = safe,
+            Err(err) => warn!(error = %err, cursor = safe, "failed to persist dispatch cursor"),
+        }
+    }
+
+    async fn rewind_cursor_for_seq(&self, seq: i64, cursor: &mut CursorState) {
+        let target = seq.saturating_sub(1);
+        cursor.seen_sse.retain(|&s| s < seq);
+        if target < cursor.poll {
+            cursor.poll = target;
+        }
+        if target < cursor.persisted && !self.dry_run {
+            match self.hub.set_dispatch_cursor(target).await {
+                Ok(_) => cursor.persisted = target,
+                Err(err) => {
+                    warn!(error = %err, cursor = target, "failed to persist rewound dispatch cursor");
+                }
+            }
+        }
+    }
+
+    async fn handle_sse_signal(
+        &self,
+        signal: SseSignal,
+        cursor: &mut CursorState,
+        tasks: &mut JoinSet<()>,
+        requeue_tx: &mpsc::UnboundedSender<i64>,
+        totals: &mut DispatchStats,
+    ) {
+        match signal {
+            SseSignal::Event(ev) => match *ev {
+                HubEvent::MessagePosted(msg) => {
+                    if msg.seq > cursor.poll && !cursor.seen_sse.contains(&msg.seq) {
+                        // Never advance `cursor.poll` from SSE, and only record `seen_sse`
+                        // when not deferred (paused / transient status error) so catch-up polling
+                        // guarantees delivery once unpaused or reconnected.
+                        let outcome = self.handle_message(&msg, tasks, requeue_tx).await;
+                        totals.accumulate(&outcome.stats);
+                        if !outcome.deferred {
+                            cursor.seen_sse.insert(msg.seq);
+                        }
+                    }
+                }
+                HubEvent::DispatchControlUpdated(ctrl) if !ctrl.paused => {
+                    self.poll_and_accumulate(
+                        "post-unpause catch-up",
+                        cursor,
+                        tasks,
+                        requeue_tx,
+                        totals,
+                    )
+                    .await;
+                }
+                _ => {}
+            },
+            SseSignal::Reconnected => {
+                self.poll_and_accumulate(
+                    "post-reconnect catch-up",
+                    cursor,
+                    tasks,
+                    requeue_tx,
+                    totals,
+                )
+                .await;
+            }
+        }
     }
 
     async fn fetch_latest_seq(&self) -> Result<i64> {
@@ -640,53 +796,105 @@ impl DispatcherRunner {
 
     async fn poll_since(
         &self,
-        poll_cursor: &mut i64,
-        seen_sse_seqs: &mut BTreeSet<i64>,
+        cursor: &mut CursorState,
         tasks: &mut JoinSet<()>,
+        requeue_tx: &mpsc::UnboundedSender<i64>,
     ) -> Result<(DispatchStats, usize)> {
-        let messages = self
-            .hub
-            .read_messages(None, None, Some(*poll_cursor), 100)
-            .await?;
-        let count = messages.len();
+        let hub_snap = self.hub.get_dispatch_status(None).await?;
+        if hub_snap.control.paused && !self.dry_run {
+            // Freeze cursor while globally paused so every message sent during pause is delivered
+            // automatically once resumed (even across a Hub restart).
+            return Ok((DispatchStats::default(), 0));
+        }
+
+        let mut total_count = 0;
         let mut stats = DispatchStats::default();
-        for msg in &messages {
-            if msg.seq > *poll_cursor {
-                *poll_cursor = msg.seq;
-                if !seen_sse_seqs.remove(&msg.seq) {
-                    let s = self.handle_message(msg, tasks).await;
-                    stats.accumulate(&s);
+        for _ in 0..10 {
+            let messages = self
+                .hub
+                .read_messages(None, None, Some(cursor.poll), 100)
+                .await?;
+            let batch_len = messages.len();
+            total_count += batch_len;
+            let mut deferred = false;
+            for msg in &messages {
+                if msg.seq > cursor.poll {
+                    if cursor.seen_sse.remove(&msg.seq) {
+                        cursor.poll = msg.seq;
+                    } else {
+                        let outcome = self
+                            .handle_message_with_status(msg, &hub_snap, tasks, requeue_tx)
+                            .await;
+                        stats.accumulate(&outcome.stats);
+                        if outcome.deferred {
+                            deferred = true;
+                            break;
+                        }
+                        cursor.poll = msg.seq;
+                    }
                 }
             }
+            if deferred || batch_len < 100 {
+                break;
+            }
         }
-        seen_sse_seqs.retain(|&seq| seq > *poll_cursor);
-        Ok((stats, count))
+        cursor.seen_sse.retain(|&seq| seq > cursor.poll);
+        self.sync_persisted_cursor(cursor).await;
+        Ok((stats, total_count))
     }
 
-    async fn handle_message(&self, msg: &Message, tasks: &mut JoinSet<()>) -> DispatchStats {
+    async fn handle_message(
+        &self,
+        msg: &Message,
+        tasks: &mut JoinSet<()>,
+        requeue_tx: &mpsc::UnboundedSender<i64>,
+    ) -> HandleMessageOutcome {
+        let hub_snap = match self.hub.get_dispatch_status(None).await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(error = %err, seq = msg.seq, "deferring message: failed to query dispatch status");
+                return HandleMessageOutcome::deferred();
+            }
+        };
+        if hub_snap.control.paused && !self.dry_run {
+            info!(
+                seq = msg.seq,
+                "dispatcher paused globally; deferring message until resumed"
+            );
+            return HandleMessageOutcome::deferred();
+        }
+        self.handle_message_with_status(msg, &hub_snap, tasks, requeue_tx)
+            .await
+    }
+
+    async fn handle_message_with_status(
+        &self,
+        msg: &Message,
+        hub_snap: &crate::hub_client::DispatchSnapshot,
+        tasks: &mut JoinSet<()>,
+        requeue_tx: &mpsc::UnboundedSender<i64>,
+    ) -> HandleMessageOutcome {
         let mut stats = DispatchStats::default();
         let snap = self.current_snapshot();
         if !snap.config.enabled && !self.dry_run {
-            return stats;
+            return HandleMessageOutcome::processed(stats);
         }
         let Some(proj_cfg) = snap.config.projects.get(&msg.project_slug) else {
-            return stats;
+            return HandleMessageOutcome::processed(stats);
         };
         if !proj_cfg.enabled && !self.dry_run {
-            return stats;
+            return HandleMessageOutcome::processed(stats);
         }
         let cwd = DispatchConfig::expand_tilde(&proj_cfg.cwd);
 
-        let (live_overrides, project_overrides) =
-            self.hub.get_dispatch_status(None).await.map_or_else(
-                |_| (Vec::new(), Vec::new()),
-                |s| (s.agent_settings, s.project_settings),
-            );
-        let policy =
-            EffectiveProjectPolicy::resolve(proj_cfg, &msg.project_slug, &project_overrides);
+        let policy = EffectiveProjectPolicy::resolve(
+            proj_cfg,
+            &msg.project_slug,
+            &hub_snap.project_settings,
+        );
         if !policy.enabled && !self.dry_run {
             debug!(project = %msg.project_slug, seq = msg.seq, "project paused by live settings");
-            return stats;
+            return HandleMessageOutcome::processed(stats);
         }
 
         let effective: Vec<_> = snap
@@ -695,19 +903,17 @@ impl DispatcherRunner {
             .map(|agent| {
                 (
                     agent,
-                    effective_agent_config(&agent.config, &live_overrides),
+                    effective_agent_config(&agent.config, &hub_snap.agent_settings),
                 )
             })
             .filter(|(_, cfg)| cfg.enabled || self.dry_run)
             .filter(|(_, cfg)| policy.allows_agent(&cfg.agent_id))
             .collect();
-        // Agents that could actually take a turn on this project.
         let roster: Vec<String> = effective
             .iter()
             .filter(|(_, cfg)| cfg.allows_project(&msg.project_slug))
             .map(|(_, cfg)| cfg.agent_id.trim().to_string())
             .collect();
-        // The lead only applies when it is one of them; otherwise `@all` fans out as before.
         let lead = policy
             .lead_agent
             .as_deref()
@@ -757,6 +963,7 @@ impl DispatcherRunner {
                         &policy,
                         &cwd,
                         tasks,
+                        requeue_tx,
                         &mut stats,
                     )
                     .await;
@@ -764,7 +971,7 @@ impl DispatcherRunner {
             }
         }
 
-        stats
+        HandleMessageOutcome::processed(stats)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -778,6 +985,7 @@ impl DispatcherRunner {
         policy: &EffectiveProjectPolicy,
         cwd: &Path,
         tasks: &mut JoinSet<()>,
+        requeue_tx: &mpsc::UnboundedSender<i64>,
         stats: &mut DispatchStats,
     ) {
         let caps = agent.driver.capabilities();
@@ -850,6 +1058,7 @@ impl DispatcherRunner {
                 None
             } else {
                 entry.running = true;
+                entry.active_seq = Some(trigger.message.seq);
                 Some(trigger)
             }
         };
@@ -865,6 +1074,7 @@ impl DispatcherRunner {
         let worker_id = self.worker_id.clone();
         let cwd_clone = cwd.to_path_buf();
         let wt_root = self.worktree_root.clone();
+        let requeue_clone = requeue_tx.clone();
         tasks.spawn(async move {
             run_scope_loop(
                 agent_clone,
@@ -874,10 +1084,50 @@ impl DispatcherRunner {
                 worker_id,
                 cwd_clone,
                 wt_root,
+                requeue_clone,
             )
             .await;
         });
     }
+}
+
+struct HandleMessageOutcome {
+    stats: DispatchStats,
+    deferred: bool,
+}
+
+impl HandleMessageOutcome {
+    const fn processed(stats: DispatchStats) -> Self {
+        Self {
+            stats,
+            deferred: false,
+        }
+    }
+
+    fn deferred() -> Self {
+        Self {
+            stats: DispatchStats::default(),
+            deferred: true,
+        }
+    }
+}
+
+fn make_poll_ticker(poll_secs: u64) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(Duration::from_secs(poll_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerOutcome {
+    Done,
+    Requeue,
+}
+
+enum PermitWaitResult {
+    Ready(crate::hub_client::DispatchSnapshot, DynamicPermit),
+    Skip,
+    Requeue,
 }
 
 impl DispatchStats {
@@ -940,6 +1190,7 @@ async fn drain_tasks(tasks: &mut JoinSet<()>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_scope_loop(
     agent: Arc<AgentRuntimeHandle>,
     scopes: ScopeQueueMap,
@@ -948,17 +1199,34 @@ async fn run_scope_loop(
     worker_id: String,
     cwd: PathBuf,
     worktree_root: PathBuf,
+    requeue_tx: mpsc::UnboundedSender<i64>,
 ) {
     let mut current = Some(first_trigger);
     while let Some(trigger) = current {
-        execute_single_trigger(&agent, &trigger, &worker_id, &cwd, &worktree_root).await;
+        let outcome =
+            execute_single_trigger(&agent, &trigger, &worker_id, &cwd, &worktree_root).await;
 
         let mut guard = scopes.lock().await;
+        if outcome == TriggerOutcome::Requeue {
+            let mut min_seq = trigger.message.seq;
+            if let Some(state) = guard.get_mut(&scope_map_key) {
+                if let Some(pending) = state.pending.take() {
+                    min_seq = min_seq.min(pending.message.seq);
+                }
+                state.running = false;
+                state.active_seq = None;
+            }
+            drop(guard);
+            let _ = requeue_tx.send(min_seq);
+            return;
+        }
         if let Some(state) = guard.get_mut(&scope_map_key) {
             if let Some(next) = state.pending.take() {
+                state.active_seq = Some(next.message.seq);
                 current = Some(next);
             } else {
                 state.running = false;
+                state.active_seq = None;
                 current = None;
             }
         } else {
@@ -1146,7 +1414,7 @@ async fn execute_single_trigger(
     worker_id: &str,
     cwd: &Path,
     worktree_root: &Path,
-) {
+) -> TriggerOutcome {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let scope = &trigger.scope;
@@ -1154,8 +1422,10 @@ async fn execute_single_trigger(
     // 1. Check Hub pause switch and acquire per-agent concurrency permit while looping cleanly
     //    across any interactive waiter grace windows (releasing the permit before sleeping so
     //    queued turns never drop messages when a waiter ends mid-queue or renews grace).
-    let Some((snapshot, _permit)) = acquire_permit_after_waiters(agent, trigger).await else {
-        return;
+    let (snapshot, _permit) = match acquire_permit_after_waiters(agent, trigger).await {
+        PermitWaitResult::Ready(s, p) => (s, p),
+        PermitWaitResult::Skip => return TriggerOutcome::Done,
+        PermitWaitResult::Requeue => return TriggerOutcome::Requeue,
     };
     let effective = effective_agent_config(&agent.config, &snapshot.agent_settings);
     if !effective.enabled || !effective.allows_project(project_slug) {
@@ -1164,7 +1434,7 @@ async fn execute_single_trigger(
             project = %project_slug,
             "agent disabled or project removed in live dispatch settings; skipping"
         );
-        return;
+        return TriggerOutcome::Done;
     }
     let now = now_utc();
 
@@ -1179,12 +1449,12 @@ async fn execute_single_trigger(
                     cap = effective.daily_turn_cap,
                     "daily turn cap reached; skipping dispatch"
                 );
-                return;
+                return TriggerOutcome::Done;
             }
             Ok(_) => {}
             Err(err) => {
-                warn!(agent = %agent_id, error = %err, "daily turn count check failed; refusing to dispatch");
-                return;
+                warn!(agent = %agent_id, error = %err, "daily turn count check failed; requeuing dispatch");
+                return TriggerOutcome::Requeue;
             }
         }
     }
@@ -1214,7 +1484,7 @@ async fn execute_single_trigger(
                         )
                         .await;
                 }
-                return;
+                return TriggerOutcome::Done;
             }
             RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
         };
@@ -1258,21 +1528,27 @@ async fn execute_single_trigger(
     let outcome = match agent.client.claim_dispatch(&claim).await {
         Ok(o) => o,
         Err(err) => {
-            warn!(agent = %agent_id, error = %err, "claim_dispatch HTTP call failed");
-            return;
+            warn!(agent = %agent_id, error = %err, "claim_dispatch HTTP call failed; requeuing");
+            return TriggerOutcome::Requeue;
         }
     };
     if !outcome.claimed {
+        let should_requeue = matches!(outcome.reason.as_deref(), Some("paused" | "route_working"));
         debug!(
             agent = %agent_id,
             seq = trigger.message.seq,
             reason = ?outcome.reason,
+            requeue = should_requeue,
             "dispatch claim declined by Hub"
         );
-        return;
+        return if should_requeue {
+            TriggerOutcome::Requeue
+        } else {
+            TriggerOutcome::Done
+        };
     }
     let (Some(mut route), Some(run)) = (outcome.route, outcome.run) else {
-        return;
+        return TriggerOutcome::Done;
     };
 
     // 5b. Now that we exclusively own this route, fetch project metadata and provision/rotate
@@ -1640,17 +1916,19 @@ async fn execute_single_trigger(
     if let Err(err) = agent.client.complete_dispatch_run(&completion).await {
         warn!(agent = %agent_id, error = %err, "failed to report dispatch run completion to Hub");
     }
+    TriggerOutcome::Done
 }
 
 const MAX_GRACE_WINDOW_RETRIES: usize = 6;
 
 /// Loops across interactive waiter grace windows (releasing any concurrency permit before
-/// sleeping), standing down ONLY when a live `Active` waiter is connected, the global pause
-/// switch is set, or the agent has already acknowledged/replied to the triggering message.
+/// sleeping), standing down ONLY when a live `Active` waiter is connected or the agent has
+/// already acknowledged/replied to the triggering message. Returns `Requeue` when globally paused
+/// or on transient HTTP failures so the triggering message is never dropped.
 async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
-) -> Option<(crate::hub_client::DispatchSnapshot, DynamicPermit)> {
+) -> PermitWaitResult {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let channel = &trigger.message.channel;
@@ -1659,13 +1937,13 @@ async fn acquire_permit_after_waiters(
         let snapshot = match agent.client.get_dispatch_status(Some(agent_id)).await {
             Ok(s) => s,
             Err(err) => {
-                warn!(agent = %agent_id, error = %err, "failed to query dispatch status");
-                return None;
+                warn!(agent = %agent_id, error = %err, "failed to query dispatch status; requeuing");
+                return PermitWaitResult::Requeue;
             }
         };
         if snapshot.control.paused {
-            info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; skipping");
-            return None;
+            info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; deferring for replay");
+            return PermitWaitResult::Requeue;
         }
 
         let now = now_utc();
@@ -1677,16 +1955,16 @@ async fn acquire_permit_after_waiters(
                     channel = %channel,
                     "interactive bridge_wait listener actively connected; standing down"
                 );
-                return None;
+                return PermitWaitResult::Skip;
             }
             WaiterStandDown::GraceWindow { until } => {
                 if attempt == MAX_GRACE_WINDOW_RETRIES {
                     warn!(agent = %agent_id, seq = trigger.message.seq, "waiter grace retry cap reached; standing down");
-                    return None;
+                    return PermitWaitResult::Skip;
                 }
                 sleep_through_grace(agent_id, trigger.message.seq, now, until).await;
                 if message_already_handled_by_agent(agent, trigger).await {
-                    return None;
+                    return PermitWaitResult::Skip;
                 }
                 continue;
             }
@@ -1700,42 +1978,42 @@ async fn acquire_permit_after_waiters(
         let fresh = match agent.client.get_dispatch_status(Some(agent_id)).await {
             Ok(s) => s,
             Err(err) => {
-                warn!(agent = %agent_id, error = %err, "post-permit dispatch status check failed");
-                return None;
+                warn!(agent = %agent_id, error = %err, "post-permit dispatch status check failed; requeuing");
+                return PermitWaitResult::Requeue;
             }
         };
         if fresh.control.paused {
-            info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused while queued; skipping");
-            return None;
+            info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused while queued; deferring for replay");
+            return PermitWaitResult::Requeue;
         }
 
         let post_now = now_utc();
         match evaluate_waiter_standdown(&fresh.waiters, agent_id, project_slug, channel, post_now) {
             WaiterStandDown::None => {
                 if attempt > 0 && message_already_handled_by_agent(agent, trigger).await {
-                    return None;
+                    return PermitWaitResult::Skip;
                 }
-                return Some((fresh, permit));
+                return PermitWaitResult::Ready(fresh, permit);
             }
             WaiterStandDown::Active => {
                 info!(agent = %agent_id, seq = trigger.message.seq, "active interactive waiter appeared while queued; standing down");
-                return None;
+                return PermitWaitResult::Skip;
             }
             WaiterStandDown::GraceWindow { until } => {
                 // Release the concurrency permit BEFORE sleeping so other scopes are never blocked.
                 drop(permit);
                 if attempt == MAX_GRACE_WINDOW_RETRIES {
                     warn!(agent = %agent_id, seq = trigger.message.seq, "post-permit waiter grace retry cap reached; standing down");
-                    return None;
+                    return PermitWaitResult::Skip;
                 }
                 sleep_through_grace(agent_id, trigger.message.seq, post_now, until).await;
                 if message_already_handled_by_agent(agent, trigger).await {
-                    return None;
+                    return PermitWaitResult::Skip;
                 }
             }
         }
     }
-    None
+    PermitWaitResult::Skip
 }
 
 async fn sleep_through_grace(

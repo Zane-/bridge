@@ -1317,6 +1317,7 @@ pub trait BridgeStore: Send + Sync {
             paused: false,
             updated_at: crate::now_rfc3339(),
             updated_by: None,
+            cursor_seq: None,
         })
     }
 
@@ -1329,6 +1330,15 @@ pub trait BridgeStore: Send + Sync {
         let _ = (paused, updated_by);
         Err(crate::BridgeError::Storage(
             "set_dispatch_paused is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Persists the dispatcher's processed high-water message cursor so restarts and pauses
+    /// never silently drop messages.
+    async fn set_dispatch_cursor(&self, cursor_seq: i64) -> BridgeResult<DispatchControl> {
+        let _ = cursor_seq;
+        Err(crate::BridgeError::Storage(
+            "set_dispatch_cursor is not implemented for this store".to_string(),
         ))
     }
 

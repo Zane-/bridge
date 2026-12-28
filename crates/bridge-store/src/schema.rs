@@ -221,7 +221,8 @@ CREATE TABLE IF NOT EXISTS dispatch_control (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     paused INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
-    updated_by TEXT
+    updated_by TEXT,
+    cursor_seq INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS session_routes (
@@ -597,10 +598,24 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_session_route_columns(conn)?;
+    ensure_dispatch_control_columns(conn)?;
     ensure_dispatch_run_columns(conn)?;
     ensure_project_settings_columns(conn)?;
     ensure_token_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `dispatch_control` gains the persisted `cursor_seq` column.
+fn ensure_dispatch_control_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "dispatch_control")?;
+    if !columns.contains("cursor_seq") {
+        conn.execute(
+            "ALTER TABLE dispatch_control ADD COLUMN cursor_seq INTEGER",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_control.cursor_seq", &err))?;
+    }
     Ok(())
 }
 
@@ -1144,6 +1159,12 @@ mod tests {
         assert!(
             token_cols.contains("member_id"),
             "missing api_tokens.member_id"
+        );
+
+        let control_cols = table_columns(&conn, "dispatch_control").unwrap();
+        assert!(
+            control_cols.contains("cursor_seq"),
+            "missing dispatch_control.cursor_seq"
         );
     }
 }

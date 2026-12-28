@@ -886,7 +886,15 @@ impl BridgeStore for SqliteStore {
         updated_by: &str,
     ) -> BridgeResult<DispatchControl> {
         let actor = updated_by.to_string();
-        self.with_conn(move |conn| dispatch::set_dispatch_paused(conn, paused, &actor))
+        let control = self
+            .with_conn(move |conn| dispatch::set_dispatch_paused(conn, paused, &actor))
+            .await?;
+        self.emit(HubEvent::DispatchControlUpdated(control.clone()));
+        Ok(control)
+    }
+
+    async fn set_dispatch_cursor(&self, cursor_seq: i64) -> BridgeResult<DispatchControl> {
+        self.with_conn(move |conn| dispatch::set_dispatch_cursor(conn, cursor_seq))
             .await
     }
 

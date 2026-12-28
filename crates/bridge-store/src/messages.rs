@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole,
-    BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread,
-    GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent,
-    MessageSource, PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
-    extract_mentions, now_rfc3339, resolve_mentions_against_agents,
+    BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
+    ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead,
+    MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
+    WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -346,7 +346,7 @@ pub(crate) fn post_message(
     // (inserted in-transaction by internal store helpers); `autopilot:` / `autopilot-work:` /
     // `autopilot-health:` are reserved strictly for hub-authored `MessageSource::System` autopilot
     // posts so no external/agent caller can spoof worktree-edit wakeup or health-check
-    // classification.
+    // classification. `daily-report:` is reserved the same way so nobody can block a day's report.
     if let Some(raw_ref) = input.external_ref.as_deref() {
         let trimmed = raw_ref.trim_start();
         if trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX) {
@@ -374,10 +374,11 @@ pub(crate) fn post_message(
                 AUTOPILOT_EXTERNAL_REF_PREFIX,
                 AUTOPILOT_WORK_EXTERNAL_REF_PREFIX,
                 AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
+                DAILY_REPORT_EXTERNAL_REF_PREFIX,
             ] {
                 if trimmed.starts_with(prefix) {
                     return Err(BridgeError::InvalidInput(format!(
-                        "external_ref prefix '{prefix}' is reserved for Bridge autopilots"
+                        "external_ref prefix '{prefix}' is reserved for messages Bridge posts"
                     )));
                 }
             }

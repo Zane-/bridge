@@ -195,12 +195,13 @@ async fn mentions_in_titles_are_defanged_and_wakeup_refs_are_reserved() {
         .await
         .unwrap();
 
-    // A client cannot squat on reserved `wakeup:` or `autopilot*:` refs.
+    // A client cannot squat on reserved `wakeup:`, `autopilot*:` or `daily-report:` refs.
     for reserved_ref in [
         format!("wakeup:{}:{}", dependent.id, blocker.id),
         "autopilot:rule-1:creq:1".to_string(),
         "autopilot-work:rule-1:creq:1".to_string(),
         "autopilot-health:rule-1:sched:1".to_string(),
+        "daily-report:bridge:2026-12-28".to_string(),
     ] {
         let squat = store
             .post_message(bridge_core::PostMessage {

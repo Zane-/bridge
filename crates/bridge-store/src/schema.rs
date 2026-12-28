@@ -584,6 +584,45 @@ CREATE INDEX IF NOT EXISTS idx_goal_evidence_goal_created
 
 CREATE INDEX IF NOT EXISTS idx_goal_evidence_project_created
     ON goal_evidence (project_slug, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS goal_checkins (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    round_number INTEGER NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    trigger_ref TEXT NOT NULL,
+    thread_id TEXT,
+    message_seq INTEGER,
+    status TEXT NOT NULL DEFAULT 'awaiting_measurement',
+    target_sha TEXT,
+    verification_run_id TEXT,
+    expected_command_json TEXT NOT NULL DEFAULT '[]',
+    evidence_id TEXT,
+    baseline_value REAL,
+    previous_value REAL,
+    measured_value REAL,
+    delta REAL,
+    flat_streak INTEGER NOT NULL DEFAULT 0,
+    turns_used_today INTEGER NOT NULL DEFAULT 0,
+    daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+    regressed INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    decision_id TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_checkins_trigger
+    ON goal_checkins (goal_id, trigger_ref);
+
+CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_round
+    ON goal_checkins (goal_id, round_number DESC);
+
+CREATE INDEX IF NOT EXISTS idx_goal_checkins_pending_run
+    ON goal_checkins (verification_run_id)
+    WHERE status = 'awaiting_measurement';
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -602,7 +641,21 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_dispatch_run_columns(conn)?;
     ensure_project_settings_columns(conn)?;
     ensure_token_columns(conn)?;
+    ensure_goal_checkin_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `goals` gains the internal `checkin_reset_round` column for deterministic flat-streak resets.
+fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "goals")?;
+    if !columns.contains("checkin_reset_round") {
+        conn.execute(
+            "ALTER TABLE goals ADD COLUMN checkin_reset_round INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate goals.checkin_reset_round", &err))?;
+    }
     Ok(())
 }
 

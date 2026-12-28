@@ -8,6 +8,7 @@ pub mod error;
 pub mod files;
 pub mod github_repo;
 pub mod goal;
+pub mod goal_checkin;
 pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
@@ -59,6 +60,14 @@ pub use goal::{
     authorize_goal_create, authorize_goal_evidence, authorize_goal_update, compute_goal_progress,
     validate_finite_number, validate_numeric_bounds,
 };
+pub use goal_checkin::{
+    CheckinEvaluation, CreateGoalCheckin, DEFAULT_GOAL_CHECKINS_LIMIT, FinalizeGoalCheckin,
+    GOAL_CHECKIN_DAILY_SECS, GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
+    GoalCheckin, GoalCheckinHistory, GoalCheckinStatus, GoalCheckinTrigger, GoalStopReason,
+    MAX_GOAL_CHECKIN_SUMMARY_CHARS, MAX_GOAL_CHECKINS_LIMIT, evaluate_goal_checkin,
+    goal_observed_value, goal_target_met, is_metric_improvement, is_metric_regression,
+    parse_metric_from_log, validate_checkin_summary,
+};
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
     build_handoff_packet,
@@ -103,7 +112,7 @@ pub use store::{
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
-    rfc3339_after_secs_from,
+    rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
 };
 pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,

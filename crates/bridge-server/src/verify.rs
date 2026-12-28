@@ -205,6 +205,31 @@ async fn changed_paths(repo: &Path, base_branch: &str, sha: &str) -> Option<Vec<
     }
 }
 
+/// Resolves the full 40-char commit SHA at the tip of `base_branch` (refreshing
+/// `origin/<base_branch>` first when an `origin` remote exists).
+pub(crate) async fn resolve_default_branch_sha(
+    repo: &Path,
+    base_branch: &str,
+) -> Result<String, String> {
+    let base_ref = if git(repo, &["remote", "get-url", "origin"]).await.is_ok() {
+        let tracking = format!("refs/remotes/origin/{base_branch}");
+        let refspec = format!("+refs/heads/{base_branch}:{tracking}");
+        git(repo, &["fetch", "--no-tags", "--quiet", "origin", &refspec]).await?;
+        tracking
+    } else {
+        format!("refs/heads/{base_branch}")
+    };
+    let commit_ref = format!("{base_ref}^{{commit}}");
+    let sha = git_stdout(repo, &["rev-parse", "--verify", &commit_ref]).await?;
+    let trimmed = sha.trim().to_ascii_lowercase();
+    if !is_full_commit_sha(&trimmed) {
+        return Err(format!(
+            "resolved invalid commit SHA '{trimmed}' for {base_ref}"
+        ));
+    }
+    Ok(trimmed)
+}
+
 async fn diff_against_base(
     repo: &Path,
     base_branch: &str,

@@ -1294,6 +1294,15 @@ fn ensure_session_route_columns(conn: &Connection) -> BridgeResult<()> {
         )
         .map_err(|err| map_sqlite_err("migrate session_routes.worktree_branch", &err))?;
     }
+    // Whom the route's CLI session has served: an `Option<Origin>` as JSON. `NULL` means that
+    // isn't known, or that it has served more than one.
+    if !columns.contains("session_origin_json") {
+        conn.execute(
+            "ALTER TABLE session_routes ADD COLUMN session_origin_json TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate session_routes.session_origin_json", &err))?;
+    }
     let settings_cols = table_columns(conn, "dispatch_agent_settings")?;
     if !settings_cols.contains("permission_profile") {
         conn.execute(

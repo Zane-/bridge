@@ -1824,11 +1824,10 @@ async fn execute_single_trigger(
     let caps = agent.driver.capabilities();
     let mut needs_fresh_session =
         force_rotate || existing_route.is_none_or(|r| r.session_id.trim().is_empty());
-    let preassigned_session_id = if needs_fresh_session && caps.supports_preassigned_session_id {
-        Some(Uuid::new_v4().to_string())
-    } else {
-        None
-    };
+    // Offered even when resuming: the hub starts a new session if the turn's people differ.
+    let preassigned_session_id = caps
+        .supports_preassigned_session_id
+        .then(|| Uuid::new_v4().to_string());
 
     let claim = ClaimDispatch {
         agent_id: agent_id.clone(),
@@ -1839,7 +1838,7 @@ async fn execute_single_trigger(
         cwd: preview_cwd.to_string_lossy().to_string(),
         worktree_branch: preview_branch.clone(),
         permission_profile: preview_profile,
-        preassigned_session_id,
+        preassigned_session_id: preassigned_session_id.clone(),
         trigger_seq: trigger.message.seq,
         trigger_source: trigger.message.source,
         trigger_author_id: trigger.message.author_id.clone(),
@@ -1886,6 +1885,7 @@ async fn execute_single_trigger(
     let (Some(mut route), Some(run)) = (outcome.route, outcome.run) else {
         return TriggerOutcome::Done;
     };
+    needs_fresh_session |= preassigned_session_id.as_deref() == Some(route.session_id.as_str());
 
     // 5b. Now that we exclusively own this route, fetch project metadata and provision/rotate
     //     the isolated git worktree (failing closed to read_review_reply on git errors).

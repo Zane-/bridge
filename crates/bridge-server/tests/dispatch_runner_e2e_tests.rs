@@ -607,6 +607,7 @@ async fn a_coalesced_turn_is_recorded_with_everyone_in_the_batch() -> Result<()>
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn a_member_without_a_work_grant_gets_a_talk_turn() -> Result<()> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -701,6 +702,27 @@ async fn a_member_without_a_work_grant_gets_a_talk_turn() -> Result<()> {
         assert_eq!(last.permission_profile, expected, "granted: {granted}");
     }
     assert_eq!(mock.recorded_calls().len(), 2);
+
+    // The owner doesn't pick up the member's CLI session, only their own.
+    for resumed in [false, true] {
+        let message = PostMessage {
+            author_id: "zane".to_string(),
+            author_role: Some(AgentRole::Admin),
+            ..ask()
+        };
+        let seq = server.store.post_message(message).await?.seq;
+        runner
+            .run(RunOptions {
+                dry_run: false,
+                once: true,
+                since_seq: Some(seq - 1),
+            })
+            .await?;
+        let calls = mock.recorded_calls();
+        let last = calls.last().expect("the owner's turn ran");
+        assert_eq!(last.resume_existing, resumed);
+        assert_ne!(last.session_id, calls[1].session_id);
+    }
 
     let _ = std::fs::remove_dir_all(&base);
     Ok(())

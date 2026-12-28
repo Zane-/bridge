@@ -265,6 +265,45 @@ async fn pr_create_falls_back_to_registered_agent_model_and_backfills_human_task
 }
 
 #[tokio::test]
+async fn pr_create_links_a_task_mirrored_from_a_file() {
+    let outputs = pr_create_mock_outputs(77, "bridge/opus-mac/mirrored", &"c".repeat(40));
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), outputs.to_vec())
+        .await
+        .unwrap();
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await.unwrap();
+    srv.seed_penny_project(&admin).await.unwrap();
+    let task = srv
+        .post_expect_json(
+            "/api/items",
+            Some(&admin),
+            json!({
+                "project_slug": "penny", "title": "P4.3 — From the file", "kind": "task",
+                "external_id": "P4.3", "external_readonly": true
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let task_id = task["id"].as_str().unwrap();
+
+    let sid = srv.mcp_initialize(&opus).await.unwrap();
+    srv.mcp_tool_call(
+        &opus,
+        &sid,
+        1,
+        "bridge_pr_create",
+        json!({"project": "penny", "head": "bridge/opus-mac/mirrored", "title": "PR #77", "draft": false, "item_id": task_id}),
+    )
+    .await
+    .unwrap();
+    let linked = srv.store.get_item(task_id).await.unwrap().unwrap();
+    assert_eq!(linked.pr_number, Some(77));
+    assert_eq!(linked.status, bridge_core::ItemStatus::InReview);
+    assert_eq!(linked.title, "P4.3 — From the file");
+}
+
+#[tokio::test]
 async fn pr_create_reattributes_task_filed_by_another_agent_and_rejects_rest_spoof() {
     let sha = "b".repeat(40);
     let mut outputs = Vec::new();

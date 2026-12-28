@@ -168,3 +168,47 @@ async fn sync_auto_completes_merged_parent_and_keeps_abandoned_parent_open() {
     assert_status(&store, &abandoned_pr.id, ItemStatus::Closed).await;
     assert_status(&store, &abandoned.id, ItemStatus::InProgress).await;
 }
+
+/// Task sync decides when a mirrored task is done. If its PR finished it too, the two syncs would
+/// reopen and close it in turns.
+#[tokio::test]
+async fn a_pr_takes_a_mirrored_task_through_review_but_never_finishes_it() {
+    let store = InMemoryStore::new();
+    let mut input = task_item("P4.3 — From the file", ItemStatus::Ready, Some(70), None);
+    input.external_readonly = true;
+    input.description = "Task file".to_string();
+    let task = store.create_item(input).await.unwrap();
+
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let open = serde_json::json!([{
+        "number": 70, "title": "A PR title", "url": "https://github.com/Zane-/bridge/pull/70",
+        "headRefName": "bridge/opus-mac/p4-3", "headRefOid": sha, "isDraft": false,
+        "body": "A PR body", "statusCheckRollup": []
+    }]);
+    let merged = serde_json::json!([{
+        "number": 70, "mergedAt": "2026-12-28T12:00:00Z", "headRefOid": sha
+    }]);
+    // The third sync has nothing left to look up, so it only lists the open PRs.
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(open.to_string())),
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out(merged.to_string())),
+        Ok(ok_out("[]".to_string())),
+    ]);
+    let gh = GitHubBridge::new(store.clone(), runner);
+
+    for expected in [
+        ItemStatus::InReview,
+        ItemStatus::InProgress,
+        ItemStatus::InProgress,
+    ] {
+        gh.sync_open_prs("bridge", "Zane-/bridge", None)
+            .await
+            .unwrap();
+        assert_status(&store, &task.id, expected).await;
+    }
+    let after = store.get_item(&task.id).await.unwrap().unwrap();
+    assert_eq!(after.title, "P4.3 — From the file");
+    assert_eq!(after.description, "Task file");
+    assert_eq!(after.head_sha.as_deref(), Some(sha));
+}

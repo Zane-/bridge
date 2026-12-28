@@ -9,23 +9,24 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
-    AgentRunStats, ApprovalFilter, ApprovalRequest, AttachmentMeta, AttachmentStorageUsage,
-    BridgeError, BridgeResult, BridgeStore, ChatSearchHit, ChatSearchQuery, ClaimDispatch,
-    ClaimDispatchOutcome, ClaimItem, CloseHandout, CompleteDispatchRun, CreateApproval,
-    CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread, CreateToken,
-    CreatedInvite, CreatedToken, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS,
-    DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant, DispatchControl,
-    DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask, HubEvent,
-    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, MemberWorkGrant,
-    Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin,
-    PostMessage, Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
-    ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite,
-    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
-    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
-    SetTyping, SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem,
-    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile,
-    UserProfile, WorkItem, WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339, now_utc,
+    AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
+    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, ChatSearchHit, ChatSearchQuery,
+    ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout, CompleteDispatchRun,
+    CreateApproval, CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread,
+    CreateToken, CreatedInvite, CreatedToken, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
+    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
+    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask,
+    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole,
+    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
+    Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
+    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
+    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
+    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar,
+    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
+    WorkItem, WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339, now_utc,
     rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
@@ -37,8 +38,8 @@ use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, goal_checkins,
     goals, invites, items, locks, members, messages, milestones, notifications, origin, profiles,
-    projects, releases, reviews, runs, schema, search, skills, threads, tokens, verifications,
-    work_queue,
+    projects, releases, reviews, runs, schema, search, skills, task_sync, threads, tokens,
+    verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -421,6 +422,32 @@ impl BridgeStore for SqliteStore {
             milestone_id: id,
         });
         Ok(unscheduled)
+    }
+
+    async fn apply_task_export(&self, input: ApplyTaskExport) -> BridgeResult<TaskSyncReport> {
+        let outcome = self
+            .with_conn(move |conn| task_sync::apply(conn, &input))
+            .await?;
+        for item in outcome.items {
+            self.emit(HubEvent::ItemUpdated(item));
+        }
+        self.emit_wakeups(outcome.wakeups);
+        self.emit_milestone_rollups(outcome.milestone_ids.into_iter().map(Some))
+            .await;
+        Ok(outcome.report)
+    }
+
+    async fn get_task_sync_state(&self, project_slug: &str) -> BridgeResult<Option<TaskSyncState>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| task_sync::get_state(conn, &project_slug))
+            .await
+    }
+
+    async fn record_task_sync_error(&self, project_slug: &str, error: &str) -> BridgeResult<()> {
+        let project_slug = project_slug.to_string();
+        let error = error.to_string();
+        self.with_conn(move |conn| task_sync::record_error(conn, &project_slug, &error))
+            .await
     }
 
     async fn create_verification_run(

@@ -1361,27 +1361,27 @@ async fn maybe_create_decision_card(
         session_run_id: None,
     };
 
-    if let Ok(card_id) = state
+    if let Ok(maybe_card_id) = state
         .store
         .ensure_goal_checkin_decision_card(&checkin.id, make_req(channel, true))
         .await
     {
-        return Some(card_id);
+        return maybe_card_id;
     }
     if channel != FALLBACK_CHANNEL
-        && let Ok(card_id) = state
+        && let Ok(maybe_card_id) = state
             .store
             .ensure_goal_checkin_decision_card(&checkin.id, make_req(FALLBACK_CHANNEL, true))
             .await
     {
-        return Some(card_id);
+        return maybe_card_id;
     }
     match state
         .store
         .ensure_goal_checkin_decision_card(&checkin.id, make_req(FALLBACK_CHANNEL, false))
         .await
     {
-        Ok(card_id) => Some(card_id),
+        Ok(maybe_card_id) => maybe_card_id,
         Err(err) => {
             warn!(goal = %goal.id, action_kind = spec.action_kind, error = %err, "failed to create goal decision card");
             None
@@ -2689,7 +2689,17 @@ mod tests {
             .await
             .unwrap();
         wait_checkin_done(&state, &goal.id, &c6.id).await;
-        state
+        assert_eq!(
+            state
+                .store
+                .get_approval(&card5)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Cancelled
+        );
+        let err = state
             .store
             .decide_approval(bridge_core::DecideApproval {
                 approval_id: card5.clone(),
@@ -2702,22 +2712,8 @@ mod tests {
                 source: MessageSource::Web,
             })
             .await
-            .unwrap();
-        for _ in 0..50 {
-            if state
-                .store
-                .list_goal_checkins(&goal.id, 10)
-                .await
-                .unwrap()
-                .iter()
-                .any(|c| {
-                    c.decision_id.as_deref() == Some(&card5) && c.decision_applied_at.is_some()
-                })
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Conflict(_)));
         assert_eq!(
             state
                 .store
@@ -2733,6 +2729,185 @@ mod tests {
         if let Some(h) = handle {
             let _ = h.await;
         }
+    }
+
+    async fn probe_set_status(state: &AppState, goal_id: &str, status: GoalStatus) {
+        state
+            .store
+            .update_goal(
+                goal_id,
+                bridge_core::UpdateGoal {
+                    status: Some(status),
+                    ..Default::default()
+                },
+                "zane",
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn probe_slow_suite(state: &AppState) {
+        state
+            .store
+            .patch_project_dispatch_settings(
+                "bridge",
+                bridge_core::ProjectDispatchSettingsPatch {
+                    verify_suites: Some(Some(vec![VerifySuite {
+                        name: "bench".into(),
+                        command: vec!["sh".into(), "-c".into(), "sleep 1; cat metric.txt".into()],
+                        timeout_secs: Some(15),
+                        required: false,
+                        paths: Vec::new(),
+                        env: BTreeMap::new(),
+                        link_paths: Vec::new(),
+                        npm_dirs: Vec::new(),
+                    }])),
+                    ..Default::default()
+                },
+                "zane",
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Pausing and resuming while a round is measuring must not kill that round's card.
+    #[tokio::test]
+    async fn probe_signoff_works_after_pause_and_resume_during_pending_round() {
+        let repo = make_temp_repo("probe-pending", "BRIDGE_METRIC: 5 ms");
+        let (state, tx, handle) = spawn_in_process_state(&repo.0, true).await;
+        probe_slow_suite(&state).await;
+        let goal = create_active_numeric_goal(&state, 10.0).await;
+
+        let (c1, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        assert_eq!(c1.status, GoalCheckinStatus::AwaitingMeasurement);
+        probe_set_status(&state, &goal.id, GoalStatus::Paused).await;
+        probe_set_status(&state, &goal.id, GoalStatus::Active).await;
+
+        let c1 = wait_checkin_done(&state, &goal.id, &c1.id).await;
+        assert_eq!(c1.stop_reason, Some(GoalStopReason::TargetMet));
+        let card = c1.decision_id.clone().unwrap();
+        state
+            .store
+            .decide_approval(bridge_core::DecideApproval {
+                approval_id: card,
+                decision: "Mark met".into(),
+                selected_options: vec!["Mark met".into()],
+                other_text: None,
+                note: None,
+                decided_by: "zane".into(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            })
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            let row = state
+                .store
+                .list_goal_checkins(&goal.id, 1)
+                .await
+                .unwrap()
+                .remove(0);
+            if row.decision_applied_at.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let g = state.store.get_goal(&goal.id).await.unwrap().unwrap();
+        let _ = tx.send(true);
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        assert_eq!(g.status, GoalStatus::Met);
+    }
+
+    /// Recovering an older round's missing card must not cancel the latest round's live card,
+    /// and the sweep query must exclude superseded/reset rounds from missing-card retries.
+    #[tokio::test]
+    async fn probe_recovering_older_round_keeps_latest_card() {
+        let repo = make_temp_repo("probe-older", "BRIDGE_METRIC: 50 ms");
+        let (state, _tx, _) = spawn_in_process_state(&repo.0, false).await;
+        let goal = create_active_numeric_goal(&state, 10.0).await;
+
+        // Two finalized rounds whose cards were never opened (hub stopped after finalizing).
+        let mut rounds = Vec::new();
+        for n in 1..=2 {
+            let created = state
+                .store
+                .create_goal_checkin(CreateGoalCheckin {
+                    goal_id: goal.id.clone(),
+                    trigger_kind: GoalCheckinTrigger::Manual,
+                    trigger_ref: format!("probe:{n}"),
+                    target_sha: None,
+                    verification_run_id: None,
+                    expected_command: Vec::new(),
+                    turns_used_today: 10,
+                    summary: String::new(),
+                    skip_if_pending: true,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let (done, g, _) = state
+                .store
+                .finalize_goal_checkin(FinalizeGoalCheckin {
+                    checkin_id: created.id,
+                    parsed_metric: None,
+                    verification_run_id: None,
+                    evidence_summary: String::new(),
+                    expected_sha: None,
+                    recorded_by: SYSTEM_AUTHOR_ID.to_string(),
+                    turns_used_today: 10,
+                    summary: String::new(),
+                    cancel: false,
+                    allow_flat_increment: false,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.stop_reason, Some(GoalStopReason::BudgetExhausted));
+            if n == 1 {
+                probe_set_status(&state, &goal.id, GoalStatus::Active).await;
+            }
+            rounds.push((done, g));
+        }
+
+        // Round 2 opens its card first; the sweep then recovers round 1 (posts round 1's missing
+        // message, but must NOT create a stale card for round 1 or cancel round 2's live card).
+        let (r2, g2) = &rounds[1];
+        let latest = post_checkin_round_and_decisions(&state, r2, g2, None).await;
+        let latest_card = latest.decision_id.unwrap();
+        let older_after = post_checkin_round_and_decisions(&state, &rounds[0].0, g2, None).await;
+        assert!(
+            older_after.message_seq.is_some(),
+            "older round's missing message should still be posted"
+        );
+        assert!(
+            older_after.decision_id.is_none(),
+            "older superseded round must not open a stale decision card"
+        );
+
+        let card = state
+            .store
+            .get_approval(&latest_card)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.state, ApprovalState::Pending);
+
+        // Neither round 1 (superseded, message posted, no card) nor round 2 (message + card set)
+        // should be returned by list_unposted_finalized_goal_checkins.
+        let unposted = state
+            .store
+            .list_unposted_finalized_goal_checkins(0)
+            .await
+            .unwrap();
+        assert!(
+            unposted.is_empty(),
+            "superseded round without decision_id must not spin in unposted sweep: {unposted:?}"
+        );
     }
 
     #[tokio::test]

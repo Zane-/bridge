@@ -236,7 +236,10 @@ async fn wait_checkin_finalized(
             && row.status != GoalCheckinStatus::AwaitingMeasurement
             && row.message_seq.is_some()
         {
-            return Ok(serde_json::to_value(row)?);
+            let needs_card = row.stop_reason.is_some() || row.regressed;
+            if !needs_card || row.decision_id.is_some() {
+                return Ok(serde_json::to_value(row)?);
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -585,17 +588,27 @@ async fn regression_decision_flat_stall_and_resume_reset_work() -> Result<()> {
         GoalStatus::Stalled
     );
 
-    let cards = srv
+    let all_cards = srv
         .store
         .list_approvals(ApprovalFilter {
             project_slug: Some("bridge".to_string()),
             channel: None,
-            state: Some(ApprovalState::Pending),
+            state: None,
             limit: Some(10),
         })
         .await?;
-    assert!(cards.iter().any(|c| c.action_kind == "goal_regression"));
-    assert!(cards.iter().any(|c| c.action_kind == "goal_stalled"));
+    assert!(
+        all_cards
+            .iter()
+            .any(|c| c.action_kind == "goal_regression" && c.state == ApprovalState::Cancelled),
+        "older round 3 regression card must be cancelled once round 4 finalizes"
+    );
+    let pending_cards: Vec<_> = all_cards
+        .iter()
+        .filter(|c| c.state == ApprovalState::Pending)
+        .collect();
+    assert_eq!(pending_cards.len(), 1);
+    assert_eq!(pending_cards[0].action_kind, "goal_stalled");
 
     // Resuming resets flat_streak so Round 5 starts fresh at 0.
     srv.store
@@ -1553,17 +1566,19 @@ async fn stale_signoff_and_regression_cards_cannot_act_on_current_goal_state() -
         ApprovalState::Cancelled,
         "opening a newer decision card must cancel older pending cards for the same goal"
     );
-    // Round 6: 40 ms (improves -> no new card, goal stays Active, round 5 card still Pending).
+    // Round 6: 40 ms (improves -> no new card, finalizing round 6 cancels outdated round 5 card).
     std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 40 ms\n")?;
     git(&repo.0, &["commit", "--quiet", "-am", "40ms improved"])?;
     let (_, b6) = srv.post_checkin(&goal.id, &admin).await?;
     wait_checkin_finalized(&srv, &goal.id, b6["checkin"]["id"].as_str().unwrap()).await?;
     assert_eq!(
         srv.store.get_approval(&reg_card_id).await?.unwrap().state,
-        ApprovalState::Pending
+        ApprovalState::Cancelled,
+        "finalizing a newer round must cancel pending decision cards from earlier rounds"
     );
 
-    // Deciding the outdated round-5 regression card "Pause goal" must NOT pause the Active goal.
+    // Deciding the outdated round-5 regression card "Pause goal" must return 409 Conflict
+    // and leave the goal Active.
     let resp = srv
         .client
         .post(format!(
@@ -1577,17 +1592,7 @@ async fn stale_signoff_and_regression_cards_cannot_act_on_current_goal_state() -
         }))
         .send()
         .await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    for _ in 0..50 {
-        let rows = srv.store.list_goal_checkins(&goal.id, 10).await?;
-        if rows.iter().any(|c| {
-            c.decision_id.as_deref() == Some(reg_card_id.as_str())
-                && c.decision_applied_at.is_some()
-        }) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
     assert_eq!(
         srv.store.get_goal(&goal.id).await?.unwrap().status,
         GoalStatus::Active,
@@ -1714,10 +1719,12 @@ async fn unapplied_decided_card_is_reconciled_once_when_live_event_is_missed() -
     };
     let card_id_1 = store
         .ensure_goal_checkin_decision_card(&checkin.id, card_req())
-        .await?;
+        .await?
+        .expect("latest finalized round must open a decision card");
     let card_id_2 = store
         .ensure_goal_checkin_decision_card(&checkin.id, card_req())
-        .await?;
+        .await?
+        .expect("re-ensuring same round must return existing decision card ID");
     assert_eq!(
         card_id_1, card_id_2,
         "concurrent/duplicate sweep must reuse the existing decision card ID"

@@ -719,7 +719,8 @@ pub(crate) fn update_goal(
         tx.execute(
             "UPDATE goals
              SET checkin_reset_round = COALESCE(
-                 (SELECT MAX(round_number) FROM goal_checkins WHERE goal_id = ?1),
+                 (SELECT MAX(round_number) FROM goal_checkins
+                  WHERE goal_id = ?1 AND status IN ('completed', 'stopped')),
                  0
              )
              WHERE id = ?1",

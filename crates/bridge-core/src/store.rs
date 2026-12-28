@@ -2350,14 +2350,15 @@ pub trait BridgeStore: Send + Sync {
     }
 
     /// Atomically creates a hub decision card for `checkin_id` and records `decision_id` only
-    /// when `goal_checkins.decision_id IS NULL`, cancelling any older pending hub decision cards
-    /// for the same goal. Returns the existing `decision_id` without creating a duplicate if one
-    /// is already attached.
+    /// when `goal_checkins.decision_id IS NULL` and `checkin_id` is still the goal's latest
+    /// finalized round after `checkin_reset_round`, cancelling any older pending hub decision
+    /// cards for the same goal. Returns `Ok(Some(existing_id))` if a card is already attached,
+    /// or `Ok(None)` without creating or cancelling any cards if the round is superseded or reset.
     async fn ensure_goal_checkin_decision_card(
         &self,
         checkin_id: &str,
         input: CreateApproval,
-    ) -> BridgeResult<String> {
+    ) -> BridgeResult<Option<String>> {
         let _ = (checkin_id, input);
         Err(crate::BridgeError::Storage(
             "ensure_goal_checkin_decision_card is not implemented for this store".to_string(),

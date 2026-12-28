@@ -216,7 +216,19 @@ pub(crate) fn list_unposted_finalized_goal_checkins(
                    AND completed_at <= ?1
                    AND (
                        message_seq IS NULL
-                       OR ((stop_reason IS NOT NULL OR regressed != 0) AND decision_id IS NULL)
+                       OR (
+                           (stop_reason IS NOT NULL OR regressed != 0)
+                           AND decision_id IS NULL
+                           AND round_number = (
+                               SELECT MAX(g2.round_number) FROM goal_checkins g2
+                               WHERE g2.goal_id = goal_checkins.goal_id
+                                 AND g2.status IN ('completed', 'stopped')
+                           )
+                           AND round_number > (
+                               SELECT g.checkin_reset_round FROM goals g
+                               WHERE g.id = goal_checkins.goal_id
+                           )
+                       )
                    )
                  ORDER BY completed_at ASC, id ASC
                  LIMIT 50"
@@ -235,7 +247,19 @@ pub(crate) fn list_unposted_finalized_goal_checkins(
                  WHERE status IN ('completed', 'stopped')
                    AND (
                        message_seq IS NULL
-                       OR ((stop_reason IS NOT NULL OR regressed != 0) AND decision_id IS NULL)
+                       OR (
+                           (stop_reason IS NOT NULL OR regressed != 0)
+                           AND decision_id IS NULL
+                           AND round_number = (
+                               SELECT MAX(g2.round_number) FROM goal_checkins g2
+                               WHERE g2.goal_id = goal_checkins.goal_id
+                                 AND g2.status IN ('completed', 'stopped')
+                           )
+                           AND round_number > (
+                               SELECT g.checkin_reset_round FROM goals g
+                               WHERE g.id = goal_checkins.goal_id
+                           )
+                       )
                    )
                  ORDER BY completed_at ASC, id ASC
                  LIMIT 50"
@@ -640,11 +664,20 @@ fn record_hub_measured_once(
     Ok(Some(evidence))
 }
 
+/// Result of [`finalize_goal_checkin`], including any superseded pending goal decision cards
+/// cancelled in the same transaction so the store wrapper can emit [`bridge_core::HubEvent`]s.
+pub(crate) struct FinalizeGoalCheckinOutcome {
+    pub(crate) checkin: GoalCheckin,
+    pub(crate) goal: Goal,
+    pub(crate) evidence: Option<GoalEvidence>,
+    pub(crate) cancelled_cards: Vec<ApprovalRequest>,
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn finalize_goal_checkin(
     conn: &mut Connection,
     input: &FinalizeGoalCheckin,
-) -> BridgeResult<Option<(GoalCheckin, Goal, Option<GoalEvidence>)>> {
+) -> BridgeResult<Option<FinalizeGoalCheckinOutcome>> {
     let checkin_id = require_non_empty("checkin_id", &input.checkin_id)?.to_string();
     let summary = validate_checkin_summary(&input.summary)?;
     let evidence_summary = validate_checkin_summary(&input.evidence_summary)?;
@@ -694,7 +727,12 @@ pub(crate) fn finalize_goal_checkin(
         goal.links = list_goal_links(&tx, &goal.id)?;
         tx.commit()
             .map_err(|err| map_sqlite_err("commit cancel goal_checkin tx", &err))?;
-        return Ok(Some((checkin, goal, None)));
+        return Ok(Some(FinalizeGoalCheckinOutcome {
+            checkin,
+            goal,
+            evidence: None,
+            cancelled_cards: Vec::new(),
+        }));
     }
 
     let previous_value = goal_observed_value(&goal_before);
@@ -810,6 +848,9 @@ pub(crate) fn finalize_goal_checkin(
     )
     .map_err(|err| map_sqlite_err("finalize goal_checkin row", &err))?;
 
+    let cancelled_cards =
+        cancel_pending_goal_decision_cards_in_tx(&tx, &goal_after.id, None, &now)?;
+
     let updated_checkin = fetch_checkin_by_id(&tx, &checkin_id)?
         .ok_or_else(|| BridgeError::Storage("goal_checkin vanished after finalize".into()))?;
     let mut updated_goal = fetch_goal_raw(&tx, &goal_after.id)?
@@ -818,7 +859,12 @@ pub(crate) fn finalize_goal_checkin(
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit finalize_goal_checkin tx", &err))?;
-    Ok(Some((updated_checkin, updated_goal, fresh_evidence)))
+    Ok(Some(FinalizeGoalCheckinOutcome {
+        checkin: updated_checkin,
+        goal: updated_goal,
+        evidence: fresh_evidence,
+        cancelled_cards,
+    }))
 }
 
 pub(crate) fn attach_goal_checkin_message(
@@ -900,15 +946,16 @@ pub(crate) fn post_goal_checkin_message(
 /// Result of [`ensure_goal_checkin_decision_card`], carrying newly created/posted/cancelled
 /// records so the store wrapper can emit [`bridge_core::HubEvent`]s after commit.
 pub(crate) struct EnsureGoalDecisionOutcome {
-    pub(crate) decision_id: String,
+    pub(crate) decision_id: Option<String>,
     pub(crate) created: Option<ApprovalRequest>,
     pub(crate) posted: Option<PostedMessageOutcome>,
     pub(crate) cancelled: Vec<ApprovalRequest>,
 }
 
 /// Atomically creates a hub decision card for `checkin_id` and records `goal_checkins.decision_id`
-/// ONLY when `decision_id IS NULL`, cancelling any older pending hub decision cards for the same
-/// goal inside the same `BEGIN IMMEDIATE` transaction.
+/// ONLY when `decision_id IS NULL` and the round is still the goal's latest finalized round after
+/// `goals.checkin_reset_round`, cancelling any older pending hub decision cards for the same goal
+/// inside the same `BEGIN IMMEDIATE` transaction.
 pub(crate) fn ensure_goal_checkin_decision_card(
     conn: &mut Connection,
     checkin_id: &str,
@@ -918,15 +965,15 @@ pub(crate) fn ensure_goal_checkin_decision_card(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin ensure_goal_checkin_decision_card tx", &err))?;
-    let row: Option<(String, Option<String>)> = tx
+    let row: Option<(String, i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT goal_id, decision_id FROM goal_checkins WHERE id = ?1",
+            "SELECT goal_id, round_number, status, decision_id FROM goal_checkins WHERE id = ?1",
             params![cid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|err| map_sqlite_err("query goal_checkin decision_id", &err))?;
-    let Some((goal_id, existing_decision_id)) = row else {
+    let Some((goal_id, round_number, status_raw, existing_decision_id)) = row else {
         return Err(BridgeError::NotFound(format!("goal check-in '{cid}'")));
     };
     if let Some(existing_id) = existing_decision_id
@@ -939,7 +986,42 @@ pub(crate) fn ensure_goal_checkin_decision_card(
             map_sqlite_err("commit ensure_goal_checkin_decision_card existing tx", &err)
         })?;
         return Ok(EnsureGoalDecisionOutcome {
-            decision_id: existing_id,
+            decision_id: Some(existing_id),
+            created: None,
+            posted: None,
+            cancelled: Vec::new(),
+        });
+    }
+
+    let checkin_status =
+        parse_stored_enum::<GoalCheckinStatus>("goal_checkins.status", &status_raw)?;
+    let latest_finalized_round: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(round_number) FROM goal_checkins
+             WHERE goal_id = ?1 AND status IN ('completed', 'stopped')",
+            params![goal_id],
+            |r| r.get(0),
+        )
+        .map_err(|err| map_sqlite_err("query latest finalized round for card", &err))?;
+    let reset_round: Option<i64> = tx
+        .query_row(
+            "SELECT checkin_reset_round FROM goals WHERE id = ?1",
+            params![goal_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query checkin_reset_round for card", &err))?;
+    let eligible = matches!(
+        checkin_status,
+        GoalCheckinStatus::Completed | GoalCheckinStatus::Stopped
+    ) && latest_finalized_round == Some(round_number)
+        && reset_round.is_some_and(|reset| round_number > reset);
+    if !eligible {
+        tx.commit().map_err(|err| {
+            map_sqlite_err("commit ensure_goal_checkin_decision_card skipped tx", &err)
+        })?;
+        return Ok(EnsureGoalDecisionOutcome {
+            decision_id: None,
             created: None,
             posted: None,
             cancelled: Vec::new(),
@@ -964,7 +1046,7 @@ pub(crate) fn ensure_goal_checkin_decision_card(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit ensure_goal_checkin_decision_card tx", &err))?;
     Ok(EnsureGoalDecisionOutcome {
-        decision_id,
+        decision_id: Some(decision_id),
         created: Some(created),
         posted,
         cancelled,
@@ -1148,7 +1230,8 @@ pub(crate) fn apply_goal_checkin_decision(
         tx.execute(
             "UPDATE goals
              SET checkin_reset_round = COALESCE(
-                 (SELECT MAX(round_number) FROM goal_checkins WHERE goal_id = ?1),
+                 (SELECT MAX(round_number) FROM goal_checkins
+                  WHERE goal_id = ?1 AND status IN ('completed', 'stopped')),
                  0
              )
              WHERE id = ?1",

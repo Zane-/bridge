@@ -1769,7 +1769,7 @@ impl BridgeStore for SqliteStore {
         &self,
         checkin_id: &str,
         input: CreateApproval,
-    ) -> BridgeResult<String> {
+    ) -> BridgeResult<Option<String>> {
         let cid = checkin_id.to_string();
         let outcome = self
             .with_conn(move |conn| {
@@ -1869,31 +1869,35 @@ impl BridgeStore for SqliteStore {
             Option<bridge_core::GoalEvidence>,
         )>,
     > {
-        let outcome = self
+        let Some(outcome) = self
             .with_conn(move |conn| goal_checkins::finalize_goal_checkin(conn, &input))
-            .await?;
-        if let Some((ref _checkin, ref goal, ref maybe_ev)) = outcome {
-            if let Some(ev) = maybe_ev {
-                self.emit(HubEvent::GoalEvidenceRecorded {
-                    project_slug: ev.project_slug.clone(),
-                    goal_id: ev.goal_id.clone(),
-                    evidence_id: ev.id.clone(),
-                    source: ev.source,
-                });
-            }
-            if maybe_ev.is_some()
-                || matches!(
-                    goal.status,
-                    bridge_core::GoalStatus::Paused | bridge_core::GoalStatus::Stalled
-                )
-            {
-                self.emit(HubEvent::GoalUpdated {
-                    project_slug: goal.project_slug.clone(),
-                    goal_id: goal.id.clone(),
-                });
-            }
+            .await?
+        else {
+            return Ok(None);
+        };
+        for card in outcome.cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
         }
-        Ok(outcome)
+        if let Some(ref ev) = outcome.evidence {
+            self.emit(HubEvent::GoalEvidenceRecorded {
+                project_slug: ev.project_slug.clone(),
+                goal_id: ev.goal_id.clone(),
+                evidence_id: ev.id.clone(),
+                source: ev.source,
+            });
+        }
+        if outcome.evidence.is_some()
+            || matches!(
+                outcome.goal.status,
+                bridge_core::GoalStatus::Paused | bridge_core::GoalStatus::Stalled
+            )
+        {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: outcome.goal.project_slug.clone(),
+                goal_id: outcome.goal.id.clone(),
+            });
+        }
+        Ok(Some((outcome.checkin, outcome.goal, outcome.evidence)))
     }
 
     async fn attach_goal_checkin_message(

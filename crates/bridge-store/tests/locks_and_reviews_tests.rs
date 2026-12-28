@@ -264,6 +264,32 @@ fn review_input(
 }
 
 #[tokio::test]
+async fn late_review_is_recorded_without_reopening_finished_work() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    for (pr_number, finished) in [(20, ItemStatus::Merged), (21, ItemStatus::Closed)] {
+        let mut input = pr_item("Finished", "opus-1", "claude-opus-4-6", pr_number, "sha-1");
+        input.status = Some(finished);
+        // Only GitHub sync may record a PR as merged.
+        input.from_github_sync = true;
+        let item = store.create_item(input).await.expect("create item");
+
+        for verdict in [ReviewVerdict::Approved, ReviewVerdict::ChangesRequested] {
+            store
+                .submit_review(review_input(&item.id, "neon-1", "sha-1", verdict))
+                .await
+                .expect("late review");
+            let stored = store.get_item(&item.id).await.expect("get").expect("some");
+            assert_eq!(stored.status, finished, "after {verdict:?}");
+        }
+        assert_eq!(
+            store.list_reviews(&item.id).await.expect("reviews").len(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
 async fn review_queue_cross_model_and_stale_sha_detection() {
     let store = SqliteStore::open_in_memory().expect("open store");
     let claude_pr = store

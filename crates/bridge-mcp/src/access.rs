@@ -1,6 +1,6 @@
 //! Member access rule for every MCP tool (see [`bridge_core::access`]).
 //!
-//! Member tokens are still refused outright; these rules are what enforcement will apply.
+//! Tool dispatch applies these rules through [`crate::member`].
 
 use bridge_core::MemberRole::{Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};

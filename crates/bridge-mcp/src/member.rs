@@ -1,0 +1,322 @@
+//! Applies the member access rules (see [`bridge_core::access`]) to one REST or MCP request.
+//!
+//! A request is read as its `(key, value)` pairs: path, query and body for REST, the arguments for
+//! a tool. A member gets through only when every project, row and channel those pairs name is in
+//! one project where they hold the rule's role.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bridge_core::access::{MemberAccess, ProjectFrom};
+use bridge_core::{BridgeError, BridgeResult, BridgeStore, MemberRole, ReadMessagesFilter};
+use serde_json::Value;
+
+/// Who a member token belongs to and what that person may touch. Loaded on every request, so a
+/// role change applies to the next one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberScope {
+    /// Member that owns the token.
+    pub member_id: String,
+    /// The member's name as the hub owner recorded it.
+    pub display_name: String,
+    /// Role per project slug.
+    pub roles: BTreeMap<String, MemberRole>,
+}
+
+/// Item fields that report what is on GitHub. The hub reads them to build diffs from its own
+/// checkout and to decide on auto-merge, so a member cannot write them.
+pub const ITEM_GITHUB_FIELDS: &[&str] = &[
+    "branch",
+    "checks_status",
+    "head_sha",
+    "is_draft",
+    "pr_number",
+    "pr_url",
+];
+
+/// Keys that name who is acting. A member may only name themselves.
+const ACTOR_KEYS: &[&str] = &[
+    "agent_id",
+    "author_id",
+    "holder_id",
+    "reader_id",
+    "reviewer_id",
+];
+
+/// Keys a member must leave unset or false.
+const CLOSED_KEYS: &[&str] = &[
+    // Shown instead of the handle, so it could pose as someone else.
+    "author_display",
+    // Hub-wide dedup key: a match returns the other message, whichever project holds it.
+    "external_ref",
+    // Hides the item from later edits, as a mirrored external task does.
+    "external_readonly",
+    // Takes over a claim or lock that someone else holds.
+    "force",
+    // Comments with the hub owner's GitHub login.
+    "post_to_github",
+];
+
+/// Keys that name the project outright.
+const PROJECT_KEYS: &[&str] = &["project", "project_slug", "slug"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Item,
+    Thread,
+    Message,
+    Attachment,
+    Approval,
+    Milestone,
+    Goal,
+    Autopilot,
+    Run,
+    Verification,
+}
+
+/// Keys that point at a stored row, whatever the rule.
+const fn referenced_row(key: &str) -> Option<Row> {
+    match key.as_bytes() {
+        b"item_id" | b"parent_id" | b"blocked_by" => Some(Row::Item),
+        b"thread_id" => Some(Row::Thread),
+        b"seq" | b"seqs" => Some(Row::Message),
+        b"attachment_id" => Some(Row::Attachment),
+        b"approval_id" => Some(Row::Approval),
+        b"milestone_id" => Some(Row::Milestone),
+        b"goal_id" => Some(Row::Goal),
+        b"verification_run_id" => Some(Row::Verification),
+        _ => None,
+    }
+}
+
+/// The row a bare `id` (REST path) stands for under a rule.
+const fn anchor_row(from: ProjectFrom) -> Option<Row> {
+    match from {
+        ProjectFrom::Named | ProjectFrom::HandoffTarget => None,
+        ProjectFrom::Item => Some(Row::Item),
+        ProjectFrom::Thread => Some(Row::Thread),
+        ProjectFrom::Message => Some(Row::Message),
+        ProjectFrom::Attachment => Some(Row::Attachment),
+        ProjectFrom::Approval => Some(Row::Approval),
+        ProjectFrom::Milestone => Some(Row::Milestone),
+        ProjectFrom::Goal => Some(Row::Goal),
+        ProjectFrom::Autopilot => Some(Row::Autopilot),
+        ProjectFrom::Run => Some(Row::Run),
+        ProjectFrom::Verification => Some(Row::Verification),
+    }
+}
+
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn is_unset(value: &Value) -> bool {
+    is_blank(value) || matches!(value, Value::Bool(false)) || value.as_str() == Some("false")
+}
+
+fn names(value: &Value, allowed: &[&str]) -> bool {
+    is_blank(value)
+        || value.as_str().is_some_and(|text| {
+            allowed
+                .iter()
+                .any(|name| text.trim().eq_ignore_ascii_case(name.trim()))
+        })
+}
+
+/// Refuses values a member may not send, whichever project they are working in.
+fn check_values(
+    handle: &str,
+    scope: &MemberScope,
+    fields: &[(String, Value)],
+    locked: &[&str],
+) -> BridgeResult<()> {
+    for (key, value) in fields {
+        let key = key.as_str();
+        let allowed = if ACTOR_KEYS.contains(&key) {
+            names(value, &[handle])
+        } else if key == "display_name" {
+            // Mentions resolve against display names, so another name would capture them.
+            names(value, &[handle, &scope.display_name])
+        } else if key == "source" {
+            // `web` is the app's message source; `hypothesis` is unmeasured goal evidence.
+            names(value, &["web", "hypothesis"])
+        } else if CLOSED_KEYS.contains(&key) {
+            is_unset(value)
+        } else if locked.contains(&key) {
+            // Null only: a blank or false value would still overwrite what is stored.
+            value.is_null()
+        } else {
+            true
+        };
+        if !allowed {
+            return Err(BridgeError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+async fn message_project(store: &dyn BridgeStore, seq: i64) -> BridgeResult<Option<String>> {
+    if seq <= 0 {
+        return Ok(None);
+    }
+    let found = store
+        .read_messages(ReadMessagesFilter {
+            since: Some(seq - 1),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await?;
+    Ok(found
+        .into_iter()
+        .find(|message| message.seq == seq)
+        .map(|message| message.project_slug))
+}
+
+/// The project that holds a stored row, or `None` when there is no such row.
+async fn row_project(store: &dyn BridgeStore, row: Row, id: &str) -> BridgeResult<Option<String>> {
+    let found = match row {
+        Row::Item => store.get_item(id).await?.map(|r| r.project_slug),
+        Row::Thread => Some(store.get_thread(id).await?.project_slug),
+        Row::Message => match id.parse() {
+            Ok(seq) => message_project(store, seq).await?,
+            Err(_) => None,
+        },
+        Row::Attachment => Some(store.get_attachment(id).await?.meta.project_slug),
+        Row::Approval => store.get_approval(id).await?.map(|r| r.project_slug),
+        Row::Milestone => store.get_milestone(id).await?.map(|r| r.project_slug),
+        Row::Goal => store.get_goal(id).await?.map(|r| r.project_slug),
+        Row::Autopilot => store.get_autopilot_rule(id).await?.map(|r| r.project_slug),
+        Row::Run => store.get_dispatch_run(id).await?.map(|r| r.project_slug),
+        Row::Verification => store
+            .get_verification_run(id)
+            .await?
+            .map(|r| r.project_slug),
+    };
+    Ok(found)
+}
+
+/// The text of a reference: `None` when unset, an error for anything that isn't an ID.
+fn reference_id(value: &Value) -> BridgeResult<Option<String>> {
+    match value {
+        _ if is_blank(value) => Ok(None),
+        Value::String(text) => Ok(Some(text.trim().to_string())),
+        Value::Number(number) => Ok(Some(number.to_string())),
+        _ => Err(BridgeError::Forbidden),
+    }
+}
+
+/// Collects the projects a request reaches, and whether it names what the rule is about.
+async fn reached_projects(
+    store: &dyn BridgeStore,
+    from: ProjectFrom,
+    fields: &[(String, Value)],
+) -> BridgeResult<(BTreeSet<String>, bool)> {
+    let mut projects = BTreeSet::new();
+    let mut anchored = false;
+    let mut rows: Vec<(Row, String)> = Vec::new();
+
+    for (key, value) in fields {
+        let key = key.as_str();
+        if PROJECT_KEYS.contains(&key) {
+            if value.is_null() {
+                continue;
+            }
+            // Compared exactly, so a blank or padded name matches no membership.
+            let slug = value.as_str().ok_or(BridgeError::Forbidden)?;
+            projects.insert(slug.to_string());
+            anchored |= matches!(
+                from,
+                ProjectFrom::Named
+                    | ProjectFrom::Milestone
+                    | ProjectFrom::Goal
+                    | ProjectFrom::HandoffTarget
+            );
+        } else if key == "channel" {
+            let channel = value.as_str().map_or("", str::trim);
+            if let Some(id) = channel.strip_prefix("item:") {
+                rows.push((Row::Item, id.to_string()));
+            } else if let Some(id) = channel.strip_prefix("thread:") {
+                rows.push((Row::Thread, id.to_string()));
+            }
+        } else {
+            let (row, is_anchor) = if key == "id" {
+                (anchor_row(from), true)
+            } else {
+                let row = referenced_row(key);
+                let is_anchor = row.is_some_and(|row| match from {
+                    ProjectFrom::HandoffTarget => key == "item_id" || key == "thread_id",
+                    _ => {
+                        anchor_row(from) == Some(row) && !matches!(key, "parent_id" | "blocked_by")
+                    }
+                });
+                (row, is_anchor)
+            };
+            let Some(row) = row else { continue };
+            let values = match value {
+                Value::Array(many) => many.iter().collect(),
+                one => vec![one],
+            };
+            for value in values {
+                if let Some(id) = reference_id(value)? {
+                    anchored |= is_anchor;
+                    rows.push((row, id));
+                }
+            }
+        }
+    }
+
+    for (row, id) in rows {
+        match row_project(store, row, &id).await {
+            Ok(Some(project)) => {
+                projects.insert(project);
+            }
+            // A missing row answers like someone else's, so IDs cannot be probed.
+            Ok(None) | Err(BridgeError::NotFound(_)) => return Err(BridgeError::Forbidden),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((projects, anchored))
+}
+
+/// Lets a member's request through only if `access` opens it to them.
+///
+/// `handle` is the token's agent handle and `locked` lists fields this operation may not set.
+/// [`MemberAccess::MemberProjects`] stays closed until each list and stream filters its results.
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] when the request is not open to this member, or a store
+/// error.
+pub async fn authorize_member(
+    store: &dyn BridgeStore,
+    handle: &str,
+    scope: &MemberScope,
+    access: MemberAccess,
+    fields: &[(String, Value)],
+    locked: &[&str],
+) -> BridgeResult<()> {
+    let (from, needed) = match access {
+        MemberAccess::OwnData => return check_values(handle, scope, fields, locked),
+        MemberAccess::Project(from, needed) => (from, needed),
+        MemberAccess::MemberProjects(_) | MemberAccess::OwnerOnly => {
+            return Err(BridgeError::Forbidden);
+        }
+    };
+    check_values(handle, scope, fields, locked)?;
+
+    let (projects, anchored) = reached_projects(store, from, fields).await?;
+    let mut projects = projects.into_iter();
+    match (anchored, projects.next(), projects.next()) {
+        (true, Some(project), None)
+            if scope
+                .roles
+                .get(&project)
+                .is_some_and(|role| *role >= needed) =>
+        {
+            Ok(())
+        }
+        _ => Err(BridgeError::Forbidden),
+    }
+}

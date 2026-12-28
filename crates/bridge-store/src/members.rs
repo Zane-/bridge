@@ -103,6 +103,12 @@ pub(crate) fn set_membership(
         .map_err(|err| map_sqlite_err("begin set_membership tx", &err))?;
 
     require_active_member(&tx, member_id)?;
+    // Some lookups fold slug case, so a role on `Foo` would also read a project named `foo`.
+    if slug.chars().any(char::is_uppercase) {
+        return Err(BridgeError::InvalidInput(format!(
+            "members can only join a project with a lowercase slug, not '{slug}'"
+        )));
+    }
     let project_exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE slug = ?1)",

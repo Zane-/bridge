@@ -8,6 +8,7 @@ use bridge_core::{AgentRole, BridgeStore, PermissionProfile};
 use uuid::Uuid;
 
 use crate::hooks::{BridgeHooks, NoopBridgeHooks};
+use crate::member::MemberScope;
 use crate::tools::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 
 /// Authenticated caller identity injected into Axum request extensions by auth middleware.
@@ -28,6 +29,9 @@ pub struct McpCaller {
     /// Admin-bound model from the caller's API token, if any. When set, the hub records this
     /// model for the caller's own reviews, items, and presence instead of self-reported values.
     pub model: Option<String>,
+    /// Set when the token belongs to a member rather than the hub owner; limits the caller to
+    /// what the member access rules open.
+    pub member: Option<Arc<MemberScope>>,
 }
 
 impl McpCaller {
@@ -40,7 +44,15 @@ impl McpCaller {
             dispatched: false,
             dispatched_profile: None,
             model: None,
+            member: None,
         }
+    }
+
+    /// Limits this caller to what `member` may use.
+    #[must_use]
+    pub fn with_member(mut self, member: MemberScope) -> Self {
+        self.member = Some(Arc::new(member));
+        self
     }
 
     /// Binds an admin-assigned token model to this caller (blank values are ignored).
@@ -73,6 +85,7 @@ impl Default for McpCaller {
             dispatched: false,
             dispatched_profile: None,
             model: None,
+            member: None,
         }
     }
 }

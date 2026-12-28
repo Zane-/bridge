@@ -114,6 +114,8 @@ pub struct ProjectFilesQuery {
     pub limit: Option<usize>,
     /// Number of files to skip.
     pub offset: usize,
+    /// Leave out files another project owns, even when a link to one was shared in this project.
+    pub same_project_only: bool,
 }
 
 /// One page of the files index, newest upload first.

@@ -1,8 +1,7 @@
 //! Member access rule for every authenticated REST route (see [`bridge_core::access`]).
 //!
 //! Paths are the router's templates, so a lookup can use axum's `MatchedPath`. MCP tools have
-//! their own table in `bridge_mcp::access`. Member tokens are still refused outright; these
-//! rules are what enforcement will apply.
+//! their own table in `bridge_mcp::access`. Auth middleware applies these rules to member tokens.
 
 use axum::http::Method;
 use bridge_core::MemberRole::{Admin, Contributor, Viewer};
@@ -86,7 +85,9 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Notification settings
     (Method::GET, "/api/notifications/prefs", OwnData),
     (Method::PATCH, "/api/notifications/prefs", OwnData),
-    (Method::POST, "/api/push/devices", OwnData),
+    // A registered device is pushed every project's approvals and merges, so it waits for
+    // notifications to be filtered by membership.
+    (Method::POST, "/api/push/devices", MemberProjects(Viewer)),
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),
 
@@ -279,6 +280,7 @@ mod tests {
                 "/api/messages/ack",
                 "/api/messages/{seq}/ack",
                 "/api/threads/{id}/follow",
+                "/api/push/devices",
             ]
         );
     }

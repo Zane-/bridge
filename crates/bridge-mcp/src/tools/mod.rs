@@ -17,6 +17,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::debug;
 
+use crate::access::tool_access;
+use crate::member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_member};
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
@@ -221,6 +223,13 @@ pub(crate) async fn dispatch_tool(
         return Ok(denied);
     }
 
+    if let Some(member) = &caller.member
+        && let Err(err) =
+            authorize_member_tool(state, caller, member, name, arguments.as_ref()).await
+    {
+        return Ok(ToolCallResult::from_bridge_error(&err));
+    }
+
     if name != "bridge_register"
         && let Err(err) = state.store.touch_agent(&caller.agent_id).await
     {
@@ -295,6 +304,35 @@ pub(crate) async fn dispatch_tool(
         Ok(value) => ToolCallResult::ok_json(&value),
         Err(err) => ToolCallResult::from_bridge_error(&err),
     })
+}
+
+/// Applies the member access rule for tool `name` to its arguments.
+async fn authorize_member_tool(
+    state: &McpState,
+    caller: &McpCaller,
+    member: &MemberScope,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Result<(), BridgeError> {
+    // Only an object: serde would also build an argument struct from an array, by position.
+    let fields: Vec<(String, Value)> = match arguments {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(_) => return Err(BridgeError::Forbidden),
+    };
+    let locked = match name {
+        "bridge_item_create" | "bridge_item_update" => ITEM_GITHUB_FIELDS,
+        _ => &[],
+    };
+    authorize_member(
+        state.store.as_ref(),
+        &caller.agent_id,
+        member,
+        tool_access(name),
+        &fields,
+        locked,
+    )
+    .await
 }
 
 /// Deserializes tool arguments into `T`, mapping serde errors into [`BridgeError::InvalidInput`].

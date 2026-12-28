@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod hooks;
+pub mod member;
 pub mod protocol;
 pub mod server;
 pub mod state;
@@ -12,6 +13,7 @@ pub use hooks::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
     NoopBridgeHooks, PullRequestDiff, PullRequestState,
 };
+pub use member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_member};
 pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
     MCP_SESSION_HEADER, SERVER_NAME, SERVER_VERSION, ToolCallResult, ToolDefinition,

@@ -1640,6 +1640,17 @@ pub trait BridgeStore: Send + Sync {
         Ok(None)
     }
 
+    /// Totals each agent's runs in a project started in `[since_iso, until_iso)`, by agent handle.
+    async fn project_agent_activity(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<crate::AgentActivity>> {
+        let _ = (project_slug, since_iso, until_iso);
+        Ok(Vec::new())
+    }
+
     /// Aggregates an agent's runs started at or after `since_iso`.
     async fn agent_run_stats(
         &self,

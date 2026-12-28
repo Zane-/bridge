@@ -27,6 +27,9 @@ pub struct PullRequestState {
     pub is_draft: bool,
     /// Current head commit SHA on GitHub.
     pub head_sha: String,
+    /// IDs (or 8+ character prefixes) of the work items the live branch name and body name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_refs: Vec<String>,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`BridgeHooks::github_pr_diff`].
@@ -102,6 +105,9 @@ pub struct CreatedPullRequest {
     pub is_draft: bool,
     /// `true` when newly created, `false` when an existing open PR for `head` was returned.
     pub created: bool,
+    /// IDs (or 8+ character prefixes) of the work items the requested head and body name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_refs: Vec<String>,
 }
 
 fn github_not_configured() -> BridgeError {

@@ -887,6 +887,56 @@ pub(crate) fn remove_goal_link(
     Ok((project_slug, removed > 0))
 }
 
+/// Shortest item ID prefix accepted as a PR task ref.
+const MIN_ITEM_REF_LEN: usize = 8;
+
+/// Ties PR `pr_number` to every project item matching one of `item_refs`, for good (idempotent).
+pub(crate) fn record_pr_task_refs(
+    conn: &Connection,
+    project_slug: &str,
+    pr_number: u64,
+    item_refs: &[String],
+) -> BridgeResult<()> {
+    let pr_number = i64::try_from(pr_number)
+        .map_err(|_| BridgeError::InvalidInput("pr_number is out of range".to_string()))?;
+    for item_ref in item_refs {
+        let item_ref = item_ref.trim().to_ascii_lowercase();
+        if item_ref.len() < MIN_ITEM_REF_LEN {
+            continue;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
+             SELECT project_slug, ?2, id FROM work_items
+             WHERE project_slug = ?1 AND substr(lower(id), 1, length(?3)) = ?3",
+            params![project_slug.trim(), pr_number, item_ref],
+        )
+        .map_err(|err| map_sqlite_err("record pr task ref", &err))?;
+    }
+    Ok(())
+}
+
+/// Returns a goal that any task ever tied to this PR has ever belonged to, preferring one that
+/// still exists.
+pub(crate) fn goal_holding_pr(
+    conn: &Connection,
+    project_slug: &str,
+    pr_number: u64,
+) -> BridgeResult<Option<String>> {
+    let pr_number = i64::try_from(pr_number)
+        .map_err(|_| BridgeError::InvalidInput("pr_number is out of range".to_string()))?;
+    conn.query_row(
+        "SELECT h.goal_id FROM pr_task_refs r
+         JOIN goal_item_holds h ON h.item_id = r.item_id
+         WHERE r.project_slug = ?1 AND r.pr_number = ?2
+         ORDER BY EXISTS (SELECT 1 FROM goals g WHERE g.id = h.goal_id) DESC, h.goal_id
+         LIMIT 1",
+        params![project_slug.trim(), pr_number],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query goal holding pr", &err))
+}
+
 pub(crate) fn list_goal_evidence(
     conn: &Connection,
     goal_id: &str,

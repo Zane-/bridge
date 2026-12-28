@@ -1201,6 +1201,29 @@ export type HubEvent =
         project_slug: string;
         rule_id: string;
       };
+    }
+  | {
+      type: 'goal_updated';
+      data: {
+        project_slug: string;
+        goal_id: string;
+      };
+    }
+  | {
+      type: 'goal_deleted';
+      data: {
+        project_slug: string;
+        goal_id: string;
+      };
+    }
+  | {
+      type: 'goal_evidence_recorded';
+      data: {
+        project_slug: string;
+        goal_id: string;
+        evidence_id: string;
+        source: GoalEvidenceSource;
+      };
     };
 
 export type DiffSource = 'local_git' | 'github';
@@ -1319,3 +1342,116 @@ export interface SaveDispatchConfigResponse {
 }
 
 export type ConnectionState = 'live' | 'connecting' | 'reconnecting' | 'offline';
+
+export type GoalKind = 'numeric' | 'checklist';
+export type GoalDirection = 'lower' | 'higher';
+export type GoalStatus = 'draft' | 'active' | 'met' | 'stalled' | 'paused' | 'archived';
+export type GoalLinkKind = 'milestone' | 'item' | 'thread';
+export type GoalEvidenceSource = 'hub_measured' | 'hypothesis' | 'checklist';
+export type GoalCheckinCadence = 'manual' | 'every_6h' | 'daily' | 'on_merge';
+
+export interface GoalChecklistItem {
+  id: string;
+  text: string;
+  done: boolean;
+  proof?: string | null;
+}
+
+export interface GoalLink {
+  goal_id: string;
+  target_kind: GoalLinkKind;
+  target_id: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface Goal {
+  id: string;
+  project_slug: string;
+  title: string;
+  statement: string;
+  kind: GoalKind;
+  status: GoalStatus;
+  metric_name?: string | null;
+  metric_unit?: string | null;
+  direction?: GoalDirection | null;
+  verify_suite?: string | null;
+  baseline_value?: number | null;
+  current_value?: number | null;
+  target_value?: number | null;
+  checklist: GoalChecklistItem[];
+  daily_turn_budget: number;
+  checkin_cadence: GoalCheckinCadence;
+  stop_after_flat_checkins: number;
+  thread_id?: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  progress_pct?: number | null;
+  uses_log_scale: boolean;
+  links: GoalLink[];
+}
+
+export interface GoalEvidence {
+  id: string;
+  goal_id: string;
+  project_slug: string;
+  source: GoalEvidenceSource;
+  value?: number | null;
+  verification_run_id?: string | null;
+  commit_sha?: string | null;
+  attachment_id?: string | null;
+  summary: string;
+  recorded_by: string;
+  created_at: string;
+}
+
+export interface CreateGoalInput {
+  title: string;
+  statement?: string;
+  kind?: GoalKind;
+  status?: GoalStatus;
+  metric_name?: string;
+  metric_unit?: string;
+  direction?: GoalDirection;
+  verify_suite?: string;
+  baseline_value?: number;
+  target_value?: number;
+  checklist?: GoalChecklistItem[];
+  daily_turn_budget?: number;
+  checkin_cadence?: GoalCheckinCadence;
+  stop_after_flat_checkins?: number;
+  thread_id?: string;
+}
+
+export interface UpdateGoalInput {
+  title?: string;
+  statement?: string;
+  status?: GoalStatus;
+  metric_name?: string;
+  clear_metric_name?: boolean;
+  metric_unit?: string;
+  clear_metric_unit?: boolean;
+  direction?: GoalDirection;
+  verify_suite?: string;
+  clear_verify_suite?: boolean;
+  baseline_value?: number;
+  clear_baseline_value?: boolean;
+  target_value?: number;
+  clear_target_value?: boolean;
+  checklist?: GoalChecklistItem[];
+  daily_turn_budget?: number;
+  checkin_cadence?: GoalCheckinCadence;
+  stop_after_flat_checkins?: number;
+  thread_id?: string;
+  clear_thread_id?: boolean;
+}
+
+export interface RecordGoalEvidenceInput {
+  source: GoalEvidenceSource;
+  value?: number;
+  verification_run_id?: string;
+  commit_sha?: string;
+  attachment_id?: string;
+  summary?: string;
+}

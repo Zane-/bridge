@@ -18,6 +18,9 @@
 //! `verify_suites`, every required suite must also have a passing hub run at the exact head
 //! (see [`check_verification_gate`]). The same live-PR checks
 //! and SHA-pinned merge apply, and a `[PR Auto-Merged]` audit is posted to `#merges`.
+//!
+//! Goal PRs never auto-merge: if a task tied to the PR, or its parent, was ever linked to a
+//! goal, only the card path works (see `BridgeStore::goal_holding_pr`).
 
 use std::collections::BTreeMap;
 
@@ -405,7 +408,8 @@ async fn merge_with_card(
 const AUTO_MERGE_AUDIT_CHANNEL: &str = "merges";
 
 /// Resolves the auto-merge project and verifies the human-controlled gates: the project's
-/// admin-only `auto_merge` opt-in is on and global dispatch is not paused.
+/// admin-only `auto_merge` opt-in is on, global dispatch is not paused, and the PR is not a
+/// goal's.
 async fn auto_merge_project(
     state: &McpState,
     args: &PrMergeArgs,
@@ -440,7 +444,35 @@ async fn auto_merge_project(
                 .to_string(),
         ));
     }
+    refuse_goal_pr(state, &project, args.pr_number).await?;
     Ok((project, settings.verify_suites.unwrap_or_default()))
+}
+
+/// Goal PRs are the human's call, whatever the project's auto-merge setting.
+async fn refuse_goal_pr(state: &McpState, project: &str, pr_number: u64) -> BridgeResult<()> {
+    match state.store.goal_holding_pr(project, pr_number).await? {
+        None => Ok(()),
+        Some(goal_id) => Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr_number} is for goal '{goal_id}', and goal PRs never auto-merge; raise a merge_pr approval card and pass its approval_id"
+        ))),
+    }
+}
+
+/// Reads the live PR and checks it is ready at `head_sha` and still not a goal's. The PR may name
+/// a goal task that no sync has recorded yet, so its live branch and body decide.
+async fn check_live_auto_merge(
+    state: &McpState,
+    project: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> BridgeResult<()> {
+    let live = state.hooks.github_pr_state(project, pr_number).await?;
+    check_pr_ready(&live, pr_number, head_sha)?;
+    state
+        .store
+        .record_pr_task_refs(project, pr_number, &live.task_refs)
+        .await?;
+    refuse_goal_pr(state, project, pr_number).await
 }
 
 /// Verifies that every `required` configured suite has a hub verification run at exactly
@@ -515,11 +547,7 @@ async fn auto_merge(
     };
     let verified = check_verification_gate(&suites, &runs, head_sha, args.pr_number)?;
 
-    let live = state
-        .hooks
-        .github_pr_state(&project, args.pr_number)
-        .await?;
-    check_pr_ready(&live, args.pr_number, head_sha)?;
+    check_live_auto_merge(state, &project, args.pr_number, head_sha).await?;
 
     let short = &head_sha[..12];
     let merged = match state
@@ -973,6 +1001,7 @@ mod tests {
             merged: false,
             is_draft: false,
             head_sha: SHA.to_uppercase(),
+            task_refs: Vec::new(),
         };
         assert!(check_pr_ready(&ready, 2, SHA).is_ok());
         for bad in [

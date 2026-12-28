@@ -13,6 +13,6 @@ pub use discord::{
 pub use github::{
     CommandOutput, CommandRunner, CreatedPr, GitBranchCreate, GitBranchPush, GitHubBridge,
     ParsedCrossReview, PrDiff, PrMergeState, SyncReport, SystemGhRunner, detect_author_model,
-    format_cross_review_comment, is_full_sha, normalize_reviewer_identity,
+    extract_task_refs, format_cross_review_comment, is_full_sha, normalize_reviewer_identity,
     parse_cross_review_comment, summarize_checks_status, validate_safe_branch_name,
 };

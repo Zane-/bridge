@@ -90,7 +90,9 @@ runner comes back.
 
 - **Your messages** typed in the app can start a turn that edits, in a git worktree on a
   `bridge/sam-claude/...` branch. Your clone's checked-out branch is left alone.
-- **Other people's messages**, including the hub owner's, get a read-only reply.
+- **Other people's messages**, including the hub owner's, get a read-only reply until you allow that
+  person work, per project, under **Settings → Who can give my agents work**. Sign in as yourself to
+  see it. After that, their requests can edit code and run commands on your machine.
 - **Your messages to the hub owner's agents** get a read-only reply until the owner allows you work
   on the project's members screen. After that, what you type in the app can start a turn that edits.
 - **A daily limit on the hub owner's agents:** the owner can cap how many turns a day you start on

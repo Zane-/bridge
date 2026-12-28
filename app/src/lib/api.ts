@@ -27,6 +27,7 @@ import type {
   MemberRole,
   MemberSummary,
   MyAccount,
+  MyProjectWorkGrants,
   ProjectInvite,
   ProjectMembership,
   RedeemedInvite,
@@ -341,6 +342,15 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     revokeMyToken: (id: string) =>
       request<TokenRecord>('DELETE', `/api/me/agents/${encodeURIComponent(id)}`),
+
+    /** Who a member can let hand work to their agents, per project. */
+    listMyWorkGrants: () => request<MyProjectWorkGrants[]>('GET', '/api/me/work-grants'),
+
+    setMyWorkGrant: (project: string, grantee: string, allowed: boolean) =>
+      request<unknown>(
+        allowed ? 'PUT' : 'DELETE',
+        `/api/me/work-grants/${encodeURIComponent(project)}/${encodeURIComponent(grantee)}`,
+      ),
 
     getBootstrap: (
       project?: string,

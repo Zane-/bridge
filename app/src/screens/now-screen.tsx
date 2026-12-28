@@ -11,6 +11,10 @@ import {
 import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import {
+  BridgeFilterDropdown,
+  type BridgeFilterSection,
+} from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { ConflictRadarCard } from '@/components/conflict-radar-card';
 import { Icon, type IconName } from '@/components/icon';
@@ -70,23 +74,20 @@ function formatScopeLabel(scopeKey: string): string {
   return scopeKey;
 }
 
-function matchesSessionFilter(run: DispatchRun, filter: SessionFilter): boolean {
-  switch (filter) {
-    case 'all':
-      return true;
-    case 'in_progress':
-      return isRunActive(run.state);
-    case 'completed':
-      return run.state === 'succeeded';
-    case 'failed':
-      return run.state === 'failed' || run.state === 'timed_out';
-    case 'cancelled':
-      return run.state === 'cancelled' || run.state === 'retired';
+function matchesSessionSelection(run: DispatchRun, selected: string[]): boolean {
+  if (selected.includes('all') || selected.length === 0) return true;
+  for (const filter of selected) {
+    if (filter === 'in_progress' && isRunActive(run.state)) return true;
+    if (filter === 'completed' && run.state === 'succeeded') return true;
+    if (filter === 'failed' && (run.state === 'failed' || run.state === 'timed_out')) return true;
+    if (filter === 'cancelled' && (run.state === 'cancelled' || run.state === 'retired')) return true;
   }
+  return false;
 }
 
-function emptySessionMessage(filter: SessionFilter): { title: string; subtitle: string } {
-  switch (filter) {
+function emptySessionMessage(selected: string[]): { title: string; subtitle: string } {
+  const single = selected.length === 1 ? selected[0] : 'multi';
+  switch (single) {
     case 'in_progress':
       return {
         title: 'No sessions in progress',
@@ -106,6 +107,11 @@ function emptySessionMessage(filter: SessionFilter): { title: string; subtitle: 
       return {
         title: 'No cancelled sessions',
         subtitle: 'Cancelled or retired sessions appear here.',
+      };
+    case 'multi':
+      return {
+        title: 'No matching sessions',
+        subtitle: 'Try adjusting the session status filter above.',
       };
     case 'all':
     default:
@@ -149,7 +155,7 @@ export function NowScreen() {
   } = useBridgeStore();
 
   const [activeTab, setActiveTab] = useState<ActivityTab>('sessions');
-  const [sessionFilter, setSessionFilter] = useState<SessionFilter>('all');
+  const [sessionFilters, setSessionFilters] = useState<string[]>(['all']);
   const [togglingPause, setTogglingPause] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const settledProjectRef = useRef<string | null>(null);
@@ -201,8 +207,8 @@ export function NowScreen() {
   );
 
   const filteredSessions = useMemo(
-    () => projectSessions.filter((r) => matchesSessionFilter(r, sessionFilter)),
-    [projectSessions, sessionFilter],
+    () => projectSessions.filter((r) => matchesSessionSelection(r, sessionFilters)),
+    [projectSessions, sessionFilters],
   );
 
   const itemStatusById = useMemo(() => buildItemStatusMap(items), [items]);
@@ -380,29 +386,37 @@ export function NowScreen() {
     }
   };
 
-  const sessionFilterChips = useMemo<
-    Array<{ key: SessionFilter; label: string; count: number }>
-  >(() => {
-    const list: Array<{ key: SessionFilter; label: string; count: number }> = [
-      { key: 'all', label: 'All', count: projectSessions.length },
-      { key: 'in_progress', label: 'In Progress', count: inProgressSessions.length },
-      { key: 'completed', label: 'Completed', count: completedSessions.length },
-      { key: 'failed', label: 'Failed', count: failedSessions.length },
-    ];
-    if (cancelledSessions.length > 0 || sessionFilter === 'cancelled') {
-      list.push({ key: 'cancelled', label: 'Cancelled', count: cancelledSessions.length });
-    }
-    return list;
-  }, [
-    cancelledSessions.length,
-    completedSessions.length,
-    failedSessions.length,
-    inProgressSessions.length,
-    projectSessions.length,
-    sessionFilter,
-  ]);
+  const sessionFilterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'status',
+        label: 'Status',
+        multi: true,
+        selected: sessionFilters,
+        defaultValue: ['all'],
+        catchAllIds: ['all'],
+        onChange: setSessionFilters,
+        options: [
+          { id: 'all', label: 'All', count: projectSessions.length, icon: 'terminal', tone: 'neutral' },
+          { id: 'in_progress', label: 'In Progress', count: inProgressSessions.length, icon: 'now', tone: 'accent' },
+          { id: 'completed', label: 'Completed', count: completedSessions.length, icon: 'check-circle', tone: 'success' },
+          { id: 'failed', label: 'Failed', count: failedSessions.length, icon: 'alert', tone: 'danger' },
+          { id: 'cancelled', label: 'Cancelled', count: cancelledSessions.length, icon: 'x-circle', tone: 'neutral' },
+        ],
+      },
+    ],
+    [
+      cancelledSessions.length,
+      completedSessions.length,
+      failedSessions.length,
+      inProgressSessions.length,
+      projectSessions.length,
+      sessionFilters,
+    ],
+  );
 
-  const emptySession = emptySessionMessage(sessionFilter);
+  const emptySession = emptySessionMessage(sessionFilters);
+  const isDefaultSessionFilter = sessionFilters.length === 1 && sessionFilters[0] === 'all';
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
@@ -432,8 +446,8 @@ export function NowScreen() {
             style={{
               flexDirection: 'row',
               alignItems: 'center',
-              backgroundColor: colors.surfaceMuted,
-              borderRadius: isDesktop ? radius.full : radius.md,
+              backgroundColor: colors.canvas,
+              borderRadius: radius.md,
               borderCurve: 'continuous',
               borderWidth: 1,
               borderColor: colors.border,
@@ -468,16 +482,17 @@ export function NowScreen() {
                   onPress={() => handleSelectTab(tab.key)}
                   style={({ pressed }) => ({
                     flex: 1,
+                    minHeight: 36,
                     flexDirection: 'row',
                     alignItems: 'center',
                     justifyContent: 'center',
                     gap: 6,
                     paddingHorizontal: spacing.md,
-                    paddingVertical: 7,
-                    borderRadius: isDesktop ? radius.full : radius.sm,
-                    backgroundColor: selected ? colors.surface : 'transparent',
-                    borderWidth: selected ? 1 : 0,
-                    borderColor: selected ? colors.border : 'transparent',
+                    borderRadius: radius.sm,
+                    borderCurve: 'continuous',
+                    backgroundColor: selected ? colors.accentSoft : 'transparent',
+                    borderWidth: 1,
+                    borderColor: selected ? colors.accentBorder : 'transparent',
                     opacity: pressed ? 0.8 : 1,
                   })}
                 >
@@ -486,8 +501,8 @@ export function NowScreen() {
                     style={[
                       typography.subhead,
                       {
-                        color: selected ? colors.text : colors.textMuted,
-                        fontWeight: selected ? '700' : '600',
+                        color: selected ? colors.accent : colors.textSecondary,
+                        fontWeight: selected ? '700' : '500',
                       },
                     ]}
                   >
@@ -505,9 +520,11 @@ export function NowScreen() {
                         backgroundColor:
                           tab.tone === 'warning'
                             ? colors.warningSoft
-                            : tab.tone === 'accent'
-                              ? colors.accentSoft
-                              : colors.surfaceRaised,
+                            : selected
+                              ? colors.surface
+                              : tab.tone === 'accent'
+                                ? colors.accentSoft
+                                : colors.surfaceRaised,
                         borderWidth: 1,
                         borderColor:
                           tab.tone === 'warning'
@@ -1134,14 +1151,13 @@ export function NowScreen() {
             {/* File-Overlap Radar for active sessions */}
             <ConflictRadarCard activeRuns={inProgressSessions} />
 
-            {/* Agent Sessions List with Status Filters */}
+            {/* Agent Sessions List with Unified Status Dropdown */}
             <View style={{ gap: spacing.sm }}>
               <View
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  flexWrap: 'wrap',
                   gap: spacing.sm,
                 }}
               >
@@ -1151,67 +1167,12 @@ export function NowScreen() {
                     Sessions
                   </Text>
                 </View>
-                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                  {sessionFilter === 'all'
-                    ? `${projectSessions.length} ${projectSessions.length === 1 ? 'session' : 'sessions'}`
-                    : `${filteredSessions.length} of ${projectSessions.length}`}
-                </Text>
+                <BridgeFilterDropdown
+                  sections={sessionFilterSections}
+                  align="right"
+                  compact
+                />
               </View>
-
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={{ gap: spacing.xs, paddingBottom: 2 }}
-              >
-                {sessionFilterChips.map((chip) => {
-                  const selected = sessionFilter === chip.key;
-                  return (
-                    <Pressable
-                      key={chip.key}
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected }}
-                      onPress={() => setSessionFilter(chip.key)}
-                      style={({ pressed }) => ({
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 6,
-                        paddingHorizontal: spacing.md,
-                        paddingVertical: 6,
-                        borderRadius: radius.full,
-                        borderWidth: 1,
-                        backgroundColor: selected ? colors.accentSoft : colors.surface,
-                        borderColor: selected ? colors.accentBorder : colors.border,
-                        opacity: pressed ? 0.78 : 1,
-                      })}
-                    >
-                      <Text
-                        style={[
-                          typography.caption,
-                          {
-                            color: selected ? colors.accent : colors.textSecondary,
-                            fontWeight: selected ? '700' : '600',
-                          },
-                        ]}
-                      >
-                        {chip.label}
-                      </Text>
-                      <Text
-                        style={[
-                          typography.caption,
-                          typography.tabular,
-                          {
-                            color: selected ? colors.accent : colors.textMuted,
-                            fontWeight: '600',
-                            fontSize: 11,
-                          },
-                        ]}
-                      >
-                        {chip.count}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
 
               {filteredSessions.length === 0 ? (
                 <View
@@ -1233,10 +1194,10 @@ export function NowScreen() {
                   <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center' }]}>
                     {emptySession.subtitle}
                   </Text>
-                  {sessionFilter !== 'all' && projectSessions.length > 0 ? (
+                  {!isDefaultSessionFilter && projectSessions.length > 0 ? (
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() => setSessionFilter('all')}
+                      onPress={() => setSessionFilters(['all'])}
                       style={({ pressed }) => ({
                         marginTop: spacing.xs,
                         paddingHorizontal: spacing.md,

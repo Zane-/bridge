@@ -73,7 +73,7 @@ export function ThemeSegmentedControl() {
                 typography.caption,
                 {
                   color: active ? colors.accent : colors.textSecondary,
-                  fontWeight: active ? '700' : '600',
+                  fontWeight: active ? '700' : '500',
                 },
               ]}
             >

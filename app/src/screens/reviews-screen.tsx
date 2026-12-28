@@ -3,15 +3,20 @@ import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
-  ScrollView,
   Text,
   View,
 } from 'react-native';
 
 import { ActiveRunPill } from '@/components/active-run-pill';
 import { Badge, type BadgeTone } from '@/components/badge';
+import {
+  BridgeFilterActiveTags,
+  BridgeFilterDropdown,
+  type BridgeFilterSection,
+} from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
+import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
@@ -30,8 +35,6 @@ import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ReviewBucket, ReviewSummary, WorkItem } from '@/types/bridge';
-
-type BucketFilter = 'all' | ReviewBucket;
 
 function bucketColor(bucket: ReviewBucket, colors: ReturnType<typeof useAppTheme>['colors']): string {
   switch (bucket) {
@@ -187,8 +190,9 @@ export function ReviewsScreen() {
     copyText,
   } = useBridgeStore();
 
+  const [query, setQuery] = useState('');
   const [scope, setScope] = useState<'ready' | 'drafts'>('ready');
-  const [bucketFilter, setBucketFilter] = useState<BucketFilter>('all');
+  const [bucketFilters, setBucketFilters] = useState<string[]>(['all']);
 
   useEffect(() => {
     if (!activeProjectSlug) return;
@@ -233,6 +237,25 @@ export function ReviewsScreen() {
       });
   }, [items, reviewSummaries, activeProjectSlug, scope, itemStatusById]);
 
+  const queryMatchedEntries = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return scopedEntries;
+    return scopedEntries.filter(({ item, summary }) => {
+      const authorLabel = classifyModel(item.author_model, item.author_id).label;
+      const hay = [
+        item.pr_number ? `#${item.pr_number} ${item.pr_number}` : '',
+        item.title,
+        item.branch ?? '',
+        summary.head_sha ?? item.head_sha ?? '',
+        item.author_id ?? '',
+        authorLabel,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [query, scopedEntries]);
+
   const bucketCounts = useMemo(() => {
     const counts: Record<ReviewBucket, number> = {
       needs_zane: 0,
@@ -241,172 +264,181 @@ export function ReviewsScreen() {
       running: 0,
       ready: 0,
     };
-    for (const entry of scopedEntries) {
+    for (const entry of queryMatchedEntries) {
       counts[entry.summary.review_bucket] += 1;
     }
     return counts;
-  }, [scopedEntries]);
+  }, [queryMatchedEntries]);
 
   const entries = useMemo(() => {
-    if (bucketFilter === 'all') return scopedEntries;
-    return scopedEntries.filter((e) => e.summary.review_bucket === bucketFilter);
-  }, [bucketFilter, scopedEntries]);
+    if (bucketFilters.includes('all') || bucketFilters.length === 0) return queryMatchedEntries;
+    return queryMatchedEntries.filter((e) => bucketFilters.includes(e.summary.review_bucket));
+  }, [bucketFilters, queryMatchedEntries]);
 
   const githubSyncStale = bridges.github.enabled && isSyncStale(bridges.github.last_sync_at);
-  const repoLabel = bridges.github.repo || activeProject?.repo || null;
 
-  const filterChips: { id: BucketFilter; label: string; count: number; tone?: BadgeTone }[] = [
-    { id: 'all', label: 'All', count: scopedEntries.length },
-    { id: 'ready', label: 'Ready', count: bucketCounts.ready, tone: 'success' },
-    { id: 'needs_reviewer', label: 'Needs review', count: bucketCounts.needs_reviewer, tone: 'warning' },
-    { id: 'needs_author', label: 'Changes / Fail', count: bucketCounts.needs_author, tone: 'danger' },
-    ...(scope === 'drafts' || bucketCounts.running > 0
-      ? [
+  const isDefaultBucket = bucketFilters.length === 1 && bucketFilters[0] === 'all';
+  const hasActiveSearchOrFilter = Boolean(query.trim()) || scope !== 'ready' || !isDefaultBucket;
+
+  const reviewFilterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'scope',
+        label: 'Scope',
+        multi: false,
+        selected: [scope],
+        defaultValue: ['ready'],
+        onChange: (next) => {
+          const nextScope = (next[0] as 'ready' | 'drafts') ?? 'ready';
+          setScope(nextScope);
+          if (nextScope === 'ready') {
+            setBucketFilters((prev) => {
+              const cleaned = prev.filter((id) => id !== 'running');
+              return cleaned.length === 0 ? ['all'] : cleaned;
+            });
+          }
+        },
+        options: [
           {
-            id: 'running' as const,
-            label: scope === 'drafts' ? 'Draft / Checks' : 'Checks',
-            count: bucketCounts.running,
-            tone: 'accent' as const,
+            id: 'ready',
+            label: 'Ready for Review',
+            icon: 'reviews',
+            tone: 'accent',
           },
-        ]
-      : []),
-    ...(bucketCounts.needs_zane > 0
-      ? [{ id: 'needs_zane' as const, label: 'Needs Zane', count: bucketCounts.needs_zane, tone: 'danger' as const }]
-      : []),
-  ];
+          {
+            id: 'drafts',
+            label: 'Include Drafts',
+            count: draftPrCount,
+            icon: 'edit',
+            tone: 'neutral',
+          },
+        ],
+      },
+      {
+        id: 'state',
+        label: 'State',
+        multi: true,
+        selected: bucketFilters,
+        defaultValue: ['all'],
+        catchAllIds: ['all'],
+        onChange: setBucketFilters,
+        options: [
+          { id: 'all', label: 'All Open', count: queryMatchedEntries.length, icon: 'layers', tone: 'neutral' },
+          { id: 'ready', label: 'Ready to Merge', count: bucketCounts.ready, icon: 'check-circle', tone: 'success' },
+          { id: 'needs_reviewer', label: 'Needs Review', count: bucketCounts.needs_reviewer, icon: 'clock', tone: 'warning' },
+          { id: 'needs_author', label: 'Changes / Fail', count: bucketCounts.needs_author, icon: 'x-circle', tone: 'danger' },
+          ...(scope === 'drafts' || bucketCounts.running > 0
+            ? [
+                {
+                  id: 'running',
+                  label: scope === 'drafts' ? 'Draft / Checks' : 'Checks',
+                  count: bucketCounts.running,
+                  icon: 'refresh' as const,
+                  tone: 'accent' as const,
+                },
+              ]
+            : []),
+          ...(bucketCounts.needs_zane > 0
+            ? [
+                {
+                  id: 'needs_zane',
+                  label: 'Needs Zane',
+                  count: bucketCounts.needs_zane,
+                  icon: 'alert' as const,
+                  tone: 'danger' as const,
+                },
+              ]
+            : []),
+        ],
+      },
+    ],
+    [bucketCounts, bucketFilters, draftPrCount, queryMatchedEntries.length, scope],
+  );
+
+  const countLabel = `${entries.length} ${entries.length === 1 ? 'PR' : 'PRs'}`;
 
   return (
-    <BridgeRefreshScrollView
-      contentInsetAdjustmentBehavior="automatic"
-      refreshing={loading}
-      onRefresh={() => refreshAll()}
-      style={{ flex: 1, backgroundColor: colors.canvas }}
-      contentContainerStyle={{
-        padding: spacing.lg,
-        paddingBottom: spacing.xxl + 24,
-        gap: spacing.md,
-        maxWidth: 980,
-        width: '100%',
-        alignSelf: 'center',
-      }}
-    >
-      {/* Mission Control Header: Read-only GitHub source-of-truth & sync freshness */}
+    <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      {/* Pinned Flush Two-Row Header: Row 1 Search + Sync Icon, Row 2 Filter Dropdown + Quiet Status */}
       <View
         style={{
           backgroundColor: colors.surface,
-          borderRadius: radius.lg,
-          borderCurve: 'continuous',
-          borderWidth: 1,
-          borderColor: bridges.github.error
-            ? colors.dangerBorder
-            : githubSyncStale
-              ? colors.warningBorder
-              : colors.border,
-          padding: spacing.md,
-          gap: spacing.sm,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+          paddingTop: spacing.sm,
+          paddingBottom: spacing.sm + 2,
         }}
       >
         <View
           style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
+            maxWidth: 980,
+            width: '100%',
+            alignSelf: 'center',
+            paddingHorizontal: spacing.lg,
             gap: spacing.sm,
           }}
         >
-          <View style={{ flex: 1, minWidth: 180, gap: 4 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-              <Icon name="shield" size={16} color={colors.accent} />
-              <Text style={[typography.headline, { color: colors.text }]}>
-                Mission Control
-              </Text>
-              <Badge label="Read-only · Head-bound" tone="neutral" icon="lock" />
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-              {repoLabel ? (
-                <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 12 }]}>
-                  {repoLabel}
-                </Text>
-              ) : null}
-              {bridges.github.error ? (
-                <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
-                  {`· Sync error: ${bridges.github.error}`}
-                </Text>
-              ) : bridges.github.last_sync_at ? (
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: githubSyncStale ? colors.warning : colors.textMuted },
-                  ]}
-                >
-                  {repoLabel ? '· Synced ' : 'Synced '}
-                  <RelativeTime iso={bridges.github.last_sync_at} />
-                </Text>
-              ) : (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {repoLabel ? '· Not synced yet' : 'GitHub repo not configured'}
-                </Text>
-              )}
-            </View>
-          </View>
-
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+          {/* Row 1: Search bar + compact Sync icon */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.sm,
+            }}
+          >
             <View
               style={{
+                flex: 1,
+                minWidth: 0,
                 flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.xs + 2,
                 backgroundColor: colors.canvas,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                padding: 3,
-                gap: 3,
+                borderRadius: radius.full,
                 borderWidth: 1,
-                borderColor: colors.border,
+                borderColor: query.trim() ? colors.accentBorder : colors.border,
+                paddingLeft: spacing.md,
+                paddingRight: spacing.xs + 2,
+                minHeight: 38,
               }}
             >
-              {(['ready', 'drafts'] as const).map((mode) => {
-                const active = scope === mode;
-                const label =
-                  mode === 'ready'
-                    ? 'Ready'
-                    : draftPrCount > 0
-                      ? `+ Drafts (${draftPrCount})`
-                      : '+ Drafts';
-                return (
-                  <Pressable
-                    key={mode}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => {
-                      setScope(mode);
-                      if (mode === 'ready' && bucketFilter === 'running') {
-                        setBucketFilter('all');
-                      }
-                    }}
-                    style={{
-                      minHeight: 32,
-                      paddingHorizontal: spacing.sm,
-                      borderRadius: radius.sm,
-                      backgroundColor: active ? colors.accentSoft : 'transparent',
-                      borderWidth: 1,
-                      borderColor: active ? colors.accentBorder : 'transparent',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.caption,
-                        {
-                          color: active ? colors.accent : colors.textSecondary,
-                          fontWeight: active ? '700' : '500',
-                        },
-                      ]}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+              <Icon name="search" size={15} color={colors.textMuted} />
+              <BridgeTextInput
+                value={query}
+                onChangeText={setQuery}
+                placeholder="Search PRs, #num, author, SHA…"
+                placeholderTextColor={colors.textMuted}
+                autoCorrect={false}
+                autoCapitalize="none"
+                returnKeyType="search"
+                style={{
+                  flex: 1,
+                  alignSelf: 'stretch',
+                  color: colors.text,
+                  fontSize: 14,
+                  paddingVertical: 6,
+                  minWidth: 0,
+                }}
+              />
+              {query.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear PR search"
+                  onPress={() => setQuery('')}
+                  hitSlop={8}
+                  style={({ pressed }) => ({
+                    width: 24,
+                    height: 24,
+                    borderRadius: radius.full,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: colors.neutralSoft,
+                    opacity: pressed ? 0.7 : 1,
+                  })}
+                >
+                  <Icon name="close" size={12} color={colors.textSecondary} />
+                </Pressable>
+              ) : null}
             </View>
 
             <Pressable
@@ -415,122 +447,209 @@ export function ReviewsScreen() {
               disabled={syncingGitHub}
               onPress={() => void syncGitHub()}
               style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                minHeight: 38,
-                paddingHorizontal: spacing.md,
+                width: 38,
+                height: 38,
                 borderRadius: radius.md,
                 borderCurve: 'continuous',
-                backgroundColor: colors.surfaceRaised,
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+                backgroundColor: bridges.github.error
+                  ? colors.dangerSoft
+                  : githubSyncStale
+                    ? colors.warningSoft
+                    : colors.surfaceRaised,
                 borderWidth: 1,
-                borderColor: colors.border,
-                opacity: syncingGitHub ? 0.55 : pressed ? 0.78 : 1,
+                borderColor: bridges.github.error
+                  ? colors.dangerBorder
+                  : githubSyncStale
+                    ? colors.warningBorder
+                    : colors.border,
+                opacity: syncingGitHub ? 0.7 : pressed ? 0.75 : 1,
               })}
             >
               {syncingGitHub ? (
                 <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Syncing GitHub" />
               ) : (
-                <Icon name="refresh" size={15} color={colors.accent} />
+                <Icon
+                  name="refresh"
+                  size={16}
+                  color={
+                    bridges.github.error
+                      ? colors.danger
+                      : githubSyncStale
+                        ? colors.warning
+                        : colors.accent
+                  }
+                />
               )}
-              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                Sync
+            </Pressable>
+          </View>
+
+          {/* Row 2: Unified Filter Dropdown + Quiet Count & Sync Freshness */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.sm,
+            }}
+          >
+            <BridgeFilterDropdown sections={reviewFilterSections} align="left" compact />
+
+            <Text
+              numberOfLines={1}
+              style={[
+                typography.caption,
+                typography.tabular,
+                {
+                  color: bridges.github.error
+                    ? colors.danger
+                    : githubSyncStale
+                      ? colors.warning
+                      : colors.textMuted,
+                  fontWeight: bridges.github.error || githubSyncStale ? '600' : '500',
+                  flexShrink: 1,
+                },
+              ]}
+            >
+              {syncingGitHub ? (
+                `${countLabel} · Syncing…`
+              ) : bridges.github.error ? (
+                `${countLabel} · Sync error`
+              ) : bridges.github.last_sync_at ? (
+                <>
+                  {`${countLabel} · ${githubSyncStale ? 'Stale · ' : 'Synced '}`}
+                  <RelativeTime iso={bridges.github.last_sync_at} />
+                </>
+              ) : (
+                `${countLabel}${bridges.github.enabled ? ' · Not synced' : ''}`
+              )}
+            </Text>
+          </View>
+
+          <BridgeFilterActiveTags sections={reviewFilterSections} />
+        </View>
+      </View>
+
+      <BridgeRefreshScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        refreshing={loading}
+        onRefresh={() => refreshAll()}
+        style={{ flex: 1, backgroundColor: colors.canvas }}
+        contentContainerStyle={{
+          padding: spacing.lg,
+          paddingBottom: spacing.xxl + 24,
+          gap: spacing.md,
+          maxWidth: 980,
+          width: '100%',
+          alignSelf: 'center',
+        }}
+      >
+        {/* Conditional GitHub Sync Error Banner — only shown when sync fails */}
+        {bridges.github.error ? (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.sm,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              backgroundColor: colors.dangerSoft,
+              borderWidth: 1,
+              borderColor: colors.dangerBorder,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 180 }}>
+              <Icon name="alert" size={14} color={colors.danger} />
+              <Text style={[typography.caption, { color: colors.danger, fontWeight: '600', flex: 1 }]}>
+                {`GitHub sync failed: ${bridges.github.error}`}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Retry GitHub sync"
+              disabled={syncingGitHub}
+              onPress={() => void syncGitHub()}
+              style={({ pressed }) => ({
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: 5,
+                borderRadius: radius.sm,
+                backgroundColor: colors.surface,
+                borderWidth: 1,
+                borderColor: colors.dangerBorder,
+                opacity: syncingGitHub ? 0.55 : pressed ? 0.78 : 1,
+              })}
+            >
+              <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                Retry
               </Text>
             </Pressable>
           </View>
-        </View>
+        ) : null}
 
-        {/* Bucket Filter Pills */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ gap: spacing.xs, paddingTop: 2 }}
-        >
-          {filterChips.map((chip) => {
-            const active = bucketFilter === chip.id;
-            return (
+        {/* Head-Bound Review Gate List */}
+        {entries.length === 0 ? (
+          <View
+            style={{
+              backgroundColor: colors.surface,
+              borderRadius: radius.lg,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: spacing.xxl,
+              alignItems: 'center',
+              gap: spacing.sm,
+            }}
+          >
+            <Icon
+              name={hasActiveSearchOrFilter ? 'search' : 'check-circle'}
+              size={30}
+              color={hasActiveSearchOrFilter ? colors.textMuted : colors.success}
+            />
+            <Text style={[typography.headline, { color: colors.text }]}>
+              {hasActiveSearchOrFilter ? 'No matching PRs' : 'Review queue is clear'}
+            </Text>
+            <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
+              {query.trim()
+                ? `No pull requests match "${query.trim()}".`
+                : isDefaultBucket
+                  ? scope === 'ready' && draftPrCount > 0
+                    ? `No non-draft reviews waiting. ${draftPrCount} draft ${draftPrCount === 1 ? 'PR is' : 'PRs are'} hidden under Include Drafts.`
+                    : 'All ready pull requests are reviewed and up to date.'
+                  : 'Reset the filter above to view every item in the review queue.'}
+            </Text>
+            {hasActiveSearchOrFilter ? (
               <Pressable
-                key={chip.id}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => setBucketFilter(chip.id)}
+                accessibilityRole="button"
+                onPress={() => {
+                  setQuery('');
+                  setScope('ready');
+                  setBucketFilters(['all']);
+                }}
                 style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  minHeight: 32,
+                  marginTop: spacing.xs,
                   paddingHorizontal: spacing.md,
+                  paddingVertical: 7,
                   borderRadius: radius.full,
-                  backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                  backgroundColor: colors.accentSoft,
                   borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : colors.borderSubtle,
-                  opacity: pressed ? 0.8 : 1,
+                  borderColor: colors.accentBorder,
+                  opacity: pressed ? 0.75 : 1,
                 })}
               >
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '700' : '600',
-                    },
-                  ]}
-                >
-                  {chip.label}
-                </Text>
-                <Text
-                  style={[
-                    typography.caption,
-                    typography.tabular,
-                    {
-                      color: active
-                        ? colors.accent
-                        : chip.count > 0 && chip.tone === 'success'
-                          ? colors.success
-                          : chip.count > 0 && chip.tone === 'danger'
-                            ? colors.danger
-                            : chip.count > 0 && chip.tone === 'warning'
-                              ? colors.warning
-                              : colors.textMuted,
-                      fontWeight: '700',
-                    },
-                  ]}
-                >
-                  {chip.count}
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                  Clear search &amp; filters
                 </Text>
               </Pressable>
-            );
-          })}
-        </ScrollView>
-      </View>
-
-      {/* Head-Bound Review Gate List */}
-      {entries.length === 0 ? (
-        <View
-          style={{
-            backgroundColor: colors.surface,
-            borderRadius: radius.lg,
-            borderCurve: 'continuous',
-            borderWidth: 1,
-            borderColor: colors.border,
-            padding: spacing.xxl,
-            alignItems: 'center',
-            gap: spacing.sm,
-          }}
-        >
-          <Icon name="check-circle" size={30} color={colors.success} />
-          <Text style={[typography.headline, { color: colors.text }]}>
-            {bucketFilter === 'all' ? 'Review queue is clear' : 'No PRs in this bucket'}
-          </Text>
-          <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
-            {bucketFilter === 'all'
-              ? scope === 'ready' && draftPrCount > 0
-                ? `No non-draft reviews waiting. ${draftPrCount} draft ${draftPrCount === 1 ? 'PR is' : 'PRs are'} hidden under + Drafts.`
-                : 'All ready pull requests are reviewed and up to date.'
-              : 'Tap All above to view every item in the review queue.'}
-          </Text>
-        </View>
-      ) : (
+            ) : null}
+          </View>
+        ) : (
         <View
           style={{
             backgroundColor: colors.surface,
@@ -802,6 +921,7 @@ export function ReviewsScreen() {
           })}
         </View>
       )}
-    </BridgeRefreshScrollView>
+      </BridgeRefreshScrollView>
+    </View>
   );
 }

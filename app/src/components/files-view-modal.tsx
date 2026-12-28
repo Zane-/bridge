@@ -26,6 +26,10 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import type { FileKind, FileRef, ProjectFile } from '@/types/bridge';
 
 import { Badge } from './badge';
+import {
+  BridgeFilterDropdown,
+  type BridgeFilterSection,
+} from './bridge-filter-dropdown';
 import { BridgeLoader } from './bridge-loader';
 import { Icon, type IconName } from './icon';
 import { ModalHeader } from './modal-header';
@@ -775,6 +779,43 @@ function AuthenticatedFileModal({
   );
 }
 
+function inferContentTypeFromFilename(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.toml')) return 'application/toml';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'application/x-yaml';
+  if (lower.endsWith('.xml')) return 'application/xml';
+  if (TEXT_PREVIEW_EXTENSIONS.some((ext) => lower.endsWith(ext))) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+function inferKindFromContentType(contentType: string, filename: string): FileKind {
+  const ct = contentType.toLowerCase();
+  const lower = filename.toLowerCase();
+  if (ct === 'text/html' || lower.endsWith('.html') || lower.endsWith('.htm')) return 'mockup';
+  if (ct.startsWith('image/')) return 'image';
+  if (ct === 'text/markdown' || ct === 'application/pdf' || lower.endsWith('.md') || lower.endsWith('.txt')) {
+    return 'document';
+  }
+  if (
+    ct === 'application/json' ||
+    ct === 'text/csv' ||
+    ct === 'application/toml' ||
+    ct === 'application/x-yaml'
+  ) {
+    return 'data';
+  }
+  return 'other';
+}
+
 export interface FilesViewModalProps {
   visible: boolean;
   onClose: () => void;
@@ -783,6 +824,8 @@ export interface FilesViewModalProps {
   channel?: string;
   title: string;
   subtitle?: string;
+  /** Optional attachment tapped from chat — opens its authenticated preview inside Files Explorer immediately. */
+  initialAttachment?: { id: string; url: string; filename: string } | null;
 }
 
 export function FilesViewModal({
@@ -792,6 +835,7 @@ export function FilesViewModal({
   channel,
   title,
   subtitle,
+  initialAttachment = null,
 }: FilesViewModalProps) {
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
@@ -849,6 +893,7 @@ export function FilesViewModal({
   const [actionItem, setActionItem] = useState<ProjectFile | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [mutatingAction, setMutatingAction] = useState<'archive' | 'delete' | null>(null);
+  const [modalPresented, setModalPresented] = useState(Platform.OS === 'web');
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -905,6 +950,9 @@ export function FilesViewModal({
     setActionItem(null);
     setConfirmDelete(false);
     setMutatingAction(null);
+    if (!visible) {
+      setModalPresented(Platform.OS === 'web');
+    }
 
     return () => {
       abortRef.current?.abort();
@@ -967,6 +1015,13 @@ export function FilesViewModal({
         setTotal(res.total);
         setArchivedTotal(res.archived_total ?? 0);
         setServerCounts(res.counts ?? {});
+        if (!append) {
+          setOpenFile((prev) => {
+            if (!prev) return prev;
+            const matched = res.files.find((f) => f.id === prev.item.id);
+            return matched ? { ...prev, item: matched } : prev;
+          });
+        }
         if (append) {
           setItems((prev) => {
             const seen = new Set(prev.map((row) => row.id));
@@ -1099,27 +1154,77 @@ export function FilesViewModal({
     }
   };
 
-  const handleOpenItem = (item: ProjectFile) => {
-    const fullUrl = resolveUrl(item.url);
-    if (isHtmlMockupFile(item)) {
-      setOpenHtml({ url: fullUrl, title: item.filename });
-      return;
-    }
-    if (isImageFile(item)) {
-      setZoomImage({ uri: fullUrl, alt: item.filename });
-      return;
-    }
-    if (isTextPreviewableFile(item)) {
+  const handleOpenItem = useCallback(
+    (item: ProjectFile) => {
+      const fullUrl = resolveUrl(item.url);
+      if (isHtmlMockupFile(item)) {
+        setOpenFile(null);
+        setZoomImage(null);
+        setOpenHtml({ url: fullUrl, title: item.filename });
+        return;
+      }
+      if (isImageFile(item)) {
+        setOpenFile(null);
+        setOpenHtml(null);
+        setZoomImage({ uri: fullUrl, alt: item.filename });
+        return;
+      }
+      if (isTextPreviewableFile(item)) {
+        setOpenHtml(null);
+        setZoomImage(null);
+        setOpenFile({ item, url: fullUrl });
+        return;
+      }
+      if (Platform.OS === 'web') {
+        void handleOpenWebBinary(item, fullUrl);
+        return;
+      }
+      // On native iOS/Android, avoid unauthenticated Linking.openURL (returns 401 on bearer-protected hubs).
+      setOpenHtml(null);
+      setZoomImage(null);
       setOpenFile({ item, url: fullUrl });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [resolveUrl],
+  );
+
+  // Safety fallback in case native Modal onShow is delayed; ensures initialAttachment opens reliably after sheet slide-in.
+  useEffect(() => {
+    if (!visible) {
+      setModalPresented(Platform.OS === 'web');
+      return undefined;
+    }
+    if (Platform.OS === 'web' || modalPresented) return undefined;
+    const timer = setTimeout(() => setModalPresented(true), 420);
+    return () => clearTimeout(timer);
+  }, [modalPresented, visible]);
+
+  // When opened directly from a chat attachment link, launch its authenticated preview once the Files Explorer sheet has presented.
+  const openedInitialRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!visible || !initialAttachment) {
+      openedInitialRef.current = null;
       return;
     }
-    if (Platform.OS === 'web') {
-      void handleOpenWebBinary(item, fullUrl);
-      return;
-    }
-    // On native iOS/Android, avoid unauthenticated Linking.openURL (returns 401 on bearer-protected hubs).
-    setOpenFile({ item, url: fullUrl });
-  };
+    if (!modalPresented) return;
+    const key = `${initialAttachment.id}:${initialAttachment.url}`;
+    if (openedInitialRef.current === key) return;
+    openedInitialRef.current = key;
+    const inferredType = inferContentTypeFromFilename(initialAttachment.filename);
+    const placeholderItem: ProjectFile = {
+      id: initialAttachment.id,
+      url: initialAttachment.url,
+      filename: initialAttachment.filename,
+      content_type: inferredType,
+      kind: inferKindFromContentType(inferredType, initialAttachment.filename),
+      size_bytes: 0,
+      uploader_id: 'bridge',
+      created_at: new Date().toISOString(),
+      archived_at: null,
+      refs: [],
+    };
+    handleOpenItem(placeholderItem);
+  }, [handleOpenItem, initialAttachment, modalPresented, visible]);
 
   const handleJumpToReference = (ref: FileRef) => {
     onClose();
@@ -1220,6 +1325,7 @@ export function FilesViewModal({
       animationType="slide"
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
       allowSwipeDismissal={Platform.OS === 'ios'}
+      onShow={() => setModalPresented(true)}
       onRequestClose={onClose}
     >
       <View
@@ -1342,102 +1448,58 @@ export function FilesViewModal({
             ) : null}
           </View>
 
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: spacing.xs, paddingBottom: 2 }}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.sm,
+            }}
           >
-            {KIND_META.map((cat) => {
-              const active = !showArchived && kind === cat.key;
-              return (
-                <Pressable
-                  key={cat.key}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  onPress={() =>
-                    setScopeFilters((prev) => ({
-                      scopeKey,
-                      query: prev.scopeKey === scopeKey ? prev.query : '',
-                      debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
-                      kind: cat.key,
-                      archived: false,
-                    }))
-                  }
-                  style={({ pressed }) => ({
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 5,
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: 6,
-                    borderRadius: radius.full,
-                    borderWidth: 1,
-                    backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
-                    borderColor: active ? colors.accentBorder : colors.border,
-                    opacity: pressed ? 0.78 : 1,
-                  })}
-                >
-                  <Icon
-                    name={cat.icon}
-                    size={13}
-                    color={active ? colors.accent : colors.textSecondary}
-                  />
-                  <Text
-                    style={[
-                      typography.caption,
-                      {
-                        color: active ? colors.accent : colors.textSecondary,
-                        fontWeight: active ? '700' : '600',
-                      },
-                    ]}
-                  >
-                    {`${cat.label} (${tabCounts[cat.key]})`}
-                  </Text>
-                </Pressable>
-              );
-            })}
-            <Pressable
-              accessibilityRole="tab"
-              accessibilityState={{ selected: showArchived }}
-              onPress={() =>
-                setScopeFilters((prev) => ({
-                  scopeKey,
-                  query: prev.scopeKey === scopeKey ? prev.query : '',
-                  debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
-                  kind: 'all',
-                  archived: true,
-                }))
-              }
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                paddingHorizontal: spacing.md,
-                paddingVertical: 6,
-                borderRadius: radius.full,
-                borderWidth: 1,
-                backgroundColor: showArchived ? colors.warningSoft : colors.surfaceRaised,
-                borderColor: showArchived ? colors.warningBorder : colors.border,
-                opacity: pressed ? 0.78 : 1,
-              })}
-            >
-              <Icon
-                name="archive"
-                size={13}
-                color={showArchived ? colors.warning : colors.textSecondary}
-              />
-              <Text
-                style={[
-                  typography.caption,
+            <BridgeFilterDropdown
+              compact
+              sections={
+                [
                   {
-                    color: showArchived ? colors.warning : colors.textSecondary,
-                    fontWeight: showArchived ? '700' : '600',
+                    id: 'category',
+                    label: 'Category',
+                    multi: false,
+                    selected: [showArchived ? 'archived' : kind],
+                    defaultValue: ['all'],
+                    onChange: (next) => {
+                      const chosen = next[0] ?? 'all';
+                      setScopeFilters((prev) => ({
+                        scopeKey,
+                        query: prev.scopeKey === scopeKey ? prev.query : '',
+                        debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
+                        kind: chosen === 'archived' ? 'all' : (chosen as KindFilter),
+                        archived: chosen === 'archived',
+                      }));
+                    },
+                    options: [
+                      ...KIND_META.map((cat) => ({
+                        id: cat.key,
+                        label: cat.label,
+                        count: tabCounts[cat.key],
+                        icon: cat.icon,
+                        tone: cat.tone,
+                      })),
+                      {
+                        id: 'archived',
+                        label: 'Archived',
+                        count: archivedTotal,
+                        icon: 'archive',
+                        tone: 'warning',
+                      },
+                    ],
                   },
-                ]}
-              >
-                {`Archived (${archivedTotal})`}
-              </Text>
-            </Pressable>
-          </ScrollView>
+                ] satisfies BridgeFilterSection[]
+              }
+            />
+            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+              {`${total} ${total === 1 ? 'file' : 'files'}`}
+            </Text>
+          </View>
         </View>
 
         {/* Body */}

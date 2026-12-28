@@ -1158,7 +1158,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                     onPress={() => handleSelectTab(tab.key)}
                     style={({ pressed }) => ({
                       flex: 1,
-                      minHeight: 34,
+                      minHeight: 36,
                       paddingHorizontal: 6,
                       borderRadius: radius.sm,
                       borderCurve: 'continuous',
@@ -1188,7 +1188,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                         typography.caption,
                         {
                           color: selected ? colors.accent : colors.textSecondary,
-                          fontWeight: selected ? '700' : '600',
+                          fontWeight: selected ? '700' : '500',
                           fontSize: 12.5,
                         },
                       ]}

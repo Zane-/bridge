@@ -50,7 +50,12 @@ export type IconName =
   | 'broadcast'
   | 'theme-system'
   | 'archive'
-  | 'trash';
+  | 'trash'
+  | 'filter'
+  | 'sort'
+  | 'pause'
+  | 'bug'
+  | 'layers';
 
 export interface IconProps {
   name: IconName;
@@ -109,6 +114,11 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   'theme-system': { default: 'circle.lefthalf.filled' },
   archive: { default: 'archivebox', filled: 'archivebox.fill' },
   trash: { default: 'trash', filled: 'trash.fill' },
+  filter: { default: 'line.3.horizontal.decrease' },
+  sort: { default: 'arrow.up.arrow.down' },
+  pause: { default: 'pause.circle.fill' },
+  bug: { default: 'ant.fill' },
+  layers: { default: 'square.stack.3d.up', filled: 'square.stack.3d.up.fill' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

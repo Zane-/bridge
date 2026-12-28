@@ -122,14 +122,16 @@ export function GoalsTrendChart({
         }}
       >
         <View
+          accessibilityRole="tablist"
           style={{
             flexDirection: 'row',
-            borderRadius: radius.full,
+            borderRadius: radius.md,
+            borderCurve: 'continuous',
             borderWidth: 1,
             borderColor: colors.border,
-            backgroundColor: colors.surface,
-            padding: 2,
-            gap: 2,
+            backgroundColor: colors.canvas,
+            padding: 3,
+            gap: 3,
           }}
         >
           {(['log', 'linear'] as const).map((mode) => {
@@ -138,15 +140,18 @@ export function GoalsTrendChart({
             return (
               <Pressable
                 key={mode}
-                accessibilityRole="button"
+                accessibilityRole="tab"
                 accessibilityState={{ selected: active, disabled }}
                 disabled={disabled}
                 onPress={() => setScale(mode)}
                 style={({ pressed }) => ({
                   paddingHorizontal: 10,
                   paddingVertical: 4,
-                  borderRadius: radius.full,
+                  borderRadius: radius.sm,
+                  borderCurve: 'continuous',
                   backgroundColor: active ? colors.accentSoft : 'transparent',
+                  borderWidth: 1,
+                  borderColor: active ? colors.accentBorder : 'transparent',
                   opacity: disabled ? 0.4 : pressed ? 0.78 : 1,
                 })}
               >
@@ -154,8 +159,8 @@ export function GoalsTrendChart({
                   style={[
                     typography.caption,
                     {
-                      color: active ? colors.accent : colors.textMuted,
-                      fontWeight: active ? '700' : '600',
+                      color: active ? colors.accent : colors.textSecondary,
+                      fontWeight: active ? '700' : '500',
                     },
                   ]}
                 >

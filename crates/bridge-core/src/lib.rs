@@ -9,6 +9,7 @@ pub mod error;
 pub mod files;
 pub mod github_repo;
 pub mod goal;
+pub mod goal_checkin;
 pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
@@ -52,15 +53,23 @@ pub use github_repo::{
 };
 pub use goal::{
     AddGoalLink, CreateGoal, DEFAULT_GOAL_DAILY_TURN_BUDGET, DEFAULT_GOAL_EVIDENCE_LIMIT,
-    DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalCheckinCadence, GoalChecklistItem, GoalDirection,
-    GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus,
-    LOG_SCALE_RATIO_THRESHOLD, MAX_GOAL_CHECKLIST_ITEMS, MAX_GOAL_CHECKLIST_PROOF_CHARS,
-    MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT,
-    MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS,
-    MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS,
-    MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, UpdateGoal,
-    authorize_goal_create, authorize_goal_evidence, authorize_goal_update, compute_goal_progress,
-    validate_finite_number, validate_numeric_bounds,
+    DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalAutonomy, GoalCheckinCadence, GoalChecklistItem,
+    GoalDirection, GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind,
+    GoalStatus, LOG_SCALE_RATIO_THRESHOLD, MAX_GOAL_CHECKLIST_ITEMS,
+    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET,
+    MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS,
+    MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS,
+    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence,
+    UpdateGoal, UpdateGoalAutonomy, authorize_goal_create, authorize_goal_evidence,
+    authorize_goal_update, compute_goal_progress, validate_finite_number, validate_numeric_bounds,
+};
+pub use goal_checkin::{
+    CheckinEvaluation, CreateGoalCheckin, DEFAULT_GOAL_CHECKINS_LIMIT, FinalizeGoalCheckin,
+    GOAL_CHECKIN_DAILY_SECS, GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
+    GoalCheckin, GoalCheckinHistory, GoalCheckinStatus, GoalCheckinTrigger, GoalStopReason,
+    MAX_GOAL_CHECKIN_SUMMARY_CHARS, MAX_GOAL_CHECKINS_LIMIT, evaluate_goal_checkin,
+    goal_observed_value, goal_target_met, is_metric_improvement, is_metric_regression,
+    parse_metric_from_log, resolve_goal_decision_transition, validate_checkin_summary,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
@@ -107,7 +116,7 @@ pub use store::{
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
-    rfc3339_after_secs_from,
+    rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
 };
 pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,

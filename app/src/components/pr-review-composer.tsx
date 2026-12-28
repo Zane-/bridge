@@ -36,6 +36,7 @@ export interface DiffStaleInfo {
   stale: boolean;
   diffHeadSha: string;
   remoteHeadSha?: string | null;
+  targetMismatch?: boolean;
 }
 
 const SEVERITIES: { value: FindingSeverity; label: string; tone: BadgeTone }[] = [
@@ -130,12 +131,24 @@ export function PrReviewComposer({
   // Reset stale-approval confirmation whenever verdict or stale diff state changes
   useEffect(() => {
     setConfirmStaleApprove(false);
-  }, [verdict, diffStaleInfo?.stale, diffStaleInfo?.remoteHeadSha]);
+  }, [
+    verdict,
+    diffStaleInfo?.stale,
+    diffStaleInfo?.diffHeadSha,
+    diffStaleInfo?.remoteHeadSha,
+    diffStaleInfo?.targetMismatch,
+  ]);
 
   if (!item.head_sha) return null;
 
   const headSha = item.head_sha;
-  const isDiffStale = Boolean(diffStaleInfo?.stale);
+  const targetHeadSha = shortSha(headSha, 8);
+  const displayedHeadDiffersFromTarget = Boolean(
+    diffStaleInfo?.targetMismatch ||
+      (diffStaleInfo?.diffHeadSha &&
+        diffStaleInfo.diffHeadSha.trim().toLowerCase() !== headSha.trim().toLowerCase()),
+  );
+  const isDiffStale = Boolean(diffStaleInfo?.stale || displayedHeadDiffersFromTarget);
   const staleOldSha = shortSha(diffStaleInfo?.diffHeadSha || headSha, 8);
   const staleRemoteSha = diffStaleInfo?.remoteHeadSha
     ? shortSha(diffStaleInfo.remoteHeadSha, 8)
@@ -739,16 +752,26 @@ export function PrReviewComposer({
                 <Icon name="alert" size={14} color={colors.warning} />
                 <View style={{ flex: 1, gap: 3 }}>
                   <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
-                    {verdict === 'approved'
-                      ? `Warning: Approving stale head ${staleOldSha}${staleRemoteSha ? ` (remote head is ${staleRemoteSha})` : ''}`
-                      : `Stale diff: viewing ${staleOldSha}${staleRemoteSha ? ` while remote head is ${staleRemoteSha}` : ''}`}
+                    {displayedHeadDiffersFromTarget
+                      ? verdict === 'approved'
+                        ? `Warning: Approval targets ${targetHeadSha} (diff shows ${staleOldSha})`
+                        : `Stale diff: viewing ${staleOldSha} while PR head is ${targetHeadSha}`
+                      : verdict === 'approved'
+                        ? `Warning: Approving stale head ${staleOldSha}${staleRemoteSha ? ` (remote head is ${staleRemoteSha})` : ''}`
+                        : `Stale diff: viewing ${staleOldSha}${staleRemoteSha ? ` while remote head is ${staleRemoteSha}` : ''}`}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
-                    {verdict === 'approved'
-                      ? confirmStaleApprove
-                        ? `Tap "Confirm Approve" below to approve older head ${staleOldSha} anyway, or reload the latest head first.`
-                        : `This approval targets older commit ${staleOldSha} and will not satisfy merge gates for ${staleRemoteSha ?? 'the latest head'}.`
-                      : 'The remote PR head has moved since this diff loaded. Reload latest to review the newest commit.'}
+                    {displayedHeadDiffersFromTarget
+                      ? verdict === 'approved'
+                        ? confirmStaleApprove
+                          ? `Tap "Confirm Approve" below to approve ${targetHeadSha} even though the displayed diff is ${staleOldSha}, or reload the latest diff first.`
+                          : `This approval targets ${targetHeadSha}, which is not the head currently displayed (${staleOldSha}). Reload the latest diff before approving.`
+                        : `PR head moved to ${targetHeadSha} since the displayed diff (${staleOldSha}) loaded. Reload latest to review the newest commit.`
+                      : verdict === 'approved'
+                        ? confirmStaleApprove
+                          ? `Tap "Confirm Approve" below to approve older head ${staleOldSha} anyway, or reload the latest head first.`
+                          : `This approval targets older commit ${staleOldSha} and will not satisfy merge gates for ${staleRemoteSha ?? 'the latest head'}.`
+                        : 'The remote PR head has moved since this diff loaded. Reload latest to review the newest commit.'}
                   </Text>
                 </View>
               </View>

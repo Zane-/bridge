@@ -115,11 +115,9 @@ const EMPTY_FORM: SkillFormState = {
 export function ProjectSkillsView({
   project,
   onBack,
-  onSkillsCountChange,
 }: {
   project: Project;
   onBack: () => void;
-  onSkillsCountChange?: (activeCount: number, totalCount: number) => void;
 }) {
   const { colors } = useAppTheme();
   const { api, caller, copyText, showToast } = useBridgeStore();
@@ -149,8 +147,6 @@ export function ProjectSkillsView({
       const res = await api.listProjectSkills(project.slug);
       if (loadSeqRef.current !== seq) return;
       setData(res);
-      const activeCount = res.skills.filter((s) => s.enabled).length;
-      onSkillsCountChange?.(activeCount, res.skills.length);
     } catch (err) {
       if (loadSeqRef.current !== seq) return;
       setLoadError(err instanceof Error ? err.message : 'Failed to load project skills');
@@ -159,7 +155,7 @@ export function ProjectSkillsView({
         setLoading(false);
       }
     }
-  }, [api, onSkillsCountChange, project.slug]);
+  }, [api, project.slug]);
 
   useEffect(() => {
     setData(null);
@@ -209,6 +205,7 @@ export function ProjectSkillsView({
   const openEditForm = (skill: ProjectSkill) => {
     if (!isAdmin || skill.source !== 'admin') return;
     triggerHaptic();
+    setConfirmDeleteId((prev) => (prev === skill.id ? null : prev));
     setForm({
       editingId: skill.id,
       name: skill.name,
@@ -301,7 +298,14 @@ export function ProjectSkillsView({
   };
 
   const handleToggleEnabled = async (skill: ProjectSkill) => {
-    if (!isAdmin || skill.source !== 'admin' || togglingId) return;
+    if (
+      !isAdmin ||
+      skill.source !== 'admin' ||
+      togglingId ||
+      (formOpen && form.editingId === skill.id)
+    ) {
+      return;
+    }
     triggerHaptic();
     setTogglingId(skill.id);
     try {
@@ -315,7 +319,14 @@ export function ProjectSkillsView({
   };
 
   const handleDelete = async (skill: ProjectSkill) => {
-    if (!isAdmin || skill.source !== 'admin' || deletingId) return;
+    if (
+      !isAdmin ||
+      skill.source !== 'admin' ||
+      deletingId ||
+      (formOpen && form.editingId === skill.id)
+    ) {
+      return;
+    }
     triggerHaptic();
     setDeletingId(skill.id);
     try {
@@ -350,7 +361,9 @@ export function ProjectSkillsView({
     const overriddenBy =
       !isAdminSkill ? adminNamesLower.get(skill.name.trim().toLowerCase()) ?? null : null;
     const confirmingDelete = confirmDeleteId === skill.id;
+    const editingThisSkill = formOpen && form.editingId === skill.id;
     const busy = togglingId === skill.id || deletingId === skill.id;
+    const actionsDisabled = busy || editingThisSkill;
 
     return (
       <SettingsSectionCard key={skill.id}>
@@ -384,6 +397,7 @@ export function ProjectSkillsView({
                   icon={isAdminSkill ? 'shield' : 'code-branch'}
                 />
                 {!skill.enabled ? <Badge label="Disabled" tone="muted" /> : null}
+                {editingThisSkill ? <Badge label="Editing" tone="accent" /> : null}
                 {overriddenBy ? (
                   <Badge
                     label={
@@ -410,7 +424,7 @@ export function ProjectSkillsView({
             {isAdminSkill && isAdmin ? (
               <BridgeSwitch
                 value={skill.enabled}
-                disabled={busy}
+                disabled={actionsDisabled}
                 onValueChange={() => void handleToggleEnabled(skill)}
               />
             ) : null}
@@ -492,7 +506,7 @@ export function ProjectSkillsView({
                 <>
                   <Pressable
                     accessibilityRole="button"
-                    disabled={busy}
+                    disabled={actionsDisabled}
                     onPress={() => openEditForm(skill)}
                     style={({ pressed }) => ({
                       flexDirection: 'row',
@@ -504,18 +518,18 @@ export function ProjectSkillsView({
                       borderWidth: 1,
                       borderColor: colors.accentBorder,
                       backgroundColor: colors.accentSoft,
-                      opacity: busy ? 0.5 : pressed ? 0.75 : 1,
+                      opacity: actionsDisabled ? 0.5 : pressed ? 0.75 : 1,
                     })}
                   >
                     <Icon name="edit" size={12} color={colors.accent} />
                     <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                      Edit
+                      {editingThisSkill ? 'Editing' : 'Edit'}
                     </Text>
                   </Pressable>
 
                   <Pressable
                     accessibilityRole="button"
-                    disabled={busy}
+                    disabled={actionsDisabled}
                     onPress={() =>
                       setConfirmDeleteId(confirmingDelete ? null : skill.id)
                     }
@@ -527,7 +541,7 @@ export function ProjectSkillsView({
                       borderWidth: 1,
                       borderColor: colors.dangerBorder,
                       backgroundColor: colors.dangerSoft,
-                      opacity: busy ? 0.5 : pressed ? 0.75 : 1,
+                      opacity: actionsDisabled ? 0.5 : pressed ? 0.75 : 1,
                     })}
                   >
                     <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
@@ -539,7 +553,7 @@ export function ProjectSkillsView({
             </View>
           </View>
 
-          {confirmingDelete && isAdminSkill && isAdmin ? (
+          {confirmingDelete && !editingThisSkill && isAdminSkill && isAdmin ? (
             <View
               style={{
                 flexDirection: 'row',

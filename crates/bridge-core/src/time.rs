@@ -40,6 +40,25 @@ pub fn now_rfc3339() -> String {
     format_timestamp(now_utc())
 }
 
+/// Returns the fixed-width RFC 3339 UTC timestamp for midnight (`00:00:00.000Z`) of `ts`'s day.
+#[must_use]
+pub fn start_of_utc_day(ts: Timestamp) -> String {
+    let dt = Offset::UTC.to_datetime(ts);
+    format!(
+        "{:04}-{:02}-{:02}T00:00:00.000Z",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+    )
+}
+
+/// Returns the UTC calendar date key (`YYYY-MM-DD`) for `ts`.
+#[must_use]
+pub fn utc_date_key(ts: Timestamp) -> String {
+    let dt = Offset::UTC.to_datetime(ts);
+    format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
+}
+
 /// Returns a fixed-width RFC 3339 UTC timestamp `secs` seconds after `base`.
 ///
 /// # Errors

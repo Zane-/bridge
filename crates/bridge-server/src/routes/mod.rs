@@ -209,6 +209,7 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
         .route("/api/dispatch/pause", post(dispatch::set_dispatch_paused))
         .route("/api/dispatch/cursor", post(dispatch::set_dispatch_cursor))
         .route("/api/dispatch/waiters", get(dispatch::list_waiters))
+        .route("/api/dispatch/goal-autonomy", get(dispatch::goal_autonomy))
         .route("/api/dispatch/routes", get(dispatch::list_routes))
         .route(
             "/api/dispatch/routes/{id}/reset",

@@ -242,6 +242,36 @@ impl HubClient {
         })
     }
 
+    /// Whether the goals behind `scope_key` let another agent's message start an editing turn.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn goal_allows_agent_edits(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+    ) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Answer {
+            agent_edits: bool,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/dispatch/goal-autonomy", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[("project", project_slug), ("scope", scope_key)])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/dispatch/goal-autonomy")?;
+        let answer: Answer = ensure_ok(resp, "GET /api/dispatch/goal-autonomy")
+            .await?
+            .json()
+            .await
+            .context("decode /api/dispatch/goal-autonomy")?;
+        Ok(answer.agent_edits)
+    }
+
     /// Lists active interactive `bridge_wait` listeners for `agent_id`.
     ///
     /// # Errors

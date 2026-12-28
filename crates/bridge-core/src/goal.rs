@@ -228,6 +228,41 @@ pub struct GoalLink {
     pub created_at: String,
 }
 
+/// How much agents may do on one goal's work without a human. Only the hub owner may change it.
+///
+/// A goal never has more autonomy than its project: both switches work within the project's
+/// own autonomous-mode and auto-merge settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalAutonomy {
+    /// Another agent's message may start an editing turn on this goal's work, when the project's
+    /// autonomous mode also allows it.
+    pub agent_edits: bool,
+    /// The goal's PRs may auto-merge, when the project's auto-merge also allows it. Otherwise
+    /// each one needs an approval card (`apr-30da9e53`).
+    pub auto_merge: bool,
+}
+
+impl Default for GoalAutonomy {
+    fn default() -> Self {
+        Self {
+            agent_edits: true,
+            auto_merge: false,
+        }
+    }
+}
+
+/// Partial update of a goal's [`GoalAutonomy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateGoalAutonomy {
+    /// New value for [`GoalAutonomy::agent_edits`].
+    #[serde(default)]
+    pub agent_edits: Option<bool>,
+    /// New value for [`GoalAutonomy::auto_merge`].
+    #[serde(default)]
+    pub auto_merge: Option<bool>,
+}
+
 /// First-class long-running project goal.
 ///
 /// Note that `current_value` is strictly server-owned and updated solely when a
@@ -280,6 +315,9 @@ pub struct Goal {
     /// Optional dedicated forum thread ID for structured check-in rounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// What agents may do on this goal without a human.
+    #[serde(default)]
+    pub autonomy: GoalAutonomy,
     /// Handle that proposed/created the goal.
     pub created_by: String,
     /// RFC 3339 UTC creation timestamp.
@@ -952,6 +990,7 @@ mod tests {
             checkin_cadence: GoalCheckinCadence::Manual,
             stop_after_flat_checkins: DEFAULT_STOP_AFTER_FLAT_CHECKINS,
             thread_id: None,
+            autonomy: GoalAutonomy::default(),
             created_by: "agent".into(),
             created_at: String::new(),
             updated_at: String::new(),

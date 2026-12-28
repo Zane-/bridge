@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole,
-    BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread, MAX_MESSAGE_LIMIT, Message,
-    MessageRead, MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter,
-    SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339,
-    resolve_mentions_against_agents,
+    BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT, ForumThread,
+    GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent,
+    MessageSource, PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
+    extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -342,11 +342,11 @@ pub(crate) fn post_message(
     input: PostMessage,
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
-    // `wakeup:` and `autoclose:` refs are reserved for hub-generated messages (inserted
-    // in-transaction by `items::update_item` / `wakeups::wake_unblocked_dependents`);
-    // `autopilot:` / `autopilot-work:` / `autopilot-health:` are reserved strictly for
-    // hub-authored `MessageSource::System` autopilot posts so no external/agent caller can spoof
-    // worktree-edit wakeup or health-check classification.
+    // `wakeup:`, `autoclose:`, and `goal-checkin:` refs are reserved for hub-generated messages
+    // (inserted in-transaction by internal store helpers); `autopilot:` / `autopilot-work:` /
+    // `autopilot-health:` are reserved strictly for hub-authored `MessageSource::System` autopilot
+    // posts so no external/agent caller can spoof worktree-edit wakeup or health-check
+    // classification.
     if let Some(raw_ref) = input.external_ref.as_deref() {
         let trimmed = raw_ref.trim_start();
         if trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX) {
@@ -357,6 +357,11 @@ pub(crate) fn post_message(
         if trimmed.starts_with(AUTOCLOSE_EXTERNAL_REF_PREFIX) {
             return Err(BridgeError::InvalidInput(format!(
                 "external_ref prefix '{AUTOCLOSE_EXTERNAL_REF_PREFIX}' is reserved for Bridge auto-completion audits"
+            )));
+        }
+        if trimmed.starts_with(GOAL_CHECKIN_EXTERNAL_REF_PREFIX) {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}' is reserved for Bridge goal check-ins"
             )));
         }
         let is_hub_system_author = input.source == MessageSource::System

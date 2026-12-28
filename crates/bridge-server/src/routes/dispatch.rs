@@ -241,6 +241,26 @@ pub async fn list_waiters(
     Ok(Json(waiters))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GoalAutonomyQuery {
+    pub project: String,
+    pub scope: String,
+}
+
+/// `GET /api/dispatch/goal-autonomy`: whether the goals behind a scope allow agent edits.
+pub async fn goal_autonomy(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<GoalAutonomyQuery>,
+) -> ApiResult<Json<Value>> {
+    let _caller = extract_caller(caller_ext)?;
+    let agent_edits = state
+        .store
+        .goal_scope_allows_agent_edits(&query.project, &query.scope)
+        .await?;
+    Ok(Json(json!({ "agent_edits": agent_edits })))
+}
+
 /// `GET /api/dispatch/routes`
 pub async fn list_routes(
     State(state): State<AppState>,

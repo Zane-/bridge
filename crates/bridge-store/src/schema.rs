@@ -600,6 +600,46 @@ CREATE INDEX IF NOT EXISTS idx_goal_evidence_goal_created
 
 CREATE INDEX IF NOT EXISTS idx_goal_evidence_project_created
     ON goal_evidence (project_slug, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS goal_checkins (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    round_number INTEGER NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    trigger_ref TEXT NOT NULL,
+    thread_id TEXT,
+    message_seq INTEGER,
+    status TEXT NOT NULL DEFAULT 'awaiting_measurement',
+    target_sha TEXT,
+    verification_run_id TEXT,
+    expected_command_json TEXT NOT NULL DEFAULT '[]',
+    evidence_id TEXT,
+    baseline_value REAL,
+    previous_value REAL,
+    measured_value REAL,
+    delta REAL,
+    flat_streak INTEGER NOT NULL DEFAULT 0,
+    turns_used_today INTEGER NOT NULL DEFAULT 0,
+    daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+    regressed INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    decision_id TEXT,
+    decision_applied_at TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_checkins_trigger
+    ON goal_checkins (goal_id, trigger_ref);
+
+CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_round
+    ON goal_checkins (goal_id, round_number DESC);
+
+CREATE INDEX IF NOT EXISTS idx_goal_checkins_pending_run
+    ON goal_checkins (verification_run_id)
+    WHERE status = 'awaiting_measurement';
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -614,12 +654,35 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_goal_merge_holds(conn)?;
+    ensure_goal_autonomy_columns(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_control_columns(conn)?;
     ensure_dispatch_run_columns(conn)?;
     ensure_project_settings_columns(conn)?;
     ensure_token_columns(conn)?;
+    ensure_goal_checkin_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `goals` gains `checkin_reset_round` and `goal_checkins` gains `decision_applied_at`.
+fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "goals")?;
+    if !columns.contains("checkin_reset_round") {
+        conn.execute(
+            "ALTER TABLE goals ADD COLUMN checkin_reset_round INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate goals.checkin_reset_round", &err))?;
+    }
+    let checkin_cols = table_columns(conn, "goal_checkins")?;
+    if !checkin_cols.contains("decision_applied_at") {
+        conn.execute(
+            "ALTER TABLE goal_checkins ADD COLUMN decision_applied_at TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate goal_checkins.decision_applied_at", &err))?;
+    }
     Ok(())
 }
 
@@ -955,10 +1018,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Records, permanently, which work items have belonged to a goal and which items each PR has
-/// been tied to, so auto-merge can refuse goal PRs. Both tables are append-only: unlinking or
-/// deleting a goal, re-parenting a task, or moving a PR number never releases a hold. Triggers
-/// cover every write path; the two trailing inserts backfill rows written before they existed.
+/// Records, permanently, which work items and threads have belonged to a goal and which items each
+/// PR has been tied to, so a goal's autonomy settings cannot be shed. The tables are append-only:
+/// unlinking or deleting a goal, re-parenting a task, or moving a PR number never releases a hold.
+/// Triggers cover every write path; the trailing inserts backfill rows written before they existed.
 /// One level of parents is enough: `items::validate_parent_id` rejects anything deeper.
 fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
     conn.execute_batch(
@@ -966,6 +1029,12 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
             item_id TEXT NOT NULL,
             goal_id TEXT NOT NULL,
             PRIMARY KEY (item_id, goal_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS goal_thread_holds (
+            thread_id TEXT NOT NULL,
+            goal_id TEXT NOT NULL,
+            PRIMARY KEY (thread_id, goal_id)
         );
 
         CREATE TABLE IF NOT EXISTS pr_task_refs (
@@ -980,6 +1049,24 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
             INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
             SELECT id, new.goal_id FROM work_items
             WHERE id = new.target_id OR parent_id = new.target_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_thread_link_ai AFTER INSERT ON goal_links
+        WHEN new.target_kind = 'thread' BEGIN
+            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+            VALUES (new.target_id, new.goal_id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_goal_ai AFTER INSERT ON goals
+        WHEN new.thread_id IS NOT NULL BEGIN
+            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+            VALUES (new.thread_id, new.id);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS goal_holds_goal_au AFTER UPDATE OF thread_id ON goals
+        WHEN new.thread_id IS NOT NULL BEGIN
+            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+            VALUES (new.thread_id, new.id);
         END;
 
         CREATE TRIGGER IF NOT EXISTS goal_holds_item_ai AFTER INSERT ON work_items BEGIN
@@ -1002,10 +1089,30 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
         JOIN work_items w ON w.id = l.target_id OR w.parent_id = l.target_id
         WHERE l.target_kind = 'item';
 
+        INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+        SELECT target_id, goal_id FROM goal_links WHERE target_kind = 'thread'
+        UNION SELECT thread_id, id FROM goals WHERE thread_id IS NOT NULL;
+
         INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
         SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;",
     )
     .map_err(|err| map_sqlite_err("init goal merge holds", &err))
+}
+
+/// Ensures `goals` tables written before per-goal autonomy gain its columns. The defaults keep
+/// existing goals as they were: agent edits follow the project, and PRs need an approval card.
+fn ensure_goal_autonomy_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "goals")?;
+    for (name, default) in [("agent_edits", 1), ("auto_merge", 0)] {
+        if !columns.contains(name) {
+            conn.execute(
+                &format!("ALTER TABLE goals ADD COLUMN {name} INTEGER NOT NULL DEFAULT {default}"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err("migrate goals autonomy columns", &err))?;
+        }
+    }
+    Ok(())
 }
 
 /// Ensures legacy `session_routes` tables gain Phase 2 worktree metadata columns idempotently.
@@ -1177,18 +1284,23 @@ mod tests {
         // Recreate a database written by a hub that had goals but no holds.
         conn.execute_batch(
             "DROP TRIGGER goal_holds_link_ai;
+             DROP TRIGGER goal_holds_thread_link_ai;
+             DROP TRIGGER goal_holds_goal_ai;
+             DROP TRIGGER goal_holds_goal_au;
              DROP TRIGGER goal_holds_item_ai;
              DROP TRIGGER goal_holds_item_au;
              DROP TABLE goal_item_holds;
+             DROP TABLE goal_thread_holds;
              DROP TABLE pr_task_refs;
-             INSERT INTO goals (id, project_slug, title, created_by, created_at, updated_at)
-             VALUES ('g', 'bridge', 'Goal', 'zane', '', '');
+             INSERT INTO goals (id, project_slug, title, thread_id, agent_edits, created_by,
+                                created_at, updated_at)
+             VALUES ('g', 'bridge', 'Goal', 'own', 0, 'zane', '', '');
              INSERT INTO work_items (id, project_slug, title, kind, status, priority, author_id,
                                      parent_id, pr_number, created_at, updated_at)
              VALUES ('task', 'bridge', 't', 'task', 'ready', 'P1', 'zane', NULL, NULL, '', ''),
                     ('sub', 'bridge', 's', 'pr', 'ready', 'P1', 'zane', 'task', 7, '', '');
              INSERT INTO goal_links (goal_id, target_kind, target_id, created_by, created_at)
-             VALUES ('g', 'item', 'task', 'zane', '');",
+             VALUES ('g', 'item', 'task', 'zane', ''), ('g', 'thread', 'linked', 'zane', '');",
         )
         .unwrap();
 
@@ -1198,6 +1310,14 @@ mod tests {
             crate::goals::goal_holding_pr(&conn, "bridge", 7).unwrap(),
             Some("g".to_string())
         );
+        conn.execute_batch("DELETE FROM goal_links; UPDATE goals SET thread_id = NULL;")
+            .unwrap();
+        for scope in ["thread:own", "thread:linked", "item:sub"] {
+            assert!(
+                !crate::goals::goal_scope_allows_agent_edits(&conn, "bridge", scope).unwrap(),
+                "{scope}"
+            );
+        }
     }
 
     #[test]
@@ -1301,5 +1421,72 @@ mod tests {
             control_cols.contains("cursor_seq"),
             "missing dispatch_control.cursor_seq"
         );
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_goal_checkins_decision_applied_at() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE goals (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                statement TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'numeric',
+                status TEXT NOT NULL DEFAULT 'draft',
+                metric_name TEXT,
+                metric_unit TEXT,
+                direction TEXT,
+                verify_suite TEXT,
+                baseline_value REAL,
+                current_value REAL,
+                target_value REAL,
+                checklist_json TEXT NOT NULL DEFAULT '[]',
+                daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+                checkin_cadence TEXT NOT NULL DEFAULT 'manual',
+                stop_after_flat_checkins INTEGER NOT NULL DEFAULT 3,
+                thread_id TEXT,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE goal_checkins (
+                id TEXT PRIMARY KEY NOT NULL,
+                goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+                project_slug TEXT NOT NULL,
+                round_number INTEGER NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                trigger_ref TEXT NOT NULL,
+                thread_id TEXT,
+                message_seq INTEGER,
+                status TEXT NOT NULL DEFAULT 'awaiting_measurement',
+                target_sha TEXT,
+                verification_run_id TEXT,
+                expected_command_json TEXT NOT NULL DEFAULT '[]',
+                evidence_id TEXT,
+                baseline_value REAL,
+                previous_value REAL,
+                measured_value REAL,
+                delta REAL,
+                flat_streak INTEGER NOT NULL DEFAULT 0,
+                turns_used_today INTEGER NOT NULL DEFAULT 0,
+                daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+                regressed INTEGER NOT NULL DEFAULT 0,
+                stop_reason TEXT,
+                decision_id TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                completed_at TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let goal_cols = table_columns(&conn, "goals").unwrap();
+        assert!(goal_cols.contains("checkin_reset_round"));
+        let checkin_cols = table_columns(&conn, "goal_checkins").unwrap();
+        assert!(checkin_cols.contains("decision_applied_at"));
     }
 }

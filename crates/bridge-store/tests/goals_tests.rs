@@ -11,8 +11,8 @@ use bridge_core::{
     AddGoalLink, BridgeError, BridgeStore, CreateAttachment, CreateGoal, CreateItem,
     CreateMilestone, CreateThread, CreateVerificationRun, GoalCheckinCadence, GoalChecklistItem,
     GoalDirection, GoalEvidenceSource, GoalFilter, GoalKind, GoalLinkKind, GoalStatus, HubEvent,
-    ItemKind, ItemStatus, Priority, RecordGoalEvidence, UpdateGoal, UpdateVerificationRun,
-    UpsertProject, VerificationState,
+    ItemKind, ItemStatus, Priority, RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
+    UpdateVerificationRun, UpsertProject, VerificationState,
 };
 use bridge_store::SqliteStore;
 
@@ -978,4 +978,174 @@ async fn goal_pr_hold_is_permanent_and_follows_tasks_and_prs() {
 
     assert_eq!(store.goal_holding_pr("bridge", 2).await.unwrap(), None);
     assert_eq!(store.goal_holding_pr("other", 1).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
+    let store = setup_store().await;
+    let checklist_goal = |title: &str| CreateGoal {
+        project_slug: "bridge".to_string(),
+        title: title.to_string(),
+        statement: String::new(),
+        kind: GoalKind::Checklist,
+        status: None,
+        metric_name: None,
+        metric_unit: None,
+        direction: None,
+        verify_suite: None,
+        baseline_value: None,
+        target_value: None,
+        checklist: Vec::new(),
+        daily_turn_budget: None,
+        checkin_cadence: None,
+        stop_after_flat_checkins: None,
+        thread_id: None,
+        created_by: "zane".to_string(),
+    };
+    let open = store.create_goal(checklist_goal("Open")).await.unwrap();
+    let strict = store.create_goal(checklist_goal("Strict")).await.unwrap();
+    assert!(open.autonomy.agent_edits && !open.autonomy.auto_merge);
+
+    let new_item = |kind: ItemKind, pr_number: u64| CreateItem {
+        project_slug: "bridge".to_string(),
+        external_id: None,
+        title: "Shared".to_string(),
+        kind,
+        status: Some(ItemStatus::Ready),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: "neon-mac".to_string(),
+        author_model: None,
+        pr_number: Some(pr_number),
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        parent_id: None,
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        milestone_id: None,
+        from_github_sync: false,
+    };
+    let task = store
+        .create_item(new_item(ItemKind::Task, 9))
+        .await
+        .unwrap();
+    // PR 11 has its own item and only names the task, so nothing links that item to the goal.
+    let pr_item = store.create_item(new_item(ItemKind::Pr, 11)).await.unwrap();
+    store
+        .record_pr_task_refs("bridge", 11, std::slice::from_ref(&task.id))
+        .await
+        .unwrap();
+    let unrelated = store.create_item(new_item(ItemKind::Pr, 12)).await.unwrap();
+    let new_thread = |title: &str| CreateThread {
+        project_slug: "bridge".to_string(),
+        title: title.to_string(),
+        category: None,
+        body: String::new(),
+        author_id: "zane".to_string(),
+        author_model: None,
+        tags: Vec::new(),
+        pinned: false,
+    };
+    let thread = store.create_thread(new_thread("Plan")).await.unwrap();
+    let own_thread = store.create_thread(new_thread("Check-ins")).await.unwrap();
+    let set_own_thread = |patch: UpdateGoal| store.update_goal(&strict.id, patch, "agent", false);
+    set_own_thread(UpdateGoal {
+        thread_id: Some(own_thread.id.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for (goal, kind, target) in [
+        (&open, GoalLinkKind::Item, &task.id),
+        (&strict, GoalLinkKind::Item, &task.id),
+        (&strict, GoalLinkKind::Thread, &thread.id),
+    ] {
+        store
+            .add_goal_link(AddGoalLink {
+                goal_id: goal.id.clone(),
+                target_kind: kind,
+                target_id: target.clone(),
+                created_by: "zane".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let scopes = [
+        format!("item:{}", task.id),
+        "pr:9".to_string(),
+        format!("item:{}", pr_item.id),
+        "pr:11".to_string(),
+        format!("thread:{}", thread.id),
+        format!("thread:{}", own_thread.id),
+    ];
+    let allows = |scope: String| {
+        let store = &store;
+        async move {
+            store
+                .goal_scope_allows_agent_edits("bridge", &scope)
+                .await
+                .unwrap()
+        }
+    };
+    for scope in &scopes {
+        assert!(allows(scope.clone()).await, "{scope}");
+    }
+
+    let set = |goal_id: String, patch: UpdateGoalAutonomy| {
+        let store = &store;
+        async move { store.set_goal_autonomy(&goal_id, patch).await.unwrap() }
+    };
+    let updated = set(
+        strict.id.clone(),
+        UpdateGoalAutonomy {
+            agent_edits: Some(false),
+            auto_merge: None,
+        },
+    )
+    .await;
+    assert!(!updated.autonomy.agent_edits && !updated.autonomy.auto_merge);
+    for scope in &scopes {
+        assert!(!allows(scope.clone()).await, "{scope}");
+    }
+    assert!(allows("channel:general".to_string()).await);
+    assert!(allows("pr:10".to_string()).await);
+    assert!(allows(format!("item:{}", unrelated.id)).await);
+
+    // An agent can unlink the goal's work, but that does not lift the setting.
+    for (kind, target) in [
+        (GoalLinkKind::Item, &task.id),
+        (GoalLinkKind::Thread, &thread.id),
+    ] {
+        store
+            .remove_goal_link(&strict.id, kind, target)
+            .await
+            .unwrap();
+    }
+    set_own_thread(UpdateGoal {
+        clear_thread_id: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for scope in &scopes {
+        assert!(!allows(scope.clone()).await, "{scope} after unlinking");
+    }
+
+    // Auto-merge needs every goal behind the PR to opt in.
+    let opt_in = UpdateGoalAutonomy {
+        agent_edits: None,
+        auto_merge: Some(true),
+    };
+    set(open.id.clone(), opt_in).await;
+    assert_eq!(
+        store.goal_holding_pr("bridge", 9).await.unwrap(),
+        Some(strict.id.clone())
+    );
+    set(strict.id.clone(), opt_in).await;
+    assert_eq!(store.goal_holding_pr("bridge", 9).await.unwrap(), None);
 }

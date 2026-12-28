@@ -2236,6 +2236,31 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Changes what agents may do on a goal. The caller must already be the hub owner.
+    async fn set_goal_autonomy(
+        &self,
+        goal_id: &str,
+        patch: crate::UpdateGoalAutonomy,
+    ) -> BridgeResult<crate::Goal> {
+        let _ = (goal_id, patch);
+        Err(crate::BridgeError::Storage(
+            "set_goal_autonomy is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Whether the goals behind a dispatch scope let another agent's message start an editing
+    /// turn. `true` when the scope belongs to no goal; one goal saying no is enough.
+    async fn goal_scope_allows_agent_edits(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, scope_key);
+        Err(crate::BridgeError::Storage(
+            "goal_scope_allows_agent_edits is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Deletes a goal (and its cascaded links and evidence), returning the owning project slug.
     async fn delete_goal(&self, goal_id: &str) -> BridgeResult<String> {
         let _ = goal_id;
@@ -2287,8 +2312,9 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Returns the goal that makes this a goal PR, which only a human-approved card may merge.
-    /// A task stays a goal's task after it is unlinked, re-parented, or the goal is deleted.
+    /// Returns a goal that keeps this PR off auto-merge, so only a human-approved card may merge
+    /// it: one without [`crate::GoalAutonomy::auto_merge`], or one since deleted. A task stays a
+    /// goal's task after it is unlinked, re-parented, or the goal is deleted.
     async fn goal_holding_pr(
         &self,
         project_slug: &str,
@@ -2322,6 +2348,163 @@ pub trait BridgeStore: Send + Sync {
         let _ = input;
         Err(crate::BridgeError::Storage(
             "record_goal_evidence is not implemented for this store".to_string(),
+        ))
+    }
+
+    // --- Goal check-in rounds ---
+
+    /// Lists all `active` goals across projects for background check-in scheduling.
+    async fn list_active_goals_for_checkin(&self) -> BridgeResult<Vec<crate::Goal>> {
+        Ok(Vec::new())
+    }
+
+    /// Lists check-in rounds for `goal_id`, newest (`round_number DESC`) first.
+    async fn list_goal_checkins(
+        &self,
+        goal_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::GoalCheckin>> {
+        let _ = (goal_id, limit);
+        Ok(Vec::new())
+    }
+
+    /// Lists `awaiting_measurement` check-in rounds waiting on `verification_run_id`.
+    async fn list_pending_goal_checkins_for_run(
+        &self,
+        verification_run_id: &str,
+    ) -> BridgeResult<Vec<crate::GoalCheckin>> {
+        let _ = verification_run_id;
+        Ok(Vec::new())
+    }
+
+    /// Lists all `awaiting_measurement` check-in rounds across goals (for lag/restart sweeps).
+    async fn list_all_pending_goal_checkins(&self) -> BridgeResult<Vec<crate::GoalCheckin>> {
+        Ok(Vec::new())
+    }
+
+    /// Lists finalized (`completed`/`stopped`) check-in rounds that still need their round
+    /// message posted (`message_seq IS NULL`) or their stop/regression decision card created
+    /// (`decision_id IS NULL`), optionally skipping rounds finalized within the last
+    /// `min_age_secs` seconds so background sweeps do not race in-flight posting.
+    async fn list_unposted_finalized_goal_checkins(
+        &self,
+        min_age_secs: u64,
+    ) -> BridgeResult<Vec<crate::GoalCheckin>> {
+        let _ = min_age_secs;
+        Ok(Vec::new())
+    }
+
+    /// Hub-internal posting of a structured `goal-checkin:` round message, atomically inserting
+    /// (or deduplicating) the message and attaching `thread_id`/`message_seq` to `checkin_id`.
+    async fn post_goal_checkin_message(
+        &self,
+        checkin_id: &str,
+        thread_id: Option<&str>,
+        input: PostMessage,
+    ) -> BridgeResult<(Message, crate::GoalCheckin)> {
+        let _ = (checkin_id, thread_id, input);
+        Err(crate::BridgeError::Storage(
+            "post_goal_checkin_message is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Atomically creates a hub decision card for `checkin_id` and records `decision_id` only
+    /// when `goal_checkins.decision_id IS NULL` and `checkin_id` is still the goal's latest
+    /// finalized round after `checkin_reset_round`, cancelling any older pending hub decision
+    /// cards for the same goal. Returns `Ok(Some(existing_id))` if a card is already attached,
+    /// or `Ok(None)` without creating or cancelling any cards if the round is superseded or reset.
+    async fn ensure_goal_checkin_decision_card(
+        &self,
+        checkin_id: &str,
+        input: CreateApproval,
+    ) -> BridgeResult<Option<String>> {
+        let _ = (checkin_id, input);
+        Err(crate::BridgeError::Storage(
+            "ensure_goal_checkin_decision_card is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists approval IDs of decided hub-created goal decision cards linked to `goal_checkins`
+    /// that have not yet been reconciled (`decision_applied_at IS NULL`).
+    async fn list_unapplied_goal_checkin_decisions(&self) -> BridgeResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically validates and reconciles a decided hub-created goal decision card once,
+    /// transitioning the goal only when the card belongs to its latest finalized round after
+    /// `checkin_reset_round` (and re-checking `goal_target_met` for `"Mark met"`), cancelling
+    /// any remaining pending goal cards on transition, and stamping `decision_applied_at`.
+    /// Returns `Some(updated_goal)` when the goal's status changed, or `None` otherwise.
+    async fn apply_goal_checkin_decision(
+        &self,
+        approval_id: &str,
+    ) -> BridgeResult<Option<crate::Goal>> {
+        let _ = approval_id;
+        Ok(None)
+    }
+
+    /// Counts non-retired dispatched turns for `project_slug` whose `scope_key` matches any of
+    /// `scope_keys` with `started_at >= since_iso`.
+    async fn count_daily_goal_turns(
+        &self,
+        project_slug: &str,
+        scope_keys: Vec<String>,
+        since_iso: &str,
+    ) -> BridgeResult<u64> {
+        let _ = (project_slug, scope_keys, since_iso);
+        Ok(0)
+    }
+
+    /// Ensures `goal_id` has an existing same-project check-in forum thread, creating and linking
+    /// one atomically if absent or deleted. Returns `(thread, created_new)`.
+    async fn ensure_goal_thread(
+        &self,
+        goal_id: &str,
+        req: CreateThread,
+    ) -> BridgeResult<(ForumThread, bool)> {
+        let _ = (goal_id, req);
+        Err(crate::BridgeError::Storage(
+            "ensure_goal_thread is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Opens a new `awaiting_measurement` check-in round row idempotently on `(goal_id, trigger_ref)`.
+    /// Returns `None` when deduplicated (or skipped because another round is already pending).
+    async fn create_goal_checkin(
+        &self,
+        input: crate::CreateGoalCheckin,
+    ) -> BridgeResult<Option<crate::GoalCheckin>> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_goal_checkin is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Atomically records any fresh `hub_measured` evidence (at most once per `(goal_id, run_id)`),
+    /// evaluates stop conditions, transitions the goal's status when stopping, and finalizes the
+    /// `awaiting_measurement` check-in row. Returns `None` if already finalized.
+    async fn finalize_goal_checkin(
+        &self,
+        input: crate::FinalizeGoalCheckin,
+    ) -> BridgeResult<Option<(crate::GoalCheckin, crate::Goal, Option<crate::GoalEvidence>)>> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "finalize_goal_checkin is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Stores the posted check-in round message coordinates and/or decision card ID on
+    /// an already-created check-in row without overwriting previously attached fields.
+    async fn attach_goal_checkin_message(
+        &self,
+        checkin_id: &str,
+        thread_id: Option<&str>,
+        message_seq: Option<i64>,
+        decision_id: Option<String>,
+    ) -> BridgeResult<crate::GoalCheckin> {
+        let _ = (checkin_id, thread_id, message_seq, decision_id);
+        Err(crate::BridgeError::Storage(
+            "attach_goal_checkin_message is not implemented for this store".to_string(),
         ))
     }
 

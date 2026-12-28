@@ -1003,6 +1003,42 @@ impl DispatcherRunner {
         HandleMessageOutcome::processed(stats)
     }
 
+    /// Whether the turn `msg` triggers gets a `worktree_edit` session.
+    async fn turn_may_edit(
+        &self,
+        agent: &AgentRuntimeHandle,
+        msg: &Message,
+        scope_key: &str,
+        human_triggered: bool,
+        policy: &EffectiveProjectPolicy,
+    ) -> bool {
+        if message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only() {
+            return false;
+        }
+        let profile = resolve_turn_permission_profile_for_message(
+            agent.config.permission_profile,
+            agent.driver.capabilities().max_supported_profile,
+            human_triggered,
+            msg,
+            policy.allow_agent_worktree_edit,
+        );
+        if profile != PermissionProfile::WorktreeEdit {
+            return false;
+        }
+        if human_triggered {
+            return true;
+        }
+        // A goal can hold its work to read-only turns unless a human asked. If the hub cannot
+        // say, the turn does not edit.
+        self.hub
+            .goal_allows_agent_edits(&msg.project_slug, scope_key)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(scope = %scope_key, "goal autonomy check failed: {err:#}");
+                false
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_or_coalesce_agent(
         &self,
@@ -1018,16 +1054,9 @@ impl DispatcherRunner {
         stats: &mut DispatchStats,
     ) {
         let caps = agent.driver.capabilities();
-        let explicit_read_only =
-            message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only();
-        let escalate_worktree = !explicit_read_only
-            && resolve_turn_permission_profile_for_message(
-                agent.config.permission_profile,
-                caps.max_supported_profile,
-                human_triggered,
-                msg,
-                policy.allow_agent_worktree_edit,
-            ) == PermissionProfile::WorktreeEdit;
+        let escalate_worktree = self
+            .turn_may_edit(agent, msg, &scope.scope_key, human_triggered, policy)
+            .await;
         let allow_approval_gated_merge = escalate_worktree && policy.allow_approval_gated_merge;
 
         if self.dry_run {

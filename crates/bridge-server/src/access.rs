@@ -129,11 +129,14 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/goals/{id}", Project(Goal, Viewer)),
     (Method::PATCH, "/api/goals/{id}", Project(Goal, Contributor)),
     (Method::DELETE, "/api/goals/{id}", OwnerOnly),
+    (Method::PATCH, "/api/goals/{id}/autonomy", OwnerOnly),
     (Method::GET, "/api/goals/{id}/links", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/links", Project(Goal, Contributor)),
     (Method::DELETE, "/api/goals/{id}/links/{kind}/{target_id}", Project(Goal, Contributor)),
     (Method::GET, "/api/goals/{id}/evidence", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
+    (Method::GET, "/api/goals/{id}/checkins", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/checkin", OwnerOnly),
 
     // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
     // unsandboxed. Autopilots start agents, which is delegation.
@@ -166,6 +169,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/dispatch/pause", OwnerOnly),
     (Method::POST, "/api/dispatch/cursor", OwnerOnly),
     (Method::GET, "/api/dispatch/waiters", OwnerOnly),
+    (Method::GET, "/api/dispatch/goal-autonomy", OwnerOnly),
     (Method::GET, "/api/dispatch/routes", OwnerOnly),
     (Method::POST, "/api/dispatch/routes/{id}/reset", OwnerOnly),
     (Method::POST, "/api/dispatch/routes/{id}/state", OwnerOnly),

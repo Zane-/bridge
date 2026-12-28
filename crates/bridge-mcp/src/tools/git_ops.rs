@@ -288,6 +288,16 @@ pub(crate) async fn handle_pr_create(
         )
         .await?;
 
+    // The item tracking the PR may not be one the caller named (multi-PR tasks get a new one),
+    // so remember what the PR was opened for.
+    let mut task_refs = pr.task_refs.clone();
+    task_refs.extend(item_to_link.iter().map(|item| item.id.clone()));
+    task_refs.extend(parent_to_link.clone());
+    state
+        .store
+        .record_pr_task_refs(&project.slug, pr.pr_number, &task_refs)
+        .await?;
+
     let item_updated = link_or_seed_pr_item(
         state,
         caller,

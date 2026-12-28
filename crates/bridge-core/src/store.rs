@@ -2238,6 +2238,35 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Permanently ties a PR to the work items it was opened for, beyond the item tracking it.
+    ///
+    /// Each ref is a full item ID or a prefix of at least 8 characters. An ambiguous prefix ties
+    /// the PR to every match, because this only ever makes merging stricter.
+    async fn record_pr_task_refs(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        item_refs: &[String],
+    ) -> BridgeResult<()> {
+        let _ = (project_slug, pr_number, item_refs);
+        Err(crate::BridgeError::Storage(
+            "record_pr_task_refs is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Returns the goal that makes this a goal PR, which only a human-approved card may merge.
+    /// A task stays a goal's task after it is unlinked, re-parented, or the goal is deleted.
+    async fn goal_holding_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+    ) -> BridgeResult<Option<String>> {
+        let _ = (project_slug, pr_number);
+        Err(crate::BridgeError::Storage(
+            "goal_holding_pr is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Lists append-only evidence checkpoints for `goal_id`, newest first.
     async fn list_goal_evidence(
         &self,

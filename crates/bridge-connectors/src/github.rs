@@ -17,9 +17,9 @@ use tracing::{debug, warn};
 
 use self::parse::{GhPrLifecycle, GhPullRequest};
 pub use self::parse::{
-    GhStatusCheck, ParsedCrossReview, detect_author_model, format_cross_review_comment,
-    normalize_reviewer_identity, parse_bridge_branch_agent, parse_cross_review_comment,
-    summarize_checks_status,
+    GhStatusCheck, ParsedCrossReview, detect_author_model, extract_task_refs,
+    format_cross_review_comment, normalize_reviewer_identity, parse_bridge_branch_agent,
+    parse_cross_review_comment, summarize_checks_status,
 };
 pub use self::runner::{CommandOutput, CommandRunner, SystemGhRunner};
 
@@ -28,7 +28,7 @@ const PR_LIST_JSON_FIELDS: &str =
 const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,state,mergedAt";
 const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
 const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
-const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraft";
+const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraft,headRefName,body";
 const PR_CREATE_LOOKUP_JSON_FIELDS: &str = "number,url,isDraft,headRefOid,baseRefName,headRefName";
 const MAX_PR_TITLE_CHARS: usize = 256;
 const MAX_PR_BODY_BYTES: usize = 64 * 1024;
@@ -189,6 +189,9 @@ pub struct PrMergeState {
     pub is_draft: bool,
     /// Current head commit SHA on GitHub.
     pub head_sha: String,
+    /// Bridge work items the PR's branch and body name (see [`extract_task_refs`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_refs: Vec<String>,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`GitHubBridge::pr_diff`].
@@ -438,6 +441,7 @@ impl GitHubBridge {
             open: !pr.is_merged() && !pr.is_closed_unmerged(),
             merged: pr.is_merged(),
             is_draft: pr.is_draft,
+            task_refs: extract_task_refs(&pr.head_ref_name, &pr.body),
             head_sha: pr.head_ref_oid,
         })
     }
@@ -1311,6 +1315,14 @@ impl GitHubBridge {
     ) -> BridgeResult<WorkItem> {
         let checks_status = summarize_checks_status(&pr.status_check_rollup);
         let author_model = detect_author_model(&pr.body, &pr.head_ref_name);
+        // Parent linking below only picks one top-level task, which would let a goal's subtask PR
+        // pass as unrelated, so remember everything the PR names.
+        let task_refs = extract_task_refs(&pr.head_ref_name, &pr.body);
+        if !task_refs.is_empty() {
+            self.store
+                .record_pr_task_refs(project_slug, pr.number, &task_refs)
+                .await?;
+        }
 
         if let Some(existing) = self.store.find_item_by_pr(project_slug, pr.number).await? {
             let (mut patch, reopened) = build_pr_update_patch(&existing, pr, checks_status);

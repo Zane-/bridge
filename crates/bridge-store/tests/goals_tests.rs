@@ -874,3 +874,108 @@ async fn draft_checklist_blocks_non_admin_tampering_and_allows_unticked_edits() 
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn goal_pr_hold_is_permanent_and_follows_tasks_and_prs() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Held".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: None,
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: Vec::new(),
+            daily_turn_budget: None,
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create goal");
+    let new_item = |pr_number: Option<u64>, parent_id: Option<String>| CreateItem {
+        project_slug: "bridge".to_string(),
+        external_id: None,
+        title: "Work".to_string(),
+        kind: ItemKind::Task,
+        status: Some(ItemStatus::Ready),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: "neon-mac".to_string(),
+        author_model: None,
+        pr_number,
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        parent_id,
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        milestone_id: None,
+        from_github_sync: false,
+    };
+
+    // The PR is attached before its task joins the goal.
+    let task = store.create_item(new_item(Some(1), None)).await.unwrap();
+    store.create_item(new_item(Some(2), None)).await.unwrap();
+    assert_eq!(store.goal_holding_pr("bridge", 1).await.unwrap(), None);
+    store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: task.id.clone(),
+            created_by: "zane".to_string(),
+        })
+        .await
+        .unwrap();
+    let held = Some(goal.id.clone());
+    assert_eq!(store.goal_holding_pr("bridge", 1).await.unwrap(), held);
+
+    // Subtasks created later are held, and so are PRs merely opened for them.
+    let child = store
+        .create_item(new_item(None, Some(task.id.clone())))
+        .await
+        .unwrap();
+    store
+        .record_pr_task_refs("bridge", 3, &[child.id[..8].to_uppercase()])
+        .await
+        .unwrap();
+    assert_eq!(store.goal_holding_pr("bridge", 3).await.unwrap(), held);
+
+    // A ref too short to name an item ties the PR to nothing.
+    store
+        .record_pr_task_refs("bridge", 5, &[String::new(), child.id[..7].to_string()])
+        .await
+        .unwrap();
+    assert_eq!(store.goal_holding_pr("bridge", 5).await.unwrap(), None);
+
+    // Moving the PR number off the held task does not free the PR.
+    store
+        .update_item(
+            &task.id,
+            bridge_core::UpdateItem {
+                pr_number: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.goal_holding_pr("bridge", 1).await.unwrap(), held);
+    assert_eq!(store.goal_holding_pr("bridge", 4).await.unwrap(), held);
+
+    // Deleting the goal does not lift the hold either.
+    store.delete_goal(&goal.id).await.unwrap();
+    assert_eq!(store.goal_holding_pr("bridge", 1).await.unwrap(), held);
+
+    assert_eq!(store.goal_holding_pr("bridge", 2).await.unwrap(), None);
+    assert_eq!(store.goal_holding_pr("other", 1).await.unwrap(), None);
+}

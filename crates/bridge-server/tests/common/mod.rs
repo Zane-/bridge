@@ -45,6 +45,14 @@ impl FakeCommandRunner {
         }
     }
 
+    /// Queues a response that could not be written before the server started.
+    #[allow(dead_code)]
+    pub fn push(&self, response: CommandOutput) {
+        if let Ok(mut guard) = self.responses.lock() {
+            guard.push_back(response);
+        }
+    }
+
     #[must_use]
     pub fn calls(&self) -> Vec<RecordedCommand> {
         self.calls

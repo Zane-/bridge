@@ -1610,6 +1610,30 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn record_pr_task_refs(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        item_refs: &[String],
+    ) -> BridgeResult<()> {
+        let project_slug = project_slug.to_string();
+        let item_refs = item_refs.to_vec();
+        self.with_conn(move |conn| {
+            goals::record_pr_task_refs(conn, &project_slug, pr_number, &item_refs)
+        })
+        .await
+    }
+
+    async fn goal_holding_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+    ) -> BridgeResult<Option<String>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| goals::goal_holding_pr(conn, &project_slug, pr_number))
+            .await
+    }
+
     async fn add_goal_link(
         &self,
         input: bridge_core::AddGoalLink,

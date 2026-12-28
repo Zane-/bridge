@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use bridge_connectors::{GitHubBridge, PrMergeState};
+use bridge_connectors::{GitHubBridge, PrMergeState, extract_task_refs};
 use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
     ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
@@ -484,6 +484,7 @@ impl BridgeHooks for GitHubBridgeHooks {
             head_sha: pr.head_sha,
             is_draft: pr.is_draft,
             created: pr.created,
+            task_refs: extract_task_refs(&spec.head, &spec.body),
         })
     }
 
@@ -526,6 +527,7 @@ fn to_hook_state(state: PrMergeState) -> PullRequestState {
         merged: state.merged,
         is_draft: state.is_draft,
         head_sha: state.head_sha,
+        task_refs: state.task_refs,
     }
 }
 

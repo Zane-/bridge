@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    AgentRole, ClaimDispatch, CompleteDispatchRun, DispatchRunState, MemberRole, Message,
-    MessageSource, PermissionProfile, ProjectFilesQuery, ReadMessagesFilter, SessionState,
-    UpsertProject,
+    AgentRole, BridgeError, ClaimDispatch, CompleteDispatchRun, CreateItem, DispatchRunState,
+    ItemKind, ItemStatus, MemberRole, Message, MessageSource, PermissionProfile, PostMessage,
+    ProjectFilesQuery, ReadMessagesFilter, SessionState, UpdateItem, UpsertProject,
 };
 use bridge_server::AuthConfig;
 use bridge_server::daily_report::publish_due_reports;
@@ -183,8 +183,9 @@ async fn each_project_with_news_gets_one_report_in_its_files() -> Result<()> {
     let posted = announcements(&server, "penny").await?;
     assert_eq!(posted.len(), 1);
     assert_eq!(posted[0].author_id, "bridge");
-    // Only the owner is named, so no agent turn starts.
     assert_eq!(posted[0].mentions, ["zane"]);
+    // An untrusted role keeps the dispatcher from starting a turn, whoever is named.
+    assert_eq!(posted[0].author_role, Some(AgentRole::ReadOnly));
     assert!(posted[0].body.contains("1 waiting on review"));
     assert!(posted[0].body.contains("1 agent turn (1 failed)"));
     assert!(posted[0].body.contains("](/api/attachments/"));
@@ -207,8 +208,74 @@ async fn a_project_with_viewers_leaves_agent_runs_out() -> Result<()> {
         .store
         .set_project_membership(&member.id, "penny", MemberRole::Viewer)
         .await?;
+    let (_, owner) = server.mint_token("zane", AgentRole::Admin).await?;
     let (now, hour) = tomorrow();
     failed_turn(&server, "penny").await?;
+    let store = server.store.as_ref();
+    let zone = TimeZone::UTC;
+
+    // Runs alone are not news here, or the report would give them away by existing.
+    let published = publish_due_reports(store, now, &zone, hour, &mut BTreeSet::new()).await;
+    assert_eq!(published, 0);
+    assert_eq!(reports(&server, "penny").await?, Vec::<String>::new());
+    assert_eq!(announcements(&server, "penny").await?.len(), 0);
+
+    create(
+        &server,
+        &owner,
+        "/api/items",
+        json!({ "project_slug": "penny", "title": "Pick a queue", "kind": "task", "status": "blocked" }),
+    )
+    .await?;
+    let published = publish_due_reports(store, now, &zone, hour, &mut BTreeSet::new()).await;
+    assert_eq!(published, 1);
+    let texts = reports(&server, "penny").await?;
+    assert!(texts[0].contains("## Blocked (1)"), "{}", texts[0]);
+    assert!(!texts[0].contains("opus-mac"), "{}", texts[0]);
+    let posted = announcements(&server, "penny").await?;
+    assert!(!posted[0].body.contains("agent turn"), "{}", posted[0].body);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pr_recorded_on_a_task_is_reported_as_a_pr() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    server.store.upsert_project(project("penny")).await?;
+    let (now, hour) = tomorrow();
+
+    for (number, title, kind, status) in [
+        (11, "Add search", ItemKind::Task, ItemStatus::InReview),
+        (
+            12,
+            "Add export",
+            ItemKind::Task,
+            ItemStatus::ChangesRequested,
+        ),
+        (13, "Add login", ItemKind::Bug, ItemStatus::Merged),
+    ] {
+        let input: CreateItem = serde_json::from_value(json!({
+            "project_slug": "penny",
+            "title": title,
+            "kind": kind,
+            "status": "in_review",
+            "author_id": "opus-mac",
+            "pr_number": number
+        }))?;
+        let item = server.store.create_item(input).await?;
+        // As on a real hub: opened in review, then moved on by a review or a merge.
+        server
+            .store
+            .update_item(
+                &item.id,
+                UpdateItem {
+                    status: Some(status),
+                    // Only GitHub sync may record a merge.
+                    from_github_sync: true,
+                    ..UpdateItem::default()
+                },
+            )
+            .await?;
+    }
 
     let published = publish_due_reports(
         server.store.as_ref(),
@@ -220,8 +287,45 @@ async fn a_project_with_viewers_leaves_agent_runs_out() -> Result<()> {
     .await;
     assert_eq!(published, 1);
     let texts = reports(&server, "penny").await?;
-    assert!(!texts[0].contains("opus-mac"), "{}", texts[0]);
-    let posted = announcements(&server, "penny").await?;
-    assert!(!posted[0].body.contains("agent turn"), "{}", posted[0].body);
+    for expected in [
+        "## Merged (1)\n\n- #13 Add login",
+        "## Waiting on review (1)\n\n- #11 Add search",
+        "## Changes requested (1)\n\n- #12 Add export",
+    ] {
+        assert!(texts[0].contains(expected), "{expected}:\n{}", texts[0]);
+    }
+    assert!(!texts[0].contains("## Tasks finished"), "{}", texts[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_hub_can_claim_a_days_report() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    server.store.upsert_project(project("penny")).await?;
+
+    for source in [
+        MessageSource::Web,
+        MessageSource::Mcp,
+        MessageSource::System,
+    ] {
+        let result = server
+            .store
+            .post_message(PostMessage {
+                project_slug: "penny".to_string(),
+                channel: "general".to_string(),
+                author_id: "opus-mac".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "not a report".to_string(),
+                mentions: vec![],
+                source,
+                external_ref: Some("daily-report:penny:2026-12-28".to_string()),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(BridgeError::InvalidInput(_))),
+            "{source:?}: {result:?}"
+        );
+    }
     Ok(())
 }

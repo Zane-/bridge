@@ -3,7 +3,7 @@
 //!
 //! The hub builds it from its own records, so it arrives even when every agent is capped or signed
 //! out. The file is an attachment, so it stays in the project's Files, and a `System` message in
-//! `#general` announces it. That message names only the owner, so it starts no agent turns.
+//! `#general` announces it. That message names the owner and starts no agent turns.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use bridge_core::{
     AgentActivity, AgentRole, ApprovalFilter, ApprovalRequest, ApprovalState, BridgeResult,
-    BridgeStore, CreateAttachment, ItemFilter, ItemKind, ItemStatus, MemberRole, MessageSource,
-    PostMessage, Project, ProjectFilesQuery, SYSTEM_AUTHOR_ID, WorkItem, format_timestamp,
-    redact_secrets,
+    BridgeStore, CreateAttachment, DAILY_REPORT_EXTERNAL_REF_PREFIX, ItemFilter, ItemKind,
+    ItemStatus, MemberRole, MessageSource, PostMessage, Project, ProjectFilesQuery,
+    SYSTEM_AUTHOR_ID, WorkItem, format_timestamp, redact_secrets,
 };
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan, civil};
@@ -24,7 +24,6 @@ use tracing::{info, warn};
 /// Local hour the report is due when none is configured.
 pub const DEFAULT_DAILY_REPORT_HOUR: i8 = 7;
 
-const REF_PREFIX: &str = "daily-report:";
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
 /// An in-progress task untouched this long is reported as stalled.
 const STALLED_AFTER_HOURS: i64 = 12;
@@ -116,7 +115,7 @@ pub async fn publish_due_reports(
     let mut published = 0;
     for project in projects {
         let date = window.local(window.end).strftime("%Y-%m-%d").to_string();
-        let external_ref = format!("{REF_PREFIX}{}:{date}", project.slug);
+        let external_ref = format!("{DAILY_REPORT_EXTERNAL_REF_PREFIX}{}:{date}", project.slug);
         if settled.contains(&external_ref) {
             continue;
         }
@@ -187,7 +186,8 @@ async fn publish_report(
             channel: "general".to_string(),
             author_id: SYSTEM_AUTHOR_ID.to_string(),
             author_display: Some("Bridge".to_string()),
-            author_role: Some(AgentRole::Agent),
+            // Never a trusted role, so the dispatcher cannot start a turn from it.
+            author_role: Some(AgentRole::ReadOnly),
             body: format!(
                 "{greeting}**Daily report, {}:** {}. [{filename}]({url})",
                 window.local(window.end).strftime("%A %B %-d"),
@@ -244,23 +244,30 @@ async fn build_report(
             limit: Some(200),
         })
         .await?;
-    let activity = store
-        .project_agent_activity(&project.slug, &since, &until)
-        .await?;
-
-    let quiet = activity.is_empty()
-        && approvals.is_empty()
-        && !items.iter().any(|i| in_window(&i.updated_at));
-    if quiet {
-        return Ok(None);
-    }
-
     // Members who only view a project may not see agent runs, and they can read its files.
     let has_viewers = store
         .list_project_memberships(None, Some(&project.slug))
         .await?
         .iter()
         .any(|m| m.role == MemberRole::Viewer);
+    let activity = if has_viewers {
+        None
+    } else {
+        Some(
+            store
+                .project_agent_activity(&project.slug, &since, &until)
+                .await?,
+        )
+    };
+
+    // Runs the report leaves out must not count as news.
+    let quiet = activity.as_ref().is_none_or(Vec::is_empty)
+        && approvals.is_empty()
+        && !items.iter().any(|i| in_window(&i.updated_at));
+    if quiet {
+        return Ok(None);
+    }
+
     let stalled_before =
         format_timestamp(now.checked_sub(STALLED_AFTER_HOURS.hours()).unwrap_or(now));
     let sections = Sections::sort(&items, &in_window, &stalled_before);
@@ -269,7 +276,7 @@ async fn build_report(
         window,
         now,
         &approvals,
-        (!has_viewers).then_some(activity.as_slice()),
+        activity.as_deref(),
     )))
 }
 
@@ -293,16 +300,16 @@ impl<'a> Sections<'a> {
     ) -> Self {
         let mut sections = Self::default();
         for item in items {
-            let is_pr = item.kind == ItemKind::Pr;
+            // A PR opened for a task is recorded on the task itself.
+            let is_pr = item.kind == ItemKind::Pr || item.pr_number.is_some();
             let list = match item.status {
                 ItemStatus::Merged if is_pr && in_window(&item.updated_at) => &mut sections.merged,
-                ItemStatus::Merged | ItemStatus::Closed
-                    if !is_pr && in_window(&item.updated_at) =>
-                {
+                ItemStatus::Merged if in_window(&item.updated_at) => &mut sections.finished,
+                ItemStatus::Closed if item.kind != ItemKind::Pr && in_window(&item.updated_at) => {
                     &mut sections.finished
                 }
                 ItemStatus::Approved => &mut sections.approved,
-                // A task and its PR are both in review; list the PR once.
+                // A parent task with no PR of its own is left to its child PRs.
                 ItemStatus::InReview if is_pr => &mut sections.in_review,
                 ItemStatus::ChangesRequested if is_pr => &mut sections.changes_requested,
                 ItemStatus::InProgress if item.updated_at.as_str() < stalled_before => {
@@ -409,7 +416,6 @@ fn item_line(item: &WorkItem) -> String {
     let short_id: String = item.id.chars().take(8).collect();
     let pr = item
         .pr_number
-        .filter(|_| item.kind == ItemKind::Pr)
         .map_or_else(String::new, |n| format!("#{n} "));
     format!(
         "{pr}{} ({}, `{short_id}`)",

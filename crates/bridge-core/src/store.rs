@@ -38,6 +38,9 @@ pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 /// Prefix for `[Auto-Completed]` audit messages posted when all linked work finishes.
 pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
 
+/// Prefix for daily report announcements: `daily-report:<project_slug>:<date>`.
+pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
+
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
 pub fn thread_op_external_ref(thread_id: &str) -> String {

@@ -1,6 +1,6 @@
 //! [`SqliteStore`] implementation of [`bridge_core::BridgeStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1749,6 +1749,14 @@ impl BridgeStore for SqliteStore {
 
     async fn is_acting_for_others(&self, session: ActingSession) -> BridgeResult<bool> {
         self.with_conn(move |conn| delegation::for_others(conn, &session))
+            .await
+    }
+
+    async fn session_projects(
+        &self,
+        session: ActingSession,
+    ) -> BridgeResult<Option<BTreeSet<String>>> {
+        self.with_conn(move |conn| delegation::session_projects(conn, &session))
             .await
     }
 

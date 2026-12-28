@@ -1,5 +1,6 @@
 //! Tool handlers for channel messaging and zero-token blocking `bridge_wait`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -256,6 +257,8 @@ struct WaitMatcher {
     include_item_events: bool,
     /// Set for a member, who only wakes on what their projects hold.
     member_id: Option<String>,
+    /// Set for a turn held to its project, which only wakes on what that project holds.
+    held_to: Option<Arc<BTreeSet<String>>>,
 }
 
 impl WaitMatcher {
@@ -266,6 +269,13 @@ impl WaitMatcher {
                 .await?
                 .sees(store, event)
                 .await?
+        {
+            return Ok(false);
+        }
+        if let Some(projects) = &self.held_to
+            && !event_project(store, event)
+                .await?
+                .is_some_and(|project| projects.contains(&project))
         {
             return Ok(false);
         }
@@ -414,6 +424,17 @@ fn max_event_seq(events: &[HubEvent], fallback: i64) -> i64 {
         .fold(fallback, i64::max)
 }
 
+/// The project an event belongs to, when it has one.
+async fn event_project(store: &dyn BridgeStore, event: &HubEvent) -> BridgeResult<Option<String>> {
+    Ok(match event {
+        HubEvent::ReviewSubmitted(review) => store
+            .get_item(&review.item_id)
+            .await?
+            .map(|item| item.project_slug),
+        other => other.project_slug().map(str::to_string),
+    })
+}
+
 async fn read_missed_messages(
     store: &dyn BridgeStore,
     matcher: &WaitMatcher,
@@ -428,12 +449,15 @@ async fn read_missed_messages(
         limit: Some(DEFAULT_MESSAGE_LIMIT),
     };
     // Read again here, so a role lost during the wait already applies.
-    let reach = match matcher.member_id {
+    let mut reach = match matcher.member_id {
         Some(ref member_id) => MemberScope::load(store, member_id)
             .await?
             .reach(MemberRole::Viewer),
         None => ProjectReach::All,
     };
+    if let Some(projects) = &matcher.held_to {
+        reach = reach.held_to(projects);
+    }
     let msgs = reach::read_messages(store, &reach, filter).await?;
     Ok(msgs.into_iter().map(HubEvent::MessagePosted).collect())
 }
@@ -480,6 +504,7 @@ impl Drop for WaiterGuard {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_wait(
     state: &McpState,
     caller: &McpCaller,
@@ -513,6 +538,7 @@ pub(crate) async fn handle_wait(
         mention,
         include_item_events: args.include_item_events,
         member_id: caller.member.as_ref().map(|m| m.member_id.clone()),
+        held_to: caller.held_to.clone(),
     };
 
     // CRITICAL ORDERING: subscribe to live events FIRST, then read persisted backlog

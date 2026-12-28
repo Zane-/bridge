@@ -1089,7 +1089,7 @@ fn refusal(
     // Budgets bound unattended work: what the owner asks for runs, and still counts.
     let mut seqs = coalesced_seqs.to_vec();
     seqs.push(claim.trigger_seq);
-    if !claim_guards::owner_asked(conn, &seqs)?
+    if !claim_guards::owner_asked(conn, &claim.project_slug, &seqs)?
         && claim_guards::goal_budget_spent(conn, &claim.project_slug, &claim.scope_key, &[])?
     {
         return Ok(Some(GOAL_BUDGET_CLAIM_REASON));
@@ -1100,7 +1100,7 @@ fn refusal(
             &claim.agent_id,
             &claim.project_slug,
             &claim.scope_key,
-            claim.trigger_seq,
+            &seqs,
         )?
     {
         return Ok(Some(WORK_BUSY_CLAIM_REASON));
@@ -1192,6 +1192,8 @@ pub(crate) fn claim_dispatch(
     };
 
     let origin_json = crate::origin::encode(origin.as_ref())?;
+    let coalesced_seqs_json = serde_json::to_string(&input.coalesced_seqs)
+        .map_err(|err| BridgeError::Storage(format!("encode batched messages: {err}")))?;
 
     let run_id = format!("drun-{}", Uuid::new_v4());
     tx.execute(
@@ -1200,9 +1202,9 @@ pub(crate) fn claim_dispatch(
             trigger_source, trigger_author_id, trigger_author_role, state,
             worker_id, summary, error, started_at, finished_at,
             reply_channel, permission_profile, runtime, streams_events, worktree_branch,
-            origin_json
+            origin_json, coalesced_seqs_json
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL,
-                   ?12, ?13, ?14, ?15, ?16, ?17)",
+                   ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             run_id,
             route_id,
@@ -1221,6 +1223,7 @@ pub(crate) fn claim_dispatch(
             i64::from(claim.streams_events),
             claim.worktree_branch,
             origin_json,
+            coalesced_seqs_json,
         ],
     )
     .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;

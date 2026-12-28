@@ -183,6 +183,11 @@ async fn goal_scope_keys_cover_linked_items_their_children_and_prs() {
     let child_task = item(&store, Some(&parent.id), None).await;
     item(&store, None, Some(99)).await;
     let goal_id = goal(&store, 5, &parent.id).await;
+    // A PR tied to a goal task only by its body counts too.
+    store
+        .record_pr_task_refs("bridge", 96, std::slice::from_ref(&child_task.id))
+        .await
+        .unwrap();
 
     let mut expected = vec![
         format!("item:{}", parent.id),
@@ -190,6 +195,7 @@ async fn goal_scope_keys_cover_linked_items_their_children_and_prs() {
         format!("item:{}", child_task.id),
         "pr:92".to_string(),
         "pr:95".to_string(),
+        "pr:96".to_string(),
     ];
     expected.sort();
     assert_eq!(store.goal_scope_keys(&goal_id).await.unwrap(), expected);
@@ -310,4 +316,55 @@ async fn only_one_editing_turn_runs_on_a_pr_or_item() {
         .unwrap();
     store.reset_session_route(&stuck[0].id).await.unwrap();
     try_claim(&store, "c", &scope, edit).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_batched_thread_turn_keeps_the_pr_an_earlier_message_named() {
+    let store = store().await;
+    let task = item(&store, None, Some(41)).await;
+    let scope = format!("item:{}", task.id);
+    let edit = PermissionProfile::WorktreeEdit;
+    let naming = agent_message(&store, "please fix #41").await;
+    let follow_up = agent_message(&store, "also check clippy").await;
+    let mut batch = claim("b", "thread:t1", follow_up, edit);
+    batch.coalesced_seqs = vec![naming];
+
+    // The batch can't start while #41 is being edited.
+    let run = try_claim(&store, "a", &scope, edit).await.unwrap();
+    let outcome = store.claim_dispatch(batch.clone()).await.unwrap();
+    assert_eq!(outcome.reason.as_deref(), Some(WORK_BUSY_CLAIM_REASON));
+    finish(&store, &run).await;
+
+    // Once running, it holds #41 itself.
+    assert!(store.claim_dispatch(batch).await.unwrap().claimed);
+    assert_eq!(
+        try_claim(&store, "a", &scope, edit).await.unwrap_err(),
+        WORK_BUSY_CLAIM_REASON
+    );
+}
+
+#[tokio::test]
+async fn a_reset_sessions_abandoned_run_stays_abandoned() {
+    let store = store().await;
+    let task = item(&store, None, Some(41)).await;
+    let edit = PermissionProfile::WorktreeEdit;
+
+    try_claim(&store, "a", "pr:41", edit).await.unwrap();
+    let stuck = store
+        .list_session_routes(DispatchRouteFilter {
+            project_slug: None,
+            agent_id: Some("a".into()),
+            scope_key: Some("pr:41".into()),
+        })
+        .await
+        .unwrap();
+    store.reset_session_route(&stuck[0].id).await.unwrap();
+
+    // The route working again, on a turn that doesn't edit, leaves #41 free.
+    try_claim(&store, "a", "pr:41", PermissionProfile::ReadReviewReply)
+        .await
+        .unwrap();
+    try_claim(&store, "c", &format!("item:{}", task.id), edit)
+        .await
+        .unwrap();
 }

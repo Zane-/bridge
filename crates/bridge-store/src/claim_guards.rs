@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    AgentRole, BridgeResult, MessageSource, PermissionProfile, extract_pr_numbers, now_utc,
-    start_of_utc_day,
+    AgentRole, BridgeError, BridgeResult, MessageSource, PermissionProfile, extract_pr_numbers,
+    now_utc, start_of_utc_day,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -30,6 +30,7 @@ pub(crate) fn goal_scope_keys(conn: &Connection, goal_id: &str) -> BridgeResult<
          UNION SELECT kind || ':' || id FROM linked WHERE kind IN ('thread', 'item')
          UNION SELECT 'item:' || id FROM items
          UNION SELECT 'pr:' || pr_number FROM items WHERE pr_number IS NOT NULL
+         UNION SELECT 'pr:' || r.pr_number FROM items JOIN pr_task_refs r ON r.item_id = items.id
          ORDER BY 1",
     )
     .and_then(|mut stmt| {
@@ -80,14 +81,20 @@ pub(crate) fn goal_budget_spent(
 }
 
 /// Whether a person with the admin role wrote one of these messages themselves.
-pub(crate) fn owner_asked(conn: &Connection, seqs: &[i64]) -> BridgeResult<bool> {
+pub(crate) fn owner_asked(
+    conn: &Connection,
+    project_slug: &str,
+    seqs: &[i64],
+) -> BridgeResult<bool> {
     for &seq in seqs {
         let found: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages
-                 WHERE seq = ?1 AND author_role = ?2 AND source NOT IN (?3, ?4))",
+                 WHERE seq = ?1 AND project_slug = ?2 AND author_role = ?3
+                     AND source NOT IN (?4, ?5))",
                 params![
                     seq,
+                    project_slug,
                     AgentRole::Admin.as_str(),
                     MessageSource::System.as_str(),
                     MessageSource::Dispatched.as_str(),
@@ -114,13 +121,13 @@ impl Work {
     }
 }
 
-/// Channel turns work on nothing in particular. A thread turn works on the pull request its
-/// message names, if it names exactly one.
+/// Channel turns work on nothing in particular. A thread turn works on each pull request that a
+/// message in its batch names alone; a message naming several is taken as talk about them.
 fn work_of(
     conn: &Connection,
     project_slug: &str,
     scope_key: &str,
-    trigger_seq: i64,
+    seqs: &[i64],
 ) -> BridgeResult<Work> {
     let mut work = Work {
         item: None,
@@ -145,18 +152,20 @@ fn work_of(
         }
         Some(("pr", number)) => work.prs.extend(number.parse::<u64>().ok()),
         Some(("thread", _)) => {
-            let body: Option<String> = conn
-                .query_row(
-                    "SELECT body FROM messages WHERE seq = ?1",
-                    params![trigger_seq],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| map_sqlite_err("read trigger message", &err))?;
-            if let Some(body) = body {
-                let named = extract_pr_numbers(&body);
-                if named.len() == 1 {
-                    work.prs = named;
+            for &seq in seqs {
+                let body: Option<String> = conn
+                    .query_row(
+                        "SELECT body FROM messages WHERE seq = ?1 AND project_slug = ?2",
+                        params![seq, project_slug],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| map_sqlite_err("read batched message", &err))?;
+                if let Some(body) = body {
+                    let named = extract_pr_numbers(&body);
+                    if named.len() == 1 {
+                        work.prs.extend(named);
+                    }
                 }
             }
         }
@@ -165,27 +174,30 @@ fn work_of(
     Ok(work)
 }
 
-/// Whether another editing turn is on the same pull request or item. The same agent in the same
-/// scope is left to the route's own lock.
+/// Whether another editing turn is on the same pull request or item. `seqs` are the messages the
+/// new turn would deliver. The same agent in the same scope is left to the route's own lock.
 pub(crate) fn work_is_taken(
     conn: &Connection,
     agent_id: &str,
     project_slug: &str,
     scope_key: &str,
-    trigger_seq: i64,
+    seqs: &[i64],
 ) -> BridgeResult<bool> {
-    let wanted = work_of(conn, project_slug, scope_key, trigger_seq)?;
+    let wanted = work_of(conn, project_slug, scope_key, seqs)?;
     if wanted.item.is_none() && wanted.prs.is_empty() {
         return Ok(false);
     }
-    let running: Vec<(String, i64)> = conn
+    let running: Vec<(String, i64, Option<String>)> = conn
         .prepare(
-            // Resetting a stuck route frees its work, though its run never finished.
-            "SELECT d.scope_key, d.trigger_seq FROM dispatch_runs d
+            // Only a route's latest run can be live. An earlier one that never finished was
+            // abandoned when the route was reset, and must not come back with the next turn.
+            "SELECT d.scope_key, d.trigger_seq, d.coalesced_seqs_json FROM dispatch_runs d
              JOIN session_routes r ON r.id = d.route_id AND r.state = 'working'
              WHERE d.project_slug = ?1 AND d.state IN ('claimed', 'running')
                AND d.permission_profile = ?2
-               AND NOT (LOWER(d.agent_id) = LOWER(?3) AND d.scope_key = ?4)",
+               AND NOT (LOWER(d.agent_id) = LOWER(?3) AND d.scope_key = ?4)
+               AND d.rowid = (SELECT MAX(latest.rowid) FROM dispatch_runs latest
+                              WHERE latest.route_id = d.route_id)",
         )
         .and_then(|mut stmt| {
             stmt.query_map(
@@ -195,13 +207,20 @@ pub(crate) fn work_is_taken(
                     agent_id,
                     scope_key
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .and_then(Iterator::collect)
         })
         .map_err(|err| map_sqlite_err("list editing turns", &err))?;
-    for (other_scope, other_seq) in running {
-        if wanted.overlaps(&work_of(conn, project_slug, &other_scope, other_seq)?) {
+    for (other_scope, other_trigger, other_batch) in running {
+        let mut other_seqs: Vec<i64> = other_batch
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| BridgeError::Storage(format!("read a run's batched messages: {err}")))?
+            .unwrap_or_default();
+        other_seqs.push(other_trigger);
+        if wanted.overlaps(&work_of(conn, project_slug, &other_scope, &other_seqs)?) {
             return Ok(true);
         }
     }

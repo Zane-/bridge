@@ -1585,3 +1585,145 @@ async fn messages_sent_while_paused_or_across_dispatcher_restart_are_guaranteed_
     );
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn turn_over_the_daily_cap_is_held_until_the_cap_is_raised_not_dropped() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok.clone());
+
+    // A reload reads tokens from disk, so the reloaded config needs real token files.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let token_dir =
+        std::env::temp_dir().join(format!("bridge-e2e-cap-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&token_dir)?;
+    std::fs::write(token_dir.join("hub"), &admin_tok)?;
+    std::fs::write(token_dir.join("opus"), &opus_tok)?;
+
+    let mut config = make_test_config(&server.base_url, 4);
+    config.agents[0].daily_turn_cap = 1;
+    let runner = Arc::new(
+        DispatcherRunner::with_tokens_and_drivers(
+            config,
+            &admin_tok,
+            &agent_tokens,
+            &drivers,
+            false,
+        )?
+        .with_capped_retry(std::time::Duration::from_millis(50)),
+    );
+    let post_human = |body: &str| PostMessage {
+        project_slug: "penny".to_string(),
+        channel: "reviews".to_string(),
+        author_id: "zane".to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Admin),
+        body: body.to_string(),
+        mentions: vec!["opus-mac".to_string()],
+        source: MessageSource::Web,
+        external_ref: None,
+    };
+    let once = |since_seq| RunOptions {
+        dry_run: false,
+        once: true,
+        since_seq,
+    };
+
+    let first = server
+        .store
+        .post_message(post_human("@opus-mac check #1"))
+        .await?;
+    runner.run(once(Some(0))).await?;
+    assert_eq!(mock.recorded_calls().len(), 1);
+
+    // Over the cap: a one-shot pass must return, leaving the cursor before the held message.
+    let capped = server
+        .store
+        .post_message(post_human("@opus-mac check #2"))
+        .await?;
+    runner.run(once(Some(first.seq))).await?;
+    assert_eq!(mock.recorded_calls().len(), 1);
+    assert!(
+        server
+            .store
+            .get_dispatch_control()
+            .await?
+            .cursor_seq
+            .is_some_and(|seq| seq < capped.seq),
+        "cursor passed the capped message"
+    );
+
+    // A live dispatcher redelivers it and holds it until the cap is raised.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let handle = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move {
+            runner
+                .run_until_shutdown(RunOptions::default(), stop_rx)
+                .await
+        })
+    };
+    let settle = || tokio::time::sleep(std::time::Duration::from_millis(300));
+    let released = async |calls: usize, cursor: i64| -> Result<()> {
+        for _ in 0..100 {
+            if mock.recorded_calls().len() == calls
+                && server.store.get_dispatch_control().await?.cursor_seq == Some(cursor)
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("turn {calls} was not released");
+    };
+    settle().await;
+    assert_eq!(mock.recorded_calls().len(), 1);
+
+    // Raising the cap in `dispatch.toml` releases the held turn.
+    let mut raised = make_test_config(&server.base_url, 4);
+    raised.agents[0].daily_turn_cap = 2;
+    raised.token_file = Some(token_dir.join("hub"));
+    raised.agents[0].token_file = Some(token_dir.join("opus"));
+    runner.reloader().reload(raised)?;
+    released(2, capped.seq).await?;
+
+    // So does raising it in the hub's agent settings.
+    let next = server
+        .store
+        .post_message(post_human("@opus-mac check #3"))
+        .await?;
+    settle().await;
+    assert_eq!(mock.recorded_calls().len(), 2);
+    let status = server
+        .patch_status(
+            "/api/dispatch/agents/opus-mac",
+            Some(&admin_tok),
+            json!({ "daily_turn_cap": 5 }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    released(3, next.seq).await?;
+
+    stop_tx.send(true)?;
+    handle.await??;
+    let scopes: Vec<_> = mock
+        .recorded_calls()
+        .into_iter()
+        .map(|call| call.scope_key)
+        .collect();
+    assert_eq!(scopes, ["pr:1", "pr:2", "pr:3"]);
+    let _ = std::fs::remove_dir_all(&token_dir);
+    Ok(())
+}

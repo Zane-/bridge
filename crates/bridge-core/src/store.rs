@@ -1192,6 +1192,14 @@ pub trait BridgeStore: Send + Sync {
     /// Lists all known agents with computed `online` status.
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>>;
 
+    /// Lists the hub owner's agents: [`BridgeStore::list_agents`] without members' handles.
+    ///
+    /// The hub picks from these when it chooses whom to wake, because anyone who joins can
+    /// register an agent with any model.
+    async fn list_owner_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        self.list_agents().await
+    }
+
     // --- Work items ---
 
     /// Creates a new work item and broadcasts [`HubEvent::ItemUpdated`].

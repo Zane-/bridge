@@ -1,5 +1,6 @@
 //! MCP (Model Context Protocol) JSON-RPC 2.0 Streamable HTTP server and stdio bridge for Bridge.
 
+pub mod access;
 pub mod hooks;
 pub mod protocol;
 pub mod server;

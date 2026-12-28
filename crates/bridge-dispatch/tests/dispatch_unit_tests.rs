@@ -412,6 +412,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
 
     let req = DriverTurnRequest {
         agent_id: "opus-mac".to_string(),
+        run_id: "drun-test".to_string(),
         project_slug: "bridge".to_string(),
         scope_key: "thread:abc".to_string(),
         reply_channel: "thread:abc".to_string(),
@@ -493,6 +494,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
 fn agy_driver_enforces_sandbox_and_read_only_settings() {
     let req = DriverTurnRequest {
         agent_id: "neon-mac".to_string(),
+        run_id: "drun-test".to_string(),
         project_slug: "bridge".to_string(),
         scope_key: "thread:abc".to_string(),
         reply_channel: "thread:abc".to_string(),
@@ -734,6 +736,7 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
     let driver = ClaudeDriver::new(None);
     let req = DriverTurnRequest {
         agent_id: "opus-mac".to_string(),
+        run_id: "drun-test".to_string(),
         project_slug: "bridge".to_string(),
         scope_key: "thread:probe".to_string(),
         reply_channel: "thread:probe".to_string(),
@@ -1140,6 +1143,7 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
     );
     let wt_req = DriverTurnRequest {
         agent_id: "opus-mac".to_string(),
+        run_id: "drun-test".to_string(),
         project_slug: "bridge".to_string(),
         scope_key: "thread:1448cc98-b3f9-41df-b51b-7934a4bfaa80".to_string(),
         reply_channel: "thread:1448cc98-b3f9-41df-b51b-7934a4bfaa80".to_string(),
@@ -1477,6 +1481,7 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
     let claude = ClaudeDriver::new(None);
     let wt_req = DriverTurnRequest {
         agent_id: "opus-mac".to_string(),
+        run_id: "drun-test".to_string(),
         project_slug: "bridge".to_string(),
         scope_key: "thread:1448cc98".to_string(),
         reply_channel: "thread:1448cc98".to_string(),
@@ -1923,6 +1928,7 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
     let agy = AgyDriver::new(None);
     let req = DriverTurnRequest {
         agent_id: "opus-mac".to_string(),
+        run_id: "drun-test".to_string(),
         project_slug: "bridge".to_string(),
         scope_key: "thread:effort".to_string(),
         reply_channel: "thread:effort".to_string(),
@@ -2019,6 +2025,7 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
     let agy = AgyDriver::new(None);
     let req = DriverTurnRequest {
         agent_id: "neon-mac".to_string(),
+        run_id: "drun-test".to_string(),
         project_slug: "bridge".to_string(),
         scope_key: "item:test".to_string(),
         reply_channel: "item:test".to_string(),

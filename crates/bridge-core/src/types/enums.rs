@@ -449,6 +449,11 @@ pub const DISPATCHED_SESSION_HEADER: &str = "x-bridge-dispatched";
 /// closed to [`PermissionProfile::ReadReviewReply`].
 pub const DISPATCHED_PROFILE_HEADER: &str = "x-bridge-dispatched-profile";
 
+/// HTTP header (lowercase) naming the [`crate::DispatchRun`] a dispatched MCP session is
+/// serving, so its messages take that run's [`crate::Origin`]. Without it the Hub uses the least
+/// origin among the agent's active runs.
+pub const DISPATCHED_RUN_HEADER: &str = "x-bridge-dispatched-run";
+
 /// Server-owned execution state of a routed agent session.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,

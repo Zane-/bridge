@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
-    DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, MessageSource,
-    PostMessage, ReadMessagesFilter, SetTyping, extract_mentions, resolve_mentions_against_agents,
+    DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, PostMessage,
+    ReadMessagesFilter, SetTyping, extract_mentions, resolve_mentions_against_agents,
     thread_channel,
 };
 use serde::Deserialize;
@@ -77,22 +77,20 @@ pub(crate) async fn handle_post(
     let author_role = Some(caller.role);
 
     let message = state
-        .store
-        .post_message(PostMessage {
-            project_slug,
-            channel,
-            author_id,
-            author_display: args.author_display,
-            author_role,
-            body,
-            mentions: args.mentions,
-            source: if caller.dispatched {
-                MessageSource::Dispatched
-            } else {
-                MessageSource::Mcp
+        .post_as(
+            caller,
+            PostMessage {
+                project_slug,
+                channel,
+                author_id,
+                author_display: args.author_display,
+                author_role,
+                body,
+                mentions: args.mentions,
+                source: caller.message_source(),
+                external_ref: args.external_ref,
             },
-            external_ref: args.external_ref,
-        })
+        )
         .await?;
 
     serde_json::to_value(message).map_err(|err| BridgeError::Storage(err.to_string()))

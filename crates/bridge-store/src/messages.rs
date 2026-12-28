@@ -213,6 +213,15 @@ pub(crate) fn insert_message_in_tx(
     tx: &Connection,
     input: PostMessage,
 ) -> BridgeResult<PostedMessageOutcome> {
+    insert_session_message_in_tx(tx, input, None)
+}
+
+/// [`insert_message_in_tx`] for a dispatched session that named the run it is serving.
+pub(crate) fn insert_session_message_in_tx(
+    tx: &Connection,
+    input: PostMessage,
+    session_run_id: Option<&str>,
+) -> BridgeResult<PostedMessageOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let channel = require_non_empty("channel", &input.channel)?.to_string();
     let author_id = require_non_empty("author_id", &input.author_id)?.to_string();
@@ -251,12 +260,15 @@ pub(crate) fn insert_message_in_tx(
         None => lookup_verified_token_role(tx, &author_id)?,
     };
 
+    let origin = crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?;
+    let origin_json = crate::origin::encode(origin.as_ref())?;
+
     let created_at = now_rfc3339();
     tx.execute(
         "INSERT INTO messages (
             project_slug, channel, author_id, author_display, author_role, body,
-            mentions_json, source, external_ref, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            mentions_json, source, external_ref, created_at, origin_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             project_slug,
             channel,
@@ -268,6 +280,7 @@ pub(crate) fn insert_message_in_tx(
             input.source.as_str(),
             external_ref,
             created_at,
+            origin_json,
         ],
     )
     .map_err(|err| map_sqlite_err("insert message", &err))?;
@@ -325,6 +338,7 @@ pub(crate) fn insert_message_in_tx(
 pub(crate) fn post_message(
     conn: &mut Connection,
     input: PostMessage,
+    session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
     // `wakeup:` and `autoclose:` refs are reserved for hub-generated messages (inserted
     // in-transaction by `items::update_item` / `wakeups::wake_unblocked_dependents`); a client
@@ -345,7 +359,7 @@ pub(crate) fn post_message(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
-    let outcome = insert_message_in_tx(&tx, input)?;
+    let outcome = insert_session_message_in_tx(&tx, input, session_run_id)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
     Ok(outcome)

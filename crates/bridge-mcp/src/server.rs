@@ -10,7 +10,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use bridge_core::{DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, PermissionProfile};
+use bridge_core::{
+    DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, PermissionProfile,
+};
 use futures_util::stream::{Stream, StreamExt};
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
@@ -93,6 +95,13 @@ async fn handle_post(
     } else {
         None
     };
+    caller.dispatched_run_id = headers
+        .get(DISPATCHED_RUN_HEADER)
+        .filter(|_| caller.dispatched)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
     let incoming_session = headers
         .get(MCP_SESSION_HEADER_LOWER)
         .and_then(|val| val.to_str().ok())

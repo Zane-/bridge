@@ -77,15 +77,21 @@ const MeshCell = React.memo(function MeshCell({
       const prog = Math.max(0, Math.min(1, pullProgress.get()));
       if (reducedMotion) {
         return {
-          opacity: 0.24 + 0.68 * prog,
-          transform: [{ scale: 0.92 }],
+          opacity: 0.24 + 0.76 * prog,
+          transform: [{ scale: 1 }],
         };
       }
       const sweep = Math.max(0, Math.min(1, (prog * 1.45 - diagNorm * 0.55) / 0.45));
       const energy = sweep * sweep * (3 - 2 * sweep);
+      if (energy >= 0.999) {
+        return {
+          opacity: 1,
+          transform: [{ scale: 1 }],
+        };
+      }
       return {
         opacity: 0.17 + energy * 0.83,
-        transform: [{ scale: 0.68 + energy * 0.36 }],
+        transform: [{ scale: 0.66 + energy * 0.34 }],
       };
     }
 
@@ -93,7 +99,7 @@ const MeshCell = React.memo(function MeshCell({
     if (reducedMotion) {
       return {
         opacity: 0.34 + 0.48 * p * (1 - diagNorm * 0.22),
-        transform: [{ scale: 0.92 }],
+        transform: [{ scale: 1 }],
       };
     }
 
@@ -111,7 +117,7 @@ const MeshCell = React.memo(function MeshCell({
 
     return {
       opacity: 0.17 + energy * 0.83,
-      transform: [{ scale: 0.68 + energy * 0.36 }],
+      transform: [{ scale: 0.66 + energy * 0.34 }],
     };
   }, [animating, diagNorm, pullProgress, reducedMotion]);
 

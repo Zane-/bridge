@@ -56,6 +56,9 @@ pub struct TurnPromptInput<'a> {
     pub lead_roster: Option<&'a [String]>,
     /// Pre-budgeted `[PROJECT SKILLS]` section selected from trusted sources for this turn's mode.
     pub skills_section: Option<&'a str>,
+    /// `true` on a member's machine, where the hub's git, merge and verify tools are refused and
+    /// the hub's own file paths mean nothing.
+    pub collaborator: bool,
 }
 
 fn write_lead_triage(out: &mut String, roster: &[String]) {
@@ -174,15 +177,27 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
             let branch_note = input
                 .worktree_branch
                 .unwrap_or("your isolated worktree branch");
-            let _ = writeln!(
-                out,
-                "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create` — always pass `item_id` or `parent_id`, or include `Closes <item-id>` in the PR body so Bridge auto-completes the task when the PR merges), upload mockups/attachments, and submit structured reviews.",
-                agent = input.agent_id
-            );
-            let _ = writeln!(
-                out,
-                "2. Hard boundaries: NEVER merge to main/master via CLI (`gh pr merge` is hard-denied), NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. To merge a PR: once cross-model review is green at the exact head, raise an approval card (`bridge_approval_request` with kind='approval', action_kind='merge_pr', target='<owner/repo> PR #<n> @ <head sha>'); after a human approves it, call `bridge_pr_merge` with that approval_id, PR number and full head SHA (the hub verifies the card and merges pinned to that SHA). If a human enabled auto-merge for the project, skip the card: call `bridge_pr_merge` with project_slug, PR number and full head SHA (no approval_id) and the hub enforces its cross-model policy (if the project defines verify suites, first run `bridge_verify` on that head SHA and wait for the runs to pass); if it refuses, fall back to a card. For deploys or ambiguous direction, raise a Bridge Approval card and stop for human sign-off."
-            );
+            if input.collaborator {
+                let _ = writeln!(
+                    out,
+                    "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}', on a collaborator's machine. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', upload mockups/attachments, and submit structured reviews. The hub's git, merge and verify tools are the hub owner's, so use this machine's: cut further branches as `bridge/{agent}/*` with `git switch -c`, push with `git push -u origin <branch>`, and open PRs with `gh pr create`, with `Closes <item-id>` in the body so Bridge completes the task when the PR merges. The hub picks the PR up from GitHub.",
+                    agent = input.agent_id
+                );
+                let _ = writeln!(
+                    out,
+                    "2. Hard boundaries: NEVER merge a PR, NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. The hub owner merges: when a PR is ready, say so in #reviews with its number and head SHA."
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create` — always pass `item_id` or `parent_id`, or include `Closes <item-id>` in the PR body so Bridge auto-completes the task when the PR merges), upload mockups/attachments, and submit structured reviews.",
+                    agent = input.agent_id
+                );
+                let _ = writeln!(
+                    out,
+                    "2. Hard boundaries: NEVER merge to main/master via CLI (`gh pr merge` is hard-denied), NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. To merge a PR: once cross-model review is green at the exact head, raise an approval card (`bridge_approval_request` with kind='approval', action_kind='merge_pr', target='<owner/repo> PR #<n> @ <head sha>'); after a human approves it, call `bridge_pr_merge` with that approval_id, PR number and full head SHA (the hub verifies the card and merges pinned to that SHA). If a human enabled auto-merge for the project, skip the card: call `bridge_pr_merge` with project_slug, PR number and full head SHA (no approval_id) and the hub enforces its cross-model policy (if the project defines verify suites, first run `bridge_verify` on that head SHA and wait for the runs to pass); if it refuses, fall back to a card. For deploys or ambiguous direction, raise a Bridge Approval card and stop for human sign-off."
+                );
+            }
             let _ = writeln!(
                 out,
                 "3. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before working, and post your status/results via `bridge_post` (using `bridge-dispatched-edit` MCP server when present, else `bridge`) to project='{}', channel='{}' — naming your branch, test results, and any PR or approval card.",
@@ -253,7 +268,8 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
         if !proj.goal.trim().is_empty() {
             let _ = writeln!(out, "Goal: {}", truncate_chars(proj.goal.trim(), 500));
         }
-        if !proj.codepaths.is_empty() {
+        // Codepaths are paths on the hub owner's machine.
+        if !proj.codepaths.is_empty() && !input.collaborator {
             let _ = writeln!(out, "Codepaths: {}", proj.codepaths.join(", "));
         }
         if !proj.conventions.trim().is_empty() {

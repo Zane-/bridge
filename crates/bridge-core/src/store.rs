@@ -1468,6 +1468,21 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// The message cursor of a runner other than the hub's, kept apart from
+    /// [`Self::set_dispatch_cursor`] and keyed by the handle it signs in with.
+    async fn get_runner_cursor(&self, agent_id: &str) -> BridgeResult<Option<i64>> {
+        let _ = agent_id;
+        Ok(None)
+    }
+
+    /// Persists [`Self::get_runner_cursor`].
+    async fn set_runner_cursor(&self, agent_id: &str, cursor_seq: i64) -> BridgeResult<()> {
+        let _ = (agent_id, cursor_seq);
+        Err(crate::BridgeError::Storage(
+            "set_runner_cursor is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Lists persistent routed sessions matching `filter`.
     async fn list_session_routes(
         &self,

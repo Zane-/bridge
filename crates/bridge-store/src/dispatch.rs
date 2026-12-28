@@ -291,6 +291,36 @@ pub(crate) fn set_dispatch_cursor(
     get_dispatch_control(conn)
 }
 
+pub(crate) fn get_runner_cursor(conn: &Connection, agent_id: &str) -> BridgeResult<Option<i64>> {
+    conn.query_row(
+        "SELECT cursor_seq FROM runner_cursors WHERE agent_id = ?1",
+        params![agent_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query runner cursor", &err))
+}
+
+pub(crate) fn set_runner_cursor(
+    conn: &Connection,
+    agent_id: &str,
+    cursor_seq: i64,
+) -> BridgeResult<()> {
+    let agent_id = require_non_empty("agent_id", agent_id)?;
+    if cursor_seq < 0 {
+        return Err(BridgeError::InvalidInput(
+            "cursor_seq must be non-negative".to_string(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO runner_cursors (agent_id, cursor_seq) VALUES (?1, ?2)
+         ON CONFLICT(agent_id) DO UPDATE SET cursor_seq = excluded.cursor_seq",
+        params![agent_id, cursor_seq],
+    )
+    .map_err(|err| map_sqlite_err("upsert runner cursor", &err))?;
+    Ok(())
+}
+
 fn row_to_agent_settings(row: &Row<'_>) -> BridgeResult<AgentDispatchSettings> {
     let enabled_raw: Option<i64> = row
         .get(1)
@@ -1123,6 +1153,7 @@ pub(crate) fn claim_dispatch(
     let origin = crate::origin::for_claim(
         &tx,
         &claim.agent_id,
+        &claim.project_slug,
         claim.trigger_seq,
         &input.coalesced_seqs,
     )?;
@@ -1512,6 +1543,13 @@ pub(crate) fn retire_stale_dispatch_runs(
     if let Some(aid) = agent {
         where_clause.push_str(" AND LOWER(agent_id) = LOWER(?)");
         filter_values.push(Value::Text(aid));
+    } else {
+        // Members' agents run on their own machines, so whoever is restarting can't have
+        // orphaned their turns. Each of those runners retires its own by name.
+        where_clause.push_str(
+            " AND LOWER(agent_id) NOT IN (SELECT LOWER(agent_id) FROM api_tokens
+               WHERE member_id IS NOT NULL AND revoked_at IS NULL)",
+        );
     }
 
     let route_ids: Vec<String> = {

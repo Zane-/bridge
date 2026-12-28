@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bridge_core::{
-    ActiveWaiter, AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun,
-    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, HubEvent, Message, PermissionProfile,
-    Project, RunEventData, RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc, select_skills_for_mode,
+    ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
+    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, HubEvent, Message, MessageSource,
+    PermissionProfile, Project, RunEventData, RunEventInput, SessionRoute, SessionState,
+    TALK_ONLY_CLAIM_REASON, TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc,
+    select_skills_for_mode,
 };
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -29,7 +30,8 @@ use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
     message_requests_read_only_mode, resolve_lead_routing, resolve_turn_model_selection,
-    resolve_turn_permission_profile_for_message, resolve_turn_phase, skill_mode_for_turn_phase,
+    resolve_turn_permission_profile, resolve_turn_permission_profile_for_message,
+    resolve_turn_phase, skill_mode_for_turn_phase,
 };
 use crate::run_live::LiveRun;
 use crate::worktree::{
@@ -66,6 +68,8 @@ struct PendingTrigger {
     message: Message,
     scope: ResolvedScope,
     human_triggered: bool,
+    /// `message` is from the member this dispatcher works for, typed in the web app.
+    from_operator: bool,
     escalate_worktree: bool,
     allow_approval_gated_merge: bool,
     /// `Some(roster)` when this agent is the project's triage lead handling an `@all` message;
@@ -75,6 +79,8 @@ struct PendingTrigger {
     coalesced_seqs: Vec<i64>,
     /// The message predates this dispatcher run, so it is being caught up on.
     replayed: bool,
+    /// This dispatcher runs on a member's machine, not beside the hub.
+    collaborator: bool,
 }
 
 impl PendingTrigger {
@@ -441,6 +447,9 @@ pub struct DispatcherRunner {
     capped_retry: Duration,
     /// The newest message that already existed when this run started.
     replay_through: AtomicI64,
+    /// The handles of the member this dispatcher signs in as (`None` for the hub owner), fetched
+    /// once.
+    member_handles: OnceCell<Option<BTreeSet<String>>>,
 }
 
 /// How often a turn held on the daily cap checks whether it may run.
@@ -541,6 +550,7 @@ impl DispatcherRunner {
             draining: watch::Sender::new(false),
             capped_retry: DEFAULT_CAPPED_RETRY,
             replay_through: AtomicI64::new(0),
+            member_handles: OnceCell::new(),
         })
     }
 
@@ -627,6 +637,7 @@ impl DispatcherRunner {
             draining: watch::Sender::new(false),
             capped_retry: DEFAULT_CAPPED_RETRY,
             replay_through: AtomicI64::new(0),
+            member_handles: OnceCell::new(),
         })
     }
 
@@ -769,14 +780,23 @@ impl DispatcherRunner {
         if self.dry_run {
             return;
         }
-        let retired = self
+        let warn_failed = |err: anyhow::Error| {
+            warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
+            0
+        };
+        let mut retired = self
             .hub
             .retire_stale_runs(Some(&self.worker_id), None)
             .await
-            .unwrap_or_else(|err| {
-                warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
-                0
-            });
+            .unwrap_or_else(warn_failed);
+        // A member's token only retires its own agent's turns, so each agent asks for itself.
+        for agent in &self.current_snapshot().agents {
+            retired += agent
+                .client
+                .retire_stale_runs(Some(&self.worker_id), Some(&agent.config.agent_id))
+                .await
+                .unwrap_or_else(warn_failed);
+        }
         if retired > 0 {
             info!(
                 worker_id = %self.worker_id,
@@ -1023,6 +1043,29 @@ impl DispatcherRunner {
             return HandleMessageOutcome::processed(stats);
         }
 
+        let member_handles = match self
+            .member_handles
+            .get_or_try_init(|| self.hub.member_handles())
+            .await
+        {
+            Ok(handles) => handles.as_ref(),
+            Err(err) => {
+                warn!(error = %err, seq = msg.seq, "deferring message: failed to query who this dispatcher is");
+                return HandleMessageOutcome::deferred();
+            }
+        };
+        // Members' own messages carry the `agent` role. One typed in the web app, under a handle
+        // of theirs that isn't an agent here, is the person this dispatcher works for.
+        let from_operator = msg.source == MessageSource::Web
+            && member_handles.is_some_and(|handles| {
+                handles.contains(&msg.author_id.to_ascii_lowercase())
+                    && !snap
+                        .agents
+                        .iter()
+                        .any(|a| a.config.agent_id.eq_ignore_ascii_case(&msg.author_id))
+            });
+        let collaborator = member_handles.is_some();
+
         let effective: Vec<_> = snap
             .agents
             .iter()
@@ -1092,7 +1135,9 @@ impl DispatcherRunner {
                         agent,
                         msg,
                         scope,
-                        human_triggered,
+                        human_triggered || from_operator,
+                        from_operator,
+                        collaborator,
                         lead_roster,
                         &policy,
                         &cwd,
@@ -1115,6 +1160,8 @@ impl DispatcherRunner {
         msg: &Message,
         scope: ResolvedScope,
         human_triggered: bool,
+        from_operator: bool,
+        collaborator: bool,
         lead_roster: Option<Vec<String>>,
         policy: &EffectiveProjectPolicy,
         cwd: &Path,
@@ -1129,6 +1176,7 @@ impl DispatcherRunner {
             msg,
             &scope.scope_key,
             human_triggered,
+            from_operator,
             policy,
         )
         .await;
@@ -1162,11 +1210,13 @@ impl DispatcherRunner {
             message: msg.clone(),
             scope,
             human_triggered,
+            from_operator,
             escalate_worktree,
             allow_approval_gated_merge,
             lead_roster,
             coalesced_seqs: Vec::new(),
             replayed: msg.seq <= self.replay_through.load(Ordering::Relaxed),
+            collaborator,
         };
 
         let spawn_trigger = {
@@ -1248,18 +1298,33 @@ async fn turn_may_edit(
     msg: &Message,
     scope_key: &str,
     human_triggered: bool,
+    from_operator: bool,
     policy: &EffectiveProjectPolicy,
 ) -> bool {
     if message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only() {
         return false;
     }
-    let profile = resolve_turn_permission_profile_for_message(
-        agent.config.permission_profile,
-        agent.driver.capabilities().max_supported_profile,
-        human_triggered,
-        msg,
-        policy.allow_agent_worktree_edit,
-    );
+    let configured = agent.config.permission_profile;
+    let driver_max = agent.driver.capabilities().max_supported_profile;
+    let profile = if from_operator {
+        // On their own machine a member has the say an admin has over the hub's dispatcher. The
+        // hub still decides whether their work may edit.
+        resolve_turn_permission_profile(
+            configured,
+            driver_max,
+            true,
+            msg.source,
+            Some(AgentRole::Admin),
+        )
+    } else {
+        resolve_turn_permission_profile_for_message(
+            configured,
+            driver_max,
+            human_triggered,
+            msg,
+            policy.allow_agent_worktree_edit,
+        )
+    };
     if profile != PermissionProfile::WorktreeEdit {
         return false;
     }
@@ -1747,6 +1812,7 @@ async fn narrow_permissions(
             &trigger.message,
             &trigger.scope.scope_key,
             trigger.human_triggered,
+            trigger.from_operator,
             policy,
         )
         .await;
@@ -2087,6 +2153,7 @@ async fn execute_single_trigger(
         new_messages: &new_messages,
         lead_roster: trigger.lead_roster.as_deref(),
         skills_section,
+        collaborator: trigger.collaborator,
     });
 
     // 7. Keep an honest live typing heartbeat running for the entire turn:
@@ -2565,6 +2632,8 @@ mod scope_queue_tests {
                 reply_channel: "general".to_string(),
             },
             human_triggered: true,
+            from_operator: false,
+            collaborator: false,
             escalate_worktree: false,
             allow_approval_gated_merge: false,
             lead_roster: None,

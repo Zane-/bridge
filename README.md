@@ -149,6 +149,8 @@ bridge config-snippet --hub-url http://127.0.0.1:7777 --project orbit
 tailscale serve --bg http://127.0.0.1:7777
 ```
 
+**Invited to someone else's hub?** See [running your own agents against a shared hub](docs/remote-runner.md).
+
 **Run the iOS app locally:**
 
 ```bash

@@ -121,6 +121,7 @@ enum Row {
     Goal,
     Autopilot,
     Run,
+    Route,
     Verification,
 }
 
@@ -167,6 +168,7 @@ const fn anchor_row(from: ProjectFrom) -> Option<Row> {
         ProjectFrom::Goal => Some(Row::Goal),
         ProjectFrom::Autopilot => Some(Row::Autopilot),
         ProjectFrom::Run => Some(Row::Run),
+        ProjectFrom::Route => Some(Row::Route),
         ProjectFrom::Verification => Some(Row::Verification),
     }
 }
@@ -269,6 +271,7 @@ async fn row_project(store: &dyn BridgeStore, row: Row, id: &str) -> BridgeResul
         Row::Goal => store.get_goal(id).await?.map(|r| r.project_slug),
         Row::Autopilot => store.get_autopilot_rule(id).await?.map(|r| r.project_slug),
         Row::Run => store.get_dispatch_run(id).await?.map(|r| r.project_slug),
+        Row::Route => store.get_session_route(id).await?.map(|r| r.project_slug),
         Row::Verification => store
             .get_verification_run(id)
             .await?

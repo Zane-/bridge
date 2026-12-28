@@ -898,6 +898,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         new_messages: &new_msgs,
         lead_roster: None,
         skills_section: None,
+        collaborator: false,
     });
     assert!(prompt.contains("[FORUM THREAD CONTEXT]"));
     assert!(prompt.contains("Title: Migrate web to react native?"));
@@ -930,6 +931,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        collaborator: false,
     });
     assert!(wt_prompt.contains("Worktree branch: bridge/neon-mac/thread-t1"));
     assert!(wt_prompt.contains("Working directory: /tmp/wt/bridge/neon-mac/thread-t1"));
@@ -959,6 +961,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        collaborator: false,
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
@@ -983,6 +986,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         new_messages: &[],
         lead_roster: Some(&roster),
         skills_section: None,
+        collaborator: false,
     });
     assert!(lead_prompt.contains("[LEAD TRIAGE]"));
     assert!(lead_prompt.contains("Other agents on this project: @neon-mac."));
@@ -2194,6 +2198,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        collaborator: false,
     });
     assert!(dirty_prompt.contains("Worktree WARNING:"));
     assert!(dirty_prompt.contains("uncommitted changes"));
@@ -2228,6 +2233,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        collaborator: false,
     });
     assert!(rotated_prompt.contains(&format!(
         "Worktree branch: {} (rotated from merged '{}')",
@@ -2447,6 +2453,7 @@ fn skills_prompt_injection_respects_mode_and_budget() {
         new_messages: &[review_msg],
         lead_roster: None,
         skills_section: Some(&selected.prompt_section),
+        collaborator: false,
     });
     assert!(prompt.contains("[PROJECT SKILLS (mode: review)]"));
     assert!(prompt.contains("Verify security invariants and test coverage."));

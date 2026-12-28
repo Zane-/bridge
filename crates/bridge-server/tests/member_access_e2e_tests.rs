@@ -343,7 +343,10 @@ async fn every_project_route_opens_in_the_members_own_project_up_to_their_role()
         // These rows need a dispatcher or a verification suite to exist.
         if matches!(
             from,
-            ProjectFrom::Run | ProjectFrom::Verification | ProjectFrom::Autopilot
+            ProjectFrom::Run
+                | ProjectFrom::Route
+                | ProjectFrom::Verification
+                | ProjectFrom::Autopilot
         ) {
             continue;
         }

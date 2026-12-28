@@ -3,7 +3,12 @@
 //! Everything here reads hub records: who owns the author's handle, and which run a dispatched
 //! session is serving. Requests carry no origin of their own.
 
-use bridge_core::{BridgeResult, MessageSource, Origin};
+use bridge_core::{
+    AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, BridgeResult,
+    GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MessageSource, Origin, SYSTEM_AUTHOR_ID,
+    WAKEUP_EXTERNAL_REF_PREFIX,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::helpers::{decode_json, encode_json, map_sqlite_err};
@@ -97,6 +102,48 @@ fn of_active_runs(conn: &Connection, agent_id: &str) -> BridgeResult<Option<Orig
         };
     }
     Ok(least)
+}
+
+/// Hub messages about one project's own work. Health alerts and daily reports aren't listed,
+/// because they can quote other projects.
+const OWN_WORK_REFS: [&str; 6] = [
+    WAKEUP_EXTERNAL_REF_PREFIX,
+    AUTOCLOSE_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_WORK_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
+    GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
+];
+
+/// The origin of a message the hub generated itself, such as a wakeup: the hub owner's, when it is
+/// about a project's own work and no member has ever been on that project or one sharing its
+/// repository, so nobody else can have had a hand in it. Otherwise unrecorded.
+pub(crate) fn for_hub_message(
+    conn: &Connection,
+    project_slug: &str,
+    author_id: &str,
+    external_ref: Option<&str>,
+) -> BridgeResult<Option<Origin>> {
+    let own_work = author_id == SYSTEM_AUTHOR_ID
+        && external_ref.is_some_and(|r| OWN_WORK_REFS.iter().any(|prefix| r.starts_with(prefix)));
+    if !own_work {
+        return Ok(None);
+    }
+    let shared: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM shared_projects WHERE project_slug = ?1
+                 UNION ALL
+                 SELECT 1 FROM projects AS mine
+                 JOIN projects AS other ON LOWER(other.repo) = LOWER(mine.repo)
+                 JOIN shared_projects AS s ON s.project_slug = other.slug
+                 WHERE mine.slug = ?1
+             )",
+            params![project_slug],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check shared project", &err))?;
+    Ok((!shared).then(Origin::owner))
 }
 
 /// The origin to record on a new message.

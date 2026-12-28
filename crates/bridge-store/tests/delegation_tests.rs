@@ -4,8 +4,9 @@
 
 use bridge_core::{
     ActingSession, AgentRole, BridgeStore, ClaimDispatch, ClaimDispatchOutcome, CreateItem,
-    CreateToken, DelegationGrant, MemberRole, MessageSource, PermissionProfile, PostMessage,
-    ReviewVerdict, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpsertProject,
+    CreateToken, DelegationGrant, MemberRole, MessageSource, Origin, PermissionProfile,
+    PostMessage, ReadMessagesFilter, ReviewVerdict, SubmitReview, TALK_ONLY_CLAIM_REASON,
+    UpdateDispatchRunWorkspace, UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -462,4 +463,104 @@ async fn grants_need_a_contributing_role_and_end_with_it() {
         Vec::<DelegationGrant>::new()
     );
     assert!(!works(&store, "opus-mac", "b", &["sam"]).await);
+}
+
+async fn another_project(store: &SqliteStore, slug: &str, repo: Option<&str>) {
+    let input: UpsertProject =
+        serde_json::from_value(json!({ "slug": slug, "name": slug, "repo": repo })).unwrap();
+    store.upsert_project(input).await.unwrap();
+}
+
+/// Posts as the hub itself and returns the message's seq and recorded origin.
+async fn hub_post(store: &SqliteStore, project: &str, external_ref: &str) -> (i64, Option<Origin>) {
+    let seq = store
+        .post_message(PostMessage {
+            project_slug: project.to_string(),
+            channel: "general".to_string(),
+            author_id: "bridge".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "@opus-mac next".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::System,
+            external_ref: Some(external_ref.to_string()),
+        })
+        .await
+        .unwrap()
+        .seq;
+    (seq, store.message_origin(seq).await.unwrap())
+}
+
+#[tokio::test]
+async fn hub_messages_are_the_owners_where_no_member_has_been() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    another_project(&store, "solo", None).await;
+    join(&store, "sam", MemberRole::Contributor).await;
+    let owner = Some(Origin::owner());
+
+    assert_eq!(
+        hub_post(&store, "solo", "autopilot-work:a:1").await.1,
+        owner
+    );
+    assert_eq!(
+        hub_post(&store, "bridge", "autopilot-work:a:2").await.1,
+        None
+    );
+    // Reports and alerts can quote other projects.
+    assert_eq!(
+        hub_post(&store, "solo", "daily-report:solo:1").await.1,
+        None
+    );
+    assert_eq!(hub_post(&store, "solo", "health-alert:1").await.1, None);
+
+    // A blocker closing wakes the next task's owner.
+    let item = |title: &str, blocked_by: &[String]| -> CreateItem {
+        serde_json::from_value(json!({
+            "project_slug": "solo", "title": title, "kind": "task",
+            "author_id": "opus-mac", "blocked_by": blocked_by
+        }))
+        .unwrap()
+    };
+    let blocker = store.create_item(item("first", &[])).await.unwrap();
+    let next = store
+        .create_item(item("second", std::slice::from_ref(&blocker.id)))
+        .await
+        .unwrap();
+    let close = serde_json::from_value(json!({ "status": "closed" })).unwrap();
+    store.update_item(&blocker.id, close).await.unwrap();
+    let wakeups = store
+        .read_messages(ReadMessagesFilter {
+            channel: Some(format!("item:{}", next.id)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wakeups.len(), 1);
+    assert_eq!(store.message_origin(wakeups[0].seq).await.unwrap(), owner);
+}
+
+#[tokio::test]
+async fn a_project_once_shared_stays_shared() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    another_project(&store, "solo", Some("acme/app")).await;
+    another_project(&store, "twin", Some("Acme/App")).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+
+    let (earlier, origin) = hub_post(&store, "solo", "autopilot:a:1").await;
+    assert_eq!(origin, Some(Origin::owner()));
+    let (twins, _) = hub_post(&store, "twin", "autopilot:a:2").await;
+
+    store
+        .set_project_membership(&sam, "solo", MemberRole::Viewer)
+        .await
+        .unwrap();
+    // Whatever waits to be picked up there could now be read with a member's edits in it.
+    assert_eq!(store.message_origin(earlier).await.unwrap(), None);
+    assert_eq!(store.message_origin(twins).await.unwrap(), None);
+
+    store.remove_project_membership(&sam, "solo").await.unwrap();
+    assert_eq!(hub_post(&store, "solo", "autopilot:a:3").await.1, None);
+    assert_eq!(hub_post(&store, "twin", "autopilot:a:4").await.1, None);
 }

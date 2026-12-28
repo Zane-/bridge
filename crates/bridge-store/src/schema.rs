@@ -684,7 +684,31 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_token_columns(conn)?;
     ensure_goal_checkin_columns(conn)?;
     ensure_search_fts(conn)?;
+    ensure_shared_projects(conn)?;
     Ok(())
+}
+
+/// Remembers every project that has ever had a member, so removing them doesn't forget that they
+/// could have had a hand in its work. Sharing a project also clears the origin of what the hub had
+/// already posted there, and in projects on the same repository.
+fn ensure_shared_projects(conn: &Connection) -> BridgeResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS shared_projects (project_slug TEXT PRIMARY KEY NOT NULL);
+
+        CREATE TRIGGER IF NOT EXISTS shared_projects_ai AFTER INSERT ON project_memberships BEGIN
+            INSERT OR IGNORE INTO shared_projects (project_slug) VALUES (new.project_slug);
+            UPDATE messages SET origin_json = NULL
+            WHERE source = 'system' AND (project_slug = new.project_slug OR project_slug IN (
+                SELECT other.slug FROM projects AS shared
+                JOIN projects AS other ON LOWER(other.repo) = LOWER(shared.repo)
+                WHERE shared.slug = new.project_slug
+            ));
+        END;
+
+        INSERT OR IGNORE INTO shared_projects (project_slug)
+        SELECT project_slug FROM project_memberships;",
+    )
+    .map_err(|err| map_sqlite_err("record shared projects", &err))
 }
 
 /// Ensures `goals` gains `checkin_reset_round` and `goal_checkins` gains `decision_applied_at`.

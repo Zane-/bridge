@@ -220,6 +220,7 @@ pub(crate) fn insert_message_in_tx(
 }
 
 /// [`insert_message_in_tx`] for a dispatched session that named the run it is serving.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn insert_session_message_in_tx(
     tx: &Connection,
     input: PostMessage,
@@ -263,7 +264,11 @@ pub(crate) fn insert_session_message_in_tx(
         None => lookup_verified_token_role(tx, &author_id)?,
     };
 
-    let origin = crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?;
+    let origin = if input.source == MessageSource::System {
+        crate::origin::for_hub_message(tx, &project_slug, &author_id, external_ref.as_deref())?
+    } else {
+        crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?
+    };
     let origin_json = crate::origin::encode(origin.as_ref())?;
 
     let created_at = now_rfc3339();

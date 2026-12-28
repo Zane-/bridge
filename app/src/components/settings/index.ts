@@ -1,9 +1,10 @@
 export { AgentsSettingsSection } from './agents-settings-section';
+export { AgentSetupSection } from './agent-setup-section';
 export { AppearanceSettingsSection, ThemeSegmentedControl } from './appearance-settings-section';
 export { ChangelogSettingsSection } from './changelog-settings-section';
 export { DispatchConfigEditorSection } from './dispatch-config-editor';
-export { McpSettingsSection } from './mcp-settings-section';
 export { NotificationsSettingsSection } from './notifications-settings-section';
+export { ProfileEditorModal } from './profile-editor-modal';
 export { ProjectSettingsSection } from './project-settings-section';
 export { SessionSettingsSection } from './session-settings-section';
 export {

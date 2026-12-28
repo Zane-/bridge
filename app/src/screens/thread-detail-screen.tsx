@@ -82,7 +82,7 @@ const ThreadLiveStatusSection = React.memo(function ThreadLiveStatusSection({
 }) {
   const { colors } = useAppTheme();
   const { activeRuns, sessionRoutes, listRuns, resetSessionRoute, showToast } = useBridgeStore();
-  const { agentProfilesById, caller } = useBridgeMedia();
+  const { agentProfilesById, humanMembersById, caller } = useBridgeMedia();
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -347,7 +347,7 @@ export function ThreadDetailScreen({
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const isNative = Platform.OS !== 'web';
-  const { agentProfilesById, caller } = useBridgeMedia();
+  const { agentProfilesById, humanMembersById, caller } = useBridgeMedia();
   const {
     api,
     approvals,
@@ -1200,7 +1200,9 @@ export function ThreadDetailScreen({
   const threadHeader = useMemo(() => {
     if (!thread) return undefined;
     const threadAuthor = findAgent(thread.author_id);
-    const authorName = threadAuthor?.display_name || thread.author_id;
+    const humanAuthor = humanMembersById.get(thread.author_id.toLowerCase());
+    const authorName =
+      humanAuthor?.display_name || threadAuthor?.display_name || thread.author_id;
     return (
       <View style={{ gap: spacing.lg, marginBottom: spacing.sm }}>
         {/* Opening Post */}
@@ -1216,16 +1218,18 @@ export function ThreadDetailScreen({
           <Text selectable={Platform.OS === 'web'} style={[typography.title, { color: colors.text }]}>
             {thread.title}
           </Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs + 2 }}>
             <Avatar
               name={authorName}
               agentId={thread.author_id}
               avatarUrl={threadAuthor?.avatar_url}
               size={24}
+              isAdmin={Boolean(humanAuthor)}
             />
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               {authorName}
             </Text>
+            {humanAuthor ? <Badge label="Human" tone="accent" icon="shield" /> : null}
             <RelativeTime
               iso={thread.created_at}
               prefix="· "

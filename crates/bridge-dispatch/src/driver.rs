@@ -117,6 +117,68 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "Grep(**/*.local.toml)",
 ];
 
+/// Dangerous `rtk` subcommands that must never be permitted via CLI proxy in dispatched turns
+/// (prevents env dumps, arbitrary file reads, network fetches, or wrapping arbitrary shells).
+const RTK_DENIED_SUBCOMMANDS: &[&str] = &[
+    "rtk env",
+    "rtk read",
+    "rtk curl",
+    "rtk wget",
+    "rtk proxy",
+    "rtk err",
+    "rtk summary",
+    "rtk test",
+    "rtk recall",
+];
+
+/// Appends `command(rtk <cmd>)` mirrors for every `command(<cmd>)` rule in `rules` so global
+/// `rtk` pre-tool command-rewriting hooks preserve the exact allow/deny policy without ever
+/// permitting wildcard `command(rtk)`.
+fn append_rtk_command_mirrors(rules: &mut Vec<String>) {
+    let mirrors: Vec<String> = rules
+        .iter()
+        .filter_map(|r| {
+            r.strip_prefix("command(")
+                .and_then(|rest| rest.strip_suffix(')'))
+        })
+        .filter(|inner| !inner.is_empty() && !inner.starts_with("rtk "))
+        .map(|inner| format!("command(rtk {inner})"))
+        .collect();
+    for m in mirrors {
+        if !rules.contains(&m) {
+            rules.push(m);
+        }
+    }
+}
+
+/// Expands `Bash(<inner>)` rules with 1:1 `Bash(rtk <inner>)` mirrors so global `rtk` pre-tool
+/// hooks work seamlessly under Claude Code's `--allowedTools` / `--disallowedTools` without ever
+/// granting wildcard `Bash(rtk:*)`.
+fn expand_bash_rules_with_rtk<'a>(rules: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for rule in rules {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix("Bash(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            && !inner.is_empty()
+            && !inner.starts_with("rtk ")
+        {
+            let mirrored = format!("Bash(rtk {inner})");
+            if !out.iter().any(|existing| existing == &mirrored) {
+                out.push(mirrored);
+            }
+        }
+    }
+    out
+}
+
 /// Maximum stdout/stderr bytes retained per turn in memory (2 MiB).
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -414,19 +476,21 @@ impl ClaudeDriver {
         args.push(mcp_config_path.to_string_lossy().to_string());
         args.push("--strict-mcp-config".to_string());
 
-        let allowed = req
-            .allowed_tools
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(",");
+        let allowed =
+            expand_bash_rules_with_rtk(req.allowed_tools.iter().map(String::as_str)).join(",");
         if !allowed.is_empty() {
             args.push("--allowedTools".to_string());
             args.push(allowed);
         }
+        let mut expanded_disallowed = expand_bash_rules_with_rtk(disallowed_tools.iter().copied());
+        for sub in RTK_DENIED_SUBCOMMANDS {
+            let entry = format!("Bash({sub}:*)");
+            if !expanded_disallowed.contains(&entry) {
+                expanded_disallowed.push(entry);
+            }
+        }
         args.push("--disallowedTools".to_string());
-        args.push(disallowed_tools.join(","));
+        args.push(expanded_disallowed.join(","));
 
         if let Some(model) = req
             .model
@@ -554,11 +618,18 @@ pub fn build_agy_read_only_settings_json_with_git_dir(
         "read_file(*.local.toml)".to_string(),
         "read_file(**/*.local.toml)".to_string(),
         "command(git log --output)".to_string(),
+        "command(git show --output)".to_string(),
+        "command(git diff --output)".to_string(),
         "command(git diff --no-index)".to_string(),
         "read_url(*)".to_string(),
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
     ];
+    append_rtk_command_mirrors(&mut allow);
+    append_rtk_command_mirrors(&mut deny);
+    for sub in RTK_DENIED_SUBCOMMANDS {
+        deny.push(format!("command({sub})"));
+    }
     for nm_dir in crate::worktree::resolve_symlinked_node_modules_dirs(cwd) {
         allow.push(format!("read_file({})", nm_dir.to_string_lossy()));
     }
@@ -718,6 +789,11 @@ pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
     ];
+    append_rtk_command_mirrors(&mut allow);
+    append_rtk_command_mirrors(&mut deny);
+    for sub in RTK_DENIED_SUBCOMMANDS {
+        deny.push(format!("command({sub})"));
+    }
     for nm_dir in crate::worktree::resolve_symlinked_node_modules_dirs(cwd) {
         allow.push(format!("read_file({})", nm_dir.to_string_lossy()));
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -28,6 +28,9 @@ use crate::reach::member_receives;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{dispatch_tool, tool_definitions};
 
+/// Maximum JSON-RPC request body accepted by `POST /mcp` (70 MiB to hold 50 MiB base64 uploads).
+const MAX_MCP_BODY_BYTES: usize = 70 * 1024 * 1024;
+
 /// Builds the Axum router serving the MCP Streamable HTTP endpoint at `/mcp`.
 ///
 /// Routes:
@@ -39,7 +42,10 @@ pub fn mcp_router(state: Arc<McpState>) -> Router {
     Router::new()
         .route(
             "/mcp",
-            post(handle_post).get(handle_get).delete(handle_delete),
+            post(handle_post)
+                .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
+                .get(handle_get)
+                .delete(handle_delete),
         )
         .with_state(state)
 }

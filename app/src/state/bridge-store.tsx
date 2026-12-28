@@ -72,6 +72,7 @@ import type {
   ProjectChannel,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
+  ProjectMemberProfile,
   RedactedPushDevice,
   ReleaseNote,
   ResourceLock,
@@ -87,7 +88,9 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMyProfileInput,
   UpsertProjectInput,
+  UserProfile,
   VerificationRun,
   WorkItem,
 } from '@/types/bridge';
@@ -118,6 +121,8 @@ interface BridgeStoreValue {
   projects: Project[];
   activeProjectSlug: string;
   activeProject: Project | null;
+  projectMembers: ProjectMemberProfile[];
+  humanMembersById: Map<string, ProjectMemberProfile>;
   agents: AgentPresence[];
   items: WorkItem[];
   milestones: Milestone[];
@@ -177,6 +182,7 @@ interface BridgeStoreValue {
     content_type?: string;
     data_base64: string;
   }) => Promise<AttachmentMeta>;
+  updateMyProfile: (payload: UpdateMyProfileInput) => Promise<UserProfile>;
   createThread: (payload: {
     title: string;
     body: string;
@@ -394,6 +400,7 @@ interface BridgeMediaValue {
   authToken: string;
   caller: CallerInfo | null;
   agentProfilesById: Map<string, AgentPresence>;
+  humanMembersById: Map<string, ProjectMemberProfile>;
   setQuickRef: (target: QuickRefTarget) => void;
   openFileAttachment: (target: OpenedFileAttachment) => void;
   copyText: (text: string, label?: string) => Promise<void>;
@@ -422,6 +429,49 @@ const BridgeStoreContext = createContext<BridgeStoreValue | null>(null);
 const BridgeMediaContext = createContext<BridgeMediaValue | null>(null);
 const BridgeTypingContext = createContext<BridgeTypingValue | null>(null);
 const BridgeRunEventsContext = createContext<BridgeRunEventsValue | null>(null);
+
+const MEMBER_JOIN_RE =
+  /^\*\*(.+?)\*\*\s+joined as\s+([a-z0-9_-]+)\s+with the handle\s+`([a-z0-9._-]+)`/i;
+
+function parseMemberJoinAnnouncement(msg: Message): ProjectMemberProfile | null {
+  if (msg.author_id.toLowerCase() !== 'bridge') return null;
+  const match = MEMBER_JOIN_RE.exec(msg.body.trim());
+  if (!match) return null;
+  const displayName = match[1]?.trim();
+  const role = match[2]?.trim().toLowerCase() || 'contributor';
+  const handle = match[3]?.trim().toLowerCase();
+  if (!handle) return null;
+  return {
+    handle,
+    display_name: displayName || handle,
+    role,
+  };
+}
+
+function mergeProjectMembers(
+  base: ProjectMemberProfile[],
+  incoming: ProjectMemberProfile[],
+): ProjectMemberProfile[] {
+  const byHandle = new Map<string, ProjectMemberProfile>();
+  for (const m of base) {
+    const k = m.handle.trim().toLowerCase();
+    if (k) byHandle.set(k, m);
+  }
+  for (const m of incoming) {
+    const k = m.handle.trim().toLowerCase();
+    if (!k) continue;
+    const prev = byHandle.get(k);
+    byHandle.set(k, {
+      handle: m.handle.trim(),
+      display_name: m.display_name.trim() || prev?.display_name || m.handle.trim(),
+      role: m.role || prev?.role || 'contributor',
+      avatar_url: m.avatar_url !== undefined ? m.avatar_url : (prev?.avatar_url ?? null),
+    });
+  }
+  return Array.from(byHandle.values()).sort(
+    (a, b) => a.display_name.localeCompare(b.display_name) || a.handle.localeCompare(b.handle),
+  );
+}
 
 const OLDER_MESSAGES_PAGE_SIZE = 40;
 const BOOTSTRAP_FULL_THRESHOLD = 60;
@@ -753,6 +803,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectSlug, setActiveProjectSlug] = useState<string>('');
+  const [projectMembers, setProjectMembers] = useState<ProjectMemberProfile[]>([]);
   const [agents, setAgents] = useState<AgentPresence[]>([]);
   const [items, setItems] = useState<WorkItem[]>([]);
   const [milestones, setMilestones] = useState<Milestone[]>([]);
@@ -905,6 +956,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setAgents((prev) =>
         reconcileListByKey(prev, data.agents ?? [], (a) => a.agent_id, sameAgent),
       );
+      const announcedMembers: ProjectMemberProfile[] = [];
+      for (const m of data.messages ?? []) {
+        const parsed = parseMemberJoinAnnouncement(m);
+        if (parsed) announcedMembers.push(parsed);
+      }
+      const nextMembers = mergeProjectMembers(data.project_members ?? [], announcedMembers);
+      setProjectMembers((prev) => reconcileByJson(prev, nextMembers));
       setItems((prev) => reconcileByJson(prev, data.items ?? []));
       if (data.milestones) {
         setMilestones((prev) => reconcileByJson(prev, sortMilestones(data.milestones ?? [])));
@@ -1195,6 +1253,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           const sameProject =
             !activeProjectRef.current || msg.project_slug === activeProjectRef.current;
           if (sameProject) {
+            const joinedMember = parseMemberJoinAnnouncement(msg);
+            if (joinedMember) {
+              setProjectMembers((prev) => mergeProjectMembers(prev, [joinedMember]));
+            }
             if (!msg.channel.startsWith('item:') && !msg.channel.startsWith('thread:')) {
               const isViewing =
                 viewingChatRef.current && activeChannelRef.current === msg.channel;
@@ -1414,6 +1476,43 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!activeProjectRef.current || project_slug === activeProjectRef.current) {
             setAutopilots((prev) => prev.filter((r) => r.id !== rule_id));
           }
+          break;
+        }
+        case 'user_profile_updated': {
+          const profile = event.data;
+          if (!profile?.handle) return;
+          const key = profile.handle.trim().toLowerCase();
+          setCaller((prev) => {
+            if (!prev || prev.agent_id.trim().toLowerCase() !== key) return prev;
+            const nextDisplay = profile.display_name ?? null;
+            const nextAvatar = profile.avatar_url ?? null;
+            if (
+              (prev.display_name ?? null) === nextDisplay &&
+              (prev.avatar_url ?? null) === nextAvatar
+            ) {
+              return prev;
+            }
+            const next = { ...prev, display_name: nextDisplay, avatar_url: nextAvatar };
+            callerRef.current = next;
+            return next;
+          });
+          setProjectMembers((prev) => {
+            let found = false;
+            const next = prev.map((m) => {
+              if (m.handle.trim().toLowerCase() !== key) return m;
+              found = true;
+              const fallbackName =
+                m.handle.length > 0
+                  ? `${m.handle.charAt(0).toUpperCase()}${m.handle.slice(1)}`
+                  : m.handle;
+              return {
+                ...m,
+                display_name: profile.display_name?.trim() || fallbackName,
+                avatar_url: profile.avatar_url ?? null,
+              };
+            });
+            return found ? next : prev;
+          });
           break;
         }
       }
@@ -1894,6 +1993,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       });
     },
     [api, projects],
+  );
+
+  const updateMyProfileAction = useCallback(
+    async (payload: UpdateMyProfileInput): Promise<UserProfile> => {
+      const updated = await api.updateMyProfile(payload);
+      applyHubEvent({ type: 'user_profile_updated', data: updated });
+      showToast('Profile updated', 'success');
+      return updated;
+    },
+    [api, applyHubEvent, showToast],
   );
 
   const createThread = useCallback(
@@ -2910,6 +3019,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }
   }, [api]);
 
+  const humanMembersById = useMemo(() => {
+    const map = new Map<string, ProjectMemberProfile>();
+    for (const m of projectMembers) {
+      map.set(m.handle.toLowerCase(), m);
+    }
+    return map;
+  }, [projectMembers]);
+
   const value = useMemo<BridgeStoreValue>(
     () => ({
       api,
@@ -2922,6 +3039,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       projects,
       activeProjectSlug,
       activeProject,
+      projectMembers,
+      humanMembersById,
       agents,
       items,
       milestones,
@@ -2977,6 +3096,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       ackMessages,
       setTyping,
       uploadAttachment,
+      updateMyProfile: updateMyProfileAction,
       createThread,
       createChannel: createChannelAction,
       refreshNotificationSettings,
@@ -3052,6 +3172,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       projects,
       activeProjectSlug,
       activeProject,
+      projectMembers,
+      humanMembersById,
       agents,
       items,
       milestones,
@@ -3105,6 +3227,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       ackMessages,
       setTyping,
       uploadAttachment,
+      updateMyProfileAction,
       createThread,
       createChannelAction,
       refreshNotificationSettings,
@@ -3264,6 +3387,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       authToken: token,
       caller,
       agentProfilesById,
+      humanMembersById,
       setQuickRef,
       openFileAttachment,
       copyText,
@@ -3279,6 +3403,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelApprovalAction,
       copyText,
       decideApprovalAction,
+      humanMembersById,
       openFileAttachment,
       resolveBridgeTarget,
       serverUrl,
@@ -3331,6 +3456,10 @@ export function useAllRunEvents(): Record<string, RunEvent[]> {
     throw new Error('useAllRunEvents must be used inside BridgeStoreProvider');
   }
   return ctx.runEventsByRunId;
+}
+
+export function useOptionalBridgeMedia(): BridgeMediaValue | null {
+  return useContext(BridgeMediaContext);
 }
 
 export function useBridgeMedia(): BridgeMediaValue {

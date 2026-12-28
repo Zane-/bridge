@@ -27,6 +27,8 @@ pub const ENV_BRIDGE_PROJECT: &str = "BRIDGE_PROJECT";
 pub const ENV_BRIDGE_HUB_URL: &str = "BRIDGE_HUB_URL";
 /// Environment variable for the SQLite database path.
 pub const ENV_BRIDGE_DB: &str = "BRIDGE_DB";
+/// Environment variable overriding the Hub-wide total attachment storage quota in bytes.
+pub const ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES: &str = "BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES";
 /// Default Discord bot token environment variable name.
 pub const CLI_DEFAULT_DISCORD_TOKEN_ENV: &str = DEFAULT_DISCORD_BOT_TOKEN_ENV;
 /// Fallback Discord bot token environment variable name.
@@ -210,6 +212,9 @@ pub struct ServeArgs {
     /// Do not publish daily reports.
     #[arg(long)]
     pub no_daily_report: bool,
+    /// Total attachment storage quota across all projects in GiB (default `50`; env `BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES` overrides in bytes).
+    #[arg(long)]
+    pub max_attachment_storage_gib: Option<u64>,
 }
 
 impl Default for ServeArgs {
@@ -230,6 +235,7 @@ impl Default for ServeArgs {
             no_dispatch: false,
             daily_report_hour: crate::daily_report::DEFAULT_DAILY_REPORT_HOUR,
             no_daily_report: false,
+            max_attachment_storage_gib: None,
         }
     }
 }

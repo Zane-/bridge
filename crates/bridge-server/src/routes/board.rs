@@ -255,17 +255,31 @@ pub async fn post_message(
         ));
     }
 
+    let source = body.source.unwrap_or(MessageSource::Web);
+    let author_display = match body.author_display {
+        Some(display) => Some(display),
+        None if source == MessageSource::Web => {
+            let profile_name = state
+                .store
+                .get_user_profile(&author_id)
+                .await?
+                .and_then(|p| p.display_name);
+            profile_name.or_else(|| caller.member.as_deref().map(|m| m.display_name.clone()))
+        }
+        None => None,
+    };
+
     let msg = state
         .store
         .post_message(PostMessage {
             project_slug: body.project_slug,
             channel,
             author_id,
-            author_display: body.author_display,
+            author_display,
             author_role,
             body: body.body,
             mentions: body.mentions,
-            source: body.source.unwrap_or(MessageSource::Web),
+            source,
             external_ref: body.external_ref,
         })
         .await?;

@@ -401,6 +401,11 @@ impl MemberScope {
         let needed = match event {
             // The roster names no project, and members need it to mention agents.
             HubEvent::AgentUpdated(_) => return Ok(true),
+            // User profile updates (display name / avatar) reach members only for handles visible
+            // within their projects (the hub owner, themselves, or a co-member in a shared project).
+            HubEvent::UserProfileUpdated(profile) => {
+                return self.sees_handle(store, &profile.handle).await;
+            }
             // The dispatcher is the owner's.
             HubEvent::SessionUpdated(_) | HubEvent::DispatchControlUpdated(_) => return Ok(false),
             // Transcripts can quote files from the owner's machine.
@@ -415,5 +420,45 @@ impl MemberScope {
             other => other.project_slug().map(str::to_string),
         };
         Ok(project.is_some_and(|project| self.reach(needed).includes(&project)))
+    }
+
+    /// Whether `handle` belongs to this member, an active hub-owner admin token, or an active
+    /// collaborator who shares at least one project with this member.
+    ///
+    /// # Errors
+    /// Returns a store error.
+    pub async fn sees_handle(&self, store: &dyn BridgeStore, handle: &str) -> BridgeResult<bool> {
+        let target = handle.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let tokens = store.list_tokens().await?;
+        let mut visible_member_ids: BTreeSet<String> = BTreeSet::new();
+        visible_member_ids.insert(self.member_id.clone());
+        let memberships = store.list_project_memberships(None, None).await?;
+        let reach = self.reach(MemberRole::Viewer);
+        for m in memberships {
+            if reach.includes(&m.project_slug) {
+                visible_member_ids.insert(m.member_id);
+            }
+        }
+        let members = store.list_members().await?;
+        for tok in tokens.iter().filter(|t| t.revoked_at.is_none()) {
+            if tok.agent_id.trim().to_ascii_lowercase() != target {
+                continue;
+            }
+            if tok.member_id.is_none() && tok.role == bridge_core::AgentRole::Admin {
+                return Ok(true);
+            }
+            if let Some(ref mid) = tok.member_id
+                && visible_member_ids.contains(mid)
+                && members
+                    .iter()
+                    .any(|m| m.id == *mid && m.revoked_at.is_none())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

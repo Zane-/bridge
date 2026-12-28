@@ -150,6 +150,8 @@ export function WhatsNewModal() {
   const [slideIndex, setSlideIndex] = useState(0);
   const [slideDir, setSlideDir] = useState<1 | -1>(1);
   const wasOpenRef = React.useRef(false);
+  const slideScrollRef = React.useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const webTouchStartRef = React.useRef<{ x: number; y: number } | null>(null);
 
   const activeRelease: ReleaseNote | null = useMemo(() => {
     if (releases.length === 0) return null;
@@ -201,6 +203,7 @@ export function WhatsNewModal() {
 
   useEffect(() => {
     if (!whatsNewOpen) return;
+    slideScrollRef.current?.scrollTo({ y: 0, animated: false });
     dragX.set(0);
     if (reduced) {
       slideEnter.set(withTiming(1, { duration: 150, easing: EASE_OUT }));
@@ -280,35 +283,41 @@ export function WhatsNewModal() {
   }, [goToSlide, handleDismiss, isFirst, isLast, slideIndex, whatsNewOpen]);
 
   // UI-thread horizontal swipe gesture with velocity + distance commit and rubber-band resistance.
+  // Composed with Gesture.Native() on native so vertical ScrollView scrolling is never blocked;
+  // on Web we bypass GestureDetector (which sets touch-action: none and breaks iOS Safari scrolling)
+  // and use passive touch-start/end swipe detection instead.
   const canGoPrev = !isFirst;
   const canGoNext = !isLast;
   const panGesture = useMemo(
     () =>
-      Gesture.Pan()
-        .activeOffsetX([-18, 18])
-        .failOffsetY([-16, 16])
-        .onUpdate((e) => {
-          const tx = e.translationX;
-          const hittingEdge = (tx > 0 && !canGoPrev) || (tx < 0 && !canGoNext);
-          dragX.set(hittingEdge ? tx * 0.28 : tx * 0.72);
-        })
-        .onEnd((e) => {
-          const commitNext = canGoNext && (e.translationX < -56 || e.velocityX < -420);
-          const commitPrev = canGoPrev && (e.translationX > 56 || e.velocityX > 420);
-          dragX.set(
-            withSpring(0, {
-              duration: 320,
-              dampingRatio: 0.85,
-              velocity: e.velocityX,
-              reduceMotion: ReduceMotion.System,
-            }),
-          );
-          if (commitNext) {
-            scheduleOnRN(goToSlide, slideIndex + 1);
-          } else if (commitPrev) {
-            scheduleOnRN(goToSlide, slideIndex - 1);
-          }
-        }),
+      Gesture.Simultaneous(
+        Gesture.Native(),
+        Gesture.Pan()
+          .activeOffsetX([-18, 18])
+          .failOffsetY([-14, 14])
+          .onUpdate((e) => {
+            const tx = e.translationX;
+            const hittingEdge = (tx > 0 && !canGoPrev) || (tx < 0 && !canGoNext);
+            dragX.set(hittingEdge ? tx * 0.28 : tx * 0.72);
+          })
+          .onEnd((e) => {
+            const commitNext = canGoNext && (e.translationX < -56 || e.velocityX < -420);
+            const commitPrev = canGoPrev && (e.translationX > 56 || e.velocityX > 420);
+            dragX.set(
+              withSpring(0, {
+                duration: 320,
+                dampingRatio: 0.85,
+                velocity: e.velocityX,
+                reduceMotion: ReduceMotion.System,
+              }),
+            );
+            if (commitNext) {
+              scheduleOnRN(goToSlide, slideIndex + 1);
+            } else if (commitPrev) {
+              scheduleOnRN(goToSlide, slideIndex - 1);
+            }
+          }),
+      ),
     [canGoNext, canGoPrev, dragX, goToSlide, slideIndex],
   );
 
@@ -387,6 +396,7 @@ export function WhatsNewModal() {
           {/* Header: release badge, version selector (if multiple), close button */}
           <View
             style={{
+              flexShrink: 0,
               paddingHorizontal: spacing.lg,
               paddingTop: spacing.md,
               paddingBottom: spacing.sm,
@@ -562,82 +572,128 @@ export function WhatsNewModal() {
           </View>
 
           {/* Swipeable animated slide body */}
-          <GestureDetector gesture={panGesture}>
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={{ padding: spacing.lg }}
-            >
-              <Animated.View style={[{ gap: spacing.md }, slideContentStyle]}>
-                <ReleaseSlideScene
-                  scene={currentSlide.scene}
-                  accent={currentSlide.accent}
-                  eyebrow={currentSlide.eyebrow}
-                  active={whatsNewOpen}
-                />
+          {(() => {
+            const slideScrollView = (
+              <ScrollView
+                ref={slideScrollRef}
+                style={{
+                  flexShrink: 1,
+                  minHeight: 0,
+                  ...(Platform.OS === 'web'
+                    ? ({ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' } as object)
+                    : null),
+                }}
+                showsVerticalScrollIndicator={Platform.OS === 'web'}
+                contentContainerStyle={{ padding: spacing.lg }}
+                onTouchStart={
+                  Platform.OS === 'web'
+                    ? (e) => {
+                        const t = e.nativeEvent.touches?.[0];
+                        if (t) {
+                          webTouchStartRef.current = { x: t.pageX, y: t.pageY };
+                        }
+                      }
+                    : undefined
+                }
+                onTouchEnd={
+                  Platform.OS === 'web'
+                    ? (e) => {
+                        const start = webTouchStartRef.current;
+                        webTouchStartRef.current = null;
+                        const t = e.nativeEvent.changedTouches?.[0];
+                        if (!start || !t) return;
+                        const dx = t.pageX - start.x;
+                        const dy = t.pageY - start.y;
+                        if (Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+                          if (dx < 0 && canGoNext) {
+                            goToSlide(slideIndex + 1);
+                          } else if (dx > 0 && canGoPrev) {
+                            goToSlide(slideIndex - 1);
+                          }
+                        }
+                      }
+                    : undefined
+                }
+              >
+                <Animated.View style={[{ gap: spacing.md }, slideContentStyle]}>
+                  <ReleaseSlideScene
+                    scene={currentSlide.scene}
+                    accent={currentSlide.accent}
+                    eyebrow={currentSlide.eyebrow}
+                    active={whatsNewOpen}
+                  />
 
-                <View style={{ gap: 6 }}>
-                  <Text
-                    style={[
-                      typography.caption,
-                      { color: slideAccent, fontWeight: '800', letterSpacing: 0.7 },
-                    ]}
-                  >
-                    {currentSlide.eyebrow}
-                  </Text>
-                  <Text style={[typography.title, { color: colors.text }]}>
-                    {currentSlide.title}
-                  </Text>
-                  <Text style={[typography.body, { color: colors.textSecondary, lineHeight: 22 }]}>
-                    {currentSlide.subtitle}
-                  </Text>
-                </View>
-
-                {currentSlide.highlights.length > 0 ? (
-                  <View style={{ gap: spacing.xs }}>
-                    {currentSlide.highlights.map((item, idx) => (
-                      <HighlightRow
-                        key={`${slideKey}:${item.label}`}
-                        label={item.label}
-                        detail={item.detail}
-                        dotColor={slideAccent}
-                        index={idx}
-                        slideKey={slideKey}
-                      />
-                    ))}
-                  </View>
-                ) : null}
-
-                {currentSlide.cta_label && isValidReleaseCtaRoute(currentSlide.cta_route) ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={handleCtaPress}
-                    style={({ pressed }) => ({
-                      alignSelf: 'flex-start',
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 6,
-                      minHeight: 38,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.full,
-                      backgroundColor: colors.surfaceRaised,
-                      borderWidth: 1,
-                      borderColor: colors.accentBorder,
-                      opacity: pressed ? 0.78 : 1,
-                    })}
-                  >
-                    <Text style={[typography.subhead, { color: colors.accent, fontWeight: '700' }]}>
-                      {currentSlide.cta_label}
+                  <View style={{ gap: 6 }}>
+                    <Text
+                      style={[
+                        typography.caption,
+                        { color: slideAccent, fontWeight: '800', letterSpacing: 0.7 },
+                      ]}
+                    >
+                      {currentSlide.eyebrow}
                     </Text>
-                    <Icon name="chevron-right" size={14} color={colors.accent} />
-                  </Pressable>
-                ) : null}
-              </Animated.View>
-            </ScrollView>
-          </GestureDetector>
+                    <Text style={[typography.title, { color: colors.text }]}>
+                      {currentSlide.title}
+                    </Text>
+                    <Text style={[typography.body, { color: colors.textSecondary, lineHeight: 22 }]}>
+                      {currentSlide.subtitle}
+                    </Text>
+                  </View>
+
+                  {currentSlide.highlights.length > 0 ? (
+                    <View style={{ gap: spacing.xs }}>
+                      {currentSlide.highlights.map((item, idx) => (
+                        <HighlightRow
+                          key={`${slideKey}:${item.label}`}
+                          label={item.label}
+                          detail={item.detail}
+                          dotColor={slideAccent}
+                          index={idx}
+                          slideKey={slideKey}
+                        />
+                      ))}
+                    </View>
+                  ) : null}
+
+                  {currentSlide.cta_label && isValidReleaseCtaRoute(currentSlide.cta_route) ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={handleCtaPress}
+                      style={({ pressed }) => ({
+                        alignSelf: 'flex-start',
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        minHeight: 38,
+                        paddingHorizontal: spacing.md,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: colors.accentBorder,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text style={[typography.subhead, { color: colors.accent, fontWeight: '700' }]}>
+                        {currentSlide.cta_label}
+                      </Text>
+                      <Icon name="chevron-right" size={14} color={colors.accent} />
+                    </Pressable>
+                  ) : null}
+                </Animated.View>
+              </ScrollView>
+            );
+
+            return Platform.OS === 'web' ? (
+              slideScrollView
+            ) : (
+              <GestureDetector gesture={panGesture}>{slideScrollView}</GestureDetector>
+            );
+          })()}
 
           {/* Footer controls */}
           <View
             style={{
+              flexShrink: 0,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',

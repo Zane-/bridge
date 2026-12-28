@@ -88,7 +88,12 @@ const TEXT_PREVIEW_EXTENSIONS = [
 function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10_240 ? 1 : 0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+  }
+  const gb = bytes / (1024 * 1024 * 1024);
+  return `${Number.isInteger(gb) ? gb : gb.toFixed(gb < 10 ? 2 : 1)} GB`;
 }
 
 function isImageFile(item: ProjectFile): boolean {
@@ -874,6 +879,9 @@ export function FilesViewModal({
   const [total, setTotal] = useState(0);
   const [archivedTotal, setArchivedTotal] = useState(0);
   const [serverCounts, setServerCounts] = useState<Partial<Record<FileKind, number>>>({});
+  const [storage, setStorage] = useState<import('@/types/bridge').AttachmentStorageUsage | null>(
+    null,
+  );
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1012,6 +1020,9 @@ export function FilesViewModal({
         setTotal(res.total);
         setArchivedTotal(res.archived_total ?? 0);
         setServerCounts(res.counts ?? {});
+        if (res.storage) {
+          setStorage(res.storage);
+        }
         if (!append) {
           setOpenFile((prev) => {
             if (!prev) return prev;
@@ -1483,6 +1494,60 @@ export function FilesViewModal({
             </View>
           ) : null}
 
+          {storage && storage.limit_bytes > 0 ? (() => {
+            const pct = Math.min(100, Math.max(0, (storage.used_bytes / storage.limit_bytes) * 100));
+            const fillColor =
+              pct >= 95 ? colors.danger : pct >= 80 ? colors.warning : colors.accent;
+            return (
+              <View
+                style={{
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: spacing.sm,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  backgroundColor: colors.surface,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  gap: spacing.xs,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                    Hub storage · {formatFileSize(storage.used_bytes)} / {formatFileSize(storage.limit_bytes)}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                    Max {formatFileSize(storage.max_file_bytes)} per file
+                  </Text>
+                </View>
+                <View
+                  style={{
+                    height: 4,
+                    borderRadius: 999,
+                    backgroundColor: colors.surfaceRaised,
+                    overflow: 'hidden',
+                  }}
+                >
+                  <View
+                    style={{
+                      height: '100%',
+                      width: `${Math.max(pct, storage.used_bytes > 0 ? 1.5 : 0)}%`,
+                      borderRadius: 999,
+                      backgroundColor: fillColor,
+                    }}
+                  />
+                </View>
+              </View>
+            );
+          })() : null}
+
           {showArchived ? (
             <View
               style={{
@@ -1499,7 +1564,7 @@ export function FilesViewModal({
             >
               <Icon name="archive" size={14} color={colors.warning} />
               <Text style={[typography.caption, { color: colors.warning, flex: 1, lineHeight: 17 }]}>
-                Archived files are hidden from the main list. Tap and hold any file to restore or permanently delete it.
+                Archived files are hidden from the main list and still count toward Hub storage until permanently deleted. Tap and hold any file to restore or delete it.
               </Text>
             </View>
           ) : null}

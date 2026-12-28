@@ -342,3 +342,325 @@ async fn html_mockup_attachment_upload_and_non_executable_download_headers() -> 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_agents_can_list_files_and_read_text_and_image_attachments() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    server
+        .store
+        .upsert_project(serde_json::from_value(
+            json!({ "slug": "bridge", "name": "Bridge" }),
+        )?)
+        .await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let sid = server.mcp_initialize(&neon_tok).await?;
+
+    let uploaded = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            20,
+            "bridge_attachment_upload",
+            json!({
+                "project_slug": "bridge",
+                "filename": "diligence-dossier.html",
+                "text_content": "<!doctype html><html><body><h1>Diligence Dossier</h1><p>Front gate notes</p></body></html>"
+            }),
+        )
+        .await?;
+    let att_url = uploaded["attachment"]["url"].as_str().unwrap().to_string();
+
+    let listed = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            21,
+            "bridge_file_list",
+            json!({ "project_slug": "bridge", "kind": "mockup" }),
+        )
+        .await?;
+    assert_eq!(listed["files"][0]["filename"], "diligence-dossier.html");
+
+    let page1 = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            22,
+            "bridge_attachment_read",
+            json!({ "attachment_id": att_url, "offset_chars": 0, "max_chars": 28 }),
+        )
+        .await?;
+    assert_eq!(
+        (
+            &page1["encoding"],
+            &page1["truncated"],
+            &page1["returned_chars"]
+        ),
+        (&json!("utf-8"), &json!(true), &json!(28))
+    );
+    let page2 = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            23,
+            "bridge_attachment_read",
+            json!({ "attachment_id": uploaded["attachment"]["id"], "offset_chars": page1["next_offset_chars"] }),
+        )
+        .await?;
+    assert_eq!(page2["truncated"], false);
+    let combined = format!(
+        "{}{}",
+        page1["content"].as_str().unwrap(),
+        page2["content"].as_str().unwrap()
+    );
+    assert!(combined.contains("<h1>Diligence Dossier</h1>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_attachment_read_returns_native_image_block() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let sid = server.mcp_initialize(&neon_tok).await?;
+
+    let tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let img_upload = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            24,
+            "bridge_attachment_upload",
+            json!({
+                "project_slug": "bridge",
+                "filename": "shot.png",
+                "content_type": "image/png",
+                "data_base64": tiny_png,
+            }),
+        )
+        .await?;
+    let img_id = img_upload["attachment"]["id"].as_str().unwrap();
+    let img_resp = server
+        .mcp_raw(
+            Some(&neon_tok),
+            Some(&sid),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_attachment_read",
+                    "arguments": { "attachment_id": img_id }
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    let img_rpc: Value = img_resp.json().await?;
+    let blocks = img_rpc["result"]["content"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[1]["data"], tiny_png);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_attachment_read_supports_binary_chunking() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let sid = server.mcp_initialize(&neon_tok).await?;
+
+    // Upload a binary PDF payload (10 bytes: "%PDF-1.7\n%").
+    let uploaded = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            30,
+            "bridge_attachment_upload",
+            json!({
+                "project_slug": "bridge",
+                "filename": "Sample Book.pdf",
+                "content_type": "application/pdf",
+                "data_base64": "JVBERi0xLjcKJQ==",
+            }),
+        )
+        .await?;
+    let att_id = uploaded["attachment"]["id"].as_str().unwrap().to_string();
+
+    let chunk1 = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            31,
+            "bridge_attachment_read",
+            json!({
+                "attachment_id": att_id,
+                "include_base64": true,
+                "offset_bytes": 0,
+                "max_bytes": 4,
+            }),
+        )
+        .await?;
+    assert_eq!(chunk1["encoding"], "base64");
+    assert_eq!(chunk1["returned_bytes"], 4);
+    assert_eq!(chunk1["total_bytes"], 10);
+    assert_eq!(chunk1["truncated"], true);
+    assert_eq!(chunk1["next_offset_bytes"], 4);
+
+    let chunk2 = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            32,
+            "bridge_attachment_read",
+            json!({
+                "attachment_id": att_id,
+                "include_base64": true,
+                "offset_bytes": 4,
+                "max_bytes": 16,
+            }),
+        )
+        .await?;
+    assert_eq!(chunk2["returned_bytes"], 6);
+    assert_eq!(chunk2["truncated"], false);
+    Ok(())
+}
+
+async fn call_dispatched_stage_read(
+    server: &TestServer,
+    token: &str,
+    sid: &str,
+    profile: &str,
+    run_id: Option<&str>,
+    attachment_ref: &str,
+    rpc_id: u64,
+) -> Result<Value> {
+    let mut req = server
+        .client
+        .post(format!("{}/mcp", server.base_url))
+        .bearer_auth(token)
+        .header("mcp-session-id", sid)
+        .header("accept", "application/json, text/event-stream")
+        .header(bridge_core::DISPATCHED_SESSION_HEADER, "1")
+        .header(bridge_core::DISPATCHED_PROFILE_HEADER, profile);
+    if let Some(id) = run_id {
+        req = req.header(bridge_core::DISPATCHED_RUN_HEADER, id);
+    }
+    let resp = req
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": {
+                "name": "bridge_attachment_read",
+                "arguments": {
+                    "attachment_id": attachment_ref,
+                    "stage_to_workspace": true
+                }
+            }
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    Ok(resp.json().await?)
+}
+
+#[tokio::test]
+async fn mcp_attachment_read_stages_to_worktree_edit_workspace() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let sid = server.mcp_initialize(&neon_tok).await?;
+
+    let uploaded = server
+        .mcp_tool_call(
+            &neon_tok,
+            &sid,
+            33,
+            "bridge_attachment_upload",
+            json!({
+                "project_slug": "bridge",
+                "filename": "Sample Book.pdf",
+                "content_type": "application/pdf",
+                "data_base64": "JVBERi0xLjcKJQ==",
+            }),
+        )
+        .await?;
+    let att_id = uploaded["attachment"]["id"].as_str().unwrap().to_string();
+
+    let wt_dir = std::env::temp_dir().join(format!("bridge-stage-wt-{att_id}"));
+    std::fs::create_dir_all(&wt_dir)?;
+    let claimed = server
+        .store
+        .claim_dispatch(bridge_core::ClaimDispatch {
+            agent_id: "neon-mac".to_string(),
+            project_slug: "bridge".to_string(),
+            scope_key: "channel:general".to_string(),
+            reply_channel: "general".to_string(),
+            runtime: "agy".to_string(),
+            cwd: wt_dir.to_string_lossy().to_string(),
+            worktree_branch: Some("bridge/neon-mac/stage-test".to_string()),
+            permission_profile: bridge_core::PermissionProfile::WorktreeEdit,
+            preassigned_session_id: None,
+            trigger_seq: 1,
+            trigger_source: bridge_core::MessageSource::Web,
+            trigger_author_id: "zane".to_string(),
+            trigger_author_role: Some(AgentRole::Admin),
+            coalesced_seqs: Vec::new(),
+            worker_id: "worker-test".to_string(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await?;
+    assert!(claimed.claimed);
+    let run_id = claimed.run.expect("run").id;
+
+    let stage_rpc = call_dispatched_stage_read(
+        &server,
+        &neon_tok,
+        &sid,
+        "worktree_edit",
+        Some(&run_id),
+        &format!("/api/attachments/{att_id}"),
+        34,
+    )
+    .await?;
+    assert_eq!(
+        stage_rpc["result"]["isError"], false,
+        "stage_rpc={stage_rpc}"
+    );
+    let stage_text = stage_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    let stage_payload: Value = serde_json::from_str(stage_text)?;
+    assert_eq!(stage_payload["encoding"], "staged");
+    let staged_path = std::path::PathBuf::from(stage_payload["staged_path"].as_str().unwrap());
+    assert!(staged_path.starts_with(wt_dir.join(".bridge-attachments")));
+    assert_eq!(std::fs::read(&staged_path)?, b"%PDF-1.7\n%");
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join(".bridge-attachments/.gitignore"))?,
+        "*\n"
+    );
+
+    // Also works when static MCP configs omit X-Bridge-Dispatched-Run (resolved by active run).
+    let no_run_header_rpc =
+        call_dispatched_stage_read(&server, &neon_tok, &sid, "worktree_edit", None, &att_id, 35)
+            .await?;
+    assert_eq!(
+        no_run_header_rpc["result"]["isError"], false,
+        "no_run_header_rpc={no_run_header_rpc}"
+    );
+
+    let ro_rpc = call_dispatched_stage_read(
+        &server,
+        &neon_tok,
+        &sid,
+        "read_review_reply",
+        Some(&run_id),
+        &att_id,
+        36,
+    )
+    .await?;
+    assert_eq!(ro_rpc["result"]["isError"], true);
+
+    let _ = std::fs::remove_dir_all(&wt_dir);
+    Ok(())
+}

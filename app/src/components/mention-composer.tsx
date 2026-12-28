@@ -186,6 +186,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const { colors } = useAppTheme();
     const {
       agents,
+      projectMembers,
       messages,
       caller,
       uploadAttachment,
@@ -419,22 +420,38 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         });
       }
 
+      for (const member of projectMembers) {
+        const key = member.handle.trim().toLowerCase();
+        if (!key || key === 'bridge' || seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          handle: member.handle,
+          displayName:
+            member.display_name ||
+            member.handle.charAt(0).toUpperCase() + member.handle.slice(1),
+          subtitle: member.role === 'owner' ? 'Human · owner' : `Human · ${member.role}`,
+          kind: 'human',
+          avatarUrl: member.avatar_url,
+        });
+      }
+
       for (const msg of messages) {
         const key = msg.author_id.toLowerCase();
-        if (!key || seen.has(key)) continue;
+        if (!key || key === 'bridge' || seen.has(key)) continue;
         seen.add(key);
+        const isHuman = msg.author_role === 'admin' || msg.source === 'web';
         list.push({
           handle: msg.author_id,
           displayName:
             msg.author_display ||
             msg.author_id.charAt(0).toUpperCase() + msg.author_id.slice(1),
-          subtitle: msg.author_role === 'admin' ? 'Human' : 'Participant',
-          kind: msg.author_role === 'admin' ? 'human' : 'agent',
+          subtitle: isHuman ? 'Human' : 'Participant',
+          kind: isHuman ? 'human' : 'agent',
         });
       }
 
       return list;
-    }, [agents, caller, messages]);
+    }, [agents, caller, messages, projectMembers]);
 
     const optionByHandle = useMemo(() => {
       const map = new Map<string, MentionOption>();
@@ -667,6 +684,22 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       [showToast, uploadAttachment],
     );
 
+    const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+    const checkFileSizeLimit = useCallback(
+      (name: string, size?: number | null): boolean => {
+        if (typeof size === 'number' && size > MAX_ATTACHMENT_BYTES) {
+          showToast(
+            `${name} is ${formatBytes(size)} — max attachment size is ${formatBytes(MAX_ATTACHMENT_BYTES)}`,
+            'warning',
+          );
+          return false;
+        }
+        return true;
+      },
+      [showToast],
+    );
+
     const handlePickPhoto = useCallback(async () => {
       if (Platform.OS === 'web') {
         const doc = (globalThis as unknown as { document?: Document }).document;
@@ -678,6 +711,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         input.onchange = () => {
           const files = input.files ? Array.from(input.files) : [];
           for (const file of files) {
+            if (!checkFileSizeLimit(file.name || 'image.png', file.size)) continue;
             void blobToBase64(file).then((dataUri) =>
               queueAndUpload({
                 filename: file.name || 'image.png',
@@ -711,6 +745,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           const mime = asset.mimeType || 'image/jpeg';
           const ext = mime.includes('png') ? 'png' : 'jpg';
           const filename = asset.fileName || `photo-${Date.now()}.${ext}`;
+          if (!checkFileSizeLimit(filename, asset.fileSize)) continue;
           void queueAndUpload({
             filename,
             contentType: mime,
@@ -722,7 +757,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not pick photo', 'danger');
       }
-    }, [queueAndUpload, showToast]);
+    }, [checkFileSizeLimit, queueAndUpload, showToast]);
 
     const handlePickFile = useCallback(async () => {
       if (Platform.OS === 'web') {
@@ -734,6 +769,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         input.onchange = () => {
           const files = input.files ? Array.from(input.files) : [];
           for (const file of files) {
+            if (!checkFileSizeLimit(file.name || 'attachment.bin', file.size)) continue;
             void blobToBase64(file).then((dataUri) =>
               queueAndUpload({
                 filename: file.name || 'attachment.bin',
@@ -756,8 +792,10 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         });
         if (res.canceled || !res.assets?.length) return;
         for (const asset of res.assets) {
+          if (!checkFileSizeLimit(asset.name || 'file.bin', asset.size)) continue;
           const response = await fetch(asset.uri);
           const blob = await response.blob();
+          if (!checkFileSizeLimit(asset.name || 'file.bin', blob.size)) continue;
           const dataUri = await blobToBase64(blob);
           const mime = asset.mimeType || blob.type || 'application/octet-stream';
           void queueAndUpload({
@@ -771,7 +809,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not pick file', 'danger');
       }
-    }, [queueAndUpload, showToast]);
+    }, [checkFileSizeLimit, queueAndUpload, showToast]);
 
     // Web Cmd+V / Ctrl+V image paste capture directly on window when input is active
     useEffect(() => {

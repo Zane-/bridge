@@ -22,6 +22,17 @@ import { SettingsSectionCard } from './settings-primitives';
 /** Project admin grants nothing extra yet, so it is not offered. */
 const OFFERED_ROLES: MemberRole[] = ['contributor', 'viewer'];
 
+const TURN_LIMITS = [10, 25, 50, 100];
+
+/** The choices for a member, keeping a limit set through the API selectable. */
+function turnLimitChoices(current: number | null): (number | null)[] {
+  const limits =
+    current === null || TURN_LIMITS.includes(current)
+      ? TURN_LIMITS
+      : [...TURN_LIMITS, current].sort((a, b) => a - b);
+  return [null, ...limits];
+}
+
 const LIFETIMES = [
   { label: '1 day', secs: 24 * 60 * 60 },
   { label: '7 days', secs: 7 * 24 * 60 * 60 },
@@ -281,21 +292,44 @@ export function ProjectMembersView({ project, onBack }: { project: Project; onBa
                 {current === 'admin' ? <Badge label="Admin" tone="accent" /> : null}
               </View>
               {current !== 'viewer' ? (
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                      Can give my agents work
-                    </Text>
-                    {note('Off: they can talk to your agents, which reply but do not edit code.')}
+                <>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                        Can give my agents work
+                      </Text>
+                      {note('Off: they can talk to your agents, which reply but do not edit code.')}
+                    </View>
+                    <BridgeSwitch
+                      value={workAllowed.has(member.id)}
+                      disabled={busy}
+                      onValueChange={(next) =>
+                        void change(() => api.setWorkGrant(slug, member.id, next))
+                      }
+                    />
                   </View>
-                  <BridgeSwitch
-                    value={workAllowed.has(member.id)}
-                    disabled={busy}
-                    onValueChange={(next) =>
-                      void change(() => api.setWorkGrant(slug, member.id, next))
-                    }
-                  />
-                </View>
+                  <View style={{ gap: spacing.xs }}>
+                    <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                      Turns a day on my agents
+                    </Text>
+                    <View style={row}>
+                      {turnLimitChoices(member.daily_turn_limit ?? null).map((limit) => (
+                        <Pill
+                          key={limit ?? 'none'}
+                          label={limit === null ? 'No limit' : String(limit)}
+                          selected={(member.daily_turn_limit ?? null) === limit}
+                          disabled={busy}
+                          onPress={() =>
+                            void change(() => api.setDailyTurnLimit(member.id, limit))
+                          }
+                        />
+                      ))}
+                    </View>
+                    {note(
+                      'Counted across all projects. Past it, their requests wait for the next day (UTC).',
+                    )}
+                  </View>
+                </>
               ) : null}
               <View style={row}>
                 <Pill

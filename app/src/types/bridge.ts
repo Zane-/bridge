@@ -406,6 +406,8 @@ export interface MemberSummary {
   display_name: string;
   created_at: string;
   revoked_at?: string | null;
+  /** Turns a day they may start on the owner's agents; absent or null means no limit. */
+  daily_turn_limit?: number | null;
   projects: ProjectMembership[];
   agent_ids: string[];
 }

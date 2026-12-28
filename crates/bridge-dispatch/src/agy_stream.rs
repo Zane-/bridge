@@ -903,6 +903,7 @@ mod tests {
             effort: None,
             allowed_tools: Vec::new(),
             extra_args: Vec::new(),
+            shared_cargo_target_dir: None,
             hooks: TurnHooks {
                 cancel: None,
                 stdout_lines: None,

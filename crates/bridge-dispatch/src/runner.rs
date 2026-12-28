@@ -33,7 +33,8 @@ use crate::router::{
 };
 use crate::run_live::LiveRun;
 use crate::worktree::{
-    default_worktree_root, ensure_worktree_for_branch, existing_worktree, resolve_worktree_location,
+    default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
+    existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
 
 /// Runtime options controlling [`DispatcherRunner`].
@@ -443,6 +444,16 @@ pub struct DispatcherRunner {
     replay_through: AtomicI64,
 }
 
+/// Interval between background sweeps that prune clean, idle, merged ephemeral (`pr-*`/`item-*`)
+/// worktrees so per-PR checkouts do not accumulate indefinitely on disk.
+const WORKTREE_PRUNE_INTERVAL: Duration = Duration::from_hours(6);
+
+/// Initial delay after daemon startup before the first background worktree prune sweep.
+const WORKTREE_PRUNE_INITIAL_DELAY: Duration = Duration::from_secs(60);
+
+/// Minimum idle age an ephemeral worktree must have before automatic pruning removes it.
+const WORKTREE_PRUNE_MIN_IDLE_AGE: Duration = Duration::from_hours(6);
+
 /// How often a turn held on the daily cap checks whether it may run.
 const DEFAULT_CAPPED_RETRY: Duration = Duration::from_secs(30);
 
@@ -709,6 +720,11 @@ impl DispatcherRunner {
 
         let mut current_poll_secs = initial.config.poll_interval_secs.max(3);
         let mut ticker = make_poll_ticker(current_poll_secs);
+        let mut prune_ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + WORKTREE_PRUNE_INITIAL_DELAY,
+            WORKTREE_PRUNE_INTERVAL,
+        );
+        prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let desired_poll_secs = self.current_snapshot().config.poll_interval_secs.max(3);
@@ -735,6 +751,9 @@ impl DispatcherRunner {
                 }
                 _ = ticker.tick() => {
                     self.poll_and_accumulate("dispatcher catch-up", &mut cursor, &mut tasks, &requeue_tx, &mut totals).await;
+                }
+                _ = prune_ticker.tick() => {
+                    self.sweep_merged_worktrees().await;
                 }
                 Some(res) = tasks.join_next(), if !tasks.is_empty() => {
                     if let Err(err) = res {
@@ -783,6 +802,81 @@ impl DispatcherRunner {
                 retired,
                 "retired stale in-flight dispatch runs"
             );
+        }
+    }
+
+    async fn sweep_merged_worktrees(&self) {
+        if self.dry_run {
+            return;
+        }
+        let snap = self.current_snapshot();
+        let active_paths: BTreeSet<PathBuf> = {
+            let guard = self.scopes.lock().await;
+            guard
+                .iter()
+                .filter(|(_, state)| state.running || state.pending.is_some())
+                .map(|((agent_id, project_slug, scope_key), _)| {
+                    resolve_worktree_location(
+                        &self.worktree_root,
+                        project_slug,
+                        agent_id,
+                        scope_key,
+                    )
+                    .path
+                })
+                .collect()
+        };
+        let hub_projects = self.hub.list_projects().await.unwrap_or_default();
+        let projects: Vec<(String, PathBuf, String)> = snap
+            .config
+            .projects
+            .iter()
+            .filter(|(_, cfg)| cfg.enabled)
+            .map(|(slug, cfg)| {
+                let default_branch = hub_projects
+                    .iter()
+                    .find(|p| p.slug == *slug)
+                    .map(|p| p.default_branch.trim())
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or("main")
+                    .to_string();
+                (slug.clone(), cfg.cwd.clone(), default_branch)
+            })
+            .collect();
+        if projects.is_empty() {
+            return;
+        }
+        let root = self.worktree_root.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            let mut summary = Vec::new();
+            for (slug, cwd, default_branch) in projects {
+                let report = prune_merged_ephemeral_worktrees(
+                    &root,
+                    &cwd,
+                    &slug,
+                    &default_branch,
+                    &active_paths,
+                    WORKTREE_PRUNE_MIN_IDLE_AGE,
+                );
+                if report.pruned > 0 {
+                    summary.push((slug, report));
+                }
+            }
+            summary
+        })
+        .await;
+        if let Ok(pruned_projects) = results {
+            for (slug, report) in pruned_projects {
+                info!(
+                    project = %slug,
+                    pruned = report.pruned,
+                    kept_dirty = report.kept_dirty,
+                    kept_unmerged = report.kept_unmerged,
+                    kept_active = report.kept_active,
+                    kept_recent = report.kept_recent,
+                    "pruned clean merged ephemeral worktrees"
+                );
+            }
         }
     }
 
@@ -1461,6 +1555,20 @@ struct ResolvedWorkspace {
     branch: Option<String>,
     rotated_from: Option<String>,
     dirty_warning: Option<String>,
+    shared_cargo_target_dir: Option<PathBuf>,
+}
+
+impl ResolvedWorkspace {
+    fn read_only(cwd: PathBuf, branch: Option<String>) -> Self {
+        Self {
+            profile: PermissionProfile::ReadReviewReply,
+            cwd,
+            branch,
+            rotated_from: None,
+            dirty_warning: None,
+            shared_cargo_target_dir: None,
+        }
+    }
 }
 
 /// Read-only workspace preview computed BEFORE `claim_dispatch` so declined/busy claims never
@@ -1546,18 +1654,21 @@ async fn resolve_turn_workspace(
 
     if requested == PermissionProfile::WorktreeEdit {
         match tokio::task::spawn_blocking(move || {
-            ensure_worktree_for_branch(
+            let info = ensure_worktree_for_branch(
                 &root,
                 &repo,
                 &project_slug,
                 &agent_id,
                 &scope_key,
                 &default_br,
-            )
+            )?;
+            let shared_cargo_target_dir =
+                ensure_shared_cargo_target_dir(&root, &repo, &project_slug);
+            Ok::<_, crate::worktree::WorktreeError>((info, shared_cargo_target_dir))
         })
         .await
         {
-            Ok(Ok(info)) => {
+            Ok(Ok((info, shared_cargo_target_dir))) => {
                 info!(
                     agent = %agent.config.agent_id,
                     scope = %trigger.scope.scope_key,
@@ -1565,6 +1676,7 @@ async fn resolve_turn_workspace(
                     rotated_from = ?info.rotated_from,
                     dirty_warning = ?info.dirty_warning,
                     worktree = %info.path.display(),
+                    shared_cargo_target_dir = ?shared_cargo_target_dir,
                     created = info.created,
                     "resolved isolated git worktree for worktree_edit turn"
                 );
@@ -1574,6 +1686,7 @@ async fn resolve_turn_workspace(
                     branch: Some(info.branch),
                     rotated_from: info.rotated_from,
                     dirty_warning: info.dirty_warning,
+                    shared_cargo_target_dir,
                 };
             }
             Ok(Err(err)) => {
@@ -1593,13 +1706,7 @@ async fn resolve_turn_workspace(
                 );
             }
         }
-        return ResolvedWorkspace {
-            profile: PermissionProfile::ReadReviewReply,
-            cwd: base_cwd.to_path_buf(),
-            branch: None,
-            rotated_from: None,
-            dirty_warning: None,
-        };
+        return ResolvedWorkspace::read_only(base_cwd.to_path_buf(), None);
     }
 
     // Read-only turns reuse an existing isolated worktree (if already created for this scope)
@@ -1609,22 +1716,10 @@ async fn resolve_turn_workspace(
     })
     .await
     {
-        return ResolvedWorkspace {
-            profile: PermissionProfile::ReadReviewReply,
-            cwd: loc.path,
-            branch: Some(loc.branch),
-            rotated_from: None,
-            dirty_warning: None,
-        };
+        return ResolvedWorkspace::read_only(loc.path, Some(loc.branch));
     }
 
-    ResolvedWorkspace {
-        profile: PermissionProfile::ReadReviewReply,
-        cwd: base_cwd.to_path_buf(),
-        branch: None,
-        rotated_from: None,
-        dirty_warning: None,
-    }
+    ResolvedWorkspace::read_only(base_cwd.to_path_buf(), None)
 }
 
 /// A turn cleared to claim, with the agent, batch and directory it should run with.
@@ -1907,6 +2002,7 @@ async fn execute_single_trigger(
     let worktree_branch = workspace.branch;
     let worktree_rotated_from = workspace.rotated_from;
     let worktree_dirty_warning = workspace.dirty_warning;
+    let shared_cargo_target_dir = workspace.shared_cargo_target_dir;
 
     // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
     // persist the actual workspace on both the run and route BEFORE starting the driver so live
@@ -2158,6 +2254,7 @@ async fn execute_single_trigger(
         effort: turn_effort,
         allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
         extra_args: effective.extra_args.clone(),
+        shared_cargo_target_dir,
         hooks,
     };
     let driver_res = agent.driver.run_turn(turn_req).await;

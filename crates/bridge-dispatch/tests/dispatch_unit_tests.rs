@@ -433,6 +433,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
             "mcp__bridge__bridge_post".to_string(),
         ],
         extra_args: vec![],
+        shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let spec = claude
@@ -511,6 +512,7 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         effort: None,
         allowed_tools: vec![],
         extra_args: vec![],
+        shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let mut resume_req = req.clone();
@@ -580,6 +582,7 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
         ],
         cwd: std::env::temp_dir(),
         stdin_prompt: "hello".to_string(),
+        env_overrides: std::collections::BTreeMap::new(),
     };
     let start = std::time::Instant::now();
     let res = bridge_dispatch::execute_command_spec(&spec, 1).await;
@@ -609,6 +612,7 @@ async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group()
         ],
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
     };
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -654,6 +658,7 @@ async fn execute_command_spec_scrubs_parent_secrets_from_child_env() {
         args: vec![],
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
     };
     let out = bridge_dispatch::execute_command_spec(&spec, 5)
         .await
@@ -767,6 +772,7 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let out = driver
@@ -1163,6 +1169,7 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let cspec = claude
@@ -1501,6 +1508,7 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
             .map(|s| (*s).to_string())
             .collect(),
         extra_args: vec![],
+        shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let cspec_merge = claude
@@ -1950,6 +1958,7 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
             "--effort=medium".to_string(),
             "--verbose".to_string(),
         ],
+        shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
 
@@ -2042,6 +2051,7 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
         effort: None,
         allowed_tools: vec![],
         extra_args: vec![],
+        shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let spec = agy
@@ -2562,4 +2572,320 @@ fn hub_system_work_wakeups_escalate_to_worktree_edit_only_when_allowed() {
         ),
         SkillMode::Build
     );
+}
+
+fn make_shared_target_request(
+    cwd: PathBuf,
+    profile: PermissionProfile,
+    shared_dir: PathBuf,
+) -> DriverTurnRequest {
+    DriverTurnRequest {
+        agent_id: "neon-mac".to_string(),
+        run_id: "drun-shared-1".to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: "pr:123".to_string(),
+        reply_channel: "reviews".to_string(),
+        cwd,
+        permission_profile: profile,
+        allow_approval_gated_merge: false,
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        bridge_token: "tok".to_string(),
+        session_id: "sid-shared-1".to_string(),
+        resume_existing: false,
+        prompt: "run cargo test".to_string(),
+        timeout_secs: 60,
+        model: None,
+        effort: None,
+        allowed_tools: vec![],
+        extra_args: vec![],
+        shared_cargo_target_dir: Some(shared_dir),
+        hooks: TurnHooks::default(),
+    }
+}
+
+#[test]
+fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
+    use bridge_dispatch::{
+        build_agy_worktree_edit_settings_json_with_extra_dirs, ensure_shared_cargo_target_dir,
+        resolve_shared_cargo_target_dir,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("bridge-shared-target-{}", uuid::Uuid::new_v4()));
+    let wt_root = tmp.join("worktrees");
+    let rust_repo = tmp.join("rust-repo");
+    let js_repo = tmp.join("js-repo");
+    std::fs::create_dir_all(&rust_repo).unwrap();
+    std::fs::create_dir_all(&js_repo).unwrap();
+    std::fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    // Non-Rust repos do not get a shared CARGO_TARGET_DIR.
+    assert_eq!(
+        ensure_shared_cargo_target_dir(&wt_root, &js_repo, "frontend"),
+        None
+    );
+
+    // Rust repos share one deterministic sibling directory `<root>/../cargo-target/<project>`.
+    assert_eq!(
+        resolve_shared_cargo_target_dir(&wt_root, "Bridge"),
+        tmp.join("cargo-target").join("bridge")
+    );
+    let created = ensure_shared_cargo_target_dir(&wt_root, &rust_repo, "Bridge")
+        .expect("rust repo gets shared cargo target dir");
+    assert!(created.is_dir());
+    let shared_str = created.to_string_lossy().to_string();
+
+    // WorktreeEdit: both ClaudeDriver and AgyDriver pass --add-dir and CARGO_TARGET_DIR env.
+    let wt_req = make_shared_target_request(
+        wt_root.join("bridge/neon-mac/pr-123"),
+        PermissionProfile::WorktreeEdit,
+        created.clone(),
+    );
+    for spec in [
+        ClaudeDriver::new(None)
+            .build_command_spec(&wt_req, Path::new("/tmp/mcp.json"))
+            .expect("claude worktree spec"),
+        AgyDriver::new(None)
+            .build_command_spec(&wt_req, Path::new("/tmp/agy.json"))
+            .expect("agy worktree spec"),
+    ] {
+        assert_eq!(
+            spec.env_overrides.get("CARGO_TARGET_DIR"),
+            Some(&shared_str)
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == shared_str)
+        );
+    }
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&build_agy_worktree_edit_settings_json_with_extra_dirs(
+            &wt_req.cwd,
+            None,
+            false,
+            &[created.as_path()],
+        ))
+        .expect("valid agy settings json");
+    let allow_strs: Vec<&str> = settings["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(allow_strs.contains(&format!("read_file({shared_str})").as_str()));
+    assert!(allow_strs.contains(&format!("write_file({shared_str})").as_str()));
+
+    // ReadReviewReply: NEVER injects CARGO_TARGET_DIR or write permissions even if set.
+    let ro_req = make_shared_target_request(
+        wt_req.cwd.clone(),
+        PermissionProfile::ReadReviewReply,
+        created,
+    );
+    for spec in [
+        ClaudeDriver::new(None)
+            .build_command_spec(&ro_req, Path::new("/tmp/mcp.json"))
+            .expect("claude ro spec"),
+        AgyDriver::new(None)
+            .build_command_spec(&ro_req, Path::new("/tmp/agy.json"))
+            .expect("agy ro spec"),
+    ] {
+        assert!(spec.env_overrides.is_empty());
+        assert!(!spec.args.contains(&shared_str));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_forwards_env_overrides_after_env_clear() {
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        "/tmp/bridge-shared-target-check".to_string(),
+    );
+    let env_spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/usr/bin/env"),
+        args: vec![],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+        env_overrides: overrides,
+    };
+    let out = bridge_dispatch::execute_command_spec(&env_spec, 10)
+        .await
+        .expect("env spec succeeds");
+    assert!(
+        out.lines()
+            .any(|l| l == "CARGO_TARGET_DIR=/tmp/bridge-shared-target-check"),
+        "expected CARGO_TARGET_DIR in child env, got:\n{out}"
+    );
+}
+
+fn run_git_fixture(cwd: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@bridge.local")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@bridge.local")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn setup_prune_fixture_repo(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let origin = tmp.join("origin.git");
+    let repo = tmp.join("repo");
+    let merger = tmp.join("merger");
+    std::fs::create_dir_all(&origin).unwrap();
+    run_git_fixture(&origin, &["init", "--bare", "-b", "main"]);
+    let origin_str = origin.to_string_lossy().to_string();
+    run_git_fixture(tmp, &["clone", &origin_str, "repo"]);
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(repo.join("README.md"), "init\n").unwrap();
+    run_git_fixture(&repo, &["add", "."]);
+    run_git_fixture(&repo, &["commit", "-m", "initial"]);
+    run_git_fixture(&repo, &["push", "-u", "origin", "main"]);
+    run_git_fixture(tmp, &["clone", &origin_str, "merger"]);
+    (repo, merger, tmp.join("worktrees"))
+}
+
+fn create_merged_pr_worktree(wt_root: &Path, repo: &Path, merger: &Path) -> PathBuf {
+    let wt = bridge_dispatch::ensure_worktree_for_branch(
+        wt_root, repo, "bridge", "neon-mac", "pr:42", "main",
+    )
+    .expect("pr:42 wt");
+    std::fs::write(wt.path.join("merged.txt"), "done\n").unwrap();
+    run_git_fixture(&wt.path, &["add", "."]);
+    run_git_fixture(&wt.path, &["commit", "-m", "pr 42"]);
+    run_git_fixture(&wt.path, &["push", "origin", &wt.branch]);
+    run_git_fixture(merger, &["fetch", "origin", &wt.branch]);
+    run_git_fixture(
+        merger,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge pr 42",
+            &format!("origin/{}", wt.branch),
+        ],
+    );
+    run_git_fixture(merger, &["push", "origin", "main"]);
+    std::fs::create_dir_all(wt.path.join("target")).unwrap();
+    std::fs::write(wt.path.join("target").join("junk.bin"), "bytes").unwrap();
+    wt.path
+}
+
+#[test]
+fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_scopes() {
+    use bridge_dispatch::{ensure_worktree_for_branch, prune_merged_ephemeral_worktrees};
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-prune-wt-{}", uuid::Uuid::new_v4()));
+    let (repo, merger, wt_root) = setup_prune_fixture_repo(&tmp);
+
+    // 1. Clean merged PR worktree (with a stray local target/ dir) -> MUST BE PRUNED.
+    let wt_merged_path = create_merged_pr_worktree(&wt_root, &repo, &merger);
+
+    // 2. Dirty merged item worktree -> MUST BE KEPT.
+    let wt_dirty = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:dirty111",
+        "main",
+    )
+    .expect("dirty wt");
+    std::fs::write(wt_dirty.path.join("wip.txt"), "uncommitted\n").unwrap();
+
+    // 3. Unmerged item worktree (ahead of origin/main) -> MUST BE KEPT.
+    let wt_unmerged = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "opus-mac",
+        "item:unmrg222",
+        "main",
+    )
+    .expect("unmerged wt");
+    std::fs::write(wt_unmerged.path.join("unmerged.txt"), "wip\n").unwrap();
+    run_git_fixture(&wt_unmerged.path, &["add", "."]);
+    run_git_fixture(&wt_unmerged.path, &["commit", "-m", "unmerged work"]);
+
+    // 4. Active clean PR worktree + 5. Persistent channel worktree -> MUST BE KEPT.
+    let wt_active =
+        ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "pr:99", "main")
+            .expect("active wt");
+    let wt_channel = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("channel wt");
+
+    let mut active_paths = BTreeSet::new();
+    active_paths.insert(wt_active.path.clone());
+
+    // With a large min_idle_age, even wt_merged is skipped as recent.
+    let recent = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::from_secs(3600),
+    );
+    assert_eq!(
+        (
+            recent.pruned,
+            recent.kept_recent,
+            recent.kept_active,
+            recent.kept_persistent
+        ),
+        (0, 3, 1, 1)
+    );
+    assert!(wt_merged_path.exists());
+
+    // With Duration::ZERO, ONLY wt_merged is pruned; every other worktree stays intact.
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        (
+            report.pruned,
+            report.kept_dirty,
+            report.kept_unmerged,
+            report.kept_active,
+            report.kept_persistent,
+        ),
+        (1, 1, 1, 1, 1)
+    );
+    assert!(!wt_merged_path.exists(), "merged pr-42 should be removed");
+    assert!(wt_dirty.path.exists(), "dirty worktree must survive");
+    assert!(wt_unmerged.path.exists(), "unmerged worktree must survive");
+    assert!(wt_active.path.exists(), "active worktree must survive");
+    assert!(
+        wt_channel.path.exists(),
+        "persistent ch-general must survive"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

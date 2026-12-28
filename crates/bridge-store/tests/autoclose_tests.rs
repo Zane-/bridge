@@ -63,7 +63,7 @@ async fn seed_bridge_project(store: &SqliteStore) {
             slug: "bridge".to_string(),
             name: "Bridge".to_string(),
             repo: Some("Zane-/bridge".to_string()),
-            default_branch: "main".to_string(),
+            default_branch: Some("main".to_string()),
             goal: None,
             codepaths: None,
             conventions: None,

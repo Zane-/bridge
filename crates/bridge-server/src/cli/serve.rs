@@ -755,7 +755,7 @@ mod tests {
                 slug: slug.to_string(),
                 name: name.to_string(),
                 repo: repo.map(str::to_string),
-                default_branch: "main".to_string(),
+                default_branch: Some("main".to_string()),
                 goal: None,
                 codepaths: None,
                 conventions: None,

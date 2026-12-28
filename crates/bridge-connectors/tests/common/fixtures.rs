@@ -10,7 +10,7 @@ pub fn penny_project() -> UpsertProject {
         slug: "penny".to_string(),
         name: "Penny".to_string(),
         repo: Some("org/penny".to_string()),
-        default_branch: "main".to_string(),
+        default_branch: Some("main".to_string()),
         goal: None,
         codepaths: None,
         conventions: None,

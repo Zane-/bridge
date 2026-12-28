@@ -9,7 +9,9 @@ use bridge_core::{
     AgentRole, BridgeError, BridgeStore, CreateThread, MessageSource, PostMessage, UpsertProject,
     thread_channel,
 };
-use bridge_mcp::{BridgeHooks, McpState, authorize_project_codepaths};
+use bridge_mcp::{
+    BridgeHooks, McpState, authorize_project_codepaths, authorize_project_default_branch,
+};
 use common::{MockStore, RecordingHooks, call_tool, make_caller, spawn_mcp_server};
 use serde_json::json;
 
@@ -517,7 +519,7 @@ async fn authorize_project_codepaths_enforces_admin_rbac_without_http() {
             slug: "penny".to_string(),
             name: "Penny".to_string(),
             repo: None,
-            default_branch: "main".to_string(),
+            default_branch: Some("main".to_string()),
             goal: None,
             codepaths: Some(initial.clone()),
             conventions: None,
@@ -574,6 +576,152 @@ async fn authorize_project_codepaths_enforces_admin_rbac_without_http() {
             .await
             .unwrap(),
         vec_of(&[])
+    );
+}
+
+#[tokio::test]
+async fn project_default_branch_admin_only_and_preserved_when_omitted() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (agent_addr, _h1) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("neon-mac", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let (admin_addr, _h2) =
+        spawn_mcp_server(state, Some(make_caller("zane-admin", AgentRole::Admin)))
+            .await
+            .unwrap();
+    let client = reqwest::Client::new();
+    let agent = format!("http://{agent_addr}");
+    let admin = format!("http://{admin_addr}");
+    let no_branch = json!({ "slug": "penny", "name": "Penny" });
+    let with_branch =
+        |branch: &str| json!({ "slug": "penny", "name": "Penny", "default_branch": branch });
+
+    // (base URL, arguments, expected default_branch; None when the call must be forbidden)
+    let steps = [
+        (&agent, with_branch("develop"), None),
+        (&agent, no_branch.clone(), Some(json!("main"))),
+        (&agent, with_branch("main"), Some(json!("main"))),
+        (&agent, with_branch("bridge/neon-mac/evil"), None),
+        (&admin, with_branch("develop"), Some(json!("develop"))),
+        (&agent, with_branch("main"), None),
+        (&agent, with_branch("bridge/neon-mac/evil"), None),
+        (&agent, with_branch(" develop "), Some(json!("develop"))),
+        (&agent, no_branch.clone(), Some(json!("develop"))),
+        (&admin, no_branch, Some(json!("develop"))),
+        (&admin, with_branch("release"), Some(json!("release"))),
+    ];
+    for (idx, (base, args, expected)) in steps.into_iter().enumerate() {
+        let (is_err, body) = call_tool(&client, base, "bridge_project_upsert", args)
+            .await
+            .unwrap();
+        if let Some(branch) = expected {
+            assert!(!is_err, "step {idx}: {body}");
+            assert_eq!(body["default_branch"], branch, "step {idx}");
+        } else {
+            assert!(is_err, "step {idx}: {body}");
+            assert_eq!(body["code"], "forbidden", "step {idx}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn authorize_project_default_branch_enforces_admin_rbac_without_http() {
+    let store = MockStore::new();
+    let agent = make_caller("neon-mac", AgentRole::Agent);
+    let admin = make_caller("zane-admin", AgentRole::Admin);
+
+    // Non-admin creating a project may omit, leave blank, or send "main", but not a custom branch.
+    assert_eq!(
+        authorize_project_default_branch(&store, &agent, "penny", None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authorize_project_default_branch(&store, &agent, "penny", Some("  ".to_string()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        authorize_project_default_branch(&store, &agent, "penny", Some("main".to_string()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        authorize_project_default_branch(&store, &agent, "penny", Some("develop".to_string()))
+            .await,
+        Err(BridgeError::Forbidden)
+    ));
+
+    // Admin sets default_branch to "develop".
+    assert_eq!(
+        authorize_project_default_branch(&store, &admin, "penny", Some(" develop ".to_string()))
+            .await
+            .unwrap(),
+        Some("develop".to_string())
+    );
+    let created = store
+        .upsert_project(UpsertProject {
+            slug: "penny".to_string(),
+            name: "Penny".to_string(),
+            repo: None,
+            default_branch: Some("develop".to_string()),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.default_branch, "develop");
+
+    // Non-admin omitting, blanking, or echoing unchanged branch keeps "develop" (returns None).
+    for allowed in [None, Some(String::new()), Some(" develop ".to_string())] {
+        assert_eq!(
+            authorize_project_default_branch(&store, &agent, " penny ", allowed)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let kept = store
+        .upsert_project(UpsertProject {
+            slug: "penny".to_string(),
+            name: "Penny Updated".to_string(),
+            repo: None,
+            default_branch: None,
+            goal: Some("Updated goal".to_string()),
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept.default_branch, "develop");
+
+    // Non-admin cannot switch back to "main" or point at its own branch.
+    for denied in ["main", "bridge/neon-mac/evil"] {
+        assert!(matches!(
+            authorize_project_default_branch(&store, &agent, "penny", Some(denied.to_string()))
+                .await,
+            Err(BridgeError::Forbidden)
+        ));
+    }
+
+    // Admin may change default_branch.
+    assert_eq!(
+        authorize_project_default_branch(&store, &admin, "penny", Some("release".to_string()))
+            .await
+            .unwrap(),
+        Some("release".to_string())
     );
 }
 

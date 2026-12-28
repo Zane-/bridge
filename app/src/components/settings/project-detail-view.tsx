@@ -19,6 +19,7 @@ import type {
   Project,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
+  UpsertProjectInput,
 } from '@/types/bridge';
 
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
@@ -207,14 +208,16 @@ export function ProjectDetailView({
     [codepathsText],
   );
 
+  const repoDirty = (repo.trim() || '') !== (project.repo ?? '');
+  const defaultBranchDirty = (defaultBranch.trim() || 'main') !== (project.default_branch || 'main');
+  const codepathsDirty = parsedCodepaths.join('\n') !== (project.codepaths ?? []).join('\n');
+
   const metaDirty =
     name.trim() !== project.name ||
-    (repo.trim() || '') !== (project.repo ?? '') ||
-    (defaultBranch.trim() || 'main') !== (project.default_branch || 'main') ||
     goal.trim() !== (project.goal ?? '') ||
     conventions.trim() !== (project.conventions ?? '') ||
-    parsedCodepaths.join('\n') !== (project.codepaths ?? []).join('\n') ||
-    (discordChannelId.trim() || '') !== (project.discord_channel_id ?? '');
+    (discordChannelId.trim() || '') !== (project.discord_channel_id ?? '') ||
+    (isAdmin && (repoDirty || defaultBranchDirty || codepathsDirty));
 
   const agentIds = useMemo(
     () =>
@@ -275,16 +278,25 @@ export function ProjectDetailView({
     if (!metaDirty || savingMeta || !name.trim()) return;
     setSavingMeta(true);
     try {
-      await upsertProject({
+      const payload: UpsertProjectInput = {
         slug: project.slug,
         name: name.trim(),
-        repo: repo.trim() || null,
-        default_branch: defaultBranch.trim() || 'main',
         goal: goal.trim(),
-        codepaths: parsedCodepaths,
         conventions: conventions.trim(),
         discord_channel_id: discordChannelId.trim() || null,
-      });
+      };
+      if (isAdmin) {
+        if (repoDirty) {
+          payload.repo = repo.trim();
+        }
+        if (defaultBranchDirty) {
+          payload.default_branch = defaultBranch.trim() || 'main';
+        }
+        if (codepathsDirty) {
+          payload.codepaths = parsedCodepaths;
+        }
+      }
+      await upsertProject(payload);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to save project details', 'danger');
     } finally {
@@ -301,6 +313,12 @@ export function ProjectDetailView({
     borderColor: colors.border,
     backgroundColor: colors.canvas,
     color: colors.text,
+  };
+  const readOnlyInputStyle = {
+    ...inputStyle,
+    backgroundColor: colors.surfaceMuted,
+    color: colors.textSecondary,
+    opacity: 0.78,
   };
 
   const hasLocalBlock = settings?.local != null;
@@ -941,9 +959,16 @@ export function ProjectDetailView({
 
       {/* Project Metadata & Codepaths Editor */}
       <SettingsSectionCard>
-        <Text style={[typography.headline, { color: colors.text }]}>
-          Project Details &amp; Codepaths
-        </Text>
+        <View style={{ gap: 4 }}>
+          <Text style={[typography.headline, { color: colors.text }]}>
+            Project Details &amp; Codepaths
+          </Text>
+          {!isAdmin ? (
+            <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
+              Default branch, GitHub repo, and codepaths are admin-only and shown read-only. You can still update the other fields.
+            </Text>
+          ) : null}
+        </View>
 
         <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
           <View style={{ flex: 1, minWidth: 160, gap: 5 }}>
@@ -959,15 +984,15 @@ export function ProjectDetailView({
           </View>
           <View style={{ flex: 1, minWidth: 120, gap: 5 }}>
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Default Branch
+              {isAdmin ? 'Default Branch' : 'Default Branch (Admin only)'}
             </Text>
             <BridgeTextInput
               value={defaultBranch}
               onChangeText={setDefaultBranch}
               autoCapitalize="none"
               autoCorrect={false}
-              editable={!savingMeta}
-              style={[typography.mono, inputStyle]}
+              editable={isAdmin && !savingMeta}
+              style={[typography.mono, isAdmin ? inputStyle : readOnlyInputStyle]}
             />
           </View>
         </View>
@@ -975,17 +1000,17 @@ export function ProjectDetailView({
         <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
           <View style={{ flex: 1, minWidth: 160, gap: 5 }}>
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              GitHub Repo
+              {isAdmin ? 'GitHub Repo' : 'GitHub Repo (Admin only)'}
             </Text>
             <BridgeTextInput
               value={repo}
               onChangeText={setRepo}
-              placeholder="owner/repo"
+              placeholder={isAdmin ? 'owner/repo' : 'Not configured'}
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
-              editable={!savingMeta}
-              style={[typography.mono, inputStyle]}
+              editable={isAdmin && !savingMeta}
+              style={[typography.mono, isAdmin ? inputStyle : readOnlyInputStyle]}
             />
           </View>
           <View style={{ flex: 1, minWidth: 140, gap: 5 }}>
@@ -1033,16 +1058,22 @@ export function ProjectDetailView({
 
         <View style={{ gap: 6 }}>
           <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-            Codepaths (one per line)
+            {isAdmin ? 'Codepaths (one per line)' : 'Codepaths (Admin only)'}
           </Text>
           <BridgeTextInput
             value={codepathsText}
             onChangeText={setCodepathsText}
+            placeholder={isAdmin ? undefined : 'Not configured'}
+            placeholderTextColor={colors.textMuted}
             autoCapitalize="none"
             autoCorrect={false}
             multiline
-            editable={!savingMeta}
-            style={[typography.mono, inputStyle, { minHeight: 58, textAlignVertical: 'top' }]}
+            editable={isAdmin && !savingMeta}
+            style={[
+              typography.mono,
+              isAdmin ? inputStyle : readOnlyInputStyle,
+              { minHeight: 58, textAlignVertical: 'top' },
+            ]}
           />
           {project.codepaths.length > 0 ? (
             <View style={{ gap: 6, paddingTop: 2 }}>

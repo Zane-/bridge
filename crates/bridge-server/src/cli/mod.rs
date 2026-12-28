@@ -288,9 +288,9 @@ pub struct ProjectUpsertArgs {
     /// Optional GitHub `owner/repo` slug.
     #[arg(long)]
     pub repo: Option<String>,
-    /// Default git branch (default `main`).
-    #[arg(long, default_value = "main")]
-    pub default_branch: String,
+    /// Default git branch (defaults to `main` for new projects; omitted updates keep the stored branch).
+    #[arg(long)]
+    pub default_branch: Option<String>,
     /// Relevant local codepaths or repository URLs (repeatable).
     #[arg(long = "codepath")]
     pub codepaths: Vec<String>,

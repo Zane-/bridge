@@ -265,6 +265,14 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     }
 
     {
+        let health_store = Arc::clone(&store_dyn);
+        let health_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::health_watchdog::run_health_watchdog(health_store, health_rx).await;
+        }));
+    }
+
+    {
         let gc_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::goal_checkins::run_goal_checkin_worker(state_for_goal_checkins, gc_rx).await;

@@ -6,9 +6,10 @@ use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole,
     BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
-    ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead,
-    MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
-    WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
+    ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
+    MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, PostMessage,
+    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions,
+    now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -375,6 +376,7 @@ pub(crate) fn post_message(
                 AUTOPILOT_WORK_EXTERNAL_REF_PREFIX,
                 AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
                 DAILY_REPORT_EXTERNAL_REF_PREFIX,
+                HEALTH_ALERT_EXTERNAL_REF_PREFIX,
             ] {
                 if trimmed.starts_with(prefix) {
                     return Err(BridgeError::InvalidInput(format!(

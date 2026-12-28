@@ -9,9 +9,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bridge_core::{
-    BridgeResult, BridgeStore, CloseHandout, DispatchRun, DispatchRunState, HandOutTask,
-    HandoutState, ItemFilter, ItemStatus, PermissionProfile, ReadMessagesFilter, WorkQueueHandout,
-    WorkQueueShift, format_timestamp,
+    BridgeResult, BridgeStore, CloseHandout, DispatchRun, DispatchRunFilter, DispatchRunState,
+    HandOutTask, HandoutState, ItemFilter, ItemStatus, PermissionProfile, ReadMessagesFilter,
+    WorkQueueHandout, WorkQueueShift, format_timestamp, start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use jiff::{Timestamp, ToSpan};
@@ -221,30 +221,27 @@ fn is_unwell(runs: &[DispatchRun], shift: &WorkQueueShift, now: Timestamp) -> bo
         })
         .collect();
     finished.sort_by(|a, b| ended_at(b).cmp(ended_at(a)));
-    let Some(last) = finished.first() else {
-        return false;
-    };
-    if last.state == DispatchRunState::Succeeded {
-        return false;
-    }
     // Starting a shift says the owner has seen to earlier trouble.
     let this_shift = |run: &DispatchRun| ended_at(run) >= shift.started_at.as_str();
-    match last.error.as_deref().and_then(classify_failure) {
-        Some(Failure::SignIn) => this_shift(last),
-        Some(Failure::RateLimit) => {
-            let after = now
-                .checked_sub(RATE_LIMIT_BACKOFF_HOURS.hours())
-                .unwrap_or(now);
-            ended_at(last) > format_timestamp(after).as_str()
-        }
-        None => {
-            finished.len() >= FAILURE_STREAK
-                && finished
-                    .iter()
-                    .take(FAILURE_STREAK)
-                    .all(|run| run.state != DispatchRunState::Succeeded && this_shift(run))
+    let backed_off = format_timestamp(
+        now.checked_sub(RATE_LIMIT_BACKOFF_HOURS.hours())
+            .unwrap_or(now),
+    );
+    // Every failure since the last success counts: with turns side by side, a sign-in or rate
+    // limit failure need not be the newest.
+    let mut other_failures = 0;
+    for run in finished
+        .into_iter()
+        .take_while(|r| r.state != DispatchRunState::Succeeded)
+    {
+        match run.error.as_deref().and_then(classify_failure) {
+            Some(Failure::SignIn) if this_shift(run) => return true,
+            Some(Failure::RateLimit) if ended_at(run) > backed_off.as_str() => return true,
+            None if this_shift(run) => other_failures += 1,
+            _ => {}
         }
     }
+    other_failures >= FAILURE_STREAK
 }
 
 /// An agent with room for more work.
@@ -266,7 +263,7 @@ async fn available_workers(
     now: Timestamp,
 ) -> BridgeResult<Vec<Worker>> {
     let overrides = store.list_agent_dispatch_settings().await?;
-    let day_start = format!("{}T00:00:00.000Z", &format_timestamp(now)[..10]);
+    let day_start = start_of_utc_day(now);
     let mut workers = Vec::new();
     for base in &config.agents {
         let agent = effective_agent_config(base, &overrides);
@@ -329,10 +326,13 @@ async fn hand_out(
         .collect();
     // Someone already working in a task's channel, woken there but not yet holding the claim.
     let busy: BTreeSet<String> = store
-        .list_dispatch_runs(None, None, RECENT_RUNS)
+        .query_dispatch_runs(DispatchRunFilter {
+            active_only: true,
+            limit: Some(RECENT_RUNS),
+            ..DispatchRunFilter::default()
+        })
         .await?
         .into_iter()
-        .filter(|r| !r.state.is_terminal())
         .map(|r| r.scope_key)
         .collect();
     let project_settings = store.list_project_dispatch_settings().await?;

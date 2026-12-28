@@ -407,6 +407,66 @@ async fn a_task_from_a_signed_out_agent_goes_to_another() -> Result<()> {
     Ok(())
 }
 
+/// Fails another turn of the handout's agent, in a channel of its own, a moment later.
+async fn another_failed_turn(
+    server: &TestServer,
+    handout: &WorkQueueHandout,
+    nth: i64,
+    error: &str,
+) -> Result<()> {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Not ready, so the queue leaves it alone.
+    let elsewhere = server
+        .store
+        .create_item(CreateItem {
+            status: Some(ItemStatus::Backlog),
+            ..new_task("elsewhere", Priority::P3)
+        })
+        .await?;
+    let other = WorkQueueHandout {
+        item_id: elsewhere.id,
+        // An agent claims each message once.
+        message_seq: handout.message_seq + nth,
+        ..handout.clone()
+    };
+    turn(server, &other, Some(error)).await
+}
+
+#[tokio::test]
+async fn a_later_failure_does_not_hide_a_sign_in_failure() -> Result<()> {
+    let server = on_shift().await?;
+    task(&server, "work", Priority::P1).await?;
+    let mut config = config(true, 0);
+    config.agents.truncate(1);
+    assert_eq!(pass(&server, &config).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+
+    turn(&server, &first, Some("Please run /login")).await?;
+    another_failed_turn(&server, &first, 1, "boom").await?;
+
+    assert_eq!(pass(&server, &config).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_rate_limited_several_times_gets_work_again_after_an_hour() -> Result<()> {
+    let server = on_shift().await?;
+    task(&server, "work", Priority::P1).await?;
+    let mut config = config(true, 0);
+    config.agents.truncate(1);
+    assert_eq!(pass(&server, &config).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+
+    turn(&server, &first, Some("rate limit exceeded")).await?;
+    another_failed_turn(&server, &first, 1, "rate limit exceeded").await?;
+    another_failed_turn(&server, &first, 2, "rate limit exceeded").await?;
+
+    assert_eq!(pass(&server, &config).await?, 0);
+    let later = Timestamp::now().checked_add(61.minutes())?;
+    assert_eq!(pass_at(&server, &config, later).await?, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_handout_nobody_picks_up_goes_back() -> Result<()> {
     let server = on_shift().await?;

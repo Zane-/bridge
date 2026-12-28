@@ -7,8 +7,8 @@ use axum::http::Method;
 use bridge_core::MemberRole::{Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
 use bridge_core::access::ProjectFrom::{
-    Approval, Attachment, Autopilot, Goal, HandoffTarget, Item, Message, Milestone, Named, Run,
-    Thread, Verification,
+    Approval, Attachment, Autopilot, Goal, HandoffTarget, Item, Message, Milestone, Named, Route,
+    Run, Thread, Verification,
 };
 
 /// One row per method of every route in `routes/`.
@@ -169,8 +169,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/runs/{id}/cancel", OwnerOnly),
     (Method::POST, "/api/runs/{id}/steer", OwnerOnly),
 
-    // Dispatcher. Members' own runners are opened by the remote runner task (82582686).
-    (Method::GET, "/api/dispatch/status", OwnerOnly),
+    // Dispatcher. A member runs `bridge dispatch` for their own agents, so what it needs is open
+    // to contributors and each handler holds them to those agents. Settings, pause, the queue and
+    // route resets steer the hub and stay with the owner.
+    (Method::GET, "/api/dispatch/status", MemberProjects(Contributor)),
     (Method::GET, "/api/dispatch/models", OwnerOnly),
     (Method::GET, "/api/dispatch/config", OwnerOnly),
     (Method::PUT, "/api/dispatch/config", OwnerOnly),
@@ -180,22 +182,23 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/dispatch/projects", OwnerOnly),
     (Method::PATCH, "/api/dispatch/projects/{slug}", OwnerOnly),
     (Method::POST, "/api/dispatch/pause", OwnerOnly),
-    (Method::POST, "/api/dispatch/cursor", OwnerOnly),
-    (Method::GET, "/api/dispatch/waiters", OwnerOnly),
+    // A member's runner keeps its own cursor.
+    (Method::POST, "/api/dispatch/cursor", OwnData),
+    (Method::GET, "/api/dispatch/waiters", MemberProjects(Contributor)),
     (Method::GET, "/api/dispatch/queue", OwnerOnly),
     (Method::PUT, "/api/dispatch/queue", OwnerOnly),
     (Method::DELETE, "/api/dispatch/queue", OwnerOnly),
-    (Method::GET, "/api/dispatch/goal-autonomy", OwnerOnly),
+    (Method::GET, "/api/dispatch/goal-autonomy", Project(Named, Contributor)),
     (Method::GET, "/api/dispatch/routes", OwnerOnly),
     (Method::POST, "/api/dispatch/routes/{id}/reset", OwnerOnly),
-    (Method::POST, "/api/dispatch/routes/{id}/state", OwnerOnly),
-    (Method::POST, "/api/dispatch/claim", OwnerOnly),
+    (Method::POST, "/api/dispatch/routes/{id}/state", Project(Route, Contributor)),
+    (Method::POST, "/api/dispatch/claim", Project(Named, Contributor)),
     (Method::GET, "/api/dispatch/runs", OwnerOnly),
-    (Method::POST, "/api/dispatch/runs/retire-stale", OwnerOnly),
-    (Method::PATCH, "/api/dispatch/runs/{id}/workspace", OwnerOnly),
-    (Method::POST, "/api/dispatch/runs/{id}/complete", OwnerOnly),
-    (Method::POST, "/api/dispatch/runs/{id}/events", OwnerOnly),
-    (Method::GET, "/api/dispatch/daily-count", OwnerOnly),
+    (Method::POST, "/api/dispatch/runs/retire-stale", MemberProjects(Contributor)),
+    (Method::PATCH, "/api/dispatch/runs/{id}/workspace", Project(Run, Contributor)),
+    (Method::POST, "/api/dispatch/runs/{id}/complete", Project(Run, Contributor)),
+    (Method::POST, "/api/dispatch/runs/{id}/events", Project(Run, Contributor)),
+    (Method::GET, "/api/dispatch/daily-count", OwnData),
 ];
 
 /// The rule for a request. A route without one is closed to members.
@@ -382,8 +385,23 @@ mod tests {
 
     #[test]
     fn hub_administration_is_owner_only_and_unknown_routes_are_closed() {
+        // What `bridge dispatch` calls, and nothing else under `/api/dispatch/`.
+        let runner_routes = [
+            "GET /api/dispatch/status",
+            "POST /api/dispatch/cursor",
+            "GET /api/dispatch/waiters",
+            "GET /api/dispatch/goal-autonomy",
+            "POST /api/dispatch/routes/{id}/state",
+            "POST /api/dispatch/claim",
+            "POST /api/dispatch/runs/retire-stale",
+            "PATCH /api/dispatch/runs/{id}/workspace",
+            "POST /api/dispatch/runs/{id}/complete",
+            "POST /api/dispatch/runs/{id}/events",
+            "GET /api/dispatch/daily-count",
+        ];
         for (method, path, access) in ROUTE_ACCESS {
-            if path.starts_with("/api/dispatch/")
+            if (path.starts_with("/api/dispatch/")
+                && !runner_routes.contains(&format!("{method} {path}").as_str()))
                 || path.starts_with("/api/tokens")
                 || path.contains("/invites")
                 || path.contains("/members")

@@ -977,6 +977,18 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn get_runner_cursor(&self, agent_id: &str) -> BridgeResult<Option<i64>> {
+        let agent_id = agent_id.to_string();
+        self.with_conn(move |conn| dispatch::get_runner_cursor(conn, &agent_id))
+            .await
+    }
+
+    async fn set_runner_cursor(&self, agent_id: &str, cursor_seq: i64) -> BridgeResult<()> {
+        let agent_id = agent_id.to_string();
+        self.with_conn(move |conn| dispatch::set_runner_cursor(conn, &agent_id, cursor_seq))
+            .await
+    }
+
     async fn set_dispatch_paused(
         &self,
         paused: bool,

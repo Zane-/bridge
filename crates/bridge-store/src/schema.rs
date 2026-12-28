@@ -256,6 +256,11 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
     ON attachments (project_slug, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS runner_cursors (
+    agent_id TEXT PRIMARY KEY,
+    cursor_seq INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dispatch_control (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     paused INTEGER NOT NULL DEFAULT 0,

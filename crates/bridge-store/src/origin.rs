@@ -166,16 +166,29 @@ pub(crate) fn for_new_message(
 }
 
 /// The origin to record on a claimed run: the least of every message that triggered it, carried
-/// by the agent's own person.
+/// by the agent's own person. A message outside `project_slug` counts as unrecorded, so a claim
+/// never reads another project's records.
 pub(crate) fn for_claim(
     conn: &Connection,
     agent_id: &str,
+    project_slug: &str,
     trigger_seq: i64,
     coalesced_seqs: &[i64],
 ) -> BridgeResult<Option<Origin>> {
-    let mut least = of_message(conn, trigger_seq)?;
+    let in_project = |seq: i64| -> BridgeResult<Option<Origin>> {
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT origin_json FROM messages WHERE seq = ?1 AND project_slug = ?2",
+                params![seq, project_slug],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err("read trigger origin", &err))?;
+        decode(raw.flatten())
+    };
+    let mut least = in_project(trigger_seq)?;
     for &seq in coalesced_seqs {
-        least = Origin::least(least, of_message(conn, seq)?);
+        least = Origin::least(least, in_project(seq)?);
     }
     carried_by(conn, agent_id, least)
 }

@@ -43,6 +43,14 @@ async fn member_tokens_are_refused_on_rest_mcp_and_session_login() -> Result<()>
         .await?;
     assert_eq!(session.status(), StatusCode::FORBIDDEN);
     assert!(!session.headers().contains_key("set-cookie"));
+    // A member who sets the session cookie by hand gets no further.
+    let cookie = server
+        .client
+        .get(server.url("/api/projects"))
+        .header("cookie", format!("bridge_session={token}"))
+        .send()
+        .await?;
+    assert_eq!(cookie.status(), StatusCode::FORBIDDEN);
 
     let owner_rest = server.get("/api/projects", Some(&owner)).await?;
     assert_eq!(owner_rest.status(), StatusCode::OK);

@@ -14,8 +14,45 @@ const TOKEN_SELECT: &str = "
     FROM api_tokens
 ";
 
-/// Handles that address the hub or everyone, so no member may hold them.
-const RESERVED_HANDLES: [&str; 2] = [SYSTEM_AUTHOR_ID, "all"];
+/// Handles that address the hub or everyone, or that the GitHub sync writes, so no member may
+/// hold them.
+const RESERVED_HANDLES: [&str; 3] = [SYSTEM_AUTHOR_ID, "all", "github"];
+
+/// Every column outside `api_tokens` that stores a handle. A member may not take a handle found in
+/// any of them, or they would inherit that history or state.
+const HANDLE_COLUMNS: &[(&str, &str)] = &[
+    ("agents", "agent_id"),
+    ("approvals", "requester_id"),
+    ("approvals", "decided_by"),
+    ("approvals", "used_by"),
+    ("attachments", "uploader_id"),
+    ("autopilot_rules", "created_by"),
+    ("autopilot_rules", "target_agent"),
+    ("dispatch_agent_settings", "agent_id"),
+    ("dispatch_agent_settings", "updated_by"),
+    ("dispatch_control", "updated_by"),
+    ("dispatch_project_settings", "lead_agent"),
+    ("dispatch_project_settings", "updated_by"),
+    ("dispatch_runs", "agent_id"),
+    ("dispatch_runs", "cancel_requested_by"),
+    ("dispatch_runs", "trigger_author_id"),
+    ("forum_threads", "author_id"),
+    ("message_reads", "reader_id"),
+    ("messages", "author_id"),
+    ("milestones", "created_by"),
+    ("notification_prefs", "agent_id"),
+    ("project_channels", "created_by"),
+    ("project_skills", "created_by"),
+    ("push_devices", "agent_id"),
+    ("release_reads", "agent_id"),
+    ("resource_locks", "holder_id"),
+    ("reviews", "reviewer_id"),
+    ("session_routes", "agent_id"),
+    ("thread_follows", "agent_id"),
+    ("verification_runs", "requested_by"),
+    ("work_items", "author_id"),
+    ("work_items", "assignee_id"),
+];
 
 fn row_to_token(row: &Row<'_>) -> BridgeResult<TokenRecord> {
     let role_raw: String = row
@@ -90,12 +127,16 @@ pub(crate) fn create_member_token(
             "a member token cannot have the hub admin role".to_string(),
         ));
     }
-    if !agent_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    // The same shape `@mention` extraction accepts.
+    if !agent_id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !agent_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return Err(BridgeError::InvalidInput(
-            "a member handle may only use ASCII letters, digits, '-', '_' and '.'".to_string(),
+            "a member handle starts with an ASCII letter or digit and may only use letters, \
+             digits, '-' and '_'"
+                .to_string(),
         ));
     }
     if RESERVED_HANDLES
@@ -115,15 +156,7 @@ pub(crate) fn create_member_token(
         "SELECT 1 FROM api_tokens WHERE LOWER(agent_id) = LOWER(?1) AND member_id = ?2",
         &[agent_id, member_id],
     )?;
-    if !already_theirs
-        && exists(
-            &tx,
-            "SELECT 1 FROM api_tokens WHERE LOWER(agent_id) = LOWER(?1)
-             UNION ALL SELECT 1 FROM agents WHERE LOWER(agent_id) = LOWER(?1)
-             UNION ALL SELECT 1 FROM messages WHERE LOWER(author_id) = LOWER(?1)",
-            &[agent_id],
-        )?
-    {
+    if !already_theirs && exists(&tx, &handle_in_use_select(), &[agent_id])? {
         return Err(handle_taken(agent_id));
     }
 
@@ -131,6 +164,15 @@ pub(crate) fn create_member_token(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_member_token tx", &err))?;
     Ok(created)
+}
+
+/// Selects a row when `?1` appears in any token or [`HANDLE_COLUMNS`] column.
+fn handle_in_use_select() -> String {
+    std::iter::once(&("api_tokens", "agent_id"))
+        .chain(HANDLE_COLUMNS)
+        .map(|(table, column)| format!("SELECT 1 FROM {table} WHERE LOWER({column}) = LOWER(?1)"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
 }
 
 fn handle_taken(agent_id: &str) -> BridgeError {
@@ -289,4 +331,55 @@ pub(crate) fn revoke_token(conn: &mut Connection, token_id: &str) -> BridgeResul
         revoked_at: Some(revoked_at),
         ..existing
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::{HANDLE_COLUMNS, handle_in_use_select};
+
+    #[test]
+    fn every_schema_column_that_holds_a_handle_is_checked() {
+        const HANDLE_SUFFIXES: [&str; 11] = [
+            "_by",
+            "agent_id",
+            "author_id",
+            "reviewer_id",
+            "reader_id",
+            "holder_id",
+            "requester_id",
+            "uploader_id",
+            "assignee_id",
+            "lead_agent",
+            "target_agent",
+        ];
+
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_schema(&conn).unwrap();
+        let columns: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p
+                 WHERE m.type = 'table' AND m.name NOT LIKE '%fts%' AND m.name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        let unchecked: Vec<String> = columns
+            .iter()
+            .filter(|(_, column)| HANDLE_SUFFIXES.iter().any(|s| column.ends_with(s)))
+            .filter(|(table, column)| {
+                (table.as_str(), column.as_str()) != ("api_tokens", "agent_id")
+                    && !HANDLE_COLUMNS.contains(&(table.as_str(), column.as_str()))
+            })
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        assert_eq!(unchecked, Vec::<String>::new());
+
+        // Every listed column exists.
+        conn.prepare(&handle_in_use_select()).unwrap();
+    }
 }

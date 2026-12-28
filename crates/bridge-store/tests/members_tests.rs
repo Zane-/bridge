@@ -1,6 +1,8 @@
 //! Integration tests for collaborators: project roles, token ownership and revocation.
 
-use bridge_core::{AgentRole, BridgeError, BridgeStore, CreateToken, MemberRole, UpsertProject};
+use bridge_core::{
+    AgentRole, BridgeError, BridgeStore, CreateItem, CreateToken, MemberRole, UpsertProject,
+};
 use bridge_store::SqliteStore;
 
 fn token_input(agent_id: &str, role: AgentRole) -> CreateToken {
@@ -55,6 +57,13 @@ async fn membership_is_per_project_and_role_changes_in_place() {
         .expect("list beta");
     assert_eq!(beta.len(), 1);
     assert_eq!(beta[0].role, MemberRole::Contributor);
+    assert_eq!(
+        store
+            .list_project_memberships(Some(&format!(" {} ", sam.id)), Some(" beta "))
+            .await
+            .expect("padded filters"),
+        beta
+    );
 
     assert!(
         store
@@ -171,13 +180,24 @@ async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
             .await,
         Err(BridgeError::InvalidInput(_))
     ));
-    assert!(matches!(
-        store
-            .create_member_token(&sam.id, token_input("s\u{430}m", AgentRole::Agent))
-            .await,
-        Err(BridgeError::InvalidInput(_))
-    ));
-    for taken in ["ZANE", "bridge", "all"] {
+    for malformed in ["s\u{430}m", "s.am", "..", "-sam", "_sam"] {
+        assert!(
+            matches!(
+                store
+                    .create_member_token(&sam.id, token_input(malformed, AgentRole::Agent))
+                    .await,
+                Err(BridgeError::InvalidInput(_))
+            ),
+            "{malformed}"
+        );
+    }
+    // A handle that only ever authored a work item, with no token, profile or message.
+    let item: CreateItem = serde_json::from_value(serde_json::json!({
+        "project_slug": "alpha", "title": "Synced PR", "kind": "pr", "author_id": "riley",
+    }))
+    .expect("item input");
+    store.create_item(item).await.expect("item");
+    for taken in ["ZANE", "bridge", "all", "GitHub", "Riley"] {
         assert!(
             matches!(
                 store

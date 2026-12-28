@@ -4,7 +4,6 @@ import {
   Platform,
   Pressable,
   ScrollView,
-  Switch,
   Text,
   useWindowDimensions,
   View,
@@ -30,6 +29,7 @@ import {
   SETTINGS_MODULES,
   SettingsGroup,
   SettingsRow,
+  ThemeSegmentedControl,
   type SettingsModuleId,
 } from '@/components/settings';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -43,7 +43,7 @@ import {
 } from '@/theme';
 
 export function HubScreen() {
-  const { colors, mode, toggleMode } = useAppTheme();
+  const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
@@ -585,13 +585,20 @@ export function HubScreen() {
               showChevron
               onPress={() => setSelectedModule('notifications')}
             />
-            <SettingsRow
-              icon={mode === 'dark' ? 'moon' : 'sun'}
-              iconTone="accent"
-              title="Dark Mode"
-              subtitle={mode === 'dark' ? 'Obsidian starship palette' : 'Crisp light surface'}
-              right={<Switch value={mode === 'dark'} onValueChange={toggleMode} />}
-            />
+            <View
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: colors.borderSubtle,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.md,
+                gap: spacing.xs + 2,
+              }}
+            >
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Theme
+              </Text>
+              <ThemeSegmentedControl />
+            </View>
           </SettingsGroup>
 
           {/* Developer & Connection */}

@@ -1,4 +1,5 @@
 export type ThemeMode = 'dark' | 'light';
+export type ThemePreference = 'light' | 'dark' | 'system';
 
 export interface BridgePalette {
   mode: ThemeMode;
@@ -34,6 +35,8 @@ export interface BridgePalette {
   humanBorder: string;
   /** Code surface */
   codeBg: string;
+  /** High-contrast switch track color in the off state (always set via ios_backgroundColor too) */
+  switchTrackOff: string;
   overlay: string;
   tabBarBg: string;
   shadowCard: string;
@@ -68,6 +71,7 @@ export const darkPalette: BridgePalette = {
   humanSoft: 'rgba(56, 189, 248, 0.08)',
   humanBorder: 'rgba(56, 189, 248, 0.28)',
   codeBg: '#090d16',
+  switchTrackOff: '#334155',
   overlay: 'rgba(2, 6, 23, 0.72)',
   tabBarBg: 'rgba(11, 15, 25, 0.96)',
   shadowCard: '0 2px 10px rgba(0, 0, 0, 0.28)',
@@ -102,6 +106,7 @@ export const lightPalette: BridgePalette = {
   humanSoft: 'rgba(2, 132, 199, 0.07)',
   humanBorder: 'rgba(2, 132, 199, 0.24)',
   codeBg: '#f1f5f9',
+  switchTrackOff: '#b8c4d4',
   overlay: 'rgba(15, 23, 42, 0.45)',
   tabBarBg: 'rgba(255, 255, 255, 0.96)',
   shadowCard: '0 1px 4px rgba(15, 23, 42, 0.06)',

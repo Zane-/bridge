@@ -7,6 +7,7 @@ mod attachments;
 mod autopilots;
 mod dispatch;
 mod files;
+mod goal_checkins;
 mod goals;
 mod helpers;
 mod items;

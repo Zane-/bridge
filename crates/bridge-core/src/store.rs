@@ -592,6 +592,17 @@ pub struct DispatchRouteFilter {
     pub scope_key: Option<String>,
 }
 
+/// The session making a hub call, so the hub can work out whom it is acting for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActingSession {
+    /// Handle of the calling token.
+    pub agent_id: String,
+    /// Whether the dispatcher started the session.
+    pub dispatched: bool,
+    /// The run it says it is serving, when it can name one.
+    pub run_id: Option<String>,
+}
+
 /// Why a `worktree_edit` claim is refused when the turn's people may only talk to the agent. The
 /// dispatcher claims again as `read_review_reply`.
 pub const TALK_ONLY_CLAIM_REASON: &str = "talk_only";
@@ -2360,6 +2371,54 @@ pub trait BridgeStore: Send + Sync {
         let _ = (project_slug, pr_number);
         Err(crate::BridgeError::Storage(
             "goal_holding_pr is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records `branch` as delegated work when the session is acting for anyone but the hub owner.
+    async fn note_delegated_branch(
+        &self,
+        project_slug: &str,
+        branch: &str,
+        session: ActingSession,
+    ) -> BridgeResult<()> {
+        let _ = (project_slug, branch, session);
+        Err(crate::BridgeError::Storage(
+            "note_delegated_branch is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records that a review at this head came from a session acting for anyone but the hub owner.
+    async fn note_delegated_review(
+        &self,
+        item_id: &str,
+        head_sha: &str,
+        reviewer_id: &str,
+        session: ActingSession,
+    ) -> BridgeResult<()> {
+        let _ = (item_id, head_sha, reviewer_id, session);
+        Err(crate::BridgeError::Storage(
+            "note_delegated_review is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lowercased handles whose approval of the item at this head doesn't count for auto-merge.
+    async fn disqualified_approvers(
+        &self,
+        item_id: &str,
+        head_sha: &str,
+    ) -> BridgeResult<Vec<String>> {
+        let _ = (item_id, head_sha);
+        Err(crate::BridgeError::Storage(
+            "disqualified_approvers is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Whether any of a PR's work was done for someone other than the hub owner, so only a
+    /// human-approved card may merge it.
+    async fn is_delegated_pr(&self, project_slug: &str, pr_number: u64) -> BridgeResult<bool> {
+        let _ = (project_slug, pr_number);
+        Err(crate::BridgeError::Storage(
+            "is_delegated_pr is not implemented for this store".to_string(),
         ))
     }
 

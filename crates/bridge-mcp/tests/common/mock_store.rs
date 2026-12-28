@@ -5,9 +5,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem, CreateItem,
-    CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter, Message,
-    MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
+    AcquireLock, ActingSession, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem,
+    CreateItem, CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter,
+    Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
     ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SubmitReview, ThreadFilter,
     TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem, generate_token, now_rfc3339,
 };
@@ -160,6 +160,38 @@ impl BridgeStore for MockStore {
             .filter(|r| r.item_id == item_id)
             .cloned()
             .collect())
+    }
+
+    // The mock has no members, so nothing is ever delegated.
+    async fn note_delegated_branch(
+        &self,
+        _project_slug: &str,
+        _branch: &str,
+        _session: ActingSession,
+    ) -> BridgeResult<()> {
+        Ok(())
+    }
+
+    async fn note_delegated_review(
+        &self,
+        _item_id: &str,
+        _head_sha: &str,
+        _reviewer_id: &str,
+        _session: ActingSession,
+    ) -> BridgeResult<()> {
+        Ok(())
+    }
+
+    async fn disqualified_approvers(
+        &self,
+        _item_id: &str,
+        _head_sha: &str,
+    ) -> BridgeResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn is_delegated_pr(&self, _project_slug: &str, _pr_number: u64) -> BridgeResult<bool> {
+        Ok(false)
     }
 
     async fn review_queue(&self, f: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>> {

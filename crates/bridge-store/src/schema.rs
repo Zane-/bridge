@@ -211,6 +211,19 @@ CREATE TABLE IF NOT EXISTS delegation_grants (
     PRIMARY KEY (member_id, project_slug)
 );
 
+CREATE TABLE IF NOT EXISTS delegated_branches (
+    project_slug TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    PRIMARY KEY (project_slug, branch)
+);
+
+CREATE TABLE IF NOT EXISTS delegated_reviews (
+    item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+    head_sha TEXT NOT NULL,
+    reviewer_id TEXT NOT NULL,
+    PRIMARY KEY (item_id, head_sha, reviewer_id)
+);
+
 CREATE TABLE IF NOT EXISTS project_invites (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

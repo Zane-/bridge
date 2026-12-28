@@ -22,6 +22,9 @@
 //! Goal PRs need a card unless the hub owner turned auto-merge on for the goal: if a task tied to
 //! the PR, or its parent, was ever linked to a goal without it, or to a goal since deleted, only
 //! the card path works (see `BridgeStore::goal_holding_pr`).
+//!
+//! Delegated work needs a card too: see `BridgeStore::is_delegated_pr`. Approvals from members'
+//! agents, or from sessions acting for a member, don't count towards auto-merge.
 
 use std::collections::BTreeMap;
 
@@ -459,8 +462,18 @@ async fn refuse_goal_pr(state: &McpState, project: &str, pr_number: u64) -> Brid
     }
 }
 
-/// Reads the live PR and checks it is ready at `head_sha` and still not a goal's. The PR may name
-/// a goal task that no sync has recorded yet, so its live branch and body decide.
+/// Delegated work is the human's call.
+async fn refuse_delegated_pr(state: &McpState, project: &str, pr_number: u64) -> BridgeResult<()> {
+    if state.store.is_delegated_pr(project, pr_number).await? {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr_number} includes work done for someone other than the hub owner; raise a merge_pr approval card and pass its approval_id"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads the live PR and checks it is ready at `head_sha`, still not a goal's and not delegated
+/// work. The PR may name a task that no sync has recorded yet, so its live branch and body decide.
 async fn check_live_auto_merge(
     state: &McpState,
     project: &str,
@@ -473,7 +486,8 @@ async fn check_live_auto_merge(
         .store
         .record_pr_task_refs(project, pr_number, &live.task_refs)
         .await?;
-    refuse_goal_pr(state, project, pr_number).await
+    refuse_goal_pr(state, project, pr_number).await?;
+    refuse_delegated_pr(state, project, pr_number).await
 }
 
 /// Verifies that every `required` configured suite has a hub verification run at exactly
@@ -531,7 +545,18 @@ async fn auto_merge(
                 args.pr_number
             ))
         })?;
-    let reviews = state.store.list_reviews(&item.id).await?;
+    let mut reviews = state.store.list_reviews(&item.id).await?;
+    // Only their approvals are set aside: a change request from them still blocks.
+    let disqualified = state
+        .store
+        .disqualified_approvers(&item.id, head_sha)
+        .await?;
+    reviews.retain(|r| {
+        r.verdict != ReviewVerdict::Approved
+            || !disqualified
+                .iter()
+                .any(|handle| same_handle(handle, &r.reviewer_id))
+    });
     let approval = check_auto_merge_policy(&item, &reviews, &caller.agent_id, head_sha)?;
     let runs = if suites.is_empty() {
         Vec::new()

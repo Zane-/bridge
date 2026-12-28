@@ -6,7 +6,10 @@ mod common;
 
 use anyhow::{Context, Result};
 use bridge_connectors::CommandOutput;
-use bridge_core::AgentRole;
+use bridge_core::{
+    AgentRole, CreateToken, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
+    DISPATCHED_SESSION_HEADER, MemberRole, MessageSource, PostMessage,
+};
 use bridge_server::AuthConfig;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -560,6 +563,195 @@ async fn server_with_reviewed_goal_pr() -> Result<GoalPr> {
         task_id,
         item_id,
     })
+}
+
+/// Calls an MCP tool as the dispatched session serving `run_id`.
+async fn call_in_run(
+    srv: &TestServer,
+    token: &str,
+    (run_id, profile): (&str, &str),
+    name: &str,
+    args: Value,
+) -> Result<(bool, Value)> {
+    let body: Value = srv
+        .client
+        .post(srv.url("/mcp"))
+        .bearer_auth(token)
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .header(DISPATCHED_PROFILE_HEADER, profile)
+        .header(DISPATCHED_RUN_HEADER, run_id)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let is_error = body["result"]["isError"].as_bool().unwrap_or(false);
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .context("missing MCP text content")?;
+    Ok((is_error, serde_json::from_str(text)?))
+}
+
+/// Claims a run for `agent` started by a new message from the member `sam`.
+async fn claim_for_sam(
+    srv: &TestServer,
+    token: &str,
+    agent: &str,
+    profile: &str,
+) -> Result<String> {
+    let ask = srv
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "general".to_string(),
+            author_id: "sam".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "please".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    let outcome = srv
+        .post_expect_json(
+            "/api/dispatch/claim",
+            Some(token),
+            json!({
+                "agent_id": agent, "project_slug": "penny", "scope_key": "channel:general",
+                "reply_channel": "general", "runtime": "mock", "trigger_seq": ask.seq,
+                "trigger_source": "web", "trigger_author_id": "sam", "worker_id": "w",
+                "permission_profile": profile
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    Ok(outcome["run"]["id"].as_str().context("run id")?.to_string())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
+    let srv = TestServer::spawn(
+        AuthConfig::default(),
+        vec![
+            // The refused auto-merge reads the live PR, then the card path merges it.
+            pr_view(SHA),
+            pr_view(SHA),
+            pr_view(SHA),
+            gh_ok(String::new()),
+        ],
+    )
+    .await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await?;
+    let (_, gem) = srv.mint_token("gem-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let opus_sid = srv.mcp_initialize(&opus).await?;
+    let gem_sid = srv.mcp_initialize(&gem).await?;
+
+    let sam = srv.store.create_member("Sam").await?;
+    srv.store
+        .set_project_membership(&sam.id, "penny", MemberRole::Contributor)
+        .await?;
+    srv.store
+        .create_member_token(
+            &sam.id,
+            CreateToken {
+                name: "Sam".to_string(),
+                agent_id: "sam".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+    srv.store.set_delegation_grant(&sam.id, "penny").await?;
+
+    let (err, item) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_item_create",
+        json!({
+            "project_slug": "penny", "title": "Feature PR", "kind": "pr", "status": "in_review",
+            "pr_number": 7, "head_sha": SHA, "branch": "bridge/opus-mac/feature",
+            "author_model": "claude-opus-5-6"
+        }),
+    )
+    .await?;
+    assert!(!err, "item create: {item}");
+    let item_id = item["id"].as_str().context("item id")?.to_string();
+    let on = srv
+        .patch_json(
+            "/api/dispatch/projects/penny",
+            Some(&admin),
+            json!({ "auto_merge": true }),
+        )
+        .await?;
+    assert_eq!(on.status(), StatusCode::OK);
+
+    let review = json!({
+        "item_id": item_id, "head_sha": SHA, "verdict": "approved", "summary": "lgtm",
+        "reviewer_model": "gemini-3-pro"
+    });
+    let auto_args = json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA });
+
+    // An approval given in a turn a member started does not count.
+    // Read-only turns cannot submit reviews at all, so this is one with the member's work grant.
+    let reviewing = claim_for_sam(&srv, &neon, "neon-mac", "worktree_edit").await?;
+    let (err, body) = call_in_run(
+        &srv,
+        &neon,
+        (&reviewing, "worktree_edit"),
+        "bridge_review_submit",
+        review.clone(),
+    )
+    .await?;
+    assert!(!err, "review: {body}");
+    let (err, body) = call(&srv, &opus, &opus_sid, "bridge_pr_merge", auto_args.clone()).await?;
+    assert!(
+        err && body.to_string().contains("no cross-model approval"),
+        "{body}"
+    );
+
+    // An approval from the owner's own session does, but a member's turn then pushes the branch.
+    let (err, body) = call(&srv, &gem, &gem_sid, "bridge_review_submit", review).await?;
+    assert!(!err, "review: {body}");
+    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit").await?;
+    // The test project has no checkout to push from; the hub records the branch first.
+    call_in_run(
+        &srv,
+        &opus,
+        (&work, "worktree_edit"),
+        "bridge_git_push",
+        json!({ "project": "penny", "branch": "bridge/opus-mac/feature" }),
+    )
+    .await?;
+    let (err, body) = call(&srv, &opus, &opus_sid, "bridge_pr_merge", auto_args).await?;
+    assert!(
+        err && body
+            .to_string()
+            .contains("work done for someone other than the hub owner"),
+        "{body}"
+    );
+
+    let target = format!("acme/penny PR #7 @ {}", &SHA[..12]);
+    let card = approved_merge_card(&srv, &opus, &admin, &target).await?;
+    let (err, merged) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_pr_merge",
+        json!({ "approval_id": card, "pr_number": 7, "head_sha": SHA }),
+    )
+    .await?;
+    assert!(!err, "an approved card merges delegated work: {merged}");
+    assert_eq!(merged["merged"], true);
+    Ok(())
 }
 
 #[tokio::test]

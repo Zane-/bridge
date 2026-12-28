@@ -48,6 +48,11 @@ pub(crate) async fn handle_review_submit(
         .await?
         .ok_or_else(|| BridgeError::NotFound(format!("work item '{item_id}'")))?;
 
+    // Recorded first, so the approval is never countable without it.
+    state
+        .store
+        .note_delegated_review(&item.id, &head_sha, &reviewer_id, caller.session())
+        .await?;
     let mut review = state
         .store
         .submit_review(SubmitReview {

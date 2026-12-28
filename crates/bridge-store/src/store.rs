@@ -7,22 +7,23 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRunStats, ApprovalFilter,
-    ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore, ChatSearchHit,
-    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CompleteDispatchRun,
-    CreateApproval, CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread,
-    CreateToken, CreatedInvite, CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
-    DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunFilter, ForumThread, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
-    MAX_TYPING_TTL_SECS, Member, MemberRole, Message, MessageReadEvent, MessageSource, Milestone,
-    NotificationPreferences, Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
-    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
-    SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339,
-    now_utc, rfc3339_after_secs_from,
+    AcquireLock, ActingSession, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRunStats,
+    ApprovalFilter, ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult, BridgeStore,
+    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
+    CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
+    CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
+    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
+    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent,
+    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
+    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
+    Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite,
+    ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
+    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
+    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
+    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
+    UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -1714,6 +1715,48 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<Option<String>> {
         let project_slug = project_slug.to_string();
         self.with_conn(move |conn| goals::goal_holding_pr(conn, &project_slug, pr_number))
+            .await
+    }
+
+    async fn note_delegated_branch(
+        &self,
+        project_slug: &str,
+        branch: &str,
+        session: ActingSession,
+    ) -> BridgeResult<()> {
+        let (slug, branch) = (project_slug.to_string(), branch.to_string());
+        self.with_conn(move |conn| delegation::note_branch(conn, &slug, &branch, &session))
+            .await
+    }
+
+    async fn note_delegated_review(
+        &self,
+        item_id: &str,
+        head_sha: &str,
+        reviewer_id: &str,
+        session: ActingSession,
+    ) -> BridgeResult<()> {
+        let (item_id, head_sha) = (item_id.to_string(), head_sha.to_string());
+        let reviewer_id = reviewer_id.to_string();
+        self.with_conn(move |conn| {
+            delegation::note_review(conn, &item_id, &head_sha, &reviewer_id, &session)
+        })
+        .await
+    }
+
+    async fn disqualified_approvers(
+        &self,
+        item_id: &str,
+        head_sha: &str,
+    ) -> BridgeResult<Vec<String>> {
+        let (item_id, head_sha) = (item_id.to_string(), head_sha.to_string());
+        self.with_conn(move |conn| delegation::disqualified_approvers(conn, &item_id, &head_sha))
+            .await
+    }
+
+    async fn is_delegated_pr(&self, project_slug: &str, pr_number: u64) -> BridgeResult<bool> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| delegation::delegated_pr(conn, &slug, pr_number))
             .await
     }
 

@@ -3,13 +3,18 @@
 //! Anyone on a project can talk to an agent. Work (an edit session) needs a grant from the agent's
 //! owner, per person and per project. Only the hub owner can grant so far, so a member's agents
 //! take work from that member alone.
+//!
+//! Work done for anyone but the hub owner never auto-merges. The hub records it where it happens:
+//! at claim time on the run, and at its own git and review tools.
 
-use bridge_core::{BridgeError, BridgeResult, DelegationGrant, Origin, now_rfc3339};
+use bridge_core::{
+    ActingSession, BridgeError, BridgeResult, DelegationGrant, MessageSource, Origin, now_rfc3339,
+};
 use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
 use crate::helpers::map_sqlite_err;
 use crate::members::require_active_member;
-use crate::origin::member_of;
+use crate::origin::{for_new_message, member_of};
 
 const GRANT_SELECT: &str = "SELECT member_id, project_slug, created_at FROM delegation_grants";
 
@@ -45,6 +50,138 @@ fn granted(conn: &Connection, member_id: &str, project_slug: &str) -> BridgeResu
     )? && can_contribute(conn, member_id, project_slug)?)
 }
 
+/// Whether the hub has ever had a member. Without one there is nobody to restrict.
+fn has_members(conn: &Connection) -> BridgeResult<bool> {
+    exists(
+        conn,
+        "SELECT 1 FROM api_tokens WHERE member_id IS NOT NULL",
+        [],
+    )
+}
+
+/// Whether the session is acting for anyone but the hub owner, or for nobody on record.
+fn for_others(conn: &Connection, session: &ActingSession) -> BridgeResult<bool> {
+    if !has_members(conn)? {
+        return Ok(false);
+    }
+    let source = if session.dispatched {
+        MessageSource::Dispatched
+    } else {
+        MessageSource::Mcp
+    };
+    let origin = for_new_message(conn, &session.agent_id, source, session.run_id.as_deref())?;
+    Ok(origin.is_none_or(|origin| !origin.is_owner_only()))
+}
+
+/// Remembers a branch that a session acting for others created, pushed or opened a PR from.
+pub(crate) fn note_branch(
+    conn: &Connection,
+    project_slug: &str,
+    branch: &str,
+    session: &ActingSession,
+) -> BridgeResult<()> {
+    if for_others(conn, session)? {
+        conn.execute(
+            "INSERT OR IGNORE INTO delegated_branches (project_slug, branch) VALUES (?1, ?2)",
+            params![project_slug, branch],
+        )
+        .map_err(|err| map_sqlite_err("record delegated branch", &err))?;
+    }
+    Ok(())
+}
+
+/// Remembers that a review at this head came from a session acting for others.
+pub(crate) fn note_review(
+    conn: &Connection,
+    item_id: &str,
+    head_sha: &str,
+    reviewer_id: &str,
+    session: &ActingSession,
+) -> BridgeResult<()> {
+    if for_others(conn, session)? {
+        conn.execute(
+            "INSERT OR IGNORE INTO delegated_reviews (item_id, head_sha, reviewer_id)
+             VALUES (?1, LOWER(?2), ?3)",
+            params![item_id, head_sha, reviewer_id],
+        )
+        .map_err(|err| map_sqlite_err("record delegated review", &err))?;
+    }
+    Ok(())
+}
+
+/// Lowercased handles whose approval of the item at this head doesn't count for auto-merge:
+/// members' own, and any that reviewed it from a session acting for others.
+pub(crate) fn disqualified_approvers(
+    conn: &Connection,
+    item_id: &str,
+    head_sha: &str,
+) -> BridgeResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT LOWER(reviewer_id) FROM delegated_reviews
+             WHERE item_id = ?1 AND head_sha = LOWER(?2)
+             UNION
+             SELECT LOWER(r.reviewer_id) FROM reviews r
+             JOIN api_tokens t ON LOWER(t.agent_id) = LOWER(r.reviewer_id)
+             WHERE r.item_id = ?1 AND t.member_id IS NOT NULL",
+        )
+        .map_err(|err| map_sqlite_err("prepare disqualified_approvers", &err))?;
+    stmt.query_map(params![item_id, head_sha], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list disqualified approvers", &err))
+}
+
+/// Whether any of a PR's work was done for someone other than the hub owner.
+///
+/// That is: a member's handle authored it, a session acting for others handled its branch, or an
+/// edit run a member started worked on that branch, the PR or one of its tasks. A PR with no branch
+/// on record can't be checked, so it counts.
+pub(crate) fn delegated_pr(
+    conn: &Connection,
+    project_slug: &str,
+    pr_number: u64,
+) -> BridgeResult<bool> {
+    if !has_members(conn)? {
+        return Ok(false);
+    }
+    let pr_number = i64::try_from(pr_number)
+        .map_err(|_| BridgeError::InvalidInput("pr_number is out of range".to_string()))?;
+    let args = params![project_slug, pr_number];
+    let has_branch = exists(
+        conn,
+        "SELECT 1 FROM work_items
+         WHERE project_slug = ?1 AND pr_number = ?2 AND TRIM(COALESCE(branch, '')) <> ''",
+        args,
+    )?;
+    if !has_branch {
+        return Ok(true);
+    }
+    exists(
+        conn,
+        "WITH own AS (
+             SELECT branch, author_id FROM work_items WHERE project_slug = ?1 AND pr_number = ?2
+         ),
+         tasks AS (
+             SELECT id FROM work_items WHERE project_slug = ?1 AND pr_number = ?2
+             UNION SELECT item_id FROM pr_task_refs WHERE project_slug = ?1 AND pr_number = ?2
+         )
+         SELECT 1 FROM own
+         JOIN api_tokens t ON LOWER(t.agent_id) = LOWER(own.author_id)
+         WHERE t.member_id IS NOT NULL
+         UNION ALL
+         SELECT 1 FROM delegated_branches
+         WHERE project_slug = ?1 AND branch IN (SELECT branch FROM own)
+         UNION ALL
+         SELECT 1 FROM dispatch_runs
+         WHERE project_slug = ?1 AND permission_profile = 'worktree_edit'
+           AND json_array_length(origin_json, '$.member_ids') > 0
+           AND (worktree_branch IN (SELECT branch FROM own)
+                OR scope_key = 'pr:' || ?2
+                OR scope_key IN (SELECT 'item:' || id FROM tasks))",
+        args,
+    )
+}
+
 /// Whether work with this origin may run as an edit session for `agent_id` on the project.
 ///
 /// A hub that has never had a member has nobody to restrict. Otherwise an unrecorded origin is
@@ -55,12 +192,7 @@ pub(crate) fn may_work(
     project_slug: &str,
     origin: Option<&Origin>,
 ) -> BridgeResult<bool> {
-    let has_members = exists(
-        conn,
-        "SELECT 1 FROM api_tokens WHERE member_id IS NOT NULL",
-        [],
-    )?;
-    if !has_members {
+    if !has_members(conn)? {
         return Ok(true);
     }
     let Some(origin) = origin else {

@@ -92,13 +92,18 @@ fn ended_at(run: &DispatchRun) -> &str {
 /// The turn that ran for this handout, if any: still going, or else the last to finish.
 fn turn_for<'a>(runs: &'a [DispatchRun], handout: &WorkQueueHandout) -> Option<&'a DispatchRun> {
     let scope = item_scope(&handout.item_id);
-    let since = || {
-        runs.iter()
-            .filter(|r| r.scope_key == scope && r.started_at >= handout.created_at)
+    // By message, not by time: a turn for an earlier message can start after the handout. A
+    // batch is claimed under its newest message, so a later seq carries this one too.
+    let covering = || {
+        runs.iter().filter(|r| {
+            r.project_slug == handout.project_slug
+                && r.scope_key == scope
+                && r.trigger_seq >= handout.message_seq
+        })
     };
-    since()
+    covering()
         .find(|r| !r.state.is_terminal())
-        .or_else(|| since().max_by_key(|r| ended_at(r)))
+        .or_else(|| covering().max_by_key(|r| ended_at(r)))
 }
 
 /// Ends the handouts whose turn is over, or never happened.
@@ -162,7 +167,10 @@ async fn unstarted(
 ) -> BridgeResult<Option<Ending>> {
     let still_held = store.get_item(&handout.item_id).await?.is_some_and(|item| {
         item.status == ItemStatus::InProgress
-            && item.assignee_id.as_deref() == Some(handout.agent_id.as_str())
+            && item.pr_number.is_none()
+            && item
+                .assignee_id
+                .is_some_and(|holder| holder.eq_ignore_ascii_case(&handout.agent_id))
     });
     if !still_held {
         return Ok(Some((HandoutState::Finished, None, false)));
@@ -274,7 +282,7 @@ async fn available_workers(
         }
         let waiting = handouts
             .iter()
-            .filter(|h| h.state == HandoutState::Open && h.agent_id == agent_id)
+            .filter(|h| h.state == HandoutState::Open && h.agent_id.eq_ignore_ascii_case(&agent_id))
             .filter(|h| turn_for(&runs, h).is_none())
             .count();
         let running = runs.iter().filter(|r| !r.state.is_terminal()).count();
@@ -293,7 +301,7 @@ async fn available_workers(
         workers.push(Worker {
             handed: handouts
                 .iter()
-                .filter(|h| h.shift_id == shift.id && h.agent_id == agent_id)
+                .filter(|h| h.shift_id == shift.id && h.agent_id.eq_ignore_ascii_case(&agent_id))
                 .count(),
             agent_id,
             free,

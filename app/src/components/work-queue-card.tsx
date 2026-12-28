@@ -3,7 +3,7 @@ import { Pressable, Text, View } from 'react-native';
 
 import { formatDurationRemaining, formatExactTimestamp } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
-import { radius, spacing, typography, useAppTheme } from '@/theme';
+import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { WorkQueueStatus } from '@/types/bridge';
 
 const SHIFT_HOURS = [2, 4, 8, 12];
@@ -54,7 +54,7 @@ export function WorkQueueCard() {
       disabled={saving}
       onPress={onPress}
       style={({ pressed }) => ({
-        minHeight: 32,
+        minHeight: MIN_TOUCH_TARGET,
         justifyContent: 'center',
         paddingHorizontal: spacing.md,
         borderRadius: radius.full,

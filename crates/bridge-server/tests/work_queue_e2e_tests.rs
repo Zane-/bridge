@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use bridge_core::{
     AgentRole, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateItem, DispatchRunState,
     HandoutState, ItemKind, ItemStatus, MessageSource, PermissionProfile, PostMessage, Priority,
-    ReadMessagesFilter, SessionState, UpsertProject, WorkItem, WorkQueueHandout, format_timestamp,
+    ReadMessagesFilter, SessionState, UpdateItem, UpsertProject, WorkItem, WorkQueueHandout,
+    format_timestamp,
 };
 use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
 use bridge_server::AuthConfig;
@@ -161,6 +162,101 @@ async fn turn(server: &TestServer, handout: &WorkQueueHandout, error: Option<&st
             usage: None,
         })
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_for_an_earlier_message_does_not_settle_the_handout() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    let earlier = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: format!("item:{}", work.id),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "a question".to_string(),
+            mentions: vec![],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 1);
+    let handout = handouts(&server).await?.remove(0);
+
+    // The turn for the earlier message starts after the handout.
+    let before = WorkQueueHandout {
+        message_seq: earlier.seq,
+        ..handout.clone()
+    };
+    turn(&server, &before, Some("boom")).await?;
+    pass(&server, &config).await?;
+
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    assert_eq!(
+        item(&server, &work.id).await?.assignee_id,
+        Some(handout.agent_id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_turn_keeps_the_claim_on_a_task_with_a_pull_request() -> Result<()> {
+    let server = on_shift().await?;
+    let own = task(&server, "has its own", Priority::P0).await?;
+    let split = task(&server, "has one in a subtask", Priority::P1).await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 2);
+
+    server
+        .store
+        .update_item(
+            &own.id,
+            UpdateItem {
+                pr_number: Some(7),
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    server
+        .store
+        .create_item(CreateItem {
+            kind: ItemKind::Pr,
+            status: Some(ItemStatus::InReview),
+            parent_id: Some(split.id.clone()),
+            pr_number: Some(8),
+            ..new_task("child PR", Priority::P1)
+        })
+        .await?;
+    for handout in handouts(&server).await? {
+        turn(&server, &handout, Some("boom")).await?;
+    }
+    pass(&server, &config).await?;
+
+    for work in [own, split] {
+        let kept = item(&server, &work.id).await?;
+        assert_eq!(kept.status, ItemStatus::InProgress, "{}", kept.title);
+        assert!(kept.assignee_id.is_some(), "{}", kept.title);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_turn_with_nothing_to_show_puts_the_task_back() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 1);
+
+    turn(&server, &handouts(&server).await?[0], Some("boom")).await?;
+
+    assert_eq!(pass(&server, &config).await?, 0, "it had its turn");
+    let back = item(&server, &work.id).await?;
+    assert_eq!(back.status, ItemStatus::Ready);
+    assert_eq!(back.assignee_id, None);
     Ok(())
 }
 

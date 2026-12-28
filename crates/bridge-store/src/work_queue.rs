@@ -12,6 +12,7 @@ use bridge_core::{
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::delegation::has_members;
 use crate::dispatch::get_dispatch_control;
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
 use crate::items::fetch_item_by_id;
@@ -202,12 +203,13 @@ pub(crate) fn hand_out(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin hand_out_task tx", &err))?;
 
-    // Checked again here: the owner may have stopped the shift or paused dispatch since planning.
+    // Checked again here: since planning, the owner may have stopped the shift or paused
+    // dispatch, or a member may have joined.
     let Some(shift) = get_shift(&tx)?.filter(|s| s.id == input.shift_id && s.is_active(&now_str))
     else {
         return Ok(None);
     };
-    if get_dispatch_control(&tx)?.paused {
+    if get_dispatch_control(&tx)?.paused || has_members(&tx)? {
         return Ok(None);
     }
     let Some(mut item) = fetch_item_by_id(&tx, &input.item_id)? else {
@@ -314,12 +316,17 @@ pub(crate) fn close_handout(
     if let Some((item_id, agent_id)) = held
         && input.release
     {
+        // A task with a PR, its own or a subtask's or one that names it, has work to keep.
         let changed = tx
             .execute(
                 "UPDATE work_items
                  SET status = 'ready', assignee_id = NULL, claimed_at = NULL,
                      lease_expires_at = NULL, lease_note = NULL, updated_at = ?1
-                 WHERE id = ?2 AND assignee_id = ?3 AND status = 'in_progress'",
+                 WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE AND status = 'in_progress'
+                   AND pr_number IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM pr_task_refs WHERE item_id = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?2
+                                   AND status NOT IN ('merged', 'closed'))",
                 params![now, item_id, agent_id],
             )
             .map_err(|err| map_sqlite_err("release handed out work item", &err))?;

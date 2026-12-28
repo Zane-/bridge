@@ -293,7 +293,8 @@ impl DiscordBridge {
             | HubEvent::AutopilotDeleted { .. }
             | HubEvent::GoalUpdated { .. }
             | HubEvent::GoalDeleted { .. }
-            | HubEvent::GoalEvidenceRecorded { .. } => Ok(None),
+            | HubEvent::GoalEvidenceRecorded { .. }
+            | HubEvent::DispatchControlUpdated(_) => Ok(None),
         }
     }
 

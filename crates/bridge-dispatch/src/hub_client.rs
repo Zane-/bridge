@@ -520,6 +520,27 @@ impl HubClient {
             .await;
     }
 
+    /// Persists the dispatcher's processed high-water message cursor via `POST /api/dispatch/cursor`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn set_dispatch_cursor(&self, cursor_seq: i64) -> Result<DispatchControl> {
+        let resp = self
+            .http
+            .post(format!("{}/api/dispatch/cursor", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({ "cursor_seq": cursor_seq }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("POST /api/dispatch/cursor")?;
+        ensure_ok(resp, "POST /api/dispatch/cursor")
+            .await?
+            .json::<DispatchControl>()
+            .await
+            .context("decode POST /api/dispatch/cursor")
+    }
+
     /// Streams live [`HubEvent`] notifications from `GET /api/events` into `tx` until the stream
     /// closes or errors.
     ///

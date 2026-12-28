@@ -226,13 +226,14 @@ fn fetch_route_by_key(
 pub(crate) fn get_dispatch_control(conn: &Connection) -> BridgeResult<DispatchControl> {
     let row = conn
         .query_row(
-            "SELECT paused, updated_at, updated_by FROM dispatch_control WHERE id = 1",
+            "SELECT paused, updated_at, updated_by, cursor_seq FROM dispatch_control WHERE id = 1",
             [],
             |row| {
                 Ok(DispatchControl {
                     paused: row.get::<_, i64>(0)? != 0,
                     updated_at: row.get(1)?,
                     updated_by: row.get(2)?,
+                    cursor_seq: row.get(3)?,
                 })
             },
         )
@@ -242,6 +243,7 @@ pub(crate) fn get_dispatch_control(conn: &Connection) -> BridgeResult<DispatchCo
         paused: false,
         updated_at: now_rfc3339(),
         updated_by: None,
+        cursor_seq: None,
     }))
 }
 
@@ -253,8 +255,8 @@ pub(crate) fn set_dispatch_paused(
     let actor = require_non_empty("updated_by", updated_by)?.to_string();
     let now = now_rfc3339();
     conn.execute(
-        "INSERT INTO dispatch_control (id, paused, updated_at, updated_by)
-         VALUES (1, ?1, ?2, ?3)
+        "INSERT INTO dispatch_control (id, paused, updated_at, updated_by, cursor_seq)
+         VALUES (1, ?1, ?2, ?3, NULL)
          ON CONFLICT(id) DO UPDATE SET
             paused = excluded.paused,
             updated_at = excluded.updated_at,
@@ -262,11 +264,28 @@ pub(crate) fn set_dispatch_paused(
         params![i64::from(paused), now, actor],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_control", &err))?;
-    Ok(DispatchControl {
-        paused,
-        updated_at: now,
-        updated_by: Some(actor),
-    })
+    get_dispatch_control(conn)
+}
+
+pub(crate) fn set_dispatch_cursor(
+    conn: &mut Connection,
+    cursor_seq: i64,
+) -> BridgeResult<DispatchControl> {
+    if cursor_seq < 0 {
+        return Err(BridgeError::InvalidInput(
+            "cursor_seq must be non-negative".to_string(),
+        ));
+    }
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO dispatch_control (id, paused, updated_at, updated_by, cursor_seq)
+         VALUES (1, 0, ?1, NULL, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+            cursor_seq = excluded.cursor_seq",
+        params![now, cursor_seq],
+    )
+    .map_err(|err| map_sqlite_err("upsert dispatch_control cursor", &err))?;
+    get_dispatch_control(conn)
 }
 
 fn row_to_agent_settings(row: &Row<'_>) -> BridgeResult<AgentDispatchSettings> {

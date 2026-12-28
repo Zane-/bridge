@@ -14,6 +14,7 @@ import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { CreateTaskModal } from '@/components/create-task-modal';
+import { GoalsView } from '@/components/goals-view';
 import { Icon } from '@/components/icon';
 import { MilestoneEditorModal } from '@/components/milestone-editor-modal';
 import { RoadmapView } from '@/components/roadmap-view';
@@ -74,7 +75,8 @@ export function BoardScreen() {
     refreshAll,
   } = useBridgeStore();
 
-  const [viewMode, setViewMode] = useState<'tasks' | 'board' | 'milestones'>('tasks');
+  const [viewMode, setViewMode] = useState<'tasks' | 'board' | 'milestones' | 'goals'>('tasks');
+  const [goalsResetNonce, setGoalsResetNonce] = useState(0);
   const [manualSegment, setManualSegment] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [assignRunItem, setAssignRunItem] = useState<WorkItem | null>(null);
@@ -371,13 +373,16 @@ export function BoardScreen() {
     <View
       style={{
         flexDirection: 'row',
+        flexWrap: isDesktop ? 'nowrap' : 'wrap',
         alignItems: 'center',
         backgroundColor: colors.surfaceMuted,
-        borderRadius: radius.full,
+        borderRadius: isDesktop ? radius.full : radius.md,
         borderWidth: 1,
         borderColor: colors.border,
         padding: 3,
+        gap: isDesktop ? 2 : 3,
         flex: isDesktop ? undefined : 1,
+        width: isDesktop ? undefined : '100%',
       }}
     >
       {(
@@ -389,6 +394,7 @@ export function BoardScreen() {
             label:
               activeMilestonesCount > 0 ? `Milestones (${activeMilestonesCount})` : 'Milestones',
           },
+          { key: 'goals', label: 'Goals' },
         ] as const
       ).map((tab) => {
         const active = viewMode === tab.key;
@@ -397,14 +403,21 @@ export function BoardScreen() {
             key={tab.key}
             accessibilityRole="tab"
             accessibilityState={{ selected: active }}
-            onPress={() => setViewMode(tab.key)}
+            onPress={() => {
+              if (tab.key === 'goals' && viewMode === 'goals') {
+                setGoalsResetNonce((n) => n + 1);
+              }
+              setViewMode(tab.key);
+            }}
             style={({ pressed }) => ({
-              flex: isDesktop ? undefined : 1,
+              flexGrow: isDesktop ? undefined : 1,
+              flexBasis: isDesktop ? undefined : '46%',
+              minWidth: isDesktop ? undefined : 0,
               alignItems: 'center',
               justifyContent: 'center',
               paddingHorizontal: spacing.md,
-              paddingVertical: 6,
-              borderRadius: radius.full,
+              paddingVertical: isDesktop ? 6 : 7,
+              borderRadius: isDesktop ? radius.full : radius.sm,
               backgroundColor: active ? colors.surface : 'transparent',
               borderWidth: active ? 1 : 0,
               borderColor: active ? colors.border : 'transparent',
@@ -500,7 +513,7 @@ export function BoardScreen() {
               {`${projectItems.length} item${projectItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
             </Text>
           </View>
-          {viewMode !== 'tasks' ? newTaskButton : null}
+          {viewMode !== 'tasks' && viewMode !== 'goals' ? newTaskButton : null}
         </View>
         {viewMode === 'tasks' ? (
           <TasksView
@@ -517,6 +530,12 @@ export function BoardScreen() {
             onNewMilestone={openNewMilestone}
             onEditMilestone={openEditMilestone}
             onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
+          />
+        ) : viewMode === 'goals' ? (
+          <GoalsView
+            projectSlug={activeProjectSlug ?? ''}
+            canWrite={canWrite}
+            resetNonce={goalsResetNonce}
           />
         ) : (
         <ScrollView
@@ -685,6 +704,12 @@ export function BoardScreen() {
           onNewMilestone={openNewMilestone}
           onEditMilestone={openEditMilestone}
           onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
+        />
+      ) : viewMode === 'goals' ? (
+        <GoalsView
+          projectSlug={activeProjectSlug ?? ''}
+          canWrite={canWrite}
+          resetNonce={goalsResetNonce}
         />
       ) : (
       <BridgeRefreshScrollView

@@ -30,7 +30,16 @@ import type {
   FileKind,
   ForumThread,
   GithubRepoOptionsResponse,
+  Goal,
+  GoalEvidence,
+  GoalEvidenceSource,
+  GoalLink,
+  GoalLinkKind,
+  GoalStatus,
   HandoffPacket,
+  CreateGoalInput,
+  UpdateGoalInput,
+  RecordGoalEvidenceInput,
   ItemDiffResponse,
   ItemKind,
   ItemStatus,
@@ -462,6 +471,54 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<{ deleted: boolean; milestone_id: string; unscheduled_items: number }>(
         'DELETE',
         `/api/milestones/${encodeURIComponent(id)}`,
+      ),
+
+    listGoals: (projectSlug: string, status?: GoalStatus) =>
+      request<Goal[]>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/goals${buildQuery({ status })}`,
+      ),
+
+    getGoal: (id: string) => request<Goal>('GET', `/api/goals/${encodeURIComponent(id)}`),
+
+    createGoal: (projectSlug: string, payload: CreateGoalInput) =>
+      request<Goal>('POST', `/api/projects/${encodeURIComponent(projectSlug)}/goals`, payload),
+
+    updateGoal: (id: string, patch: UpdateGoalInput) =>
+      request<Goal>('PATCH', `/api/goals/${encodeURIComponent(id)}`, patch),
+
+    deleteGoal: (id: string) =>
+      request<{ deleted: boolean; goal_id: string; project_slug: string }>(
+        'DELETE',
+        `/api/goals/${encodeURIComponent(id)}`,
+      ),
+
+    listGoalLinks: (id: string) =>
+      request<GoalLink[]>('GET', `/api/goals/${encodeURIComponent(id)}/links`),
+
+    addGoalLink: (id: string, payload: { target_kind: GoalLinkKind; target_id: string }) =>
+      request<GoalLink>('POST', `/api/goals/${encodeURIComponent(id)}/links`, payload),
+
+    removeGoalLink: (id: string, targetKind: GoalLinkKind, targetId: string) =>
+      request<{ goal_id: string; target_kind: GoalLinkKind; target_id: string; removed: boolean }>(
+        'DELETE',
+        `/api/goals/${encodeURIComponent(id)}/links/${encodeURIComponent(targetKind)}/${encodeURIComponent(targetId)}`,
+      ),
+
+    listGoalEvidence: (id: string, params?: { source?: GoalEvidenceSource; limit?: number }) =>
+      request<GoalEvidence[]>(
+        'GET',
+        `/api/goals/${encodeURIComponent(id)}/evidence${buildQuery({
+          source: params?.source,
+          limit: params?.limit,
+        })}`,
+      ),
+
+    recordGoalEvidence: (id: string, payload: RecordGoalEvidenceInput) =>
+      request<{ evidence: GoalEvidence; goal: Goal }>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/evidence`,
+        payload,
       ),
 
     getHandoff: (params: {

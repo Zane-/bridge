@@ -29,6 +29,7 @@ mod schema;
 mod search;
 mod skills;
 mod store;
+mod task_sync;
 mod threads;
 mod tokens;
 mod verifications;

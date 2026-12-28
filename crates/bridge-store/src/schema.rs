@@ -510,11 +510,21 @@ CREATE TABLE IF NOT EXISTS milestones (
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    external_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_milestones_project_order
     ON milestones (project_slug, sort_order ASC, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS task_sync_state (
+    project_slug TEXT PRIMARY KEY NOT NULL,
+    commit_sha TEXT,
+    synced_at TEXT,
+    report_json TEXT,
+    last_error TEXT,
+    last_error_at TEXT
+);
 
 CREATE TABLE IF NOT EXISTS verification_runs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -740,6 +750,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_goal_checkin_columns(conn)?;
     ensure_invite_columns(conn)?;
     ensure_member_columns(conn)?;
+    ensure_milestone_columns(conn)?;
     ensure_search_fts(conn)?;
     ensure_shared_projects(conn)?;
     Ok(())
@@ -754,6 +765,22 @@ fn ensure_member_columns(conn: &Connection) -> BridgeResult<()> {
         )
         .map_err(|err| map_sqlite_err("add members.daily_turn_limit", &err))?;
     }
+    Ok(())
+}
+
+/// Ensures `milestones` tables written before task sync can record which milestone in the project's
+/// task files each one mirrors. The index is created here because older tables lack the column.
+fn ensure_milestone_columns(conn: &Connection) -> BridgeResult<()> {
+    if !table_columns(conn, "milestones")?.contains("external_id") {
+        conn.execute("ALTER TABLE milestones ADD COLUMN external_id TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate milestones.external_id", &err))?;
+    }
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_milestones_project_external
+             ON milestones (project_slug, external_id) WHERE external_id IS NOT NULL",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("create idx_milestones_project_external", &err))?;
     Ok(())
 }
 

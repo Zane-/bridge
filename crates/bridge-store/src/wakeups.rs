@@ -67,12 +67,15 @@ pub(crate) fn all_blockers_resolved(tx: &Connection, item: &WorkItem) -> BridgeR
     Ok(true)
 }
 
+/// Whom to ping about `item`: its claim holder, or else its author. The author of a mirrored item
+/// only imported it, so nobody is pinged about one that isn't claimed.
 fn wakeup_owner(item: &WorkItem) -> Option<String> {
+    let author = (!item.external_readonly).then_some(item.author_id.as_str());
     item.assignee_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| Some(item.author_id.trim()).filter(|s| !s.is_empty()))
+        .or_else(|| author.map(str::trim).filter(|s| !s.is_empty()))
         .filter(|owner| !owner.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID))
         .map(ToString::to_string)
 }

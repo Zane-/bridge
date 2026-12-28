@@ -2452,3 +2452,114 @@ fn skills_prompt_injection_respects_mode_and_budget() {
     assert!(prompt.contains("Verify security invariants and test coverage."));
     assert!(!prompt.contains("Run cargo fmt and clippy."));
 }
+
+#[test]
+fn hub_system_work_wakeups_escalate_to_worktree_edit_only_when_allowed() {
+    use bridge_core::{SkillMode, TurnPhase};
+    use bridge_dispatch::{
+        infer_turn_skill_mode, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let make_sys_msg = |ext_ref: Option<&str>, body: &str| {
+        let mut msg = sample_msg(
+            200,
+            "bridge",
+            "item:df31d0d9-11bd-46e3-91d7-49bef2caf3ae",
+            "bridge",
+            Some(AgentRole::Agent),
+            MessageSource::System,
+            body,
+            vec!["neon-mac"],
+        );
+        msg.external_ref = ext_ref.map(ToString::to_string);
+        msg
+    };
+
+    let changes_requested = make_sys_msg(
+        Some("autopilot-work:rule-1:creq:rev-1"),
+        "@neon-mac [Autopilot: Wake Author on Changes Requested] Changes requested on PR #86 (untrusted title: \"cross-review badge count\") @ 8284e2d9.",
+    );
+    let blocker_unblocked = make_sys_msg(
+        Some("wakeup:item-1:blocker-1"),
+        "@neon-mac [Unblocked] Goal UI follow-up",
+    );
+    let review_wakeup = make_sys_msg(
+        Some("autopilot:rule-2:pr:item-1:abc123"),
+        "@neon-mac [Autopilot: Wake Opposite Reviewer] Ready for review",
+    );
+    let health_wakeup = make_sys_msg(
+        Some("autopilot-health:rule-3:sched:1"),
+        "@neon-mac [Autopilot: Daily Health Check]",
+    );
+    let untagged_system = make_sys_msg(None, "@neon-mac arbitrary system note");
+
+    assert!(is_bridge_system_work_wakeup(&changes_requested));
+    assert!(is_bridge_system_work_wakeup(&blocker_unblocked));
+    assert!(!is_bridge_system_work_wakeup(&review_wakeup));
+    assert!(!is_bridge_system_work_wakeup(&health_wakeup));
+    assert!(!is_bridge_system_work_wakeup(&untagged_system));
+
+    // With allow_agent_worktree_edit = true, work wakeups escalate to WorktreeEdit while
+    // review/health/untagged system wakeups remain strictly ReadReviewReply.
+    for work_msg in [&changes_requested, &blocker_unblocked] {
+        assert_eq!(
+            resolve_turn_permission_profile_for_message(
+                PermissionProfile::WorktreeEdit,
+                PermissionProfile::WorktreeEdit,
+                false,
+                work_msg,
+                true,
+            ),
+            PermissionProfile::WorktreeEdit
+        );
+        // When allow_agent_worktree_edit = false, even work wakeups stay read-only.
+        assert_eq!(
+            resolve_turn_permission_profile_for_message(
+                PermissionProfile::WorktreeEdit,
+                PermissionProfile::WorktreeEdit,
+                false,
+                work_msg,
+                false,
+            ),
+            PermissionProfile::ReadReviewReply
+        );
+    }
+
+    for readonly_sys in [&review_wakeup, &health_wakeup, &untagged_system] {
+        assert_eq!(
+            resolve_turn_permission_profile_for_message(
+                PermissionProfile::WorktreeEdit,
+                PermissionProfile::WorktreeEdit,
+                false,
+                readonly_sys,
+                true,
+            ),
+            PermissionProfile::ReadReviewReply
+        );
+    }
+
+    // Even if an untrusted PR title contains "cross-review", a worktree_edit work wakeup still
+    // classifies as Implement / Build rather than Review.
+    let item_scope = resolve_scope(&changes_requested.channel, &changes_requested.body);
+    assert_eq!(
+        resolve_turn_phase(
+            &changes_requested,
+            &item_scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false,
+        ),
+        TurnPhase::Implement
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &changes_requested,
+            &item_scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false,
+        ),
+        SkillMode::Build
+    );
+}

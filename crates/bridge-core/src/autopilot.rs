@@ -44,6 +44,12 @@ pub const MAX_AUTOPILOT_DESCRIPTION_CHARS: usize = 400;
 pub const MAX_AUTOPILOT_PROMPT_CHARS: usize = 1000;
 /// Maximum audit run entries retained per autopilot rule.
 pub const MAX_AUTOPILOT_RUNS_PER_RULE: usize = 200;
+/// Hub-controlled `external_ref` prefix attached to read-only autopilot wakeup messages.
+pub const AUTOPILOT_EXTERNAL_REF_PREFIX: &str = "autopilot:";
+/// Hub-controlled `external_ref` prefix attached to internal autopilot **work** wakeups
+/// (authenticated Bridge `changes_requested` reviews and hub `verification_failed` runs) that may
+/// escalate to `worktree_edit` when the project enables `allow_agent_worktree_edit`.
+pub const AUTOPILOT_WORK_EXTERNAL_REF_PREFIX: &str = "autopilot-work:";
 /// Hub-controlled `external_ref` prefix attached to messages posted by
 /// [`AutopilotAction::HealthCheck`] so the dispatcher can reliably select
 /// [`crate::SkillMode::HealthCheck`] without scanning untrusted message body text.

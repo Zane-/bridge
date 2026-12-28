@@ -6,6 +6,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -46,9 +47,11 @@ impl Drop for TempRepo {
 
 /// Creates a git repo with one commit containing `marker.txt` and returns `(repo, sha)`.
 fn temp_repo(tag: &str) -> Result<(TempRepo, String)> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "bridge-verify-e2e-{tag}-{}-{}",
+        "bridge-verify-e2e-{tag}-{}-{}-{}",
         std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
@@ -244,11 +247,16 @@ async fn verify_runs_admin_suites_at_exact_sha_and_gates_auto_merge() -> Result<
     assert_eq!(run_for(&runs, "content")["requested_by"], "opus-mac");
 
     // The throwaway worktree is removed (cleanup runs right after the last suite finishes).
+    // `git worktree list` can transiently fail with `Invalid path '.../.git/worktrees'` while
+    // concurrent `git worktree remove --force` deletes the last entry and prunes `.git/worktrees`,
+    // so retry transient errors inside the bounded cleanup poll loop.
     let mut worktrees = String::new();
     for _ in 0..100 {
-        worktrees = git(&repo.0, &["worktree", "list"])?;
-        if worktrees.lines().count() == 1 {
-            break;
+        if let Ok(list) = git(&repo.0, &["worktree", "list"]) {
+            worktrees = list;
+            if worktrees.lines().count() == 1 {
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

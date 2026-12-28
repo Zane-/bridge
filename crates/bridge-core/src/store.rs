@@ -2482,6 +2482,18 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// The projects a dispatched session is held to because the hub owner didn't start its turn,
+    /// or `None` when it may reach every project.
+    async fn session_projects(
+        &self,
+        session: ActingSession,
+    ) -> BridgeResult<Option<std::collections::BTreeSet<String>>> {
+        let _ = session;
+        Err(crate::BridgeError::Storage(
+            "session_projects is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Records `branch` as delegated work when the session is acting for anyone but the hub owner.
     async fn note_delegated_branch(
         &self,

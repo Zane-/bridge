@@ -9,8 +9,10 @@ import {
 import { ActiveRunPill } from '@/components/active-run-pill';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { Icon } from '@/components/icon';
+import { ListFilterHeader } from '@/components/list-filter-header';
 import { formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
@@ -117,7 +119,8 @@ export function RoadmapView({
     showToast,
   } = useBridgeStore();
 
-  const [showArchived, setShowArchived] = useState(false);
+  const [query, setQuery] = useState('');
+  const [statusFilters, setStatusFilters] = useState<string[]>(['open']);
   const [showDoneUnscheduled, setShowDoneUnscheduled] = useState(false);
   const [collapsedById, setCollapsedById] = useState<Record<string, boolean>>({});
   const [schedulingItemId, setSchedulingItemId] = useState<string | null>(null);
@@ -130,19 +133,6 @@ export function RoadmapView({
       (m) => !activeProjectSlug || m.project_slug === activeProjectSlug,
     );
   }, [milestones, activeProjectSlug]);
-
-  const archivedCount = useMemo(
-    () => projectMilestones.filter((m) => m.status === 'archived').length,
-    [projectMilestones],
-  );
-
-  const visibleMilestones = useMemo(
-    () =>
-      showArchived
-        ? projectMilestones
-        : projectMilestones.filter((m) => m.status !== 'archived'),
-    [projectMilestones, showArchived],
-  );
 
   const itemStatusById = useMemo(() => {
     const map = new Map<string, WorkItem['status']>();
@@ -172,11 +162,63 @@ export function RoadmapView({
     return map;
   }, [projectItems]);
 
+  const trimmedQuery = query.trim().toLowerCase();
+
+  const queryMatchedMilestones = useMemo(() => {
+    if (!trimmedQuery) return projectMilestones;
+    return projectMilestones.filter((m) => {
+      if (
+        m.title.toLowerCase().includes(trimmedQuery) ||
+        (m.description ?? '').toLowerCase().includes(trimmedQuery) ||
+        m.status.toLowerCase().includes(trimmedQuery)
+      ) {
+        return true;
+      }
+      const scheduled = itemsByMilestone.get(m.id) ?? [];
+      return scheduled.some(
+        (it) =>
+          it.title.toLowerCase().includes(trimmedQuery) ||
+          (it.pr_number ? `#${it.pr_number}`.includes(trimmedQuery) : false),
+      );
+    });
+  }, [itemsByMilestone, projectMilestones, trimmedQuery]);
+
+  const milestoneCounts = useMemo(() => {
+    let open = 0;
+    let active = 0;
+    let planned = 0;
+    let completed = 0;
+    let archived = 0;
+    for (const m of queryMatchedMilestones) {
+      if (m.status !== 'archived') open += 1;
+      if (m.status === 'active') active += 1;
+      else if (m.status === 'planned') planned += 1;
+      else if (m.status === 'completed') completed += 1;
+      else if (m.status === 'archived') archived += 1;
+    }
+    return { open, all: queryMatchedMilestones.length, active, planned, completed, archived };
+  }, [queryMatchedMilestones]);
+
+  const visibleMilestones = useMemo(() => {
+    if (statusFilters.includes('all') || statusFilters.length === 0) {
+      return queryMatchedMilestones;
+    }
+    if (statusFilters.includes('open')) {
+      return queryMatchedMilestones.filter((m) => m.status !== 'archived');
+    }
+    return queryMatchedMilestones.filter((m) => statusFilters.includes(m.status));
+  }, [queryMatchedMilestones, statusFilters]);
+
   const unscheduledItems = useMemo(() => {
     const all = projectItems.filter((i) => !i.milestone_id);
-    const filtered = showDoneUnscheduled ? all : all.filter((i) => !isDoneStatus(i.status));
-    return filtered;
-  }, [projectItems, showDoneUnscheduled]);
+    const base = showDoneUnscheduled ? all : all.filter((i) => !isDoneStatus(i.status));
+    if (!trimmedQuery) return base;
+    return base.filter(
+      (i) =>
+        i.title.toLowerCase().includes(trimmedQuery) ||
+        (i.pr_number ? `#${i.pr_number}`.includes(trimmedQuery) : false),
+    );
+  }, [projectItems, showDoneUnscheduled, trimmedQuery]);
 
   const totalUnscheduledDone = useMemo(
     () => projectItems.filter((i) => !i.milestone_id && isDoneStatus(i.status)).length,
@@ -196,6 +238,32 @@ export function RoadmapView({
     }
     return { activeCount, total, done, blocked };
   }, [visibleMilestones]);
+
+  const milestoneFilterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'status',
+        label: 'Status',
+        multi: true,
+        selected: statusFilters,
+        defaultValue: ['open'],
+        catchAllIds: ['open', 'all'],
+        onChange: setStatusFilters,
+        options: [
+          { id: 'open', label: 'Current', count: milestoneCounts.open, icon: 'layers', tone: 'neutral' },
+          { id: 'all', label: 'All (incl. Archived)', count: milestoneCounts.all, icon: 'sparkles', tone: 'neutral' },
+          { id: 'active', label: 'Active', count: milestoneCounts.active, icon: 'now', tone: 'accent' },
+          { id: 'planned', label: 'Planned', count: milestoneCounts.planned, icon: 'clock', tone: 'neutral' },
+          { id: 'completed', label: 'Completed', count: milestoneCounts.completed, icon: 'check-circle', tone: 'success' },
+          { id: 'archived', label: 'Archived', count: milestoneCounts.archived, icon: 'archive', tone: 'warning' },
+        ],
+      },
+    ],
+    [milestoneCounts, statusFilters],
+  );
+
+  const hasActiveFilter =
+    Boolean(trimmedQuery) || !(statusFilters.length === 1 && statusFilters[0] === 'open');
 
   const findAgent = (id?: string | null) =>
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
@@ -451,164 +519,146 @@ export function RoadmapView({
     );
   };
 
-  return (
-    <BridgeRefreshScrollView
-      contentInsetAdjustmentBehavior="automatic"
-      refreshing={loading}
-      onRefresh={() => refreshAll()}
-      contentContainerStyle={{
-        padding: spacing.lg,
-        paddingBottom: spacing.xxl + 32,
-        gap: spacing.md,
-        maxWidth: 960,
-        width: '100%',
-        alignSelf: 'center',
-      }}
+  const summaryReadout = (
+    <Text
+      numberOfLines={1}
+      style={[typography.caption, typography.tabular, { color: colors.textMuted, flexShrink: 1 }]}
     >
-      {/* Summary & controls strip */}
-      <View
-        style={{
-          backgroundColor: colors.surface,
-          borderRadius: radius.lg,
-          borderCurve: 'continuous',
-          borderWidth: 1,
-          borderColor: colors.border,
-          padding: spacing.md,
-          gap: spacing.sm,
+      {`${visibleMilestones.length} milestone${visibleMilestones.length === 1 ? '' : 's'}`}
+      {summary.total > 0 ? ` · ${summary.done}/${summary.total} shipped` : ''}
+      {summary.blocked > 0 ? (
+        <Text style={{ color: colors.danger, fontWeight: '600' }}>
+          {` · ${summary.blocked} blocked`}
+        </Text>
+      ) : null}
+    </Text>
+  );
+
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      {/* Merged Search + Filter Header directly below the Work tab switcher */}
+      <ListFilterHeader
+        query={query}
+        onChangeQuery={setQuery}
+        placeholder="Search milestones, tasks…"
+        clearLabel="Clear milestone search"
+        filterSections={milestoneFilterSections}
+        summary={summaryReadout}
+        rightAction={
+          canWrite ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="New Milestone"
+              onPress={onNewMilestone}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                minHeight: 38,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.full,
+                backgroundColor: colors.accent,
+                opacity: pressed ? 0.8 : 1,
+                flexShrink: 0,
+              })}
+            >
+              <Icon name="plus" size={14} color={colors.onAccent} />
+              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                New Milestone
+              </Text>
+            </Pressable>
+          ) : null
+        }
+      />
+
+      <BridgeRefreshScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        refreshing={loading}
+        onRefresh={() => refreshAll()}
+        contentContainerStyle={{
+          padding: spacing.lg,
+          paddingBottom: spacing.xxl + 32,
+          gap: spacing.md,
+          maxWidth: 960,
+          width: '100%',
+          alignSelf: 'center',
         }}
       >
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: spacing.sm,
-          }}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <Badge
-              label={`${visibleMilestones.length} milestone${visibleMilestones.length === 1 ? '' : 's'}`}
-              tone="neutral"
+        {/* Empty roadmap state */}
+        {visibleMilestones.length === 0 ? (
+          <View
+            style={{
+              backgroundColor: colors.surface,
+              borderRadius: radius.lg,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: spacing.xxl,
+              alignItems: 'center',
+              gap: spacing.sm,
+            }}
+          >
+            <Icon
+              name={hasActiveFilter ? 'search' : 'sparkles'}
+              size={28}
+              color={hasActiveFilter ? colors.textMuted : colors.accent}
             />
-            {summary.activeCount > 0 ? (
-              <Badge label={`${summary.activeCount} active`} tone="accent" />
-            ) : null}
-            {summary.total > 0 ? (
-              <Badge
-                label={`${summary.done}/${summary.total} shipped`}
-                tone={summary.done === summary.total ? 'success' : 'neutral'}
-                mono
-              />
-            ) : null}
-            {summary.blocked > 0 ? (
-              <Badge label={`${summary.blocked} blocked`} tone="danger" icon="alert" />
-            ) : null}
-          </View>
-
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            {archivedCount > 0 ? (
+            <Text style={[typography.headline, { color: colors.text }]}>
+              {hasActiveFilter ? 'No matching milestones' : 'No milestones yet'}
+            </Text>
+            <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center', maxWidth: 420 }]}>
+              {trimmedQuery
+                ? `No milestones or scheduled tasks match "${query.trim()}".`
+                : hasActiveFilter
+                  ? 'Reset the status filter above to see every milestone.'
+                  : 'Group work items into milestones to track release progress, target dates, and open blockers in one view.'}
+            </Text>
+            {hasActiveFilter ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => setShowArchived((v) => !v)}
+                onPress={() => {
+                  setQuery('');
+                  setStatusFilters(['open']);
+                }}
                 style={({ pressed }) => ({
-                  paddingHorizontal: spacing.sm + 2,
-                  paddingVertical: 6,
+                  marginTop: spacing.xs,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 7,
                   borderRadius: radius.full,
-                  backgroundColor: showArchived ? colors.accentSoft : colors.surfaceRaised,
+                  backgroundColor: colors.accentSoft,
                   borderWidth: 1,
-                  borderColor: showArchived ? colors.accentBorder : colors.border,
+                  borderColor: colors.accentBorder,
                   opacity: pressed ? 0.78 : 1,
                 })}
               >
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: showArchived ? colors.accent : colors.textSecondary,
-                      fontWeight: '600',
-                    },
-                  ]}
-                >
-                  {showArchived ? `Hide archived (${archivedCount})` : `Archived (${archivedCount})`}
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                  Clear search &amp; filters
                 </Text>
               </Pressable>
-            ) : null}
-            {canWrite ? (
+            ) : canWrite ? (
               <Pressable
                 accessibilityRole="button"
                 onPress={onNewMilestone}
                 style={({ pressed }) => ({
+                  marginTop: spacing.xs,
                   flexDirection: 'row',
                   alignItems: 'center',
-                  gap: 5,
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: 7,
+                  gap: 6,
+                  paddingHorizontal: spacing.lg,
+                  paddingVertical: 10,
                   borderRadius: radius.full,
                   backgroundColor: colors.accent,
                   opacity: pressed ? 0.82 : 1,
                 })}
               >
-                <Icon name="plus" size={14} color={colors.onAccent} />
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: colors.onAccent, fontWeight: '700' },
-                  ]}
-                >
-                  New Milestone
+                <Icon name="plus" size={15} color={colors.onAccent} />
+                <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+                  Create First Milestone
                 </Text>
               </Pressable>
             ) : null}
           </View>
-        </View>
-      </View>
-
-      {/* Empty roadmap state */}
-      {visibleMilestones.length === 0 ? (
-        <View
-          style={{
-            backgroundColor: colors.surface,
-            borderRadius: radius.lg,
-            borderCurve: 'continuous',
-            borderWidth: 1,
-            borderColor: colors.border,
-            padding: spacing.xxl,
-            alignItems: 'center',
-            gap: spacing.sm,
-          }}
-        >
-          <Icon name="sparkles" size={28} color={colors.accent} />
-          <Text style={[typography.headline, { color: colors.text }]}>
-            No milestones yet
-          </Text>
-          <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center', maxWidth: 420 }]}>
-            Group work items into milestones to track release progress, target dates, and open blockers in one view.
-          </Text>
-          {canWrite ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={onNewMilestone}
-              style={({ pressed }) => ({
-                marginTop: spacing.xs,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                paddingHorizontal: spacing.lg,
-                paddingVertical: 10,
-                borderRadius: radius.full,
-                backgroundColor: colors.accent,
-                opacity: pressed ? 0.82 : 1,
-              })}
-            >
-              <Icon name="plus" size={15} color={colors.onAccent} />
-              <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
-                Create First Milestone
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : (
+        ) : (
         /* Milestone timeline cards */
         <View style={{ gap: spacing.md }}>
           {visibleMilestones.map((m, idx) => {
@@ -927,6 +977,7 @@ export function RoadmapView({
           </View>
         )}
       </View>
-    </BridgeRefreshScrollView>
+      </BridgeRefreshScrollView>
+    </View>
   );
 }

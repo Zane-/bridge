@@ -14,7 +14,6 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { BridgeTextInput } from '@/components/bridge-text-input';
 import {
   formatFileRefLabel,
   isPdfFile,
@@ -26,12 +25,10 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import type { FileKind, FileRef, ProjectFile } from '@/types/bridge';
 
 import { Badge } from './badge';
-import {
-  BridgeFilterDropdown,
-  type BridgeFilterSection,
-} from './bridge-filter-dropdown';
+import type { BridgeFilterSection } from './bridge-filter-dropdown';
 import { BridgeLoader } from './bridge-loader';
 import { Icon, type IconName } from './icon';
+import { ListFilterHeader } from './list-filter-header';
 import { ModalHeader } from './modal-header';
 import { RelativeTime } from './relative-time';
 import { RichText } from './rich-text';
@@ -1371,136 +1368,63 @@ export function FilesViewModal({
           }
         />
 
-        {/* Search bar + server-backed kind tabs */}
-        <View
-          style={{
-            backgroundColor: colors.surface,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.border,
-            paddingHorizontal: spacing.lg,
-            paddingVertical: spacing.sm,
-            gap: spacing.sm,
-          }}
-        >
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: spacing.sm,
-              backgroundColor: colors.canvas,
-              borderRadius: radius.md,
-              borderCurve: 'continuous',
-              borderWidth: 1,
-              borderColor: colors.border,
-              paddingHorizontal: spacing.md,
-              minHeight: 40,
-            }}
-          >
-            <Icon name="search" size={15} color={colors.textMuted} />
-            <BridgeTextInput
-              value={query}
-              onChangeText={(nextText) =>
-                setScopeFilters((prev) => ({
-                  scopeKey,
-                  query: nextText,
-                  debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
-                  kind: prev.scopeKey === scopeKey ? prev.kind : 'all',
-                  archived: prev.scopeKey === scopeKey ? prev.archived : false,
-                }))
-              }
-              placeholder={
-                channel
-                  ? 'Filter thread files, mockups, or notes…'
-                  : 'Search project files, mockups, uploaders, notes…'
-              }
-              placeholderTextColor={colors.textMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              clearButtonMode="while-editing"
-              style={[
-                typography.body,
-                {
-                  flex: 1,
-                  alignSelf: 'stretch',
-                  color: colors.text,
-                  fontSize: 14,
-                  paddingVertical: 0,
-                },
-              ]}
-            />
-            {query.length > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Clear search"
-                onPress={() =>
+        {/* Shared Search + Category Filter Header */}
+        <ListFilterHeader
+          query={query}
+          onChangeQuery={(nextText) =>
+            setScopeFilters((prev) => ({
+              scopeKey,
+              query: nextText,
+              debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
+              kind: prev.scopeKey === scopeKey ? prev.kind : 'all',
+              archived: prev.scopeKey === scopeKey ? prev.archived : false,
+            }))
+          }
+          placeholder={
+            channel
+              ? 'Filter thread files, mockups, or notes…'
+              : 'Search project files, mockups, uploaders, notes…'
+          }
+          clearLabel="Clear file search"
+          summary={`${total} ${total === 1 ? 'file' : 'files'}`}
+          filterSections={
+            [
+              {
+                id: 'category',
+                label: 'Category',
+                multi: false,
+                selected: [showArchived ? 'archived' : kind],
+                defaultValue: ['all'],
+                onChange: (next) => {
+                  const chosen = next[0] ?? 'all';
                   setScopeFilters((prev) => ({
                     scopeKey,
-                    query: '',
-                    debouncedQuery: '',
-                    kind: prev.scopeKey === scopeKey ? prev.kind : 'all',
-                    archived: prev.scopeKey === scopeKey ? prev.archived : false,
-                  }))
-                }
-                style={{ padding: 4 }}
-              >
-                <Icon name="close" size={14} color={colors.textMuted} />
-              </Pressable>
-            ) : null}
-          </View>
-
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: spacing.sm,
-            }}
-          >
-            <BridgeFilterDropdown
-              compact
-              sections={
-                [
+                    query: prev.scopeKey === scopeKey ? prev.query : '',
+                    debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
+                    kind: chosen === 'archived' ? 'all' : (chosen as KindFilter),
+                    archived: chosen === 'archived',
+                  }));
+                },
+                options: [
+                  ...KIND_META.map((cat) => ({
+                    id: cat.key,
+                    label: cat.label,
+                    count: tabCounts[cat.key],
+                    icon: cat.icon,
+                    tone: cat.tone,
+                  })),
                   {
-                    id: 'category',
-                    label: 'Category',
-                    multi: false,
-                    selected: [showArchived ? 'archived' : kind],
-                    defaultValue: ['all'],
-                    onChange: (next) => {
-                      const chosen = next[0] ?? 'all';
-                      setScopeFilters((prev) => ({
-                        scopeKey,
-                        query: prev.scopeKey === scopeKey ? prev.query : '',
-                        debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
-                        kind: chosen === 'archived' ? 'all' : (chosen as KindFilter),
-                        archived: chosen === 'archived',
-                      }));
-                    },
-                    options: [
-                      ...KIND_META.map((cat) => ({
-                        id: cat.key,
-                        label: cat.label,
-                        count: tabCounts[cat.key],
-                        icon: cat.icon,
-                        tone: cat.tone,
-                      })),
-                      {
-                        id: 'archived',
-                        label: 'Archived',
-                        count: archivedTotal,
-                        icon: 'archive',
-                        tone: 'warning',
-                      },
-                    ],
+                    id: 'archived',
+                    label: 'Archived',
+                    count: archivedTotal,
+                    icon: 'archive',
+                    tone: 'warning',
                   },
-                ] satisfies BridgeFilterSection[]
-              }
-            />
-            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-              {`${total} ${total === 1 ? 'file' : 'files'}`}
-            </Text>
-          </View>
-        </View>
+                ],
+              },
+            ] satisfies BridgeFilterSection[]
+          }
+        />
 
         {/* Body */}
         <ScrollView

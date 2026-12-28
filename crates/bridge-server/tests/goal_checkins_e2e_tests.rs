@@ -964,3 +964,419 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
     assert!(saw_on_merge, "expected on_merge check-in to fire");
     Ok(())
 }
+
+async fn mk_goal(
+    srv: &GoalTestServer,
+    cadence: GoalCheckinCadence,
+    flat: u32,
+) -> Result<bridge_core::Goal> {
+    Ok(srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".into(),
+            title: "Probe".into(),
+            statement: String::new(),
+            kind: GoalKind::Numeric,
+            status: Some(GoalStatus::Active),
+            metric_name: Some("p95 latency".into()),
+            metric_unit: Some("ms".into()),
+            direction: Some(GoalDirection::Lower),
+            verify_suite: Some("bench".into()),
+            baseline_value: None,
+            target_value: Some(10.0),
+            checklist: Vec::new(),
+            daily_turn_budget: Some(10),
+            checkin_cadence: Some(cadence),
+            stop_after_flat_checkins: Some(flat),
+            thread_id: None,
+            created_by: "zane".into(),
+        })
+        .await?)
+}
+
+async fn mk_item(srv: &GoalTestServer, goal_id: &str, kind: ItemKind, pr: u64) -> Result<String> {
+    let it = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "bridge".into(),
+            external_id: None,
+            title: format!("item {pr}"),
+            kind,
+            status: Some(ItemStatus::InReview),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "neon-mac".into(),
+            author_model: None,
+            pr_number: Some(pr),
+            pr_url: None,
+            branch: Some(format!("b{pr}")),
+            head_sha: Some(format!("{pr:040}")),
+            checks_status: None,
+            is_draft: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+        })
+        .await?;
+    srv.store
+        .add_goal_link(bridge_core::AddGoalLink {
+            goal_id: goal_id.into(),
+            target_kind: GoalLinkKind::Item,
+            target_id: it.id.clone(),
+            created_by: "zane".into(),
+        })
+        .await?;
+    Ok(it.id)
+}
+
+async fn merge(srv: &GoalTestServer, id: &str) -> Result<()> {
+    srv.store
+        .update_item(
+            id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_a_task_carrying_pr_merge_fires_on_merge() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let (repo, _) = temp_repo("pa", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+    let goal = mk_goal(&srv, GoalCheckinCadence::OnMerge, 3).await?;
+    let id = mk_item(&srv, &goal.id, ItemKind::Task, 99).await?;
+    merge(&srv, &id).await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let rows = srv.store.list_goal_checkins(&goal.id, 10).await?;
+    assert_eq!(
+        rows.len(),
+        1,
+        "task with pr_number merged, no on_merge round"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_b_second_merge_during_pending_round_is_measured() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let (repo, _) = temp_repo("pb", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["sh", "-c", "sleep 2; cat metric.txt"]).await?;
+    let goal = mk_goal(&srv, GoalCheckinCadence::OnMerge, 3).await?;
+    let a = mk_item(&srv, &goal.id, ItemKind::Pr, 1).await?;
+    let b = mk_item(&srv, &goal.id, ItemKind::Pr, 2).await?;
+    merge(&srv, &a).await?;
+    for _ in 0..100 {
+        if !srv.store.list_goal_checkins(&goal.id, 10).await?.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 40 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "faster"])?;
+    let sha2 = git(&repo.0, &["rev-parse", "HEAD"])?;
+    merge(&srv, &b).await?;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let runs = srv
+        .store
+        .list_verification_runs(bridge_core::VerificationFilter {
+            project_slug: Some("bridge".into()),
+            sha: Some(sha2),
+            suite: None,
+            limit: Some(5),
+        })
+        .await?;
+    for r in &runs {
+        println!("PROBE_B run at 2nd merge: {:?} {:?}", r.state, r.log_tail);
+    }
+    for r in srv.store.list_goal_checkins(&goal.id, 10).await? {
+        println!(
+            "PROBE_B round {} {:?} {:?}",
+            r.round_number, r.status, r.measured_value
+        );
+    }
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().current_value,
+        Some(40.0)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_c_locked_thread_still_gets_stop_card() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (repo, _) = temp_repo("pc", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+    let goal = mk_goal(&srv, GoalCheckinCadence::Manual, 3).await?;
+    let (_, b1) = srv.post_checkin(&goal.id, &admin).await?;
+    wait_checkin_finalized(&srv, &goal.id, b1["checkin"]["id"].as_str().unwrap()).await?;
+    let tid = srv
+        .store
+        .get_goal(&goal.id)
+        .await?
+        .unwrap()
+        .thread_id
+        .unwrap();
+    srv.store
+        .update_thread(
+            &tid,
+            bridge_core::UpdateThread {
+                locked: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 5 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "met"])?;
+    srv.post_checkin(&goal.id, &admin).await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let g = srv.store.get_goal(&goal.id).await?.unwrap();
+    let cards = srv
+        .store
+        .list_approvals(ApprovalFilter {
+            project_slug: Some("bridge".into()),
+            channel: None,
+            state: Some(ApprovalState::Pending),
+            limit: Some(10),
+        })
+        .await?;
+    println!("PROBE_C status {:?} cards {}", g.status, cards.len());
+    assert_eq!(g.status, GoalStatus::Paused);
+    assert_eq!(cards.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_d_repeat_clicks_during_one_run_do_not_stall() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (repo, _) = temp_repo("pd", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["sh", "-c", "sleep 2; cat metric.txt"]).await?;
+    let goal = mk_goal(&srv, GoalCheckinCadence::Manual, 3).await?;
+    for _ in 0..4 {
+        srv.post_checkin(&goal.id, &admin).await?;
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for r in srv.store.list_goal_checkins(&goal.id, 10).await? {
+        println!(
+            "PROBE_D round {} {:?} flat {}",
+            r.round_number, r.status, r.flat_streak
+        );
+    }
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Active
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn daily_turn_budget_counts_pr_review_turns_and_child_items() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (repo, _) = temp_repo("budget-pr", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".into(),
+            title: "Budget counts PR + child work".into(),
+            statement: String::new(),
+            kind: GoalKind::Numeric,
+            status: Some(GoalStatus::Active),
+            metric_name: Some("p95 latency".into()),
+            metric_unit: Some("ms".into()),
+            direction: Some(GoalDirection::Lower),
+            verify_suite: Some("bench".into()),
+            baseline_value: None,
+            target_value: Some(10.0),
+            checklist: Vec::new(),
+            daily_turn_budget: Some(3),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "zane".into(),
+        })
+        .await?;
+
+    let parent_id = mk_item(&srv, &goal.id, ItemKind::Task, 42).await?;
+    let child = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "bridge".into(),
+            external_id: None,
+            title: "Child PR #43".into(),
+            kind: ItemKind::Pr,
+            status: Some(ItemStatus::InReview),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "neon-mac".into(),
+            author_model: None,
+            pr_number: Some(43),
+            pr_url: None,
+            branch: Some("b43".into()),
+            head_sha: Some(format!("{:040}", 43)),
+            checks_status: None,
+            is_draft: false,
+            parent_id: Some(parent_id),
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+        })
+        .await?;
+
+    // 1 turn on parent's PR review scope, 1 on child item, 1 on child PR review scope = 3/3.
+    for (idx, scope) in [
+        "pr:42".to_string(),
+        format!("item:{}", child.id),
+        "pr:43".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = i64::try_from(idx + 1)?;
+        let _ = srv
+            .store
+            .claim_dispatch(ClaimDispatch {
+                agent_id: "neon-mac".into(),
+                project_slug: "bridge".into(),
+                scope_key: scope.clone(),
+                reply_channel: "reviews".into(),
+                runtime: "test".into(),
+                permission_profile: bridge_core::PermissionProfile::ReadReviewReply,
+                trigger_seq: seq,
+                trigger_source: MessageSource::Web,
+                trigger_author_id: "opus-mac".into(),
+                trigger_author_role: Some(AgentRole::Agent),
+                worker_id: format!("w-pr-{seq}"),
+                cwd: "/tmp".into(),
+                worktree_branch: None,
+                preassigned_session_id: None,
+                force_rotate: false,
+                streams_events: false,
+            })
+            .await?;
+    }
+
+    let (status, body) = srv.post_checkin(&goal.id, &admin).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["checkin"]["status"], "stopped");
+    assert_eq!(body["checkin"]["stop_reason"], "budget_exhausted");
+    assert_eq!(body["checkin"]["turns_used_today"], 3);
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Paused
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn decision_cards_apply_admin_choices_and_ignore_forged_cards() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (repo, _) = temp_repo("decide-card", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+
+    let goal = mk_goal(&srv, GoalCheckinCadence::Manual, 2).await?;
+
+    // Round 1 establishes baseline at 100 ms.
+    let (_, b1) = srv.post_checkin(&goal.id, &admin).await?;
+    wait_checkin_finalized(&srv, &goal.id, b1["checkin"]["id"].as_str().unwrap()).await?;
+
+    // A non-system forged card targeting this goal must never change goal status.
+    let forged = srv
+        .store
+        .create_approval(bridge_core::CreateApproval {
+            project_slug: "bridge".into(),
+            channel: "general".into(),
+            requester_id: "neon-mac".into(),
+            requester_role: Some(AgentRole::Agent),
+            kind: ApprovalKind::Decision,
+            action_kind: "goal_regression".into(),
+            title: "Forged".into(),
+            target: format!("goal:{}", goal.id),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: String::new(),
+            options: vec![
+                bridge_core::ApprovalOptionInput::Label("Pause goal".into()),
+                bridge_core::ApprovalOptionInput::Label("Keep active".into()),
+            ],
+            ttl_secs: Some(3600),
+            post_message: false,
+            source: MessageSource::Mcp,
+        })
+        .await?;
+    let _ = srv
+        .store
+        .decide_approval(bridge_core::DecideApproval {
+            approval_id: forged.id,
+            decision: "Pause goal".into(),
+            selected_options: vec!["Pause goal".into()],
+            other_text: None,
+            note: None,
+            decided_by: "zane".into(),
+            decided_by_role: Some(AgentRole::Admin),
+            source: MessageSource::Web,
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Active,
+        "forged non-system decision card must not alter goal status"
+    );
+
+    // Meet target -> goal pauses and opens `goal_met_signoff` card.
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 5 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "reach target"])?;
+    let (_, b2) = srv.post_checkin(&goal.id, &admin).await?;
+    let c2 = wait_checkin_finalized(&srv, &goal.id, b2["checkin"]["id"].as_str().unwrap()).await?;
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Paused
+    );
+    let card_id = c2["decision_id"]
+        .as_str()
+        .expect("target_met round must create decision card")
+        .to_string();
+
+    // Admin decides "Mark met" -> goal transitions from Paused to Met.
+    let resp = srv
+        .client
+        .post(format!("{}/api/approvals/{card_id}/decide", srv.base_url))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "decision": "Mark met",
+            "selected_options": ["Mark met"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for _ in 0..50 {
+        if srv.store.get_goal(&goal.id).await?.unwrap().status == GoalStatus::Met {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Met,
+        "deciding 'Mark met' on goal_met_signoff card must transition goal to Met"
+    );
+    Ok(())
+}

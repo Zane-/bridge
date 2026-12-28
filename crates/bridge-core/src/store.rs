@@ -2270,6 +2270,14 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Lists finalized (`completed`/`stopped`) check-in rounds that still need their round
+    /// message posted (`message_seq IS NULL`) or their stop/regression decision card created
+    /// (`decision_id IS NULL`), so background sweeps recover cleanly after transient failures or
+    /// hub restarts.
+    async fn list_unposted_finalized_goal_checkins(&self) -> BridgeResult<Vec<crate::GoalCheckin>> {
+        Ok(Vec::new())
+    }
+
     /// Counts non-retired dispatched turns for `project_slug` whose `scope_key` matches any of
     /// `scope_keys` with `started_at >= since_iso`.
     async fn count_daily_goal_turns(
@@ -2320,13 +2328,13 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Stores the posted check-in round message coordinates (and optional decision card ID) on
-    /// an already-created check-in row.
+    /// Stores the posted check-in round message coordinates and/or decision card ID on
+    /// an already-created check-in row without overwriting previously attached fields.
     async fn attach_goal_checkin_message(
         &self,
         checkin_id: &str,
-        thread_id: &str,
-        message_seq: i64,
+        thread_id: Option<&str>,
+        message_seq: Option<i64>,
         decision_id: Option<String>,
     ) -> BridgeResult<crate::GoalCheckin> {
         let _ = (checkin_id, thread_id, message_seq, decision_id);

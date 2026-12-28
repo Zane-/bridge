@@ -18,14 +18,16 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use bridge_core::{
-    AgentPresence, AgentRole, ApprovalKind, ApprovalOptionInput, ApprovalOptionSpec, BridgeError,
-    BridgeResult, CreateApproval, CreateGoalCheckin, CreateThread, FinalizeGoalCheckin,
-    GOAL_CHECKIN_DAILY_SECS, GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, Goal,
-    GoalCheckin, GoalCheckinCadence, GoalCheckinStatus, GoalCheckinTrigger, GoalEvidence,
-    GoalEvidenceSource, GoalKind, GoalLinkKind, GoalStatus, GoalStopReason, HubEvent, ItemKind,
-    ItemStatus, MessageSource, Milestone, PostMessage, SYSTEM_AUTHOR_ID, VerificationFilter,
-    VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired, model_family, now_utc,
-    parse_metric_from_log, parse_timestamp, start_of_utc_day, thread_channel, utc_date_key,
+    AgentDispatchSettings, AgentPresence, AgentRole, ApprovalKind, ApprovalOptionInput,
+    ApprovalOptionSpec, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, CreateApproval,
+    CreateGoalCheckin, CreateThread, FinalizeGoalCheckin, GOAL_CHECKIN_DAILY_SECS,
+    GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, Goal, GoalCheckin,
+    GoalCheckinCadence, GoalCheckinStatus, GoalCheckinTrigger, GoalEvidence, GoalEvidenceSource,
+    GoalKind, GoalLinkKind, GoalStatus, GoalStopReason, HubEvent, ItemFilter, ItemKind, ItemStatus,
+    MessageSource, Milestone, PostMessage, ProjectDispatchSettings, SYSTEM_AUTHOR_ID, UpdateGoal,
+    VerificationFilter, VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired,
+    model_family, now_utc, parse_metric_from_log, parse_timestamp, start_of_utc_day,
+    thread_channel, utc_date_key,
 };
 use bridge_mcp::{VerifyRequest, start_verifications};
 use tokio::sync::{broadcast, watch};
@@ -36,6 +38,8 @@ use crate::state::AppState;
 use crate::verify::resolve_default_branch_sha;
 
 const CHECKIN_TICK_INTERVAL: Duration = Duration::from_secs(60);
+const ORPHAN_PENDING_NO_RUN_SECS: i64 = 60;
+const FALLBACK_CHANNEL: &str = "general";
 const MAX_HYPOTHESES_IN_ROUND: usize = 8;
 const MAX_LINKED_ITEMS_IN_ROUND: usize = 12;
 const MAX_BLOCKERS_IN_ROUND: usize = 8;
@@ -82,15 +86,37 @@ pub(crate) async fn handle_hub_event(state: &AppState, event: HubEvent) {
             }
         }
         HubEvent::ItemUpdated(item)
-            if item.kind == ItemKind::Pr && item.status == ItemStatus::Merged =>
+            if item.status == ItemStatus::Merged
+                && (item.kind == ItemKind::Pr || item.pr_number.is_some()) =>
         {
             on_pr_merged(state, &item).await;
+        }
+        HubEvent::ApprovalUpdated(approval)
+            if approval.kind == ApprovalKind::Decision
+                && approval.state == ApprovalState::Decided =>
+        {
+            apply_goal_decision(state, &approval).await;
         }
         _ => {}
     }
 }
 
+async fn find_pending_checkin(
+    state: &AppState,
+    goal_id: &str,
+) -> BridgeResult<Option<GoalCheckin>> {
+    Ok(state
+        .store
+        .list_goal_checkins(goal_id, 10)
+        .await?
+        .into_iter()
+        .find(|c| c.status == GoalCheckinStatus::AwaitingMeasurement))
+}
+
 /// Operator-triggered manual check-in (`POST /api/goals/{id}/checkin`).
+///
+/// If a check-in round for this goal is already `awaiting_measurement`, returns that pending
+/// round instead of opening a duplicate round on the same verification run.
 ///
 /// # Errors
 /// Returns [`BridgeError::NotFound`] if the goal does not exist, or [`BridgeError::Conflict`] if
@@ -111,10 +137,23 @@ pub(crate) async fn trigger_goal_checkin_now(
             goal.id, goal.status
         )));
     }
+    if let Some(pending) = find_pending_checkin(state, &goal.id).await? {
+        return Ok((pending, goal));
+    }
     let trigger_ref = format!("manual:{}:{}", actor_id.trim(), now_utc().as_nanosecond());
-    start_goal_checkin(state, &goal, GoalCheckinTrigger::Manual, &trigger_ref, true)
-        .await?
-        .ok_or_else(|| BridgeError::Conflict("check-in round was skipped or deduplicated".into()))
+    if let Some(result) =
+        start_goal_checkin(state, &goal, GoalCheckinTrigger::Manual, &trigger_ref, true).await?
+    {
+        return Ok(result);
+    }
+    // Concurrent click beat us to opening a pending round: return that round cleanly.
+    if let Some(pending) = find_pending_checkin(state, &goal.id).await? {
+        let latest_goal = state.store.get_goal(&goal.id).await?.unwrap_or(goal);
+        return Ok((pending, latest_goal));
+    }
+    Err(BridgeError::Conflict(
+        "check-in round was skipped or deduplicated".into(),
+    ))
 }
 
 async fn run_due_goal_checkins(state: &AppState) {
@@ -167,6 +206,24 @@ async fn run_due_goal_checkins(state: &AppState) {
     }
 }
 
+fn merge_trigger_ref(item: &WorkItem) -> String {
+    let sha_suffix = item
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("merged");
+    format!("merge:{}:{sha_suffix}", item.id)
+}
+
+fn item_matches_goal(goal: &Goal, item: &WorkItem) -> bool {
+    goal.links.iter().any(|link| {
+        link.target_kind == GoalLinkKind::Item
+            && (link.target_id == item.id
+                || item.parent_id.as_deref() == Some(link.target_id.as_str()))
+    })
+}
+
 async fn on_pr_merged(state: &AppState, item: &WorkItem) {
     if is_dispatch_paused(state).await {
         return;
@@ -174,25 +231,14 @@ async fn on_pr_merged(state: &AppState, item: &WorkItem) {
     let Ok(goals) = state.store.list_active_goals_for_checkin().await else {
         return;
     };
-    let sha_suffix = item
-        .head_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("merged");
-    let trigger_ref = format!("merge:{}:{sha_suffix}", item.id);
+    let trigger_ref = merge_trigger_ref(item);
     for goal in goals {
         if goal.checkin_cadence != GoalCheckinCadence::OnMerge
             || !goal.project_slug.eq_ignore_ascii_case(&item.project_slug)
         {
             continue;
         }
-        let matches_link = goal.links.iter().any(|link| {
-            link.target_kind == GoalLinkKind::Item
-                && (link.target_id == item.id
-                    || item.parent_id.as_deref() == Some(link.target_id.as_str()))
-        });
-        if !matches_link {
+        if !item_matches_goal(&goal, item) {
             continue;
         }
         if let Err(err) = start_goal_checkin(
@@ -210,36 +256,81 @@ async fn on_pr_merged(state: &AppState, item: &WorkItem) {
 }
 
 async fn sweep_pending_checkins(state: &AppState) {
-    let Ok(pending) = state.store.list_all_pending_goal_checkins().await else {
+    if let Ok(pending) = state.store.list_all_pending_goal_checkins().await {
+        let now = now_utc();
+        for checkin in pending {
+            let Some(ref run_id) = checkin.verification_run_id else {
+                let is_orphaned = parse_timestamp(&checkin.created_at).map_or(true, |ts| {
+                    (now - ts).as_secs() >= ORPHAN_PENDING_NO_RUN_SECS
+                });
+                if is_orphaned {
+                    let _ = state
+                        .store
+                        .finalize_goal_checkin(FinalizeGoalCheckin {
+                            checkin_id: checkin.id,
+                            parsed_metric: None,
+                            verification_run_id: None,
+                            evidence_summary: String::new(),
+                            expected_sha: checkin.target_sha,
+                            recorded_by: SYSTEM_AUTHOR_ID.to_string(),
+                            turns_used_today: checkin.turns_used_today,
+                            summary:
+                                "Cancelled: orphaned pending check-in without a verification run."
+                                    .to_string(),
+                            cancel: true,
+                            allow_flat_increment: false,
+                        })
+                        .await;
+                }
+                continue;
+            };
+            match state.store.get_verification_run(run_id).await {
+                Ok(Some(run)) if run.state.is_terminal() => {
+                    finalize_for_verification_run(state, &run).await;
+                }
+                Ok(None) => {
+                    let _ = state
+                        .store
+                        .finalize_goal_checkin(FinalizeGoalCheckin {
+                            checkin_id: checkin.id,
+                            parsed_metric: None,
+                            verification_run_id: Some(run_id.clone()),
+                            evidence_summary: String::new(),
+                            expected_sha: checkin.target_sha,
+                            recorded_by: SYSTEM_AUTHOR_ID.to_string(),
+                            turns_used_today: checkin.turns_used_today,
+                            summary: format!("Verification run '{run_id}' no longer exists."),
+                            cancel: false,
+                            allow_flat_increment: false,
+                        })
+                        .await;
+                }
+                _ => {}
+            }
+        }
+    }
+    retry_unposted_finalized_checkins(state).await;
+}
+
+async fn retry_unposted_finalized_checkins(state: &AppState) {
+    let Ok(unposted) = state.store.list_unposted_finalized_goal_checkins().await else {
         return;
     };
-    for checkin in pending {
-        let Some(ref run_id) = checkin.verification_run_id else {
+    for checkin in unposted {
+        let Ok(Some(goal)) = state.store.get_goal(&checkin.goal_id).await else {
             continue;
         };
-        match state.store.get_verification_run(run_id).await {
-            Ok(Some(run)) if run.state.is_terminal() => {
-                finalize_for_verification_run(state, &run).await;
-            }
-            Ok(None) => {
-                let _ = state
-                    .store
-                    .finalize_goal_checkin(FinalizeGoalCheckin {
-                        checkin_id: checkin.id,
-                        parsed_metric: None,
-                        verification_run_id: Some(run_id.clone()),
-                        evidence_summary: String::new(),
-                        expected_sha: checkin.target_sha,
-                        recorded_by: SYSTEM_AUTHOR_ID.to_string(),
-                        turns_used_today: checkin.turns_used_today,
-                        summary: format!("Verification run '{run_id}' no longer exists."),
-                        cancel: false,
-                        allow_flat_increment: false,
-                    })
-                    .await;
-            }
-            _ => {}
-        }
+        let fresh_ev = if let Some(ref ev_id) = checkin.evidence_id {
+            state
+                .store
+                .list_goal_evidence(&goal.id, Some(GoalEvidenceSource::HubMeasured), 50)
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|ev| ev.id == *ev_id))
+        } else {
+            None
+        };
+        let _ = post_checkin_round_and_decisions(state, &checkin, &goal, fresh_ev.as_ref()).await;
     }
 }
 
@@ -247,7 +338,6 @@ struct CheckinCtx<'a> {
     goal: &'a Goal,
     trigger_kind: GoalCheckinTrigger,
     trigger_ref: &'a str,
-    manual: bool,
     turns_used_today: u32,
 }
 
@@ -262,7 +352,6 @@ async fn finish_without_run(
         ctx.goal,
         ctx.trigger_kind,
         ctx.trigger_ref,
-        ctx.manual,
         ctx.turns_used_today,
         None,
         None,
@@ -274,6 +363,29 @@ async fn finish_without_run(
         allow_flat_increment,
     )
     .await
+}
+
+async fn resolve_goal_default_branch_sha(
+    state: &AppState,
+    project_slug: &str,
+) -> Result<String, String> {
+    let mcp = state.mcp_state();
+    let repo_dir = mcp
+        .hooks
+        .project_repo_dir(project_slug)
+        .await
+        .map_err(|err| err.to_string())?;
+    let default_branch = state
+        .store
+        .get_project(project_slug)
+        .await
+        .map_err(|err| err.to_string())?
+        .map(|p| p.default_branch.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "main".to_string());
+    resolve_default_branch_sha(&repo_dir, &default_branch)
+        .await
+        .map_err(|err| format!("could not resolve '{default_branch}' SHA ({err})"))
 }
 
 async fn start_numeric_suite_checkin(
@@ -294,35 +406,13 @@ async fn start_numeric_suite_checkin(
         .await;
     };
 
-    let mcp = state.mcp_state();
-    let repo_dir = match mcp.hooks.project_repo_dir(&ctx.goal.project_slug).await {
-        Ok(dir) => dir,
-        Err(err) => {
-            return finish_without_run(
-                state,
-                ctx,
-                format!("Measurement unavailable: {err}"),
-                false,
-            )
-            .await;
-        }
-    };
-    let default_branch = state
-        .store
-        .get_project(&ctx.goal.project_slug)
-        .await?
-        .map(|p| p.default_branch.trim().to_string())
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| "main".to_string());
-    let target_sha = match resolve_default_branch_sha(&repo_dir, &default_branch).await {
+    let target_sha = match resolve_goal_default_branch_sha(state, &ctx.goal.project_slug).await {
         Ok(sha) => sha,
         Err(err) => {
             return finish_without_run(
                 state,
                 ctx,
-                format!(
-                    "Measurement unavailable: could not resolve '{default_branch}' SHA ({err})."
-                ),
+                format!("Measurement unavailable: {err}."),
                 false,
             )
             .await;
@@ -356,7 +446,6 @@ async fn start_numeric_suite_checkin(
                     ctx.goal,
                     ctx.trigger_kind,
                     ctx.trigger_ref,
-                    ctx.manual,
                     ctx.turns_used_today,
                     target_sha,
                     run.id.clone(),
@@ -393,7 +482,6 @@ async fn finish_from_passed_run(
         ctx.goal,
         ctx.trigger_kind,
         ctx.trigger_ref,
-        ctx.manual,
         ctx.turns_used_today,
         Some(target_sha),
         Some(run.id.clone()),
@@ -434,7 +522,6 @@ async fn launch_suite_and_await(
                 ctx.goal,
                 ctx.trigger_kind,
                 ctx.trigger_ref,
-                ctx.manual,
                 ctx.turns_used_today,
                 Some(target_sha),
                 None,
@@ -455,7 +542,6 @@ async fn launch_suite_and_await(
             ctx.goal,
             ctx.trigger_kind,
             ctx.trigger_ref,
-            ctx.manual,
             ctx.turns_used_today,
             Some(target_sha),
             None,
@@ -477,7 +563,6 @@ async fn launch_suite_and_await(
         ctx.goal,
         ctx.trigger_kind,
         ctx.trigger_ref,
-        ctx.manual,
         ctx.turns_used_today,
         target_sha,
         run_id,
@@ -524,14 +609,17 @@ async fn start_goal_checkin(
     goal: &Goal,
     trigger_kind: GoalCheckinTrigger,
     trigger_ref: &str,
-    manual: bool,
+    _manual: bool,
 ) -> BridgeResult<Option<(GoalCheckin, Goal)>> {
+    if find_pending_checkin(state, &goal.id).await?.is_some() {
+        return Ok(None);
+    }
+
     let turns_used_today = compute_turns_used_today(state, goal).await;
     let ctx = CheckinCtx {
         goal,
         trigger_kind,
         trigger_ref,
-        manual,
         turns_used_today,
     };
 
@@ -581,7 +669,6 @@ async fn open_awaiting_checkin(
     goal: &Goal,
     trigger_kind: GoalCheckinTrigger,
     trigger_ref: &str,
-    manual: bool,
     turns_used_today: u32,
     target_sha: String,
     run_id: String,
@@ -603,7 +690,7 @@ async fn open_awaiting_checkin(
                 suite.name,
                 short_id(&run_id)
             ),
-            skip_if_pending: !manual,
+            skip_if_pending: true,
         })
         .await?
     else {
@@ -614,7 +701,7 @@ async fn open_awaiting_checkin(
     if let Ok(Some(run)) = state.store.get_verification_run(&run_id).await
         && run.state.is_terminal()
     {
-        finalize_for_verification_run(state, &run).await;
+        Box::pin(finalize_for_verification_run(state, &run)).await;
         if let Some(updated) = state
             .store
             .list_goal_checkins(&goal.id, 20)
@@ -640,7 +727,6 @@ async fn create_and_finalize_immediate(
     goal: &Goal,
     trigger_kind: GoalCheckinTrigger,
     trigger_ref: &str,
-    manual: bool,
     turns_used_today: u32,
     target_sha: Option<String>,
     run_id_on_create: Option<String>,
@@ -662,7 +748,7 @@ async fn create_and_finalize_immediate(
             expected_command,
             turns_used_today,
             summary: summary.clone(),
-            skip_if_pending: !manual,
+            skip_if_pending: true,
         })
         .await?
     else {
@@ -803,12 +889,200 @@ async fn finalize_for_verification_run(state: &AppState, run: &VerificationRun) 
                         fresh_ev.as_ref(),
                     )
                     .await;
+                    Box::pin(maybe_followup_on_merge(state, &updated_goal, &finalized)).await;
                 }
             }
             Ok(None) => {}
             Err(err) => {
                 warn!(goal = %goal.id, run = %run.id, error = %err, "failed to finalize goal check-in");
             }
+        }
+    }
+}
+
+/// If a linked PR (or task carrying a PR) merged while a check-in round was awaiting measurement,
+/// immediately open a follow-up `on_merge` round so the newer default-branch tip is not lost.
+async fn maybe_followup_on_merge(state: &AppState, goal: &Goal, finalized: &GoalCheckin) {
+    if goal.status != GoalStatus::Active
+        || goal.checkin_cadence != GoalCheckinCadence::OnMerge
+        || is_dispatch_paused(state).await
+    {
+        return;
+    }
+    let Ok(items) = state
+        .store
+        .list_items(ItemFilter {
+            project_slug: Some(goal.project_slug.clone()),
+            ..Default::default()
+        })
+        .await
+    else {
+        return;
+    };
+    let mut merged: Vec<&WorkItem> = items
+        .iter()
+        .filter(|item| {
+            item.status == ItemStatus::Merged
+                && (item.kind == ItemKind::Pr || item.pr_number.is_some())
+                && item_matches_goal(goal, item)
+                && item.updated_at >= goal.created_at
+        })
+        .collect();
+    if merged.is_empty() {
+        return;
+    }
+    merged.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    let existing_refs: BTreeSet<String> = state
+        .store
+        .list_goal_checkins(&goal.id, 100)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.trigger_ref)
+        .collect();
+
+    let Some(candidate) = merged
+        .into_iter()
+        .find(|item| !existing_refs.contains(&merge_trigger_ref(item)))
+    else {
+        return;
+    };
+
+    if let Some(prev_sha) = finalized
+        .target_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && goal.kind == GoalKind::Numeric
+        && goal
+            .verify_suite
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && let Ok(tip_sha) = resolve_goal_default_branch_sha(state, &goal.project_slug).await
+        && tip_sha.eq_ignore_ascii_case(prev_sha)
+    {
+        // The round that just finished already measured the commit tip containing this merge.
+        return;
+    }
+
+    let trigger_ref = merge_trigger_ref(candidate);
+    if let Err(err) = start_goal_checkin(
+        state,
+        goal,
+        GoalCheckinTrigger::OnMerge,
+        &trigger_ref,
+        false,
+    )
+    .await
+    {
+        warn!(goal = %goal.id, pr = %candidate.id, error = %err, "follow-up on_merge goal check-in failed");
+    }
+}
+
+async fn post_checkin_round_message(
+    state: &AppState,
+    checkin: &GoalCheckin,
+    goal: &Goal,
+    fresh_evidence: Option<&GoalEvidence>,
+    primary_channel: &str,
+) -> (Option<i64>, String) {
+    let prev_completed_at = find_previous_completed_at(state, &goal.id, &checkin.id).await;
+    let hypotheses = load_recent_hypotheses(state, &goal.id, prev_completed_at.as_deref()).await;
+    let (linked_items, linked_milestones) = load_linked_entities(state, goal).await;
+    let paused = is_dispatch_paused(state).await;
+
+    let mentions = if checkin.status == GoalCheckinStatus::Completed
+        && !paused
+        && checkin.turns_used_today < checkin.daily_turn_budget
+    {
+        let agents = state.store.list_agents().await.unwrap_or_default();
+        let agent_settings = state
+            .store
+            .list_agent_dispatch_settings()
+            .await
+            .unwrap_or_default();
+        let project_settings = state
+            .store
+            .list_project_dispatch_settings()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.project_slug.eq_ignore_ascii_case(&goal.project_slug));
+        select_checkin_agents_for_project(
+            &agents,
+            &goal.project_slug,
+            &agent_settings,
+            project_settings.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+
+    let body = render_checkin_message(
+        goal,
+        checkin,
+        fresh_evidence,
+        &hypotheses,
+        &linked_items,
+        &linked_milestones,
+        &mentions,
+        paused,
+    );
+    let external_ref = Some(format!(
+        "{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}{}:round-{}",
+        goal.id, checkin.round_number
+    ));
+    let make_msg = |channel: String| PostMessage {
+        project_slug: goal.project_slug.clone(),
+        channel,
+        author_id: SYSTEM_AUTHOR_ID.to_string(),
+        author_display: Some("Bridge Goal Check-in".to_string()),
+        author_role: Some(AgentRole::Agent),
+        body: body.clone(),
+        mentions: mentions.clone(),
+        source: MessageSource::System,
+        external_ref: external_ref.clone(),
+    };
+
+    match state
+        .store
+        .post_message(make_msg(primary_channel.to_string()))
+        .await
+    {
+        Ok(msg) => (Some(msg.seq), primary_channel.to_string()),
+        Err(err) if primary_channel != FALLBACK_CHANNEL => {
+            warn!(
+                goal = %goal.id,
+                round = checkin.round_number,
+                channel = %primary_channel,
+                error = %err,
+                "failed to post goal check-in round to thread; retrying on #general"
+            );
+            match state
+                .store
+                .post_message(make_msg(FALLBACK_CHANNEL.to_string()))
+                .await
+            {
+                Ok(msg) => (Some(msg.seq), FALLBACK_CHANNEL.to_string()),
+                Err(fb_err) => {
+                    warn!(
+                        goal = %goal.id,
+                        round = checkin.round_number,
+                        error = %fb_err,
+                        "failed to post goal check-in round to fallback #general"
+                    );
+                    (None, FALLBACK_CHANNEL.to_string())
+                }
+            }
+        }
+        Err(err) => {
+            warn!(goal = %goal.id, round = checkin.round_number, error = %err, "failed to post goal check-in round");
+            (None, FALLBACK_CHANNEL.to_string())
         }
     }
 }
@@ -829,70 +1103,49 @@ async fn post_checkin_round_and_decisions(
         tags: vec!["goal".to_string(), "check-in".to_string()],
         pinned: false,
     };
-    let thread = match state.store.ensure_goal_thread(&goal.id, thread_req).await {
-        Ok((t, _)) => t,
-        Err(err) => {
-            warn!(goal = %goal.id, error = %err, "failed to ensure goal check-in thread");
-            return checkin.clone();
-        }
-    };
-
-    let channel = thread_channel(&thread.id);
-    let prev_completed_at = find_previous_completed_at(state, &goal.id, &checkin.id).await;
-    let hypotheses = load_recent_hypotheses(state, &goal.id, prev_completed_at.as_deref()).await;
-    let (linked_items, linked_milestones) = load_linked_entities(state, goal).await;
-    let paused = is_dispatch_paused(state).await;
-
-    let mentions = if checkin.status == GoalCheckinStatus::Completed
-        && !paused
-        && checkin.turns_used_today < checkin.daily_turn_budget
-    {
-        let agents = state.store.list_agents().await.unwrap_or_default();
-        select_checkin_agents(&agents)
-    } else {
-        Vec::new()
-    };
-
-    let body = render_checkin_message(
-        goal,
-        checkin,
-        fresh_evidence,
-        &hypotheses,
-        &linked_items,
-        &linked_milestones,
-        &mentions,
-        paused,
-    );
-
-    let msg_seq = match state
+    let (attached_thread_id, primary_channel) = match state
         .store
-        .post_message(PostMessage {
-            project_slug: goal.project_slug.clone(),
-            channel: channel.clone(),
-            author_id: SYSTEM_AUTHOR_ID.to_string(),
-            author_display: Some("Bridge Goal Check-in".to_string()),
-            author_role: Some(AgentRole::Agent),
-            body,
-            mentions,
-            source: MessageSource::System,
-            external_ref: Some(format!(
-                "{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}{}:round-{}",
-                goal.id, checkin.round_number
-            )),
-        })
+        .ensure_goal_thread(&goal.id, thread_req)
         .await
     {
-        Ok(msg) => msg.seq,
+        Ok((t, _)) if !t.locked => {
+            let ch = thread_channel(&t.id);
+            (Some(t.id), ch)
+        }
+        Ok((t, _)) => {
+            warn!(goal = %goal.id, thread = %t.id, "goal check-in thread is locked; falling back to #general");
+            (Some(t.id), FALLBACK_CHANNEL.to_string())
+        }
         Err(err) => {
-            warn!(goal = %goal.id, round = checkin.round_number, error = %err, "failed to post goal check-in round");
-            return checkin.clone();
+            warn!(goal = %goal.id, error = %err, "failed to ensure goal check-in thread; falling back to #general");
+            (checkin.thread_id.clone(), FALLBACK_CHANNEL.to_string())
         }
     };
 
-    let decision_id = maybe_create_decision_card(state, goal, checkin, &channel).await;
+    let (posted_seq, card_channel) = if checkin.message_seq.is_some() {
+        (None, primary_channel)
+    } else {
+        post_checkin_round_message(state, checkin, goal, fresh_evidence, &primary_channel).await
+    };
+
+    let decision_id = if checkin.decision_id.is_some() {
+        None
+    } else {
+        maybe_create_decision_card(state, goal, checkin, &card_channel).await
+    };
+
+    if attached_thread_id.is_none() && posted_seq.is_none() && decision_id.is_none() {
+        return checkin.clone();
+    }
+
     state
         .store
-        .attach_goal_checkin_message(&checkin.id, &thread.id, msg_seq, decision_id)
+        .attach_goal_checkin_message(
+            &checkin.id,
+            attached_thread_id.as_deref(),
+            posted_seq,
+            decision_id,
+        )
         .await
         .unwrap_or_else(|err| {
             warn!(checkin = %checkin.id, error = %err, "failed to attach check-in message seq");
@@ -939,17 +1192,17 @@ fn build_decision_spec(goal: &Goal, checkin: &GoalCheckin) -> Option<DecisionSpe
                 vec![
                     opt(
                         "Keep paused",
-                        "Stop until you resume or raise the daily turn budget.",
+                        "Leave paused until you resume or raise the daily turn budget in Goals.",
                         true,
                     ),
                     opt(
                         "Resume tomorrow",
-                        "Plan to resume after UTC midnight.",
+                        "No automatic change — reminder to resume manually after UTC midnight.",
                         false,
                     ),
                     opt(
                         "Raise budget",
-                        "Update daily_turn_budget in goal settings.",
+                        "No automatic change — update daily_turn_budget and resume in Goals.",
                         false,
                     ),
                 ],
@@ -965,10 +1218,10 @@ fn build_decision_spec(goal: &Goal, checkin: &GoalCheckin) -> Option<DecisionSpe
                     opt("Keep stalled", "Leave halted until strategy changes.", true),
                     opt(
                         "Resume and pivot",
-                        "Reset streak and try a new direction.",
+                        "Set goal back to active and reset the flat check-in streak.",
                         false,
                     ),
-                    opt("Archive goal", "Close out this goal.", false),
+                    opt("Archive goal", "Archive this goal.", false),
                 ],
             ),
         };
@@ -999,13 +1252,98 @@ fn build_decision_spec(goal: &Goal, checkin: &GoalCheckin) -> Option<DecisionSpe
                 ),
                 opt(
                     "Pause goal",
-                    "Pause until the regression is resolved.",
+                    "Pause this goal until the regression is resolved.",
                     false,
                 ),
             ],
         });
     }
     None
+}
+
+/// Maps a hub-created goal decision card choice to `(expected_current_status, next_status)`.
+#[must_use]
+pub(crate) fn resolve_goal_decision_transition(
+    action_kind: &str,
+    selected_option: &str,
+) -> Option<(GoalStatus, GoalStatus)> {
+    match (action_kind, selected_option.trim()) {
+        ("goal_met_signoff", "Mark met") => Some((GoalStatus::Paused, GoalStatus::Met)),
+        ("goal_met_signoff", "Resume goal") => Some((GoalStatus::Paused, GoalStatus::Active)),
+        ("goal_stalled", "Resume and pivot") => Some((GoalStatus::Stalled, GoalStatus::Active)),
+        ("goal_stalled", "Archive goal") => Some((GoalStatus::Stalled, GoalStatus::Archived)),
+        ("goal_regression", "Pause goal") => Some((GoalStatus::Active, GoalStatus::Paused)),
+        _ => None,
+    }
+}
+
+async fn apply_goal_decision(state: &AppState, approval: &ApprovalRequest) {
+    if approval.requester_id != SYSTEM_AUTHOR_ID || approval.selected_options.len() != 1 {
+        return;
+    }
+    let Some(decided_by) = approval
+        .decided_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Some((expected_status, next_status)) =
+        resolve_goal_decision_transition(&approval.action_kind, &approval.selected_options[0])
+    else {
+        return;
+    };
+    let Some(goal_id) = approval
+        .target
+        .strip_prefix("goal:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Ok(Some(goal)) = state.store.get_goal(goal_id).await else {
+        return;
+    };
+    if !goal
+        .project_slug
+        .eq_ignore_ascii_case(&approval.project_slug)
+        || goal.status != expected_status
+    {
+        return;
+    }
+    let linked_card = state
+        .store
+        .list_goal_checkins(&goal.id, 100)
+        .await
+        .is_ok_and(|rows| {
+            rows.iter()
+                .any(|c| c.decision_id.as_deref() == Some(approval.id.as_str()))
+        });
+    if !linked_card {
+        return;
+    }
+    if let Err(err) = state
+        .store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                status: Some(next_status),
+                ..Default::default()
+            },
+            decided_by,
+            true,
+        )
+        .await
+    {
+        warn!(
+            goal = %goal.id,
+            approval = %approval.id,
+            choice = %approval.selected_options[0],
+            error = %err,
+            "failed to apply goal decision card choice"
+        );
+    }
 }
 
 async fn maybe_create_decision_card(
@@ -1015,27 +1353,40 @@ async fn maybe_create_decision_card(
     channel: &str,
 ) -> Option<String> {
     let spec = build_decision_spec(goal, checkin)?;
+    let make_req = |ch: &str, post_message: bool| CreateApproval {
+        project_slug: goal.project_slug.clone(),
+        channel: ch.to_string(),
+        requester_id: SYSTEM_AUTHOR_ID.to_string(),
+        requester_role: Some(AgentRole::Admin),
+        kind: ApprovalKind::Decision,
+        action_kind: spec.action_kind.to_string(),
+        title: spec.title.clone(),
+        target: format!("goal:{}", goal.id),
+        multi_select: false,
+        min_selections: None,
+        max_selections: None,
+        allow_other: true,
+        details: spec.details.clone(),
+        options: spec.options.clone(),
+        ttl_secs: Some(DECISION_TTL_SECS),
+        post_message,
+        source: MessageSource::System,
+    };
+
+    if let Ok(card) = state.store.create_approval(make_req(channel, true)).await {
+        return Some(card.id);
+    }
+    if channel != FALLBACK_CHANNEL
+        && let Ok(card) = state
+            .store
+            .create_approval(make_req(FALLBACK_CHANNEL, true))
+            .await
+    {
+        return Some(card.id);
+    }
     match state
         .store
-        .create_approval(CreateApproval {
-            project_slug: goal.project_slug.clone(),
-            channel: channel.to_string(),
-            requester_id: SYSTEM_AUTHOR_ID.to_string(),
-            requester_role: Some(AgentRole::Admin),
-            kind: ApprovalKind::Decision,
-            action_kind: spec.action_kind.to_string(),
-            title: spec.title,
-            target: format!("goal:{}", goal.id),
-            multi_select: false,
-            min_selections: None,
-            max_selections: None,
-            allow_other: true,
-            details: spec.details,
-            options: spec.options,
-            ttl_secs: Some(DECISION_TTL_SECS),
-            post_message: true,
-            source: MessageSource::System,
-        })
+        .create_approval(make_req(FALLBACK_CHANNEL, false))
         .await
     {
         Ok(card) => Some(card.id),
@@ -1055,11 +1406,13 @@ fn opt(label: &str, description: &str, recommended: bool) -> ApprovalOptionInput
     })
 }
 
-/// Computes the unique dispatch scope keys attributed to `goal` (its dedicated check-in thread
-/// plus all linked threads and work items).
+/// Computes the unique dispatch scope keys attributed to `goal` (its dedicated check-in thread,
+/// linked threads, linked work items, their direct children, and `pr:<n>` scopes for linked or
+/// child items carrying a PR number).
 #[must_use]
-pub(crate) fn goal_scope_keys(goal: &Goal) -> Vec<String> {
+pub(crate) fn goal_scope_keys_with_items(goal: &Goal, project_items: &[WorkItem]) -> Vec<String> {
     let mut keys = BTreeSet::new();
+    let mut linked_item_ids = BTreeSet::new();
     if let Some(ref tid) = goal.thread_id
         && !tid.trim().is_empty()
     {
@@ -1076,15 +1429,55 @@ pub(crate) fn goal_scope_keys(goal: &Goal) -> Vec<String> {
             }
             GoalLinkKind::Item => {
                 keys.insert(format!("item:{tid}"));
+                linked_item_ids.insert(tid.to_string());
             }
             GoalLinkKind::Milestone => {}
+        }
+    }
+    if !linked_item_ids.is_empty() {
+        for item in project_items {
+            let matches = linked_item_ids.contains(&item.id)
+                || item
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|pid| linked_item_ids.contains(pid));
+            if !matches {
+                continue;
+            }
+            keys.insert(format!("item:{}", item.id));
+            if let Some(pr_num) = item.pr_number {
+                keys.insert(format!("pr:{pr_num}"));
+            }
         }
     }
     keys.into_iter().collect()
 }
 
+/// Computes the direct dispatch scope keys attributed to `goal` without hydrating work items.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn goal_scope_keys(goal: &Goal) -> Vec<String> {
+    goal_scope_keys_with_items(goal, &[])
+}
+
 async fn compute_turns_used_today(state: &AppState, goal: &Goal) -> u32 {
-    let scopes = goal_scope_keys(goal);
+    let has_item_links = goal
+        .links
+        .iter()
+        .any(|l| l.target_kind == GoalLinkKind::Item);
+    let project_items = if has_item_links {
+        state
+            .store
+            .list_items(ItemFilter {
+                project_slug: Some(goal.project_slug.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let scopes = goal_scope_keys_with_items(goal, &project_items);
     if scopes.is_empty() {
         return 0;
     }
@@ -1191,34 +1584,80 @@ async fn load_linked_entities(state: &AppState, goal: &Goal) -> (Vec<WorkItem>, 
     (items, milestones)
 }
 
-/// Picks up to two online/recent registered agents from distinct model families (lead + challenger).
+/// Picks up to two dispatch-eligible registered agents from distinct model families (lead +
+/// challenger), preferring agents that are explicitly dispatch-enabled for `project_slug`.
 #[must_use]
-pub(crate) fn select_checkin_agents(agents: &[AgentPresence]) -> Vec<String> {
-    let mut candidates: Vec<&AgentPresence> = agents
+pub(crate) fn select_checkin_agents_for_project(
+    agents: &[AgentPresence],
+    project_slug: &str,
+    agent_settings: &[AgentDispatchSettings],
+    project_settings: Option<&ProjectDispatchSettings>,
+) -> Vec<String> {
+    if project_settings.and_then(|p| p.enabled) == Some(false) {
+        return Vec::new();
+    }
+    let project_allowed: Option<&[String]> = project_settings
+        .and_then(|p| p.allowed_agents.as_deref())
+        .filter(|list| !list.is_empty());
+
+    let mut candidates: Vec<(&AgentPresence, bool)> = agents
         .iter()
-        .filter(|a| {
-            let id = a.agent_id.trim().to_ascii_lowercase();
-            !id.is_empty() && id != SYSTEM_AUTHOR_ID && !a.model.trim().is_empty()
+        .filter_map(|a| {
+            let id = a.agent_id.trim();
+            let id_lower = id.to_ascii_lowercase();
+            if id_lower.is_empty() || id_lower == SYSTEM_AUTHOR_ID || a.model.trim().is_empty() {
+                return None;
+            }
+            if let Some(allowed) = project_allowed
+                && !allowed.iter().any(|x| x.eq_ignore_ascii_case(id))
+            {
+                return None;
+            }
+            let setting = agent_settings
+                .iter()
+                .find(|s| s.agent_id.eq_ignore_ascii_case(id));
+            if let Some(s) = setting {
+                if s.enabled == Some(false) {
+                    return None;
+                }
+                if !project_slug.is_empty()
+                    && let Some(ref projs) = s.allowed_projects
+                    && !projs.is_empty()
+                    && !projs.iter().any(|p| p.eq_ignore_ascii_case(project_slug))
+                {
+                    return None;
+                }
+            }
+            let dispatch_enabled = setting.is_some_and(|s| s.enabled == Some(true));
+            Some((a, dispatch_enabled))
         })
         .collect();
-    candidates.sort_by(|a, b| {
-        b.online
-            .cmp(&a.online)
+
+    candidates.sort_by(|(a, a_en), (b, b_en)| {
+        b_en.cmp(a_en)
+            .then_with(|| b.online.cmp(&a.online))
             .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
             .then_with(|| a.agent_id.cmp(&b.agent_id))
     });
-    let Some(lead) = candidates.first() else {
+    let Some((lead, _)) = candidates.first() else {
         return Vec::new();
     };
     let lead_family = model_family(Some(&lead.model));
     let mut picked = vec![lead.agent_id.clone()];
-    if let Some(challenger) = candidates.iter().skip(1).find(|a| {
+    if let Some((challenger, _)) = candidates.iter().skip(1).find(|(a, _)| {
         !a.agent_id.eq_ignore_ascii_case(&lead.agent_id)
             && model_family(Some(&a.model)) != lead_family
     }) {
         picked.push(challenger.agent_id.clone());
     }
     picked
+}
+
+/// Picks up to two online/recent registered agents from distinct model families (lead + challenger).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn select_checkin_agents(agents: &[AgentPresence]) -> Vec<String> {
+    select_checkin_agents_for_project(agents, "", &[], None)
 }
 
 fn append_evidence_section(
@@ -1565,6 +2004,219 @@ mod tests {
             ),
         ];
         assert_eq!(select_checkin_agents(&agents), vec!["opus-mac", "neon-mac"]);
+    }
+
+    #[test]
+    fn select_checkin_agents_for_project_filters_and_prefers_dispatch_enabled() {
+        let agents = vec![
+            agent(
+                "disabled-claude",
+                "claude-opus-5.6",
+                true,
+                "2026-12-28T00:00:09Z",
+            ),
+            agent(
+                "other-proj-gemini",
+                "gemini-neon-high",
+                true,
+                "2026-12-28T00:00:08Z",
+            ),
+            agent(
+                "unconfigured-claude",
+                "claude-opus-5.6",
+                true,
+                "2026-12-28T00:00:07Z",
+            ),
+            agent(
+                "enabled-claude",
+                "claude-sonnet-5.6",
+                false,
+                "2026-12-28T00:00:01Z",
+            ),
+            agent(
+                "enabled-gemini",
+                "gemini-neon-high",
+                true,
+                "2026-12-28T00:00:02Z",
+            ),
+        ];
+        let agent_settings = vec![
+            AgentDispatchSettings {
+                agent_id: "disabled-claude".into(),
+                enabled: Some(false),
+                ..Default::default()
+            },
+            AgentDispatchSettings {
+                agent_id: "other-proj-gemini".into(),
+                enabled: Some(true),
+                allowed_projects: Some(vec!["other".into()]),
+                ..Default::default()
+            },
+            AgentDispatchSettings {
+                agent_id: "enabled-claude".into(),
+                enabled: Some(true),
+                allowed_projects: Some(vec!["bridge".into()]),
+                ..Default::default()
+            },
+            AgentDispatchSettings {
+                agent_id: "enabled-gemini".into(),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        ];
+        let picked = select_checkin_agents_for_project(&agents, "bridge", &agent_settings, None);
+        assert_eq!(picked, vec!["enabled-gemini", "enabled-claude"]);
+
+        let restricted_proj = ProjectDispatchSettings {
+            project_slug: "bridge".into(),
+            enabled: Some(true),
+            allowed_agents: Some(vec!["enabled-claude".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_checkin_agents_for_project(
+                &agents,
+                "bridge",
+                &agent_settings,
+                Some(&restricted_proj)
+            ),
+            vec!["enabled-claude"]
+        );
+
+        let paused_proj = ProjectDispatchSettings {
+            project_slug: "bridge".into(),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_checkin_agents_for_project(
+                &agents,
+                "bridge",
+                &agent_settings,
+                Some(&paused_proj)
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn goal_scope_keys_include_linked_pr_and_child_items() {
+        use bridge_core::{GoalLink, Priority};
+
+        let goal = Goal {
+            id: "g-1".into(),
+            project_slug: "bridge".into(),
+            title: "Speed".into(),
+            statement: String::new(),
+            kind: GoalKind::Numeric,
+            status: GoalStatus::Active,
+            metric_name: None,
+            metric_unit: None,
+            direction: Some(GoalDirection::Lower),
+            verify_suite: None,
+            baseline_value: None,
+            current_value: None,
+            target_value: Some(10.0),
+            checklist: Vec::new(),
+            daily_turn_budget: 5,
+            checkin_cadence: GoalCheckinCadence::Manual,
+            stop_after_flat_checkins: 3,
+            thread_id: Some("t-goal".into()),
+            created_by: "zane".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            progress_pct: None,
+            uses_log_scale: false,
+            links: vec![GoalLink {
+                goal_id: "g-1".into(),
+                target_kind: GoalLinkKind::Item,
+                target_id: "parent-task".into(),
+                created_by: "zane".into(),
+                created_at: String::new(),
+            }],
+        };
+        let mk = |id: &str, parent: Option<&str>, pr: Option<u64>| WorkItem {
+            id: id.into(),
+            project_slug: "bridge".into(),
+            external_id: None,
+            title: id.into(),
+            kind: ItemKind::Task,
+            status: ItemStatus::InProgress,
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "neon-mac".into(),
+            author_model: None,
+            assignee_id: None,
+            claimed_at: None,
+            lease_expires_at: None,
+            lease_note: None,
+            pr_number: pr,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            parent_id: parent.map(ToString::to_string),
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let items = vec![
+            mk("parent-task", None, Some(92)),
+            mk("child-pr", Some("parent-task"), Some(95)),
+            mk("child-task", Some("parent-task"), None),
+            mk("unrelated-pr", None, Some(99)),
+        ];
+        assert_eq!(
+            goal_scope_keys(&goal),
+            vec!["item:parent-task", "thread:t-goal"]
+        );
+        assert_eq!(
+            goal_scope_keys_with_items(&goal, &items),
+            vec![
+                "item:child-pr",
+                "item:child-task",
+                "item:parent-task",
+                "pr:92",
+                "pr:95",
+                "thread:t-goal",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_goal_decision_transition_maps_actionable_choices_only() {
+        assert_eq!(
+            resolve_goal_decision_transition("goal_met_signoff", "Mark met"),
+            Some((GoalStatus::Paused, GoalStatus::Met))
+        );
+        assert_eq!(
+            resolve_goal_decision_transition("goal_met_signoff", "Resume goal"),
+            Some((GoalStatus::Paused, GoalStatus::Active))
+        );
+        assert_eq!(
+            resolve_goal_decision_transition("goal_met_signoff", "Keep paused"),
+            None
+        );
+        assert_eq!(
+            resolve_goal_decision_transition("goal_stalled", "Resume and pivot"),
+            Some((GoalStatus::Stalled, GoalStatus::Active))
+        );
+        assert_eq!(
+            resolve_goal_decision_transition("goal_stalled", "Archive goal"),
+            Some((GoalStatus::Stalled, GoalStatus::Archived))
+        );
+        assert_eq!(
+            resolve_goal_decision_transition("goal_regression", "Pause goal"),
+            Some((GoalStatus::Active, GoalStatus::Paused))
+        );
+        assert_eq!(
+            resolve_goal_decision_transition("goal_budget_exhausted", "Resume tomorrow"),
+            None
+        );
     }
 
     #[test]

@@ -191,6 +191,31 @@ pub(crate) fn list_all_pending_goal_checkins(conn: &Connection) -> BridgeResult<
     Ok(out)
 }
 
+pub(crate) fn list_unposted_finalized_goal_checkins(
+    conn: &Connection,
+) -> BridgeResult<Vec<GoalCheckin>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {CHECKIN_COLUMNS} FROM goal_checkins
+             WHERE status IN ('completed', 'stopped')
+               AND (
+                   message_seq IS NULL
+                   OR ((stop_reason IS NOT NULL OR regressed != 0) AND decision_id IS NULL)
+               )
+             ORDER BY completed_at ASC, id ASC
+             LIMIT 50"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_unposted_finalized_goal_checkins", &err))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_checkin(row)))
+        .map_err(|err| map_sqlite_err("query list_unposted_finalized_goal_checkins", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("read unposted goal_checkin row", &err))??);
+    }
+    Ok(out)
+}
+
 pub(crate) fn count_daily_goal_turns(
     conn: &Connection,
     project_slug: &str,
@@ -764,20 +789,21 @@ pub(crate) fn finalize_goal_checkin(
 pub(crate) fn attach_goal_checkin_message(
     conn: &mut Connection,
     checkin_id: &str,
-    thread_id: &str,
-    message_seq: i64,
+    thread_id: Option<&str>,
+    message_seq: Option<i64>,
     decision_id: Option<&str>,
 ) -> BridgeResult<GoalCheckin> {
     let id = require_non_empty("checkin_id", checkin_id)?;
-    let tid = require_non_empty("thread_id", thread_id)?;
+    let tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let did = decision_id.map(str::trim).filter(|s| !s.is_empty());
     let changed = conn
         .execute(
             "UPDATE goal_checkins
-             SET thread_id = ?1,
-                 message_seq = ?2,
+             SET thread_id = COALESCE(?1, thread_id),
+                 message_seq = COALESCE(?2, message_seq),
                  decision_id = COALESCE(?3, decision_id)
              WHERE id = ?4",
-            params![tid, message_seq, decision_id, id],
+            params![tid, message_seq, did, id],
         )
         .map_err(|err| map_sqlite_err("attach goal_checkin message", &err))?;
     if changed == 0 {

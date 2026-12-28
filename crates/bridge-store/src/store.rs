@@ -1683,6 +1683,13 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn list_unposted_finalized_goal_checkins(
+        &self,
+    ) -> BridgeResult<Vec<bridge_core::GoalCheckin>> {
+        self.with_conn(|conn| goal_checkins::list_unposted_finalized_goal_checkins(conn))
+            .await
+    }
+
     async fn count_daily_goal_turns(
         &self,
         project_slug: &str,
@@ -1764,17 +1771,17 @@ impl BridgeStore for SqliteStore {
     async fn attach_goal_checkin_message(
         &self,
         checkin_id: &str,
-        thread_id: &str,
-        message_seq: i64,
+        thread_id: Option<&str>,
+        message_seq: Option<i64>,
         decision_id: Option<String>,
     ) -> BridgeResult<bridge_core::GoalCheckin> {
         let cid = checkin_id.to_string();
-        let tid = thread_id.to_string();
+        let tid = thread_id.map(ToString::to_string);
         self.with_conn(move |conn| {
             goal_checkins::attach_goal_checkin_message(
                 conn,
                 &cid,
-                &tid,
+                tid.as_deref(),
                 message_seq,
                 decision_id.as_deref(),
             )

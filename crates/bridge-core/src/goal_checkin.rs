@@ -355,16 +355,23 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
     Some((trimmed[..idx].trim(), trimmed[idx + 1..].trim()))
 }
 
+enum DirectiveParse {
+    NoMatch,
+    Keyed(Option<f64>),
+    Bare(Option<f64>),
+}
+
 fn parse_bridge_metric_directive(
     line: &str,
     metric_name: Option<&str>,
     metric_unit: Option<&str>,
-) -> Option<(bool, f64)> {
-    let (key, value_raw) = split_key_value(line)?;
+) -> DirectiveParse {
+    let Some((key, value_raw)) = split_key_value(line) else {
+        return DirectiveParse::NoMatch;
+    };
     let lower = key.to_ascii_lowercase();
     if lower == "bridge_metric" {
-        let val = parse_numeric_token(value_raw, metric_unit)?;
-        return Some((false, val));
+        return DirectiveParse::Bare(parse_numeric_token(value_raw, metric_unit));
     }
     if let Some(rest) = lower
         .strip_prefix("bridge_metric[")
@@ -372,10 +379,9 @@ fn parse_bridge_metric_directive(
         && let Some(expected) = metric_name.map(str::trim).filter(|s| !s.is_empty())
         && metric_keys_match(rest, expected)
     {
-        let val = parse_numeric_token(value_raw, metric_unit)?;
-        return Some((true, val));
+        return DirectiveParse::Keyed(parse_numeric_token(value_raw, metric_unit));
     }
-    None
+    DirectiveParse::NoMatch
 }
 
 fn parse_json_string(input: &str) -> Option<(String, &str)> {
@@ -414,10 +420,12 @@ fn parse_flat_json_number_or_string(input: &str) -> Option<(Option<f64>, Option<
         .find(|c: char| c == ',' || c == '}' || c.is_ascii_whitespace())
         .unwrap_or(trimmed.len());
     let token = &trimmed[..end];
-    if let Ok(num) = token.parse::<f64>()
-        && num.is_finite()
-    {
-        return Some((Some(num), None, &trimmed[end..]));
+    if let Ok(num) = token.parse::<f64>() {
+        if num.is_finite() {
+            return Some((Some(num), None, &trimmed[end..]));
+        }
+        // Non-finite numeric token (`NaN`, `inf`, etc.) consumes the field as unparseable.
+        return Some((None, None, &trimmed[end..]));
     }
     // Skip JSON literals (`true`, `false`, `null`) without aborting other fields.
     if matches!(token, "true" | "false" | "null") {
@@ -426,22 +434,36 @@ fn parse_flat_json_number_or_string(input: &str) -> Option<(Option<f64>, Option<
     None
 }
 
-fn parse_json_metric_line(line: &str, metric_name: Option<&str>) -> Option<(bool, f64)> {
-    let inner = line.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+fn parse_json_metric_line(line: &str, metric_name: Option<&str>) -> DirectiveParse {
+    let Some(inner) = line
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .map(str::trim)
+    else {
+        return DirectiveParse::NoMatch;
+    };
     if inner.is_empty() {
-        return None;
+        return DirectiveParse::NoMatch;
     }
     let mut metric_label: Option<String> = None;
     let mut value_num: Option<f64> = None;
     let mut bridge_metric_num: Option<f64> = None;
     let mut has_metric_key = false;
+    let mut has_bridge_metric_key = false;
 
     let mut rest = inner;
     loop {
         rest = rest.trim_start();
-        let (key, after_key) = parse_json_string(rest)?;
-        rest = after_key.trim_start().strip_prefix(':')?;
-        let (num, str_val, after_val) = parse_flat_json_number_or_string(rest)?;
+        let Some((key, after_key)) = parse_json_string(rest) else {
+            return DirectiveParse::NoMatch;
+        };
+        let Some(after_colon) = after_key.trim_start().strip_prefix(':') else {
+            return DirectiveParse::NoMatch;
+        };
+        let Some((num, str_val, after_val)) = parse_flat_json_number_or_string(after_colon) else {
+            return DirectiveParse::NoMatch;
+        };
         match key.as_str() {
             "metric" => {
                 has_metric_key = true;
@@ -451,6 +473,7 @@ fn parse_json_metric_line(line: &str, metric_name: Option<&str>) -> Option<(bool
                 value_num = num;
             }
             "bridge_metric" => {
+                has_bridge_metric_key = true;
                 bridge_metric_num = num;
             }
             _ => {}
@@ -459,36 +482,44 @@ fn parse_json_metric_line(line: &str, metric_name: Option<&str>) -> Option<(bool
         if rest.is_empty() {
             break;
         }
-        rest = rest.strip_prefix(',')?;
+        let Some(next) = rest.strip_prefix(',') else {
+            return DirectiveParse::NoMatch;
+        };
+        rest = next;
     }
 
-    if let (Some(label), Some(num)) = (metric_label.as_deref(), value_num)
+    if let Some(label) = metric_label.as_deref()
         && let Some(expected) = metric_name.map(str::trim).filter(|s| !s.is_empty())
         && metric_keys_match(label, expected)
     {
-        return Some((true, num));
+        return DirectiveParse::Keyed(value_num);
     }
-    if !has_metric_key && let Some(num) = bridge_metric_num {
-        return Some((false, num));
+    if !has_metric_key && has_bridge_metric_key {
+        return DirectiveParse::Bare(bridge_metric_num);
     }
-    None
+    DirectiveParse::NoMatch
 }
 
-fn parse_named_metric_line(
-    line: &str,
-    metric_name: &str,
-    metric_unit: Option<&str>,
-) -> Option<f64> {
-    let (key, value_raw) = split_key_value(line)?;
+enum NamedParse {
+    NoMatch,
+    Matched(Option<f64>),
+}
+
+fn parse_named_metric_line(line: &str, metric_name: &str, metric_unit: Option<&str>) -> NamedParse {
+    let Some((key, value_raw)) = split_key_value(line) else {
+        return NamedParse::NoMatch;
+    };
     if !metric_keys_match(key, metric_name) {
-        return None;
+        return NamedParse::NoMatch;
     }
-    parse_numeric_token(value_raw, metric_unit)
+    NamedParse::Matched(parse_numeric_token(value_raw, metric_unit))
 }
 
 /// Extracts a finite metric value from a verification suite's `log_tail` in linear time (no regex).
 ///
-/// Lines are scanned from the end so the final summary line wins. Precedence:
+/// Lines are scanned from the end so the final summary line wins; an unparseable final directive
+/// (such as `BRIDGE_METRIC: NaN` or `BRIDGE_METRIC: 1,234 ms`) yields `None` rather than falling
+/// back to an earlier stale value. Precedence:
 /// 1. `BRIDGE_METRIC[<metric_name>]: <value>[unit]` (or `=`), or JSON `{"metric":"<name>","value":<num>}`
 /// 2. `BRIDGE_METRIC: <value>[unit]` (or `=`), or JSON `{"bridge_metric":<num>}`
 /// 3. `<metric_name>: <value>[unit]` (or `=`), exact case-insensitive or `snake_case`-normalized
@@ -499,42 +530,46 @@ pub fn parse_metric_from_log(
     metric_unit: Option<&str>,
 ) -> Option<f64> {
     let clean_name = metric_name.map(str::trim).filter(|s| !s.is_empty());
-    let mut bare_directive = None;
-    let mut named_line = None;
+    let mut bare_directive: Option<Option<f64>> = None;
+    let mut named_line: Option<Option<f64>> = None;
 
     for line in log_tail.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((keyed, val)) = parse_bridge_metric_directive(trimmed, clean_name, metric_unit)
-        {
-            if keyed {
-                return Some(val);
+        match parse_bridge_metric_directive(trimmed, clean_name, metric_unit) {
+            DirectiveParse::Keyed(val) => return val,
+            DirectiveParse::Bare(val) => {
+                if bare_directive.is_none() {
+                    bare_directive = Some(val);
+                }
+                continue;
             }
-            if bare_directive.is_none() {
-                bare_directive = Some(val);
-            }
-            continue;
+            DirectiveParse::NoMatch => {}
         }
-        if let Some((keyed, val)) = parse_json_metric_line(trimmed, clean_name) {
-            if keyed {
-                return Some(val);
+        match parse_json_metric_line(trimmed, clean_name) {
+            DirectiveParse::Keyed(val) => return val,
+            DirectiveParse::Bare(val) => {
+                if bare_directive.is_none() {
+                    bare_directive = Some(val);
+                }
+                continue;
             }
-            if bare_directive.is_none() {
-                bare_directive = Some(val);
-            }
-            continue;
+            DirectiveParse::NoMatch => {}
         }
         if named_line.is_none()
             && let Some(name) = clean_name
-            && let Some(val) = parse_named_metric_line(trimmed, name, metric_unit)
+            && let NamedParse::Matched(val) = parse_named_metric_line(trimmed, name, metric_unit)
         {
             named_line = Some(val);
         }
     }
 
-    bare_directive.or(named_line)
+    if let Some(val) = bare_directive {
+        return val;
+    }
+    named_line.flatten()
 }
 
 /// Returns `true` when `goal` has met its target (numeric bound reached, or non-empty checklist all done).
@@ -779,6 +814,64 @@ BRIDGE_METRIC[p95_latency]=68.4 ms
         );
         assert_eq!(
             parse_metric_from_log("BRIDGE_METRIC: 12.5 extra\n", None, None),
+            None
+        );
+
+        // An unparseable final directive must not fall back to an earlier stale measurement.
+        assert_eq!(
+            parse_metric_from_log(
+                "BRIDGE_METRIC: 100 ms\nBRIDGE_METRIC: 1,234 ms\n",
+                Some("p95 latency"),
+                Some("ms"),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_metric_from_log(
+                "BRIDGE_METRIC: 100 ms\nBRIDGE_METRIC: NaN\n",
+                Some("p95 latency"),
+                Some("ms"),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_metric_from_log(
+                "p95_latency: 100 ms\nBRIDGE_METRIC: NaN\n",
+                Some("p95 latency"),
+                Some("ms"),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_metric_from_log(
+                "BRIDGE_METRIC[p95_latency]: 42 ms\nBRIDGE_METRIC[p95_latency]: NaN\n",
+                Some("p95 latency"),
+                Some("ms"),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_metric_from_log(
+                "{\"metric\":\"p95 latency\",\"value\":17.25}\n{\"metric\":\"p95 latency\",\"value\":NaN}\n",
+                Some("p95 latency"),
+                Some("ms"),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_metric_from_log(
+                "{\"bridge_metric\":88.0}\n{\"bridge_metric\":\"bad\"}\n",
+                None,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_metric_from_log(
+                "p95_latency: 55.2 ms\np95_latency: NaN\n",
+                Some("p95 latency"),
+                Some("ms"),
+            ),
             None
         );
     }

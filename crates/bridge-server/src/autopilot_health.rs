@@ -5,7 +5,7 @@
 //! Markdown report that `@mentions` the exact responsible PR authors and opposite-family
 //! reviewers — and stays quiet on scheduled ticks when everything is clean.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use bridge_core::{
@@ -16,7 +16,9 @@ use bridge_core::{
 use jiff::Timestamp;
 
 use crate::autopilots::sanitize_untrusted_snippet;
-use crate::review_summary::{ReviewBucket, compute_review_summary};
+use crate::review_summary::{
+    ReviewBucket, compute_review_summary_with_dependency_state, has_open_dependency_blocker,
+};
 use crate::state::AppState;
 
 const DRAFT_STALE_SECS: i64 = 24 * 60 * 60;
@@ -70,10 +72,14 @@ pub(crate) async fn execute_health_check(
     let mut pending_cards: Vec<String> = Vec::new();
     let mut mentions: BTreeSet<String> = BTreeSet::new();
 
+    let status_by_id: BTreeMap<&str, ItemStatus> =
+        items.iter().map(|it| (it.id.as_str(), it.status)).collect();
+
     for item in &items {
         if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
             continue;
         }
+        let has_open_dep = has_open_dependency_blocker(item, &status_by_id);
         let age_secs = age_seconds(&item.updated_at, now);
         let age_label = format_age(age_secs);
         let safe_title = sanitize_untrusted_snippet(&item.title, 90);
@@ -87,7 +93,7 @@ pub(crate) async fn execute_health_check(
             |n| format!("**PR #{n}** {safe_title}"),
         );
 
-        if item.status == ItemStatus::Blocked {
+        if item.status == ItemStatus::Blocked && !has_open_dep {
             blocked_items.push(format!("- {item_label} — blocked ({age_label})"));
         }
 
@@ -109,7 +115,7 @@ pub(crate) async fn execute_health_check(
         }
 
         let reviews = state.store.list_reviews(&item.id).await.unwrap_or_default();
-        let summary = compute_review_summary(item, &reviews);
+        let summary = compute_review_summary_with_dependency_state(item, &reviews, has_open_dep);
 
         if item.is_draft {
             if age_secs >= DRAFT_STALE_SECS {

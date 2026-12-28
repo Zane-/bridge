@@ -1709,6 +1709,26 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Archives (`archived = true`) or restores (`archived = false`) an attachment by ID.
+    async fn set_attachment_archived(
+        &self,
+        id: &str,
+        archived: bool,
+    ) -> BridgeResult<AttachmentMeta> {
+        let _ = (id, archived);
+        Err(crate::BridgeError::Storage(
+            "set_attachment_archived is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Permanently deletes an attachment by ID.
+    async fn delete_attachment(&self, id: &str) -> BridgeResult<()> {
+        let _ = id;
+        Err(crate::BridgeError::Storage(
+            "delete_attachment is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Lists the files shared in a project, or in one of its channels, threads or items.
     async fn list_project_files(
         &self,

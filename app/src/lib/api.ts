@@ -317,12 +317,19 @@ export function createBridgeApi(config: ApiClientConfig) {
       data_base64: string;
     }) => request<AttachmentMeta>('POST', '/api/attachments', payload),
 
+    setAttachmentArchived: (id: string, archived: boolean) =>
+      request<AttachmentMeta>('PATCH', `/api/attachments/${encodeURIComponent(id)}`, { archived }),
+
+    deleteAttachment: (id: string) =>
+      request<void>('DELETE', `/api/attachments/${encodeURIComponent(id)}`),
+
     listProjectFiles: (
       projectSlug: string,
       params?: {
         channel?: string;
         q?: string;
         kind?: FileKind;
+        archived?: boolean;
         limit?: number;
         offset?: number;
         signal?: AbortSignal;
@@ -334,6 +341,7 @@ export function createBridgeApi(config: ApiClientConfig) {
           channel: params?.channel,
           q: params?.q,
           kind: params?.kind,
+          archived: params?.archived ? 'true' : undefined,
           limit: params?.limit,
           offset: params?.offset,
         })}`,

@@ -303,9 +303,10 @@ export function TasksView({
               returnKeyType="search"
               style={{
                 flex: 1,
+                alignSelf: 'stretch',
                 color: colors.text,
                 fontSize: 14,
-                paddingVertical: 7,
+                paddingVertical: 0,
               }}
             />
             {query ? (

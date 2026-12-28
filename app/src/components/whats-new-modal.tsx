@@ -138,12 +138,12 @@ export function WhatsNewModal() {
     const otherSlugs = waitingSlugs.filter((s) => s !== activeProjectSlug);
     if (otherSlugs.length === 1 && waitingSlugs.length === 1) {
       const name = projects.find((p) => p.slug === otherSlugs[0])?.name || otherSlugs[0];
-      return `${pendingApprovalsTotal} ${noun} waiting in ${name} — jump to Now`;
+      return `${pendingApprovalsTotal} ${noun} waiting in ${name} — jump to Activity`;
     }
     if (otherSlugs.length > 0) {
-      return `${pendingApprovalsTotal} ${noun} waiting across projects — jump to Now`;
+      return `${pendingApprovalsTotal} ${noun} waiting across projects — jump to Activity`;
     }
-    return `${pendingApprovalsTotal} ${noun} waiting — jump to Now`;
+    return `${pendingApprovalsTotal} ${noun} waiting — jump to Activity`;
   }, [activeProjectSlug, pendingApprovals, pendingApprovalsTotal, projects]);
 
   const [selectedVersion, setSelectedVersion] = useState<string>('');

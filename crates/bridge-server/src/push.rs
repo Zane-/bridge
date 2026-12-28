@@ -768,6 +768,19 @@ pub fn classify_item_transition_push(
     prefs: &NotificationPreferences,
     badge: Option<u32>,
 ) -> Option<PushPayload> {
+    classify_item_transition_push_with_dependency_state(item, prev_status, prefs, badge, false)
+}
+
+/// Evaluates whether a [`WorkItem`] status transition should push (`prs_merged` or `needs_you`),
+/// suppressing `NeedsYou` alerts when the item is blocked strictly on an open upstream dependency.
+#[must_use]
+pub fn classify_item_transition_push_with_dependency_state(
+    item: &WorkItem,
+    prev_status: Option<ItemStatus>,
+    prefs: &NotificationPreferences,
+    badge: Option<u32>,
+    has_open_dependency: bool,
+) -> Option<PushPayload> {
     if !prefs.enabled || prev_status == Some(item.status) {
         return None;
     }
@@ -790,7 +803,7 @@ pub fn classify_item_transition_push(
             approval_id: None,
             badge,
         }),
-        ItemStatus::Blocked if prefs.needs_you => Some(PushPayload {
+        ItemStatus::Blocked if prefs.needs_you && !has_open_dependency => Some(PushPayload {
             category: PushCategory::NeedsYou,
             title: "Blocked — needs you".to_string(),
             subtitle: Some(item.project_slug.clone()),
@@ -939,9 +952,20 @@ async fn handle_hub_event(
             if !push.status.configured {
                 return;
             }
+            let has_open_dep = item.blocked_by.iter().any(|bid| {
+                item_statuses
+                    .get(bid)
+                    .is_some_and(|st| !matches!(st, ItemStatus::Merged | ItemStatus::Closed))
+            });
             let audience = Audience::Project(&item.project_slug);
             dispatch_for_all_recipients(store, push, audience, |_recipient, prefs, badge| {
-                classify_item_transition_push(item, prev, prefs, badge)
+                classify_item_transition_push_with_dependency_state(
+                    item,
+                    prev,
+                    prefs,
+                    badge,
+                    has_open_dep,
+                )
             })
             .await;
         }

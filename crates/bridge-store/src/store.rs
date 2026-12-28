@@ -1188,6 +1188,22 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn set_attachment_archived(
+        &self,
+        id: &str,
+        archived: bool,
+    ) -> BridgeResult<AttachmentMeta> {
+        let id = id.to_string();
+        self.with_conn(move |conn| attachments::set_attachment_archived(conn, &id, archived))
+            .await
+    }
+
+    async fn delete_attachment(&self, id: &str) -> BridgeResult<()> {
+        let id = id.to_string();
+        self.with_conn(move |conn| attachments::delete_attachment(conn, &id))
+            .await
+    }
+
     async fn list_project_files(
         &self,
         query: bridge_core::ProjectFilesQuery,

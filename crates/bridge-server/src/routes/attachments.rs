@@ -241,6 +241,51 @@ pub async fn get_attachment(
     Ok(resp.into_response())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateAttachmentRequest {
+    pub archived: bool,
+}
+
+/// `PATCH /api/attachments/{id}` — archives (`archived = true`) or restores (`archived = false`)
+/// an attachment in the project file explorer.
+pub async fn update_attachment(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateAttachmentRequest>,
+) -> ApiResult<Json<AttachmentMeta>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let meta = state
+        .store
+        .set_attachment_archived(&id, body.archived)
+        .await?;
+    Ok(Json(meta))
+}
+
+/// `DELETE /api/attachments/{id}` — permanently removes an attachment (admin or original uploader).
+pub async fn delete_attachment(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let existing = state.store.get_attachment(&id).await?;
+    let is_owner = existing
+        .meta
+        .uploader_id
+        .eq_ignore_ascii_case(&caller.agent_id);
+    if caller.role != bridge_core::AgentRole::Admin && !is_owner {
+        return Err(ApiError(bridge_core::BridgeError::Forbidden));
+    }
+
+    state.store.delete_attachment(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode_base64_payload;

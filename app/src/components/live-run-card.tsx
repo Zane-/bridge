@@ -26,13 +26,13 @@ export function runStateBadge(run: DispatchRun): {
   }
   switch (run.state) {
     case 'running':
-      return { label: 'Running', tone: 'accent' };
+      return { label: 'In Progress', tone: 'accent' };
     case 'claimed':
       return { label: 'Starting', tone: 'accent' };
     case 'queued':
       return { label: 'Queued', tone: 'neutral', icon: 'clock' };
     case 'succeeded':
-      return { label: 'Succeeded', tone: 'success', icon: 'check' };
+      return { label: 'Completed', tone: 'success', icon: 'check' };
     case 'failed':
       return { label: 'Failed', tone: 'danger', icon: 'alert' };
     case 'timed_out':
@@ -171,7 +171,7 @@ export function LiveRunCard({
     try {
       await cancelRun(run.id);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to cancel run', 'danger');
+      showToast(err instanceof Error ? err.message : 'Failed to cancel session', 'danger');
     } finally {
       setCancelling(false);
     }
@@ -180,7 +180,7 @@ export function LiveRunCard({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Inspect run by ${displayName}`}
+      accessibilityLabel={`Inspect session by ${displayName}`}
       onPress={() => openRunInspector(run.id)}
       style={({ pressed }) => ({
         backgroundColor: colors.surface,
@@ -276,11 +276,11 @@ export function LiveRunCard({
               <Text style={[typography.caption, { color: colors.textMuted }]}>
                 {run.permission_profile === 'worktree_edit' ? 'Worktree Edit' : 'Read-only'}
               </Text>
-              {run.streams_events ? (
+              {active && run.streams_events ? (
                 <Badge label="Live" tone="accent" icon="broadcast" />
-              ) : (
+              ) : !run.streams_events ? (
                 <Badge label={run.runtime || 'summary'} tone="muted" />
-              )}
+              ) : null}
               {runContext.branch ? (
                 <Badge
                   label={runContext.branch.replace(/^bridge\//, '')}
@@ -302,7 +302,7 @@ export function LiveRunCard({
           {canCancel ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`Cancel run by ${displayName}`}
+              accessibilityLabel={`Cancel session by ${displayName}`}
               disabled={cancelling}
               onPress={(e) => {
                 e.stopPropagation?.();

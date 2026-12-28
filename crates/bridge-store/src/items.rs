@@ -586,22 +586,22 @@ fn maybe_auto_complete_parent(
     tx: &Connection,
     parent_id: &str,
     trigger_item: &WorkItem,
-) -> BridgeResult<(Option<WorkItem>, Vec<PostedMessageOutcome>)> {
+) -> BridgeResult<(Vec<WorkItem>, Vec<PostedMessageOutcome>)> {
     let Some(mut parent) = fetch_item_by_id(tx, parent_id)? else {
-        return Ok((None, Vec::new()));
+        return Ok((Vec::new(), Vec::new()));
     };
     if parent.external_readonly || resolves_blockers(parent.status) || parent.pr_number.is_some() {
-        return Ok((None, Vec::new()));
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let children = fetch_children_by_parent(tx, &parent.id)?;
     if children.is_empty() {
-        return Ok((None, Vec::new()));
+        return Ok((Vec::new(), Vec::new()));
     }
     let all_resolved = children.iter().all(|c| resolves_blockers(c.status));
     let any_merged = children.iter().any(|c| c.status == ItemStatus::Merged);
     if !all_resolved || !any_merged {
-        return Ok((None, Vec::new()));
+        return Ok((Vec::new(), Vec::new()));
     }
 
     parent.status = ItemStatus::Merged;
@@ -645,8 +645,11 @@ fn maybe_auto_complete_parent(
         messages.push(audit);
     }
 
-    messages.extend(wake_unblocked_dependents(tx, &parent)?);
-    Ok((Some(parent), messages))
+    let (unblocked, wake_msgs) = wake_unblocked_dependents(tx, &parent)?;
+    messages.extend(wake_msgs);
+    let mut updated = vec![parent];
+    updated.extend(unblocked);
+    Ok((updated, messages))
 }
 
 fn finalize_item_transitions(
@@ -660,7 +663,9 @@ fn finalize_item_transitions(
     let mut candidate_parents: Vec<String> = Vec::new();
 
     if just_resolved(previous_status, item.status) {
-        wakeups.extend(wake_unblocked_dependents(tx, item)?);
+        let (unblocked, wake_msgs) = wake_unblocked_dependents(tx, item)?;
+        auto_completed.extend(unblocked);
+        wakeups.extend(wake_msgs);
         if let Some(ref pid) = item.parent_id {
             candidate_parents.push(pid.clone());
         }
@@ -680,10 +685,8 @@ fn finalize_item_transitions(
     }
 
     for parent_id in candidate_parents {
-        let (completed_parent, parent_msgs) = maybe_auto_complete_parent(tx, &parent_id, item)?;
-        if let Some(parent) = completed_parent {
-            auto_completed.push(parent);
-        }
+        let (completed_items, parent_msgs) = maybe_auto_complete_parent(tx, &parent_id, item)?;
+        auto_completed.extend(completed_items);
         wakeups.extend(parent_msgs);
     }
 
@@ -992,12 +995,12 @@ pub(crate) fn release_item(
     let mut wakeups = Vec::new();
     let mut auto_completed = Vec::new();
     if just_resolved(previous_status, item.status) {
-        wakeups.extend(wake_unblocked_dependents(&tx, &item)?);
+        let (unblocked, wake_msgs) = wake_unblocked_dependents(&tx, &item)?;
+        auto_completed.extend(unblocked);
+        wakeups.extend(wake_msgs);
         if let Some(ref pid) = item.parent_id {
-            let (completed_parent, parent_msgs) = maybe_auto_complete_parent(&tx, pid, &item)?;
-            if let Some(parent) = completed_parent {
-                auto_completed.push(parent);
-            }
+            let (completed_items, parent_msgs) = maybe_auto_complete_parent(&tx, pid, &item)?;
+            auto_completed.extend(completed_items);
             wakeups.extend(parent_msgs);
         }
     }

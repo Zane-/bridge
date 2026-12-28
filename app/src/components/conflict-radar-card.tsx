@@ -60,7 +60,7 @@ export function ConflictRadarCard({ activeRuns }: { activeRuns: DispatchRun[] })
               { color: hasWriteConflict ? colors.danger : colors.warning },
             ]}
           >
-            Live File-Overlap Radar
+            File-Overlap Radar
           </Text>
         </View>
         <Badge
@@ -70,7 +70,7 @@ export function ConflictRadarCard({ activeRuns }: { activeRuns: DispatchRun[] })
       </View>
 
       <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
-        Multiple active agent runs are touching the same files. Tap any run pill below to inspect or steer before merge conflicts build up.
+        Multiple active agent sessions are touching the same files. Tap any session pill below to inspect or steer before merge conflicts build up.
       </Text>
 
       <View style={{ gap: spacing.xs }}>

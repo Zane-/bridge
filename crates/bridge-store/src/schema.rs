@@ -234,7 +234,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     content_type TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     data BLOB NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    archived_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
@@ -664,6 +665,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_goal_autonomy_columns(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_control_columns(conn)?;
+    ensure_attachments_columns(conn)?;
     ensure_dispatch_run_columns(conn)?;
     ensure_project_settings_columns(conn)?;
     ensure_token_columns(conn)?;
@@ -689,6 +691,16 @@ fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate goal_checkins.decision_applied_at", &err))?;
+    }
+    Ok(())
+}
+
+/// Ensures `attachments` gains the soft-archive `archived_at` column.
+fn ensure_attachments_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "attachments")?;
+    if !columns.contains("archived_at") {
+        conn.execute("ALTER TABLE attachments ADD COLUMN archived_at TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate attachments.archived_at", &err))?;
     }
     Ok(())
 }

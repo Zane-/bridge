@@ -917,6 +917,9 @@ pub struct AttachmentMeta {
     pub url: String,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
+    /// RFC 3339 UTC archive timestamp (`None` while active; recoverable while archived).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 /// Full attachment record including raw bytes for authenticated download.

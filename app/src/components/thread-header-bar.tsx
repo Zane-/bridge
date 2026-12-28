@@ -264,9 +264,10 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
                   typography.subhead,
                   {
                     flex: 1,
+                    alignSelf: 'stretch',
                     minWidth: 0,
                     color: colors.text,
-                    paddingVertical: 6,
+                    paddingVertical: 0,
                   },
                 ]}
               />

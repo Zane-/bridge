@@ -18,7 +18,9 @@ import { ReviewMarksRow } from '@/components/review-marks-row';
 import { VerificationBadge } from '@/components/verification-panel';
 import {
   BUCKET_ORDER,
+  buildItemStatusMap,
   classifyModel,
+  countOpenDependencyBlockers,
   PRIORITY_ORDER,
   sanitizeHttpUrl,
   shortSha,
@@ -74,11 +76,18 @@ function bucketIcon(bucket: ReviewBucket): IconName {
   }
 }
 
-function fallbackSummary(item: WorkItem): ReviewSummary {
+function fallbackSummary(
+  item: WorkItem,
+  statusById: ReadonlyMap<string, WorkItem['status']>,
+): ReviewSummary {
   const isDraft = item.kind === 'pr' && item.status === 'in_progress';
+  const hasOpenDep =
+    item.status === 'blocked' && countOpenDependencyBlockers(item, statusById) > 0;
   const status =
     item.status === 'blocked'
-      ? 'Needs Zane'
+      ? hasOpenDep
+        ? 'Waiting on dependencies'
+        : 'Needs Zane'
       : item.status === 'changes_requested'
         ? 'Changes requested'
         : isDraft
@@ -86,7 +95,9 @@ function fallbackSummary(item: WorkItem): ReviewSummary {
           : 'Waiting for reviewer';
   const bucket: ReviewBucket =
     item.status === 'blocked'
-      ? 'needs_zane'
+      ? hasOpenDep
+        ? 'running'
+        : 'needs_zane'
       : item.status === 'changes_requested'
         ? 'needs_author'
         : isDraft
@@ -184,30 +195,32 @@ export function ReviewsScreen() {
     void loadVerifications({ project_slug: activeProjectSlug, limit: 100 });
   }, [activeProjectSlug, loadVerifications]);
 
+  const itemStatusById = useMemo(() => buildItemStatusMap(items), [items]);
+
   const draftPrCount = useMemo(() => {
     let count = 0;
     for (const item of items) {
       if (activeProjectSlug && item.project_slug !== activeProjectSlug) continue;
       if (item.status === 'merged' || item.status === 'closed') continue;
-      const summary = reviewSummaries[item.id] ?? fallbackSummary(item);
+      const summary = reviewSummaries[item.id] ?? fallbackSummary(item, itemStatusById);
       if (isDraftReviewItem(item, summary)) {
         count += 1;
       }
     }
     return count;
-  }, [items, reviewSummaries, activeProjectSlug]);
+  }, [items, reviewSummaries, activeProjectSlug, itemStatusById]);
 
   const scopedEntries = useMemo(() => {
     const includeDrafts = scope === 'drafts';
     return items
       .filter((item) => {
         if (activeProjectSlug && item.project_slug !== activeProjectSlug) return false;
-        const summary = reviewSummaries[item.id] ?? fallbackSummary(item);
+        const summary = reviewSummaries[item.id] ?? fallbackSummary(item, itemStatusById);
         return isItemInReviewView(item, summary, includeDrafts);
       })
       .map((item) => ({
         item,
-        summary: reviewSummaries[item.id] ?? fallbackSummary(item),
+        summary: reviewSummaries[item.id] ?? fallbackSummary(item, itemStatusById),
       }))
       .sort((a, b) => {
         const ba = BUCKET_ORDER[a.summary.review_bucket] ?? 9;
@@ -218,7 +231,7 @@ export function ReviewsScreen() {
         if (pa !== pb) return pa - pb;
         return b.item.updated_at.localeCompare(a.item.updated_at);
       });
-  }, [items, reviewSummaries, activeProjectSlug, scope]);
+  }, [items, reviewSummaries, activeProjectSlug, scope, itemStatusById]);
 
   const bucketCounts = useMemo(() => {
     const counts: Record<ReviewBucket, number> = {
@@ -734,6 +747,8 @@ export function ReviewsScreen() {
                       <View
                         key={reason}
                         style={{
+                          maxWidth: '100%',
+                          flexShrink: 1,
                           paddingHorizontal: spacing.sm,
                           paddingVertical: 4,
                           borderRadius: radius.sm,
@@ -742,7 +757,12 @@ export function ReviewsScreen() {
                           borderColor: colors.borderSubtle,
                         }}
                       >
-                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: colors.textSecondary, flexShrink: 1 },
+                          ]}
+                        >
                           {reason}
                         </Text>
                       </View>

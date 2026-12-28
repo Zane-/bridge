@@ -95,6 +95,9 @@ pub struct ProjectFile {
     pub uploader_id: String,
     /// When it was uploaded.
     pub created_at: String,
+    /// When it was archived (`None` while active; recoverable while archived).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     /// Where it was shared, earliest first.
     pub refs: Vec<FileRef>,
 }
@@ -116,6 +119,8 @@ pub struct ProjectFilesQuery {
     pub offset: usize,
     /// Leave out files another project owns, even when a link to one was shared in this project.
     pub same_project_only: bool,
+    /// When `true`, return only archived files (recoverable); when `false` (default), return only active files.
+    pub archived: bool,
 }
 
 /// One page of the files index, newest upload first.
@@ -127,6 +132,9 @@ pub struct ProjectFilesResponse {
     pub total: usize,
     /// Matches per kind before the `kind` filter, for filter tabs.
     pub counts: BTreeMap<FileKind, usize>,
+    /// Total archived files matching the active channel/search scope (for the Archive tab badge).
+    #[serde(default)]
+    pub archived_total: usize,
 }
 
 /// Returns the attachment IDs linked anywhere in `text`, in order of appearance.

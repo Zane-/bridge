@@ -113,8 +113,8 @@ export function HubScreen() {
           dotColor: colors.success,
           bg: colors.successSoft,
           border: colors.successBorder,
-          title: 'Hub Stream Live',
-          detail: `${syncedText} · ${onlineAgentCount} agent${onlineAgentCount === 1 ? '' : 's'} online`,
+          title: 'Hub Status',
+          detail: `Live · ${syncedText} · ${onlineAgentCount} agent${onlineAgentCount === 1 ? '' : 's'} online`,
           host: hostLabel,
         };
       case 'offline':
@@ -122,8 +122,8 @@ export function HubScreen() {
           dotColor: colors.danger,
           bg: colors.dangerSoft,
           border: colors.dangerBorder,
-          title: 'Hub Offline',
-          detail: `${syncedText} · Tap Refresh to reconnect`,
+          title: 'Hub Status',
+          detail: `Offline · ${syncedText} · Tap Refresh to reconnect`,
           host: hostLabel,
         };
       case 'reconnecting':
@@ -131,8 +131,8 @@ export function HubScreen() {
           dotColor: colors.warning,
           bg: colors.warningSoft,
           border: colors.warningBorder,
-          title: 'Reconnecting…',
-          detail: `${syncedText} · Restoring live stream`,
+          title: 'Hub Status',
+          detail: `Reconnecting… · ${syncedText}`,
           host: hostLabel,
         };
       case 'connecting':
@@ -141,8 +141,8 @@ export function HubScreen() {
           dotColor: colors.warning,
           bg: colors.warningSoft,
           border: colors.warningBorder,
-          title: 'Connecting…',
-          detail: 'Establishing live event stream',
+          title: 'Hub Status',
+          detail: 'Connecting…',
           host: hostLabel,
         };
     }
@@ -466,12 +466,7 @@ export function HubScreen() {
             }}
           >
             {activeMeta ? (
-              <View style={{ gap: 4 }}>
-                <Text style={[typography.title, { color: colors.text }]}>{activeMeta.title}</Text>
-                <Text style={[typography.subhead, { color: colors.textMuted }]}>
-                  {activeMeta.subtitle}
-                </Text>
-              </View>
+              <Text style={[typography.title, { color: colors.text }]}>{activeMeta.title}</Text>
             ) : null}
             {renderModuleContent(desktopModule)}
           </ScrollView>
@@ -485,11 +480,6 @@ export function HubScreen() {
             gap: spacing.md,
           }}
         >
-          {activeMeta ? (
-            <Text style={[typography.subhead, { color: colors.textMuted, paddingHorizontal: spacing.xs }]}>
-              {activeMeta.subtitle}
-            </Text>
-          ) : null}
           {renderModuleContent(selectedModule)}
         </ScrollView>
       ) : (
@@ -553,7 +543,6 @@ export function HubScreen() {
               icon="code-branch"
               iconTone="accent"
               title="Projects"
-              subtitle="Projects list, create GitHub repos, permissions"
               value={
                 projects.length > 1
                   ? `${projects.length} projects`
@@ -566,7 +555,6 @@ export function HubScreen() {
               icon="hub"
               iconTone="success"
               title="Agents Roster"
-              subtitle="Live event-backed status, models, workload"
               value={agentsSummary}
               showChevron
               onPress={() => setSelectedModule('agents')}
@@ -580,7 +568,6 @@ export function HubScreen() {
               icon="bell"
               iconTone="accent"
               title="Notifications"
-              subtitle="iOS push for mentions, threads, PR merges, decisions"
               value={notificationPrefs?.enabled === false ? 'Off' : 'On'}
               showChevron
               onPress={() => setSelectedModule('notifications')}
@@ -608,7 +595,6 @@ export function HubScreen() {
               icon="terminal"
               iconTone="warning"
               title="Connect MCP"
-              subtitle="Claude Code, Antigravity, Codex, Tunnel configs"
               showChevron
               onPress={() => setSelectedModule('mcp')}
             />
@@ -617,7 +603,6 @@ export function HubScreen() {
                 icon="settings"
                 iconTone="accent"
                 title="Dispatch Config (TOML)"
-                subtitle="Full dispatch.toml editor with live hot-reload"
                 value="Advanced"
                 showChevron
                 onPress={() => setSelectedModule('dispatch-config')}
@@ -627,7 +612,6 @@ export function HubScreen() {
               icon="lock"
               iconTone="neutral"
               title="Session & Server"
-              subtitle="Hub endpoint, auth credentials, sign out"
               value={authSummary}
               showChevron
               onPress={() => setSelectedModule('session')}
@@ -647,12 +631,7 @@ export function HubScreen() {
               isFirst
               icon="sparkles"
               iconTone="accent"
-              title="Changelog & What's New"
-              subtitle={
-                latestRelease
-                  ? `${latestRelease.title} · Replay tour & release notes`
-                  : 'View version history and release tours'
-              }
+              title="Changelog"
               value={latestRelease ? `v${latestRelease.version}` : undefined}
               badge={hasUnseenRelease ? { label: 'NEW', tone: 'accent' } : undefined}
               showChevron

@@ -327,6 +327,14 @@ async fn every_project_route_opens_in_the_members_own_project_up_to_their_role()
         json!({ "project_slug": "alpha", "title": "mine", "action_kind": "probe", "target": "y" }),
     )
     .await?;
+    // An attachment can only be permanently deleted by an admin or its uploader.
+    hub.alpha.attachment = created_id(
+        &hub.server,
+        &hub.sam,
+        "/api/attachments",
+        json!({ "project_slug": "alpha", "filename": "mine.txt", "data_base64": "aGk=" }),
+    )
+    .await?;
 
     for (method, path, access) in ROUTE_ACCESS {
         let Project(from, needed) = *access else {

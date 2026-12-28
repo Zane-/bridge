@@ -1,4 +1,5 @@
 import { Directory, File, Paths } from 'expo-file-system';
+import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -794,8 +795,17 @@ export function FilesViewModal({
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { api, serverUrl, authToken, setActiveChannel, copyText, showToast } =
+  const { api, caller, serverUrl, authToken, setActiveChannel, copyText, showToast } =
     useBridgeStore();
+
+  const canWrite = caller?.role !== 'read_only';
+  const canDeleteFile = useCallback(
+    (item: ProjectFile) =>
+      caller?.role === 'admin' ||
+      (Boolean(caller?.agent_id) &&
+        caller!.agent_id.toLowerCase() === item.uploader_id.toLowerCase()),
+    [caller],
+  );
 
   const scopeKey = `${projectSlug}\0${channel ?? ''}`;
 
@@ -804,19 +814,23 @@ export function FilesViewModal({
     query: string;
     debouncedQuery: string;
     kind: KindFilter;
+    archived: boolean;
   }>({
     scopeKey,
     query: '',
     debouncedQuery: '',
     kind: 'all',
+    archived: false,
   });
 
   const query = scopeFilters.scopeKey === scopeKey ? scopeFilters.query : '';
   const debouncedQuery = scopeFilters.scopeKey === scopeKey ? scopeFilters.debouncedQuery : '';
   const kind: KindFilter = scopeFilters.scopeKey === scopeKey ? scopeFilters.kind : 'all';
+  const showArchived = scopeFilters.scopeKey === scopeKey ? scopeFilters.archived : false;
 
   const [items, setItems] = useState<ProjectFile[]>([]);
   const [total, setTotal] = useState(0);
+  const [archivedTotal, setArchivedTotal] = useState(0);
   const [serverCounts, setServerCounts] = useState<Partial<Record<FileKind, number>>>({});
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -831,6 +845,9 @@ export function FilesViewModal({
     popupBlocked?: boolean;
   } | null>(null);
   const [openingBinaryId, setOpeningBinaryId] = useState<string | null>(null);
+  const [actionItem, setActionItem] = useState<ProjectFile | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [mutatingAction, setMutatingAction] = useState<'archive' | 'delete' | null>(null);
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -870,9 +887,11 @@ export function FilesViewModal({
       query: '',
       debouncedQuery: '',
       kind: 'all',
+      archived: false,
     });
     setItems([]);
     setTotal(0);
+    setArchivedTotal(0);
     setServerCounts({});
     setError(null);
     setLoadMoreError(null);
@@ -882,6 +901,9 @@ export function FilesViewModal({
     setOpenHtml(null);
     setOpenFile(null);
     setOpeningBinaryId(null);
+    setActionItem(null);
+    setConfirmDelete(false);
+    setMutatingAction(null);
 
     return () => {
       abortRef.current?.abort();
@@ -933,7 +955,8 @@ export function FilesViewModal({
         const res = await api.listProjectFiles(projectSlug, {
           channel,
           q: debouncedQuery || undefined,
-          kind: kind === 'all' ? undefined : kind,
+          kind: showArchived || kind === 'all' ? undefined : kind,
+          archived: showArchived,
           limit: PAGE_SIZE,
           offset,
           signal: controller?.signal,
@@ -941,6 +964,7 @@ export function FilesViewModal({
         if (seq !== requestSeqRef.current) return;
 
         setTotal(res.total);
+        setArchivedTotal(res.archived_total ?? 0);
         setServerCounts(res.counts ?? {});
         if (append) {
           setItems((prev) => {
@@ -976,7 +1000,7 @@ export function FilesViewModal({
         }
       }
     },
-    [api, channel, debouncedQuery, kind, projectSlug, visible],
+    [api, channel, debouncedQuery, kind, projectSlug, showArchived, visible],
   );
 
   // Trigger a clean server-side fetch whenever scope, kind tab, or debounced search changes.
@@ -1120,6 +1144,73 @@ export function FilesViewModal({
     );
   };
 
+  const openFileActions = useCallback(
+    (item: ProjectFile) => {
+      if (!canWrite) return;
+      if (Platform.OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      }
+      setConfirmDelete(false);
+      setActionItem(item);
+    },
+    [canWrite],
+  );
+
+  const closeFileActions = useCallback(() => {
+    if (mutatingAction) return;
+    setActionItem(null);
+    setConfirmDelete(false);
+  }, [mutatingAction]);
+
+  const handleToggleArchiveAction = async () => {
+    if (!actionItem || mutatingAction) return;
+    const target = actionItem;
+    const nextArchived = !Boolean(target.archived_at);
+    setMutatingAction('archive');
+    try {
+      await api.setAttachmentArchived(target.id, nextArchived);
+      setActionItem(null);
+      setConfirmDelete(false);
+      setItems((prev) => prev.filter((row) => row.id !== target.id));
+      showToast(
+        nextArchived
+          ? `Archived ${target.filename} (recoverable in Archived)`
+          : `Restored ${target.filename}`,
+        'success',
+      );
+      void fetchFiles({ offset: 0, append: false, clearBeforeFetch: false });
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : nextArchived
+            ? 'Failed to archive file'
+            : 'Failed to restore file',
+        'danger',
+      );
+    } finally {
+      setMutatingAction(null);
+    }
+  };
+
+  const handleDeleteAction = async () => {
+    if (!actionItem || mutatingAction) return;
+    const target = actionItem;
+    setMutatingAction('delete');
+    try {
+      await api.deleteAttachment(target.id);
+      setActionItem(null);
+      setConfirmDelete(false);
+      setItems((prev) => prev.filter((row) => row.id !== target.id));
+      showToast(`Deleted ${target.filename}`, 'success');
+      void fetchFiles({ offset: 0, append: false, clearBeforeFetch: false });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete file', 'danger');
+    } finally {
+      setMutatingAction(null);
+    }
+  };
+
   const activeKindMeta = kindMeta(kind);
 
   return (
@@ -1206,6 +1297,7 @@ export function FilesViewModal({
                   query: nextText,
                   debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
                   kind: prev.scopeKey === scopeKey ? prev.kind : 'all',
+                  archived: prev.scopeKey === scopeKey ? prev.archived : false,
                 }))
               }
               placeholder={
@@ -1221,9 +1313,10 @@ export function FilesViewModal({
                 typography.body,
                 {
                   flex: 1,
+                  alignSelf: 'stretch',
                   color: colors.text,
                   fontSize: 14,
-                  paddingVertical: Platform.OS === 'web' ? 8 : 6,
+                  paddingVertical: 0,
                 },
               ]}
             />
@@ -1237,6 +1330,7 @@ export function FilesViewModal({
                     query: '',
                     debouncedQuery: '',
                     kind: prev.scopeKey === scopeKey ? prev.kind : 'all',
+                    archived: prev.scopeKey === scopeKey ? prev.archived : false,
                   }))
                 }
                 style={{ padding: 4 }}
@@ -1252,7 +1346,7 @@ export function FilesViewModal({
             contentContainerStyle={{ gap: spacing.xs, paddingBottom: 2 }}
           >
             {KIND_META.map((cat) => {
-              const active = kind === cat.key;
+              const active = !showArchived && kind === cat.key;
               return (
                 <Pressable
                   key={cat.key}
@@ -1264,6 +1358,7 @@ export function FilesViewModal({
                       query: prev.scopeKey === scopeKey ? prev.query : '',
                       debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
                       kind: cat.key,
+                      archived: false,
                     }))
                   }
                   style={({ pressed }) => ({
@@ -1298,6 +1393,48 @@ export function FilesViewModal({
                 </Pressable>
               );
             })}
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: showArchived }}
+              onPress={() =>
+                setScopeFilters((prev) => ({
+                  scopeKey,
+                  query: prev.scopeKey === scopeKey ? prev.query : '',
+                  debouncedQuery: prev.scopeKey === scopeKey ? prev.debouncedQuery : '',
+                  kind: 'all',
+                  archived: true,
+                }))
+              }
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                paddingHorizontal: spacing.md,
+                paddingVertical: 6,
+                borderRadius: radius.full,
+                borderWidth: 1,
+                backgroundColor: showArchived ? colors.warningSoft : colors.surfaceRaised,
+                borderColor: showArchived ? colors.warningBorder : colors.border,
+                opacity: pressed ? 0.78 : 1,
+              })}
+            >
+              <Icon
+                name="archive"
+                size={13}
+                color={showArchived ? colors.warning : colors.textSecondary}
+              />
+              <Text
+                style={[
+                  typography.caption,
+                  {
+                    color: showArchived ? colors.warning : colors.textSecondary,
+                    fontWeight: showArchived ? '700' : '600',
+                  },
+                ]}
+              >
+                {`Archived (${archivedTotal})`}
+              </Text>
+            </Pressable>
           </ScrollView>
         </View>
 
@@ -1358,6 +1495,27 @@ export function FilesViewModal({
             </View>
           ) : null}
 
+          {showArchived ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.xs,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm,
+                borderRadius: radius.md,
+                backgroundColor: colors.warningSoft,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+              }}
+            >
+              <Icon name="archive" size={14} color={colors.warning} />
+              <Text style={[typography.caption, { color: colors.warning, flex: 1, lineHeight: 17 }]}>
+                Archived files are hidden from the main list. Tap and hold any file to restore or permanently delete it.
+              </Text>
+            </View>
+          ) : null}
+
           {loading && items.length === 0 ? (
             <View style={{ paddingVertical: spacing.xl, alignItems: 'center' }}>
               <BridgeLoader framed label="Indexing files…" />
@@ -1405,13 +1563,15 @@ export function FilesViewModal({
                 gap: spacing.xs,
               }}
             >
-              <Icon name="file" size={24} color={colors.textMuted} />
+              <Icon name={showArchived ? 'archive' : 'file'} size={24} color={colors.textMuted} />
               <Text style={[typography.headline, { color: colors.text }]}>
                 {debouncedQuery
                   ? 'No matching files'
-                  : kind === 'all'
-                    ? 'No files shared yet'
-                    : `No ${activeKindMeta.emptyLabel} yet`}
+                  : showArchived
+                    ? 'No archived files'
+                    : kind === 'all'
+                      ? 'No files shared yet'
+                      : `No ${activeKindMeta.emptyLabel} yet`}
               </Text>
               <Text
                 style={[
@@ -1419,9 +1579,11 @@ export function FilesViewModal({
                   { color: colors.textMuted, textAlign: 'center', lineHeight: 18 },
                 ]}
               >
-                {channel
-                  ? 'Screenshots, HTML mockups, plans, and data files shared in this thread appear here automatically.'
-                  : 'Every mockup, plan, screenshot, and artifact shared across this project is indexed here.'}
+                {showArchived
+                  ? 'Tap and hold any file in the explorer to archive it safely here.'
+                  : channel
+                    ? 'Screenshots, HTML mockups, plans, and data files shared in this thread appear here automatically.'
+                    : 'Every mockup, plan, screenshot, and artifact shared across this project is indexed here.'}
               </Text>
             </View>
           ) : (
@@ -1440,8 +1602,11 @@ export function FilesViewModal({
                     key={item.id}
                     accessibilityRole="button"
                     accessibilityLabel={`Open ${item.filename}`}
+                    accessibilityHint={canWrite ? 'Tap and hold for archive or delete options' : undefined}
                     disabled={isOpening}
+                    delayLongPress={300}
                     onPress={() => handleOpenItem(item)}
+                    onLongPress={canWrite ? () => openFileActions(item) : undefined}
                     style={({ pressed }) => ({
                       flexDirection: 'row',
                       gap: spacing.md,
@@ -1536,6 +1701,9 @@ export function FilesViewModal({
                           label={isHtml ? 'HTML Mockup' : meta.label}
                           tone={meta.tone}
                         />
+                        {item.archived_at ? (
+                          <Badge label="Archived" tone="warning" icon="archive" />
+                        ) : null}
                       </View>
 
                       <View
@@ -1659,6 +1827,31 @@ export function FilesViewModal({
                             Copy URL
                           </Text>
                         </Pressable>
+
+                        {canWrite ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Actions for ${item.filename}`}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              openFileActions(item);
+                            }}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              paddingHorizontal: 8,
+                              paddingVertical: 3,
+                              borderRadius: radius.full,
+                              backgroundColor: colors.canvas,
+                              borderWidth: 1,
+                              borderColor: colors.borderSubtle,
+                              opacity: pressed ? 0.7 : 1,
+                            })}
+                          >
+                            <Icon name="more" size={12} color={colors.textMuted} />
+                          </Pressable>
+                        ) : null}
                       </View>
                     </View>
                   </Pressable>
@@ -1754,6 +1947,211 @@ export function FilesViewModal({
             onToast={showToast}
             onClose={() => setOpenFile(null)}
           />
+        ) : null}
+
+        {/* File Actions Sheet (Long-press or overflow button: Archive / Restore / Delete) */}
+        {actionItem ? (
+          <Modal
+            visible
+            transparent
+            animationType="fade"
+            onRequestClose={closeFileActions}
+          >
+            <Pressable
+              onPress={closeFileActions}
+              style={{
+                flex: 1,
+                backgroundColor: 'rgba(6, 10, 18, 0.62)',
+                justifyContent: 'flex-end',
+                alignItems: 'center',
+                padding: spacing.lg,
+                paddingBottom: Math.max(insets.bottom, spacing.lg),
+              }}
+            >
+              <Pressable
+                onPress={(e) => e.stopPropagation()}
+                style={{
+                  width: '100%',
+                  maxWidth: 440,
+                  backgroundColor: colors.surface,
+                  borderRadius: radius.lg,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  padding: spacing.lg,
+                  gap: spacing.md,
+                  boxShadow: colors.shadowCard,
+                }}
+              >
+                <View style={{ gap: 3 }}>
+                  <Text numberOfLines={2} style={[typography.headline, { color: colors.text }]}>
+                    {actionItem.filename}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>
+                    {`${actionItem.uploader_id} · ${formatFileSize(actionItem.size_bytes)}${actionItem.archived_at ? ' · Archived' : ''}`}
+                  </Text>
+                </View>
+
+                {confirmDelete ? (
+                  <View
+                    style={{
+                      padding: spacing.md,
+                      borderRadius: radius.md,
+                      backgroundColor: colors.dangerSoft,
+                      borderWidth: 1,
+                      borderColor: colors.dangerBorder,
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                      <Icon name="alert" size={15} color={colors.danger} />
+                      <Text style={[typography.subhead, { color: colors.danger, fontWeight: '700' }]}>
+                        Delete permanently?
+                      </Text>
+                    </View>
+                    <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
+                      {`"${actionItem.filename}" will be permanently removed from the hub and cannot be recovered.`}
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: spacing.sm, marginTop: 2 }}>
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={Boolean(mutatingAction)}
+                        onPress={() => setConfirmDelete(false)}
+                        style={({ pressed }) => ({
+                          flex: 1,
+                          minHeight: MIN_TOUCH_TARGET,
+                          borderRadius: radius.md,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: colors.surface,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          opacity: pressed || mutatingAction ? 0.7 : 1,
+                        })}
+                      >
+                        <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                          Back
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={Boolean(mutatingAction)}
+                        onPress={() => void handleDeleteAction()}
+                        style={({ pressed }) => ({
+                          flex: 1,
+                          minHeight: MIN_TOUCH_TARGET,
+                          borderRadius: radius.md,
+                          backgroundColor: colors.danger,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: spacing.xs,
+                          opacity: pressed || mutatingAction ? 0.72 : 1,
+                        })}
+                      >
+                        {mutatingAction === 'delete' ? (
+                          <BridgeLoader size="xs" color="#ffffff" accessibilityLabel="Deleting file" />
+                        ) : (
+                          <Icon name="trash" size={14} color="#ffffff" />
+                        )}
+                        <Text style={[typography.subhead, { color: '#ffffff', fontWeight: '700' }]}>
+                          {mutatingAction === 'delete' ? 'Deleting…' : 'Delete'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <View style={{ gap: spacing.sm }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={Boolean(mutatingAction)}
+                      onPress={() => void handleToggleArchiveAction()}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.md,
+                        padding: spacing.md,
+                        borderRadius: radius.md,
+                        backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
+                        borderWidth: 1,
+                        borderColor: actionItem.archived_at ? colors.accentBorder : colors.border,
+                        opacity: mutatingAction ? 0.6 : 1,
+                      })}
+                    >
+                      {mutatingAction === 'archive' ? (
+                        <BridgeLoader size="xs" accessibilityLabel="Updating archive status" />
+                      ) : (
+                        <Icon
+                          name={actionItem.archived_at ? 'refresh' : 'archive'}
+                          size={18}
+                          color={actionItem.archived_at ? colors.accent : colors.warning}
+                        />
+                      )}
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
+                          {actionItem.archived_at ? 'Restore file' : 'Archive file'}
+                        </Text>
+                        <Text style={[typography.caption, { color: colors.textMuted }]}>
+                          {actionItem.archived_at
+                            ? 'Move back into active project files.'
+                            : 'Hide from the main list; recoverable anytime from Archived.'}
+                        </Text>
+                      </View>
+                    </Pressable>
+
+                    {canDeleteFile(actionItem) ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={Boolean(mutatingAction)}
+                        onPress={() => setConfirmDelete(true)}
+                        style={({ pressed }) => ({
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: spacing.md,
+                          padding: spacing.md,
+                          borderRadius: radius.md,
+                          backgroundColor: pressed ? colors.dangerSoft : colors.canvas,
+                          borderWidth: 1,
+                          borderColor: colors.dangerBorder,
+                          opacity: mutatingAction ? 0.6 : 1,
+                        })}
+                      >
+                        <Icon name="trash" size={18} color={colors.danger} />
+                        <View style={{ flex: 1, gap: 2 }}>
+                          <Text style={[typography.subhead, { color: colors.danger, fontWeight: '700' }]}>
+                            Delete permanently
+                          </Text>
+                          <Text style={[typography.caption, { color: colors.textMuted }]}>
+                            Remove this file and its stored content permanently.
+                          </Text>
+                        </View>
+                      </Pressable>
+                    ) : null}
+
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={Boolean(mutatingAction)}
+                      onPress={closeFileActions}
+                      style={({ pressed }) => ({
+                        minHeight: MIN_TOUCH_TARGET,
+                        borderRadius: radius.md,
+                        backgroundColor: colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        opacity: pressed || mutatingAction ? 0.7 : 1,
+                      })}
+                    >
+                      <Text style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600' }]}>
+                        Cancel
+                      </Text>
+                    </Pressable>
+                  </View>
+                )}
+              </Pressable>
+            </Pressable>
+          </Modal>
         ) : null}
 
         {/* Fullscreen Image Lightbox */}

@@ -87,7 +87,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
               'Move from a session to its task, pull request, or reply, and see past sessions on each task.',
           },
         ],
-        cta_label: 'Open Now Tab',
+        cta_label: 'Open Activity Tab',
         cta_route: '/',
       },
       {
@@ -407,7 +407,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
               'Approve exact-commit merges in one tap, or enable per-project auto-merge once cross-model review and checks pass.',
           },
         ],
-        cta_label: 'Open Now Tab',
+        cta_label: 'Open Activity Tab',
         cta_route: '/',
       },
       {
@@ -415,7 +415,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '02 · LIVE OBSERVABILITY',
         title: 'Live Run Timeline, Steering & Agent Metrics',
         subtitle:
-          'Inspect active and past agent turns right from Now and inside every thread—with real-time activity streams, steering controls, and 7-day performance metrics.',
+          'Inspect active and past agent turns right from Activity and inside every thread—with real-time activity streams, steering controls, and 7-day performance metrics.',
         accent: 'success',
         scene: 'runs',
         highlights: [
@@ -563,14 +563,14 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '01 · LIVE ORCHESTRATION',
         title: 'Auto-Routing Session Dispatcher',
         subtitle:
-          'Route mentions by thread, pull request, or channel into dedicated agent sessions with live visibility and pause controls in the Now tab.',
+          'Route mentions by thread, pull request, or channel into dedicated agent sessions with live visibility and pause controls in the Activity tab.',
         accent: 'accent',
         scene: 'dispatcher',
         highlights: [
           {
             label: 'Safe by default',
             detail:
-              'Automated dispatch stays off until enabled per project, backed by a global Pause switch in Now.',
+              'Automated dispatch stays off until enabled per project, backed by a global Pause switch in Activity.',
           },
           {
             label: 'Scoped conversation routes',
@@ -583,7 +583,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
               'Configure per-agent concurrency limits, daily turn caps, and bounce guards to keep runs predictable.',
           },
         ],
-        cta_label: 'Open Now Tab',
+        cta_label: 'Open Activity Tab',
         cta_route: '/',
       },
       {

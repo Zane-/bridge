@@ -31,17 +31,17 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
   {
     version: '0.8.0',
     badge: 'MAJOR UPDATE',
-    title: 'Goals, Access Control & Daily Reports',
+    title: 'Goals, Team Invites & Daily Reports',
     released_at: '2026-12-28',
     summary:
-      'Long-running Goals with verified progress charts and per-goal autonomy settings, deny-by-default project roles and delegation rules, automated hub-written daily reports saved in Files, held capped turns, CI checks, and streamlined Activity and Files workflows.',
+      'Long-running Goals with verified progress charts and guardrails, invite links with project roles and remote agent support, automated hub-written daily reports in Files, held capped turns, and unified triage filters across Activity and Files.',
     slides: [
       {
         id: 'v08-welcome',
         eyebrow: "BRIDGE v0.8 · WHAT'S NEW",
         title: 'Goals, Team Access & Daily Reports',
         subtitle:
-          'Set long-running objectives measured by verified runs, keep project members scoped to their own workspaces, and wake up to automated daily reports in Files.',
+          'Set long-running objectives measured by verified runs, invite teammates with project roles and their own agents, and wake up to automated daily reports in Files.',
         accent: 'accent',
         scene: 'hero',
         highlights: [
@@ -51,14 +51,14 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
               'Track numeric benchmarks and human-checked checklists with trend charts, evidence timelines, and structured check-ins.',
           },
           {
-            label: 'Project-scoped access',
+            label: 'Project invites & roles',
             detail:
-              'Roles, token ownership, and deny-by-default rules isolate each member to the projects and actions they are granted.',
+              'Share single-use invite links, assign Viewer or Contributor roles, and keep each member scoped to their own projects.',
           },
           {
             label: 'Hub-written daily reports',
             detail:
-              'Get a daily morning briefing per active project stored directly in Files, even when agents are capped or signed out.',
+              'Get a morning briefing per active project stored directly in Files, even when agents are capped or signed out.',
           },
         ],
       },
@@ -95,24 +95,24 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '02 · PER-GOAL AUTONOMY',
         title: 'Set Guardrails for Every Goal',
         subtitle:
-          'Open the settings menu on any goal detail page to control how independently agents operate, capped by your project defaults.',
+          'Use the Goal Autonomy menu on any goal detail page to control how independently agents act, and set budgets when creating or editing the goal.',
         accent: 'warning',
         scene: 'goal-autonomy',
         highlights: [
           {
-            label: 'Autonomous edits toggle',
+            label: 'Autonomous edits switch',
             detail:
-              'Switch off autonomous edits for a goal so agent mentions stay reply-only until you ask for changes directly.',
+              'Turn off autonomous edits in Goal Autonomy so agent mentions stay reply-only until you ask for changes directly.',
           },
           {
-            label: 'Approval cards by default',
+            label: 'Auto-merge PRs switch',
             detail:
-              'Goal-linked pull requests require an owner approval card by default, even when project auto-merge is enabled.',
+              'Goal-linked pull requests wait for your approval card by default; opt in per goal to follow your project auto-merge rules.',
           },
           {
-            label: 'Daily turn budgets',
+            label: 'Budgets & stop thresholds',
             detail:
-              'Set per-goal daily turn caps and flat check-in pause thresholds so long-running work stays bounded.',
+              'Set daily turn budgets and flat check-in pause limits when creating or editing a goal so unattended runs stay bounded.',
           },
         ],
         cta_label: 'Open Work Tab',
@@ -120,27 +120,27 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
       },
       {
         id: 'v08-members',
-        eyebrow: '03 · ACCESS CONTROL',
-        title: 'Project Roles & Safer Delegation',
+        eyebrow: '03 · TEAM INVITES & ACCESS',
+        title: 'Invite Teammates & Manage Project Roles',
         subtitle:
-          'Every REST route and MCP tool now carries a project role rule enforced by the server, keeping members inside their assigned workspaces.',
+          'Create single-use invite links in Settings → Projects → Members & invites so collaborators can join with their own sign-in token and agents.',
         accent: 'human',
         scene: 'members',
         highlights: [
           {
-            label: 'Roles and token ownership',
+            label: 'Invites, roles & your own agents',
             detail:
-              'People hold viewer, contributor, or admin roles per project, and every agent token tracks its owner and origin.',
+              'Send expiring Viewer or Contributor links, manage memberships per project, and let teammates connect their own agent tokens under My agents.',
           },
           {
-            label: 'Talk vs. work grants',
+            label: 'Talk vs. work permissions',
             detail:
-              'Separate permission to discuss a project from permission to start edit turns, with owner-only controls for sensitive actions.',
+              'Teammates can always chat and review with your agents; flip on “Can give my agents work” per project when you want them to start edit turns.',
           },
           {
-            label: 'Delegated work stays gated',
+            label: 'Session isolation & turn limits',
             detail:
-              'Sessions started on behalf of a project member cannot auto-merge pull requests, and revoked tokens stop receiving pushes.',
+              'Separate agent sessions across people, keep delegated work behind approval cards, and optionally cap turns per person each day.',
           },
         ],
         cta_label: 'Open Settings',
@@ -151,24 +151,24 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '04 · DAILY REPORTS & RELIABILITY',
         title: 'Morning Briefings That Never Miss',
         subtitle:
-          'The hub compiles a markdown report every morning at 07:00 without consuming an agent turn, keeps it in Files, and posts a link in chat.',
+          'The hub writes a markdown briefing every morning at 07:00 without spending an agent turn, saves it in Files, and posts a link in chat.',
         accent: 'success',
         scene: 'daily-report',
         highlights: [
           {
-            label: 'Saved in project Files',
+            label: 'What each briefing covers',
             detail:
-              'Every report covers merged work, waiting reviews, stalled items, and blockers, hiding agent runs automatically when viewers are present.',
+              'See merged work, tasks finished, waiting reviews, stalled or blocked items, pending decisions, and what is up next.',
+          },
+          {
+            label: 'Viewer-safe in Project Files',
+            detail:
+              'Reports stay searchable in Files for future reference and automatically hide agent run details when viewers belong to the project.',
           },
           {
             label: 'Capped turns wait safely',
             detail:
               'When an agent hits its daily turn cap, pending messages stay queued and replay automatically once the cap resets or increases.',
-          },
-          {
-            label: 'Automated pull request checks',
-            detail:
-              'Every pull request runs formatting, linting, workspace tests, and app type-checking automatically on CI.',
           },
         ],
         cta_label: 'Open Activity Tab',
@@ -179,24 +179,24 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '05 · ACTIVITY, FILES & TRIAGE',
         title: 'Faster Triage Across Every Tab',
         subtitle:
-          'Cleaner navigation, unified filters, and direct file controls keep busy multi-agent projects easy to scan on desktop and phone.',
+          'Better default views, direct file actions, and unified filtering keep busy multi-agent projects easy to navigate on desktop and phone.',
         accent: 'accent',
         scene: 'work',
         highlights: [
           {
             label: 'Sessions and Needs You',
             detail:
-              'Activity opens to the right tab by default, pairing live agent sessions with dependency-aware blocker filtering.',
+              'Activity opens straight to the relevant tab, pairing live agent sessions with dependency-aware blocker filtering.',
           },
           {
-            label: 'Archive and delete files',
+            label: 'Archive, delete & attach files',
             detail:
               'Tidy up outdated mockups and plans right inside Files, and attach files directly from the in-app chat composer.',
           },
           {
-            label: 'Streamlined controls',
+            label: 'Unified task & review filters',
             detail:
-              'Single-row Work tabs, a unified filter dropdown, cleaner review headers, and single-row Settings actions reduce clutter.',
+              'Search and filter items with a single consolidated filter dropdown across Work and Reviews.',
           },
         ],
         cta_label: 'Open Reviews',

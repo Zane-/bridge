@@ -1148,13 +1148,13 @@ export function GoalsView({
                     BUDGET &amp; STOP CONDITIONS
                   </Text>
                   <Text style={[typography.subhead, typography.tabular, { color: colors.text, fontWeight: '700' }]}>
-                    {`${goal.daily_turn_budget} turns / day (UTC) · target budget`}
+                    {`${goal.daily_turn_budget} turns / day (UTC) · daily turn budget`}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {`Planned (not yet enforced until check-in rounds land): auto-pause after ${goal.stop_after_flat_checkins} flat check-in${goal.stop_after_flat_checkins === 1 ? '' : 's'} without measured improvement.`}
+                    {`Auto-pauses after ${goal.stop_after_flat_checkins} flat check-in${goal.stop_after_flat_checkins === 1 ? '' : 's'} without measured improvement.`}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Planned: pause and request human sign-off when the target is met, and honor global dispatcher pause.
+                    Pauses and requests owner sign-off when the target is met, and honors global dispatcher pause.
                   </Text>
                 </View>
 

@@ -1999,59 +1999,110 @@ function GoalsScene({ active }: { active: boolean }) {
 
 function GoalAutonomyScene({ active }: { active: boolean }) {
   const { colors } = useAppTheme();
-  const rowA = useStaggerEntrance(active, 70, 10);
-  const rowB = useStaggerEntrance(active, 160, 10);
-  const rowC = useStaggerEntrance(active, 250, 10);
+  const menuCard = useStaggerEntrance(active, 70, 10);
+  const budgetRow = useStaggerEntrance(active, 210, 10);
 
-  const rows = [
-    { label: 'Autonomous edits', state: 'ON', fg: colors.success, bg: colors.successSoft, border: colors.successBorder, icon: 'settings' as IconName, style: rowA },
-    { label: 'Auto-merge PRs', state: 'Approval card', fg: colors.warning, bg: colors.warningSoft, border: colors.warningBorder, icon: 'shield' as IconName, style: rowB },
-    { label: 'Daily turn budget', state: '10 / day', fg: colors.accent, bg: colors.accentSoft, border: colors.accentBorder, icon: 'clock' as IconName, style: rowC },
+  const menuRows = [
+    { label: 'Autonomous edits', state: 'ON', fg: colors.success, bg: colors.successSoft, border: colors.successBorder, icon: 'settings' as IconName },
+    { label: 'Auto-merge PRs', state: 'Approval card', fg: colors.warning, bg: colors.warningSoft, border: colors.warningBorder, icon: 'shield' as IconName },
   ];
 
   return (
-    <View style={{ width: '100%', maxWidth: 340, gap: 8 }}>
-      {rows.map((row) => (
-        <Animated.View
-          key={row.label}
-          style={[
-            {
+    <View style={{ width: '100%', maxWidth: 340, gap: 10 }}>
+      <Animated.View
+        style={[
+          {
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.border,
+            overflow: 'hidden',
+          },
+          menuCard,
+        ]}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            paddingHorizontal: spacing.md,
+            paddingVertical: 6,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.borderSubtle,
+            backgroundColor: colors.surfaceRaised,
+          }}
+        >
+          <Icon name="settings" size={13} color={colors.accent} />
+          <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 10.5, fontWeight: '700' }]}>
+            Goal Autonomy menu
+          </Text>
+        </View>
+        {menuRows.map((row, idx) => (
+          <View
+            key={row.label}
+            style={{
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: spacing.sm,
               paddingHorizontal: spacing.md,
-              paddingVertical: 10,
-              borderRadius: radius.md,
-              backgroundColor: colors.surface,
-              borderWidth: 1,
-              borderColor: colors.border,
-            },
-            row.style,
-          ]}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
-            <Icon name={row.icon} size={16} color={row.fg} />
-            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700', flexShrink: 1 }]}>
-              {row.label}
-            </Text>
-          </View>
-          <View
-            style={{
-              paddingHorizontal: 8,
-              paddingVertical: 3,
-              borderRadius: radius.full,
-              backgroundColor: row.bg,
-              borderWidth: 1,
-              borderColor: row.border,
+              paddingVertical: 9,
+              borderTopWidth: idx === 0 ? 0 : 1,
+              borderTopColor: colors.borderSubtle,
             }}
           >
-            <Text style={[typography.caption, { color: row.fg, fontSize: 10, fontWeight: '700' }]}>
-              {row.state}
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+              <Icon name={row.icon} size={15} color={row.fg} />
+              <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700', flexShrink: 1 }]}>
+                {row.label}
+              </Text>
+            </View>
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: radius.full,
+                backgroundColor: row.bg,
+                borderWidth: 1,
+                borderColor: row.border,
+              }}
+            >
+              <Text style={[typography.caption, { color: row.fg, fontSize: 10, fontWeight: '700' }]}>
+                {row.state}
+              </Text>
+            </View>
           </View>
-        </Animated.View>
-      ))}
+        ))}
+      </Animated.View>
+
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: spacing.sm,
+            paddingHorizontal: spacing.md,
+            paddingVertical: 8,
+            borderRadius: radius.full,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+          },
+          budgetRow,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+          <Icon name="clock" size={14} color={colors.accent} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, fontWeight: '700', flexShrink: 1 }]}>
+            Goal editor · Daily turn budget
+          </Text>
+        </View>
+        <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontSize: 10.5, fontWeight: '700' }]}>
+          10 / day
+        </Text>
+      </Animated.View>
     </View>
   );
 }
@@ -2063,8 +2114,8 @@ function MembersScene({ active }: { active: boolean }) {
   const cardC = useStaggerEntrance(active, 250, 12);
 
   const roles = [
-    { name: 'Admin', scope: 'All controls', icon: 'shield' as IconName, fg: colors.accent, bg: colors.accentSoft, border: colors.accentBorder, style: cardA },
-    { name: 'Contributor', scope: 'Scoped edits', icon: 'user' as IconName, fg: colors.success, bg: colors.successSoft, border: colors.successBorder, style: cardB },
+    { name: 'Owner', scope: 'All controls', icon: 'shield' as IconName, fg: colors.accent, bg: colors.accentSoft, border: colors.accentBorder, style: cardA },
+    { name: 'Contributor', scope: 'Chat & work', icon: 'user' as IconName, fg: colors.success, bg: colors.successSoft, border: colors.successBorder, style: cardB },
     { name: 'Viewer', scope: 'Read only', icon: 'lock' as IconName, fg: colors.textSecondary, bg: colors.neutralSoft, border: colors.border, style: cardC },
   ];
 

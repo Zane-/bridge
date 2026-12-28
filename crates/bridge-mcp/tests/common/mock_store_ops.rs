@@ -228,6 +228,23 @@ impl MockStore {
         if let Some(v) = patch.description {
             item.description = v;
         }
+        if let Some(v) = patch.author_id {
+            item.author_id = v;
+        }
+        match patch.author_model {
+            bridge_core::AuthorModelPatch::Unchanged => {}
+            bridge_core::AuthorModelPatch::Clear => item.author_model = None,
+            bridge_core::AuthorModelPatch::Set(v) => item.author_model = Some(v),
+        }
+        if let Some(v) = patch.pr_number {
+            item.pr_number = Some(v);
+        }
+        if let Some(v) = patch.pr_url {
+            item.pr_url = Some(v);
+        }
+        if let Some(v) = patch.branch {
+            item.branch = Some(v);
+        }
         if let Some(v) = patch.head_sha {
             item.head_sha = Some(v);
         }

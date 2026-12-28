@@ -392,6 +392,8 @@ pub(crate) async fn handle_item_update(state: &McpState, raw: Value) -> BridgeRe
                 acceptance_criteria: args.acceptance_criteria,
                 milestone_id: args.milestone_id,
                 clear_milestone: args.clear_milestone,
+                author_id: None,
+                author_model: bridge_core::AuthorModelPatch::Unchanged,
                 from_github_sync: false,
             },
         )

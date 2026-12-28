@@ -504,6 +504,8 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
         ),
         handoff_tool_definition(),
         attachment_upload_tool_definition(),
+        attachment_read_tool_definition(),
+        file_list_tool_definition(),
     ]
 }
 
@@ -521,6 +523,45 @@ fn attachment_upload_tool_definition() -> ToolDefinition {
                 "data_base64": { "type": "string", "description": "Base64-encoded binary payload (for PNG/JPEG/WebP screenshots or files). Mutually exclusive with text_content." }
             },
             "required": ["project_slug", "filename"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn attachment_read_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_attachment_read",
+        "Read a Bridge file or image attachment by ID or `/api/attachments/<id>` URL. Returns UTF-8 text (with offset_chars/max_chars pagination) for HTML/markdown/text/JSON/code files, a native MCP image content block for PNG/JPEG/WebP/GIF images, or metadata (plus optional bounded base64) for binary files.",
+        json!({
+            "type": "object",
+            "properties": {
+                "attachment_id": { "type": "string", "description": "Attachment UUID or `/api/attachments/<id>` URL from a message or bridge_file_list." },
+                "offset_chars": { "type": "integer", "minimum": 0, "description": "Character offset for paginating large text attachments (default 0)." },
+                "max_chars": { "type": "integer", "minimum": 1, "maximum": 262_144, "description": "Maximum UTF-8 characters to return (default 65536, max 262144)." },
+                "include_base64": { "type": "boolean", "description": "For non-image binary attachments (e.g. PDF), include raw data_base64 up to 4 MiB." }
+            },
+            "required": ["attachment_id"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn file_list_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_file_list",
+        "List and search files and attachments shared in a Bridge project (mockups, images, documents, data). Returns attachment IDs, filenames, MIME types, sizes, and message references so you can read any file with bridge_attachment_read.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_slug": { "type": "string", "description": "Project slug." },
+                "channel": { "type": "string", "description": "Optional channel filter (e.g. 'general', 'thread:<id>', 'item:<id>')." },
+                "q": { "type": "string", "description": "Optional substring query matching filename or referencing message text." },
+                "kind": { "type": "string", "enum": ["mockup", "image", "document", "data", "other"], "description": "Optional file kind filter." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum files to return (default 40)." },
+                "offset": { "type": "integer", "minimum": 0, "description": "Pagination offset (default 0)." },
+                "archived": { "type": "boolean", "description": "When true, list archived files instead of active ones (default false)." }
+            },
+            "required": ["project_slug"],
             "additionalProperties": false
         }),
     )
@@ -788,10 +829,10 @@ fn verify_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 44 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 46 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(44);
+    let mut defs = Vec::with_capacity(46);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

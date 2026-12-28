@@ -338,7 +338,7 @@ fn domain_structs_and_hub_events_round_trip_json() {
 fn store_project_agent_and_item_dtos_round_trip() {
     let upsert: UpsertProject =
         serde_json::from_str(r#"{"slug":"bridge","name":"Bridge"}"#).unwrap();
-    assert_eq!(upsert.default_branch, "main");
+    assert_eq!(upsert.default_branch, None);
     assert_eq!(upsert.repo, None);
     assert_eq!(upsert.goal, None);
     assert_eq!(upsert.codepaths, None);

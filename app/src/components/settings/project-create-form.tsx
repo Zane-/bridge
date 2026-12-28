@@ -14,7 +14,7 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { GithubLicenseOption, Project } from '@/types/bridge';
+import type { GithubLicenseOption, Project, UpsertProjectInput } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
 
@@ -229,16 +229,25 @@ export function ProjectCreateForm({
           .split(/[\n,]+/)
           .map((s) => s.trim())
           .filter(Boolean);
-        const created = await upsertProject({
+        const payload: UpsertProjectInput = {
           slug: resolvedSlug,
           name: resolvedProjectName,
-          repo: existingRepo.trim() || null,
-          default_branch: defaultBranch.trim() || 'main',
           goal: goal.trim(),
-          codepaths,
           conventions: conventions.trim(),
           discord_channel_id: discordChannelId.trim() || null,
-        });
+        };
+        if (isAdmin) {
+          if (existingRepo.trim()) {
+            payload.repo = existingRepo.trim();
+          }
+          if (defaultBranch.trim()) {
+            payload.default_branch = defaultBranch.trim();
+          }
+          if (codepaths.length > 0) {
+            payload.codepaths = codepaths;
+          }
+        }
+        const created = await upsertProject(payload);
         if (Platform.OS === 'ios') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
@@ -608,23 +617,29 @@ export function ProjectCreateForm({
           {!createGithubRepo ? (
             <View style={{ flex: 2, minWidth: 180, gap: 5 }}>
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                GitHub Repo (optional)
+                {isAdmin ? 'GitHub Repo (optional)' : 'GitHub Repo (Admin only)'}
               </Text>
               <BridgeTextInput
                 value={existingRepo}
                 onChangeText={setExistingRepo}
-                placeholder="owner/repo"
+                placeholder={isAdmin ? 'owner/repo' : 'Admin required to link repo'}
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
-                editable={!submitting}
-                style={[typography.mono, inputStyle]}
+                editable={isAdmin && !submitting}
+                style={[
+                  typography.mono,
+                  inputStyle,
+                  !isAdmin
+                    ? { backgroundColor: colors.surfaceMuted, color: colors.textSecondary, opacity: 0.78 }
+                    : undefined,
+                ]}
               />
             </View>
           ) : null}
           <View style={{ flex: 1, minWidth: 120, gap: 5 }}>
             <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Default Branch
+              {isAdmin ? 'Default Branch' : 'Default Branch (Admin only)'}
             </Text>
             <BridgeTextInput
               value={defaultBranch}
@@ -633,8 +648,14 @@ export function ProjectCreateForm({
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
-              editable={!submitting}
-              style={[typography.mono, inputStyle]}
+              editable={isAdmin && !submitting}
+              style={[
+                typography.mono,
+                inputStyle,
+                !isAdmin
+                  ? { backgroundColor: colors.surfaceMuted, color: colors.textSecondary, opacity: 0.78 }
+                  : undefined,
+              ]}
             />
           </View>
         </View>
@@ -643,18 +664,25 @@ export function ProjectCreateForm({
           <>
             <View style={{ gap: 5 }}>
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                Local Codepaths (one per line)
+                {isAdmin ? 'Local Codepaths (one per line)' : 'Local Codepaths (Admin only)'}
               </Text>
               <BridgeTextInput
                 value={codepathsText}
                 onChangeText={setCodepathsText}
-                placeholder="~/Projects/atlas"
+                placeholder={isAdmin ? '~/Projects/atlas' : 'Admin required to configure codepaths'}
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
                 multiline
-                editable={!submitting}
-                style={[typography.mono, inputStyle, { minHeight: 58, textAlignVertical: 'top' }]}
+                editable={isAdmin && !submitting}
+                style={[
+                  typography.mono,
+                  inputStyle,
+                  { minHeight: 58, textAlignVertical: 'top' },
+                  !isAdmin
+                    ? { backgroundColor: colors.surfaceMuted, color: colors.textSecondary, opacity: 0.78 }
+                    : undefined,
+                ]}
               />
             </View>
 

@@ -26,6 +26,12 @@ pub const THREAD_OP_EXTERNAL_REF_PREFIX: &str = "thread_op:";
 /// Reserved author handle for messages Bridge itself generates (e.g. blocker wakeups).
 pub const SYSTEM_AUTHOR_ID: &str = "bridge";
 
+/// Fallback author handle for GitHub-synced PRs whose author is unknown.
+pub const GITHUB_AUTHOR_ID: &str = "github";
+
+/// Default operator handle injected when `--dev-no-auth` is enabled on loopback.
+pub const DEV_NO_AUTH_AGENT_ID: &str = "zane";
+
 /// Prefix for `[Unblocked]` wakeup messages: `wakeup:<dependent_item_id>:<closed_blocker_id>`.
 pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 
@@ -99,10 +105,6 @@ pub struct CreateAttachment {
     pub data: Vec<u8>,
 }
 
-fn default_branch() -> String {
-    "main".to_string()
-}
-
 /// Returns the channel name used for replies to a [`ForumThread`] (`"thread:<id>"`).
 #[must_use]
 pub fn thread_channel(thread_id: &str) -> String {
@@ -119,9 +121,10 @@ pub struct UpsertProject {
     /// Optional `owner/repo` slug for GitHub integration.
     #[serde(default)]
     pub repo: Option<String>,
-    /// Default git branch (defaults to `"main"`).
-    #[serde(default = "default_branch")]
-    pub default_branch: String,
+    /// Optional default git branch (new projects default to `"main"`; omitted updates keep the
+    /// stored branch).
+    #[serde(default)]
+    pub default_branch: Option<String>,
     /// Optional high-level project goal or mission statement.
     #[serde(default)]
     pub goal: Option<String>,

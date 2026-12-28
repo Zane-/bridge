@@ -68,7 +68,7 @@ async fn projects_context_upsert_and_agents_crud() {
             slug: "penny".to_string(),
             name: "Penny".to_string(),
             repo: Some("org/penny".to_string()),
-            default_branch: "main".to_string(),
+            default_branch: Some("develop".to_string()),
             goal: Some("Algorithmic trading platform".to_string()),
             codepaths: Some(vec!["/path/to/my-app".to_string()]),
             conventions: Some("Build in dev.sh".to_string()),
@@ -79,13 +79,14 @@ async fn projects_context_upsert_and_agents_crud() {
         })
         .await
         .expect("insert penny");
+    assert_eq!(p1.default_branch, "develop");
 
     let p2 = store
         .upsert_project(UpsertProject {
             slug: "bridge".to_string(),
             name: "Bridge".to_string(),
             repo: None,
-            default_branch: "main".to_string(),
+            default_branch: None,
             goal: None,
             codepaths: None,
             conventions: None,
@@ -94,16 +95,17 @@ async fn projects_context_upsert_and_agents_crud() {
         })
         .await
         .expect("insert bridge");
+    assert_eq!(p2.default_branch, "main");
     assert_eq!(p2.goal, "");
     assert_eq!(p2.codepaths, Vec::<String>::new());
 
-    // Partial upsert preserves omitted optional fields and keeps original ID + created_at.
+    // Partial upsert preserves omitted optional fields (including non-main default_branch) and keeps original ID + created_at.
     let updated = store
         .upsert_project(UpsertProject {
             slug: "penny".to_string(),
             name: "Penny Engine".to_string(),
             repo: None,
-            default_branch: "main".to_string(),
+            default_branch: None,
             goal: None,
             codepaths: None,
             conventions: Some("Use cargo nextest".to_string()),
@@ -115,6 +117,7 @@ async fn projects_context_upsert_and_agents_crud() {
     assert_eq!(updated.id, p1.id);
     assert_eq!(updated.created_at, p1.created_at);
     assert_eq!(updated.repo.as_deref(), Some("org/penny"));
+    assert_eq!(updated.default_branch, "develop");
     assert_eq!(updated.goal, "Algorithmic trading platform");
     assert_eq!(updated.codepaths, vec!["/path/to/my-app"]);
     assert_eq!(updated.conventions, "Use cargo nextest");
@@ -123,6 +126,23 @@ async fn projects_context_upsert_and_agents_crud() {
         updated.discord_webhook_url.as_deref(),
         Some("https://discord.com/api/webhooks/123456/secret-webhook-token")
     );
+
+    // Blank default_branch on update also preserves the stored branch.
+    let blank_branch = store
+        .upsert_project(UpsertProject {
+            slug: "penny".to_string(),
+            name: "Penny Engine".to_string(),
+            repo: None,
+            default_branch: Some("   ".to_string()),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await
+        .expect("update penny with blank default_branch");
+    assert_eq!(blank_branch.default_branch, "develop");
 
     let slugs: Vec<String> = store
         .list_projects()
@@ -667,7 +687,7 @@ async fn file_backed_sqlite_persists_across_reopen() {
                 slug: "bridge".to_string(),
                 name: "Bridge".to_string(),
                 repo: Some("org/bridge".to_string()),
-                default_branch: "main".to_string(),
+                default_branch: Some("main".to_string()),
                 goal: Some("Coordinate agents".to_string()),
                 codepaths: Some(vec!["/path/to/bridge".to_string()]),
                 conventions: Some("Rust 2024".to_string()),

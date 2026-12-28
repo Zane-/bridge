@@ -1,7 +1,7 @@
 //! Integration tests for collaborators: project roles, token ownership and revocation.
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeStore, CreateItem, CreateToken, MemberRole, UpsertProject,
+    AgentRole, BridgeError, BridgeStore, CreateToken, MemberRole, RegisterAgent, UpsertProject,
 };
 use bridge_store::SqliteStore;
 
@@ -61,7 +61,7 @@ async fn membership_is_per_project_and_role_changes_in_place() {
         store
             .list_project_memberships(Some(&format!(" {} ", sam.id)), Some(" beta "))
             .await
-            .expect("padded filters"),
+            .expect("list with padded filters"),
         beta
     );
 
@@ -168,9 +168,20 @@ async fn revoking_a_member_revokes_their_tokens_and_roles_only() {
 async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
     let store = store_with_projects(&["alpha"]).await.expect("store");
     store
-        .create_token(token_input("zane", AgentRole::Admin))
+        .create_token(token_input("owner", AgentRole::Admin))
         .await
         .expect("owner token");
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "opus-mac".to_string(),
+            display_name: "Tuppence Beresford".to_string(),
+            model: String::new(),
+            environment: String::new(),
+            capabilities: Vec::new(),
+            avatar_url: None,
+        })
+        .await
+        .expect("agent with a display name");
     let sam = store.create_member("Sam").await.expect("sam");
     let kim = store.create_member("Kim").await.expect("kim");
 
@@ -180,7 +191,7 @@ async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
             .await,
         Err(BridgeError::InvalidInput(_))
     ));
-    for malformed in ["s\u{430}m", "s.am", "..", "-sam", "_sam"] {
+    for malformed in ["s\u{430}m", ".", "..", "a..b", "sam.bot", "-sam", "_sam"] {
         assert!(
             matches!(
                 store
@@ -191,13 +202,10 @@ async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
             "{malformed}"
         );
     }
-    // A handle that only ever authored a work item, with no token, profile or message.
-    let item: CreateItem = serde_json::from_value(serde_json::json!({
-        "project_slug": "alpha", "title": "Synced PR", "kind": "pr", "author_id": "riley",
-    }))
-    .expect("item input");
-    store.create_item(item).await.expect("item");
-    for taken in ["ZANE", "bridge", "all", "GitHub", "Riley"] {
+    // `Tuppence` is free as a handle, but mentioning it reaches `opus-mac`.
+    for taken in [
+        "OWNER", "Bridge", "GitHub", "Zane", "all", "opus-mac", "Tuppence",
+    ] {
         assert!(
             matches!(
                 store

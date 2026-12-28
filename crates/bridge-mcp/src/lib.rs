@@ -20,5 +20,6 @@ pub use state::{McpCaller, McpState};
 pub use stdio::{run_stdio_bridge, run_stdio_bridge_with_io};
 pub use tools::{
     VerifyRequest, WAIT_PRESENCE_HEARTBEAT_INTERVAL, authorize_project_codepaths,
-    authorize_project_repo, is_mutating_tool, start_verifications, tool_definitions,
+    authorize_project_default_branch, authorize_project_repo, is_mutating_tool,
+    start_verifications, tool_definitions,
 };

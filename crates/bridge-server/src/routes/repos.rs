@@ -244,7 +244,7 @@ pub async fn create_github_repo_project(
             slug,
             name: project_name,
             repo: Some(repo.full_name.clone()),
-            default_branch,
+            default_branch: Some(default_branch),
             goal,
             codepaths: Some(codepaths),
             conventions: None,

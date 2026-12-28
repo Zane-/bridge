@@ -14,8 +14,7 @@ use tracing::error;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// Default operator handle injected when `--dev-no-auth` is enabled on loopback.
-pub const DEV_NO_AUTH_AGENT_ID: &str = "zane";
+pub use bridge_core::DEV_NO_AUTH_AGENT_ID;
 
 /// Name of the `HttpOnly` session cookie used by Web clients.
 pub const SESSION_COOKIE_NAME: &str = "bridge_session";

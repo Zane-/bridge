@@ -3,22 +3,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bridge_core::{
-    AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
-    DispatchRunState, HubEvent, Message, PermissionProfile, Project, RunEventData, RunEventInput,
-    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator,
-    UpdateDispatchRunWorkspace, now_rfc3339, now_utc, select_skills_for_mode,
+    ActiveWaiter, AgentDispatchSettings, ClaimDispatch, CompleteDispatchRun,
+    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, HubEvent, Message, PermissionProfile,
+    Project, RunEventData, RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
+    TypingIndicator, UpdateDispatchRunWorkspace, now_rfc3339, now_utc, select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::config::{AgentDispatchConfig, DispatchConfig, EffectiveProjectPolicy};
+use crate::config::{
+    AgentDispatchConfig, DispatchConfig, EffectiveProjectPolicy, ProjectDispatchConfig,
+};
 use crate::driver::{AgentDriver, DriverError, DriverTurnRequest, driver_for_agent};
 use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt};
@@ -58,6 +61,7 @@ pub struct DispatchStats {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 struct PendingTrigger {
     message: Message,
     scope: ResolvedScope,
@@ -69,6 +73,8 @@ struct PendingTrigger {
     lead_roster: Option<Vec<String>>,
     /// Earlier triggers folded into this one while the scope was busy.
     coalesced_seqs: Vec<i64>,
+    /// The message predates this dispatcher run, so it is being caught up on.
+    replayed: bool,
 }
 
 impl PendingTrigger {
@@ -85,6 +91,8 @@ struct ScopeQueueState {
     running: bool,
     /// Oldest message the current turn still has to deliver.
     active_seq: Option<i64>,
+    /// Every message in the current turn's batch.
+    active_batch: Vec<i64>,
     pending: Option<PendingTrigger>,
 }
 
@@ -94,6 +102,18 @@ impl ScopeQueueState {
     fn activate(&mut self, trigger: &PendingTrigger) {
         self.running = true;
         self.active_seq = Some(trigger.first_seq());
+        self.active_batch.clone_from(&trigger.coalesced_seqs);
+        self.active_batch.push(trigger.message.seq);
+    }
+
+    /// Whether the running or queued turn already carries `seq`, so it is being redelivered.
+    fn carries(&self, seq: i64) -> bool {
+        self.running
+            && (self.active_batch.contains(&seq)
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.message.seq == seq || p.coalesced_seqs.contains(&seq)))
     }
 
     /// The hub recorded the claim. It refuses only the triggering message a second time, so the
@@ -414,6 +434,58 @@ pub struct DispatcherRunner {
     scopes: ScopeQueueMap,
     worktree_root: PathBuf,
     dry_run: bool,
+    /// `true` once shutdown begins, so turns held on the daily cap stop waiting and requeue.
+    draining: watch::Sender<bool>,
+    capped_retry: Duration,
+    /// The newest message that already existed when this run started.
+    replay_through: AtomicI64,
+}
+
+/// How often a turn held on the daily cap checks whether it may run.
+const DEFAULT_CAPPED_RETRY: Duration = Duration::from_secs(30);
+
+/// What a scope task needs to hold a capped turn without blocking shutdown.
+struct CapHold {
+    retry: Duration,
+    draining: watch::Receiver<bool>,
+    live: Arc<RwLock<Arc<RunnerConfigSnapshot>>>,
+    hub: HubClient,
+    /// Set once the task holds a turn. From then on it retries in place and follows
+    /// `dispatch.toml` reloads: requeueing would rewind the shared cursor across the whole hold.
+    held: bool,
+}
+
+impl CapHold {
+    /// Waits for the next check. `false` means the dispatcher is shutting down.
+    async fn wait(&mut self) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.draining.wait_for(|draining| *draining) => false,
+            () = tokio::time::sleep(self.retry) => true,
+        }
+    }
+
+    /// The agent and project as `dispatch.toml` currently has them, unless either is gone.
+    fn configured(
+        &self,
+        agent_id: &str,
+        project_slug: &str,
+    ) -> Option<(Arc<AgentRuntimeHandle>, ProjectDispatchConfig)> {
+        let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let agent = live
+            .agents
+            .iter()
+            .find(|a| a.config.agent_id.eq_ignore_ascii_case(agent_id))?;
+        let project = live
+            .config
+            .projects
+            .get(project_slug)
+            .filter(|p| live.config.enabled && p.enabled)?;
+        Some((Arc::clone(agent), project.clone()))
+    }
 }
 
 struct CursorState {
@@ -464,6 +536,9 @@ impl DispatcherRunner {
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
             worktree_root: default_worktree_root(),
             dry_run,
+            draining: watch::Sender::new(false),
+            capped_retry: DEFAULT_CAPPED_RETRY,
+            replay_through: AtomicI64::new(0),
         })
     }
 
@@ -487,6 +562,13 @@ impl DispatcherRunner {
     #[must_use]
     pub fn with_worktree_root(mut self, root: PathBuf) -> Self {
         self.worktree_root = root;
+        self
+    }
+
+    /// Overrides how often a turn held on the daily cap is re-checked (primarily for tests).
+    #[must_use]
+    pub const fn with_capped_retry(mut self, retry: Duration) -> Self {
+        self.capped_retry = retry;
         self
     }
 
@@ -540,6 +622,9 @@ impl DispatcherRunner {
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
             worktree_root: default_worktree_root(),
             dry_run,
+            draining: watch::Sender::new(false),
+            capped_retry: DEFAULT_CAPPED_RETRY,
+            replay_through: AtomicI64::new(0),
         })
     }
 
@@ -581,8 +666,11 @@ impl DispatcherRunner {
         }
 
         self.retire_stale_at_startup().await;
+        self.draining.send_replace(false);
 
         let mut cursor = CursorState::new(self.resolve_start_cursor(opts.since_seq).await?);
+        self.replay_through
+            .store(self.fetch_latest_seq().await?, Ordering::Relaxed);
         let (requeue_tx, mut requeue_rx) = mpsc::unbounded_channel::<i64>();
         info!(
             worker_id = %self.worker_id,
@@ -667,6 +755,7 @@ impl DispatcherRunner {
         requeue_rx: &mut mpsc::UnboundedReceiver<i64>,
         cursor: &mut CursorState,
     ) {
+        self.draining.send_replace(true);
         drain_tasks(tasks).await;
         while let Ok(seq) = requeue_rx.try_recv() {
             self.rewind_cursor_for_seq(seq, cursor).await;
@@ -756,6 +845,11 @@ impl DispatcherRunner {
     }
 
     async fn rewind_cursor_for_seq(&self, seq: i64, cursor: &mut CursorState) {
+        for state in self.scopes.lock().await.values_mut() {
+            if !state.running && state.active_seq == Some(seq) {
+                state.active_seq = None;
+            }
+        }
         let target = seq.saturating_sub(1);
         cursor.seen_sse.retain(|&s| s < seq);
         if target < cursor.poll {
@@ -896,6 +990,7 @@ impl DispatcherRunner {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_message_with_status(
         &self,
         msg: &Message,
@@ -963,6 +1058,14 @@ impl DispatcherRunner {
                     scope,
                     human_triggered,
                 } => {
+                    // Redelivered after a restart: an acknowledged message was already seen, and
+                    // must not lend its priority to newer messages queued with it.
+                    if msg.seq <= self.replay_through.load(Ordering::Relaxed)
+                        && acked_by(msg, &effective_cfg.agent_id)
+                    {
+                        stats.skipped += 1;
+                        continue;
+                    }
                     let lead_roster = match resolve_lead_routing(msg, effective_cfg, lead) {
                         LeadRouting::DeferToLead => {
                             debug!(
@@ -1003,43 +1106,7 @@ impl DispatcherRunner {
         HandleMessageOutcome::processed(stats)
     }
 
-    /// Whether the turn `msg` triggers gets a `worktree_edit` session.
-    async fn turn_may_edit(
-        &self,
-        agent: &AgentRuntimeHandle,
-        msg: &Message,
-        scope_key: &str,
-        human_triggered: bool,
-        policy: &EffectiveProjectPolicy,
-    ) -> bool {
-        if message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only() {
-            return false;
-        }
-        let profile = resolve_turn_permission_profile_for_message(
-            agent.config.permission_profile,
-            agent.driver.capabilities().max_supported_profile,
-            human_triggered,
-            msg,
-            policy.allow_agent_worktree_edit,
-        );
-        if profile != PermissionProfile::WorktreeEdit {
-            return false;
-        }
-        if human_triggered {
-            return true;
-        }
-        // A goal can hold its work to read-only turns unless a human asked. If the hub cannot
-        // say, the turn does not edit.
-        self.hub
-            .goal_allows_agent_edits(&msg.project_slug, scope_key)
-            .await
-            .unwrap_or_else(|err| {
-                warn!(scope = %scope_key, "goal autonomy check failed: {err:#}");
-                false
-            })
-    }
-
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn dispatch_or_coalesce_agent(
         &self,
         agent: &Arc<AgentRuntimeHandle>,
@@ -1054,9 +1121,15 @@ impl DispatcherRunner {
         stats: &mut DispatchStats,
     ) {
         let caps = agent.driver.capabilities();
-        let escalate_worktree = self
-            .turn_may_edit(agent, msg, &scope.scope_key, human_triggered, policy)
-            .await;
+        let escalate_worktree = turn_may_edit(
+            &self.hub,
+            agent,
+            msg,
+            &scope.scope_key,
+            human_triggered,
+            policy,
+        )
+        .await;
         let allow_approval_gated_merge = escalate_worktree && policy.allow_approval_gated_merge;
 
         if self.dry_run {
@@ -1091,11 +1164,16 @@ impl DispatcherRunner {
             allow_approval_gated_merge,
             lead_roster,
             coalesced_seqs: Vec::new(),
+            replayed: msg.seq <= self.replay_through.load(Ordering::Relaxed),
         };
 
         let spawn_trigger = {
             let mut guard = self.scopes.lock().await;
             let entry = guard.entry(key.clone()).or_default();
+            if entry.carries(msg.seq) {
+                stats.skipped += 1;
+                return;
+            }
             if entry.running {
                 // Preserve verified human priority & escalation when coalescing behind an in-flight turn.
                 let prev_human = entry.pending.as_ref().is_some_and(|p| p.human_triggered);
@@ -1137,6 +1215,13 @@ impl DispatcherRunner {
         let cwd_clone = cwd.to_path_buf();
         let wt_root = self.worktree_root.clone();
         let requeue_clone = requeue_tx.clone();
+        let hold = CapHold {
+            retry: self.capped_retry,
+            draining: self.draining.subscribe(),
+            live: Arc::clone(&self.snapshot),
+            hub: self.hub.clone(),
+            held: false,
+        };
         tasks.spawn(async move {
             run_scope_loop(
                 agent_clone,
@@ -1147,10 +1232,46 @@ impl DispatcherRunner {
                 cwd_clone,
                 wt_root,
                 requeue_clone,
+                hold,
             )
             .await;
         });
     }
+}
+
+/// Whether the turn `msg` triggers gets a `worktree_edit` session.
+async fn turn_may_edit(
+    hub: &HubClient,
+    agent: &AgentRuntimeHandle,
+    msg: &Message,
+    scope_key: &str,
+    human_triggered: bool,
+    policy: &EffectiveProjectPolicy,
+) -> bool {
+    if message_requests_read_only_mode(&msg.body) || policy.caps_to_read_only() {
+        return false;
+    }
+    let profile = resolve_turn_permission_profile_for_message(
+        agent.config.permission_profile,
+        agent.driver.capabilities().max_supported_profile,
+        human_triggered,
+        msg,
+        policy.allow_agent_worktree_edit,
+    );
+    if profile != PermissionProfile::WorktreeEdit {
+        return false;
+    }
+    if human_triggered {
+        return true;
+    }
+    // A goal can hold its work to read-only turns unless a human asked. If the hub cannot
+    // say, the turn does not edit.
+    hub.goal_allows_agent_edits(&msg.project_slug, scope_key)
+        .await
+        .unwrap_or_else(|err| {
+            warn!(scope = %scope_key, "goal autonomy check failed: {err:#}");
+            false
+        })
 }
 
 struct HandleMessageOutcome {
@@ -1264,23 +1385,12 @@ async fn run_scope_loop(
     cwd: PathBuf,
     worktree_root: PathBuf,
     requeue_tx: mpsc::UnboundedSender<i64>,
+    mut hold: CapHold,
 ) {
     let mut current = Some(first_trigger);
     while let Some(mut trigger) = current {
-        let mut outcome = execute_single_trigger(
-            &agent,
-            &trigger,
-            &worker_id,
-            &cwd,
-            &worktree_root,
-            &scopes,
-            &scope_map_key,
-        )
-        .await;
-        if outcome == TriggerOutcome::TalkOnly {
-            trigger.escalate_worktree = false;
-            trigger.allow_approval_gated_merge = false;
-            outcome = execute_single_trigger(
+        let outcome = loop {
+            let mut outcome = execute_single_trigger(
                 &agent,
                 &trigger,
                 &worker_id,
@@ -1288,9 +1398,29 @@ async fn run_scope_loop(
                 &worktree_root,
                 &scopes,
                 &scope_map_key,
+                &mut hold,
             )
             .await;
-        }
+            if outcome == TriggerOutcome::TalkOnly {
+                trigger.escalate_worktree = false;
+                trigger.allow_approval_gated_merge = false;
+                outcome = execute_single_trigger(
+                    &agent,
+                    &trigger,
+                    &worker_id,
+                    &cwd,
+                    &worktree_root,
+                    &scopes,
+                    &scope_map_key,
+                    &mut hold,
+                )
+                .await;
+            }
+            if outcome == TriggerOutcome::Requeue && hold.held && hold.wait().await {
+                continue;
+            }
+            break outcome;
+        };
 
         let mut guard = scopes.lock().await;
         if outcome == TriggerOutcome::Requeue {
@@ -1300,8 +1430,9 @@ async fn run_scope_loop(
                 if let Some(pending) = state.pending.take() {
                     min_seq = min_seq.min(pending.first_seq());
                 }
+                // Keep the cursor behind the batch until the main loop has rewound to it.
                 state.running = false;
-                state.active_seq = None;
+                state.active_seq = Some(min_seq);
             }
             drop(guard);
             let _ = requeue_tx.send(min_seq);
@@ -1494,7 +1625,134 @@ async fn resolve_turn_workspace(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// A turn cleared to claim, with the agent, batch and directory it should run with.
+struct Admitted {
+    agent: Arc<AgentRuntimeHandle>,
+    trigger: PendingTrigger,
+    cwd: PathBuf,
+    snapshot: crate::hub_client::DispatchSnapshot,
+    permit: DynamicPermit,
+    effective: AgentDispatchConfig,
+}
+
+/// Waits until `trigger` may be claimed.
+///
+/// A turn over the daily cap (UTC day boundary; `0` = unlimited) is held rather than dropped: it
+/// runs once the day rolls over or the cap is raised. Its scope stays busy meanwhile, so later
+/// messages coalesce behind it and the persisted cursor stays before it for a restart to replay.
+async fn admit_turn(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+    cwd: &Path,
+    hold: &mut CapHold,
+) -> std::result::Result<Admitted, TriggerOutcome> {
+    let agent_id = &agent.config.agent_id;
+    let project_slug = &trigger.message.project_slug;
+    let mut warned = false;
+    loop {
+        // A held turn may have outlived the config its task started with.
+        let (agent, cwd, project) = if hold.held {
+            let Some((agent, project)) = hold.configured(agent_id, project_slug) else {
+                info!(agent = %agent_id, project = %project_slug, "no longer configured; dropping held turn");
+                return Err(TriggerOutcome::Done);
+            };
+            let cwd = DispatchConfig::expand_tilde(&project.cwd);
+            (agent, cwd, Some(project))
+        } else {
+            (Arc::clone(agent), cwd.to_path_buf(), None)
+        };
+        let late = hold.held || trigger.replayed;
+        match acquire_permit_after_waiters(&agent, trigger, late).await {
+            PermitWaitResult::Ready(snapshot, permit) => {
+                let effective = effective_agent_config(&agent.config, &snapshot.agent_settings);
+                if !effective.enabled || !effective.allows_project(project_slug) {
+                    info!(
+                        agent = %agent_id,
+                        project = %project_slug,
+                        "agent disabled or project removed in live dispatch settings; skipping"
+                    );
+                    return Err(TriggerOutcome::Done);
+                }
+                let mut over_cap = None;
+                if effective.daily_turn_cap > 0 {
+                    let day_start = utc_day_start_rfc3339();
+                    match agent.client.count_daily_runs(agent_id, &day_start).await {
+                        Ok(used) if used < effective.daily_turn_cap => {}
+                        Ok(used) => over_cap = Some(used),
+                        Err(err) => {
+                            warn!(agent = %agent_id, error = %err, "daily turn count check failed; requeuing dispatch");
+                            return Err(TriggerOutcome::Requeue);
+                        }
+                    }
+                }
+                if let Some(used) = over_cap {
+                    if !warned {
+                        warn!(
+                            agent = %agent_id,
+                            seq = trigger.message.seq,
+                            used,
+                            cap = effective.daily_turn_cap,
+                            "daily turn cap reached; holding dispatch"
+                        );
+                        warned = true;
+                    }
+                    hold.held = true;
+                } else {
+                    let mut trigger = trigger.clone();
+                    if let Some(project) = project {
+                        let policy = EffectiveProjectPolicy::resolve(
+                            &project,
+                            project_slug,
+                            &snapshot.project_settings,
+                        );
+                        if !policy.enabled || !policy.allows_agent(agent_id) {
+                            info!(agent = %agent_id, project = %project_slug, "project settings no longer allow this held turn; dropping it");
+                            return Err(TriggerOutcome::Done);
+                        }
+                        narrow_permissions(&hold.hub, &agent, &mut trigger, &policy).await;
+                    }
+                    return Ok(Admitted {
+                        agent,
+                        trigger,
+                        cwd,
+                        snapshot,
+                        permit,
+                        effective,
+                    });
+                }
+            }
+            PermitWaitResult::Skip => return Err(TriggerOutcome::Done),
+            PermitWaitResult::Requeue => return Err(TriggerOutcome::Requeue),
+        }
+        // The permit is released by here, so a held turn never blocks other scopes.
+        if !hold.wait().await {
+            return Err(TriggerOutcome::Requeue);
+        }
+    }
+}
+
+/// Permissions may have been tightened while a turn was held. This never widens them.
+async fn narrow_permissions(
+    hub: &HubClient,
+    agent: &AgentRuntimeHandle,
+    trigger: &mut PendingTrigger,
+    policy: &EffectiveProjectPolicy,
+) {
+    trigger.escalate_worktree = trigger.escalate_worktree
+        && turn_may_edit(
+            hub,
+            agent,
+            &trigger.message,
+            &trigger.scope.scope_key,
+            trigger.human_triggered,
+            policy,
+        )
+        .await;
+    trigger.allow_approval_gated_merge &=
+        trigger.escalate_worktree && policy.allow_approval_gated_merge;
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn execute_single_trigger(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
@@ -1503,50 +1761,25 @@ async fn execute_single_trigger(
     worktree_root: &Path,
     scopes: &ScopeQueueMap,
     scope_map_key: &ScopeMapKey,
+    hold: &mut CapHold,
 ) -> TriggerOutcome {
+    // 1-2. Pause switch, concurrency permit and daily turn cap.
+    let Admitted {
+        agent,
+        trigger,
+        cwd,
+        snapshot,
+        permit: _permit,
+        effective,
+    } = match admit_turn(agent, trigger, cwd, hold).await {
+        Ok(admitted) => admitted,
+        Err(outcome) => return outcome,
+    };
+    let (agent, trigger, cwd) = (&agent, &trigger, cwd.as_path());
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let scope = &trigger.scope;
-
-    // 1. Check Hub pause switch and acquire per-agent concurrency permit while looping cleanly
-    //    across any interactive waiter grace windows (releasing the permit before sleeping so
-    //    queued turns never drop messages when a waiter ends mid-queue or renews grace).
-    let (snapshot, _permit) = match acquire_permit_after_waiters(agent, trigger).await {
-        PermitWaitResult::Ready(s, p) => (s, p),
-        PermitWaitResult::Skip => return TriggerOutcome::Done,
-        PermitWaitResult::Requeue => return TriggerOutcome::Requeue,
-    };
-    let effective = effective_agent_config(&agent.config, &snapshot.agent_settings);
-    if !effective.enabled || !effective.allows_project(project_slug) {
-        info!(
-            agent = %agent_id,
-            project = %project_slug,
-            "agent disabled or project removed in live dispatch settings; skipping"
-        );
-        return TriggerOutcome::Done;
-    }
     let now = now_utc();
-
-    // 2. Check daily turn cap (UTC day boundary; `0` = unlimited).
-    if effective.daily_turn_cap > 0 {
-        let day_start = utc_day_start_rfc3339();
-        match agent.client.count_daily_runs(agent_id, &day_start).await {
-            Ok(used) if used >= effective.daily_turn_cap => {
-                warn!(
-                    agent = %agent_id,
-                    used,
-                    cap = effective.daily_turn_cap,
-                    "daily turn cap reached; skipping dispatch"
-                );
-                return TriggerOutcome::Done;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                warn!(agent = %agent_id, error = %err, "daily turn count check failed; requeuing dispatch");
-                return TriggerOutcome::Requeue;
-            }
-        }
-    }
 
     // 3. Evaluate bounce cap & rotation policy against existing route.
     let existing_route: Option<&SessionRoute> = snapshot.routes.iter().find(|r| {
@@ -1888,7 +2121,7 @@ async fn execute_single_trigger(
                     .await;
             }
             tokio::time::sleep(Duration::from_secs(15)).await;
-            match check_agent_message_progress(&typing_agent, &typing_trigger).await {
+            match check_agent_message_progress(&typing_agent, &typing_trigger, false).await {
                 AgentMessageProgress::Replied => break,
                 AgentMessageProgress::Acked => acked = true,
                 AgentMessageProgress::Unhandled => {}
@@ -2030,13 +2263,14 @@ const MAX_GRACE_WINDOW_RETRIES: usize = 6;
 async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
+    late: bool,
 ) -> PermitWaitResult {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let channel = &trigger.message.channel;
 
     for attempt in 0..=MAX_GRACE_WINDOW_RETRIES {
-        let snapshot = match agent.client.get_dispatch_status(Some(agent_id)).await {
+        let mut snapshot = match agent.client.get_dispatch_status(Some(agent_id)).await {
             Ok(s) => s,
             Err(err) => {
                 warn!(agent = %agent_id, error = %err, "failed to query dispatch status; requeuing");
@@ -2048,6 +2282,9 @@ async fn acquire_permit_after_waiters(
             return PermitWaitResult::Requeue;
         }
 
+        if late {
+            drop_listeners_that_missed(agent, trigger, &mut snapshot.waiters).await;
+        }
         let now = now_utc();
         match evaluate_waiter_standdown(&snapshot.waiters, agent_id, project_slug, channel, now) {
             WaiterStandDown::Active => {
@@ -2065,7 +2302,7 @@ async fn acquire_permit_after_waiters(
                     return PermitWaitResult::Skip;
                 }
                 sleep_through_grace(agent_id, trigger.message.seq, now, until).await;
-                if message_already_handled_by_agent(agent, trigger).await {
+                if message_already_handled_by_agent(agent, trigger, late).await {
                     return PermitWaitResult::Skip;
                 }
                 continue;
@@ -2077,7 +2314,7 @@ async fn acquire_permit_after_waiters(
         let permit = agent.concurrency.acquire(live_cfg.max_concurrent).await;
 
         // Re-check waiters & pause right after acquiring the concurrency permit.
-        let fresh = match agent.client.get_dispatch_status(Some(agent_id)).await {
+        let mut fresh = match agent.client.get_dispatch_status(Some(agent_id)).await {
             Ok(s) => s,
             Err(err) => {
                 warn!(agent = %agent_id, error = %err, "post-permit dispatch status check failed; requeuing");
@@ -2089,10 +2326,13 @@ async fn acquire_permit_after_waiters(
             return PermitWaitResult::Requeue;
         }
 
+        if late {
+            drop_listeners_that_missed(agent, trigger, &mut fresh.waiters).await;
+        }
         let post_now = now_utc();
         match evaluate_waiter_standdown(&fresh.waiters, agent_id, project_slug, channel, post_now) {
             WaiterStandDown::None => {
-                if attempt > 0 && message_already_handled_by_agent(agent, trigger).await {
+                if attempt > 0 && message_already_handled_by_agent(agent, trigger, late).await {
                     return PermitWaitResult::Skip;
                 }
                 return PermitWaitResult::Ready(fresh, permit);
@@ -2109,7 +2349,7 @@ async fn acquire_permit_after_waiters(
                     return PermitWaitResult::Skip;
                 }
                 sleep_through_grace(agent_id, trigger.message.seq, post_now, until).await;
-                if message_already_handled_by_agent(agent, trigger).await {
+                if message_already_handled_by_agent(agent, trigger, late).await {
                     return PermitWaitResult::Skip;
                 }
             }
@@ -2159,15 +2399,20 @@ pub fn classify_agent_message_progress(
     {
         return AgentMessageProgress::Replied;
     }
-    if msgs.iter().any(|m| {
-        m.seq == trigger_seq
-            && m.reads
-                .iter()
-                .any(|r| r.reader_id.eq_ignore_ascii_case(agent_id))
-    }) {
+    if msgs
+        .iter()
+        .any(|m| m.seq == trigger_seq && acked_by(m, agent_id))
+    {
         return AgentMessageProgress::Acked;
     }
     AgentMessageProgress::Unhandled
+}
+
+fn acked_by(message: &Message, agent_id: &str) -> bool {
+    message
+        .reads
+        .iter()
+        .any(|r| r.reader_id.eq_ignore_ascii_case(agent_id))
 }
 
 /// Returns the dispatcher's truthful post-ack typing heartbeat label for `profile`.
@@ -2209,9 +2454,12 @@ pub fn has_fresh_custom_typing(
     })
 }
 
+/// With `ack_only`, a later post does not count: in a shared channel such as `#reviews` it may
+/// well be about something else.
 async fn check_agent_message_progress(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
+    ack_only: bool,
 ) -> AgentMessageProgress {
     let agent_id = &agent.config.agent_id;
     let since = trigger.message.seq.saturating_sub(1);
@@ -2225,22 +2473,56 @@ async fn check_agent_message_progress(
         )
         .await
     {
+        Ok(msgs) if ack_only => {
+            if msgs
+                .iter()
+                .any(|m| m.seq == trigger.message.seq && acked_by(m, agent_id))
+            {
+                AgentMessageProgress::Acked
+            } else {
+                AgentMessageProgress::Unhandled
+            }
+        }
         Ok(msgs) => classify_agent_message_progress(&msgs, trigger.message.seq, agent_id),
         Err(_) => AgentMessageProgress::Unhandled,
     }
 }
 
+/// A listener that connected after a message was posted is not sent it, so it takes a held or
+/// replayed message only by acknowledging it.
+async fn drop_listeners_that_missed(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+    waiters: &mut Vec<ActiveWaiter>,
+) {
+    let posted = trigger.message.created_at.parse::<jiff::Timestamp>().ok();
+    let saw_it_posted = |w: &ActiveWaiter| {
+        posted.is_none_or(|posted| {
+            w.started_at
+                .parse::<jiff::Timestamp>()
+                .is_ok_and(|started| started <= posted)
+        })
+    };
+    if waiters.iter().all(saw_it_posted)
+        || check_agent_message_progress(agent, trigger, true).await == AgentMessageProgress::Acked
+    {
+        return;
+    }
+    waiters.retain(saw_it_posted);
+}
+
 async fn message_already_handled_by_agent(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
+    ack_only: bool,
 ) -> bool {
-    let progress = check_agent_message_progress(agent, trigger).await;
+    let progress = check_agent_message_progress(agent, trigger, ack_only).await;
     if progress != AgentMessageProgress::Unhandled {
         info!(
             agent = %agent.config.agent_id,
             seq = trigger.message.seq,
             ?progress,
-            "interactive session already acked/replied during grace; standing down"
+            "interactive session already acked/replied; standing down"
         );
         return true;
     }
@@ -2285,6 +2567,7 @@ mod scope_queue_tests {
             allow_approval_gated_merge: false,
             lead_roster: None,
             coalesced_seqs,
+            replayed: false,
         }
     }
 

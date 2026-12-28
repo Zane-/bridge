@@ -1016,9 +1016,12 @@ enum RouteClaimSlot {
     Busy(Box<SessionRoute>),
 }
 
+/// Takes the route for a turn serving `audience` (its origin as JSON). A CLI session remembers
+/// what it read, so once the hub has members it is only resumed for the same people.
 fn acquire_route_slot(
     tx: &rusqlite::Transaction<'_>,
     claim: &NormalizedClaim,
+    audience: &str,
     now: &str,
 ) -> BridgeResult<RouteClaimSlot> {
     let existing = fetch_route_by_key(tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
@@ -1027,24 +1030,37 @@ fn acquire_route_slot(
             Ok(RouteClaimSlot::Busy(Box::new(route)))
         }
         Some(route) => {
-            let (next_session_id, next_turns, next_reset_at) =
-                if claim.force_rotate || route.session_id.trim().is_empty() {
-                    (
-                        claim.preassigned.clone().unwrap_or_default(),
-                        0_i64,
-                        if claim.force_rotate {
-                            Some(now.to_string())
-                        } else {
-                            route.reset_at.clone()
-                        },
-                    )
-                } else {
-                    (
-                        route.session_id.clone(),
-                        route.turn_count,
-                        route.reset_at.clone(),
-                    )
-                };
+            let served: Option<String> = tx
+                .query_row(
+                    "SELECT session_origin_json FROM session_routes WHERE id = ?1",
+                    params![route.id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| map_sqlite_err("read route session origin", &err))?;
+            let empty = route.session_id.trim().is_empty();
+            let same_people = served.as_deref() == Some(audience);
+            let rotate = claim.force_rotate
+                || (!empty && !same_people && crate::delegation::has_members(tx)?);
+            let (next_session_id, next_turns, next_reset_at, next_served) = if rotate || empty {
+                (
+                    claim.preassigned.clone().unwrap_or_default(),
+                    0_i64,
+                    if rotate {
+                        Some(now.to_string())
+                    } else {
+                        route.reset_at.clone()
+                    },
+                    Some(audience),
+                )
+            } else {
+                (
+                    route.session_id.clone(),
+                    route.turn_count,
+                    route.reset_at.clone(),
+                    // Without members a session may be shared, and is marked as such.
+                    same_people.then_some(audience),
+                )
+            };
             let next_cwd = if claim.cwd.is_empty() {
                 route.cwd.clone()
             } else {
@@ -1055,7 +1071,8 @@ fn acquire_route_slot(
                 "UPDATE session_routes
                  SET reply_channel = ?1, runtime = ?2, session_id = ?3, cwd = ?4,
                      worktree_branch = ?5, state = 'working', permission_profile = ?6,
-                     turn_count = ?7, last_error = NULL, updated_at = ?8, reset_at = ?9
+                     turn_count = ?7, last_error = NULL, updated_at = ?8, reset_at = ?9,
+                     session_origin_json = ?11
                  WHERE id = ?10",
                 params![
                     claim.reply_channel,
@@ -1068,6 +1085,7 @@ fn acquire_route_slot(
                     now,
                     next_reset_at,
                     route.id,
+                    next_served,
                 ],
             )
             .map_err(|err| map_sqlite_err("update route for claim_dispatch", &err))?;
@@ -1081,8 +1099,8 @@ fn acquire_route_slot(
                     id, agent_id, project_slug, scope_key, reply_channel, runtime,
                     session_id, cwd, worktree_branch, state, permission_profile, turn_count,
                     consecutive_agent_turns, last_dispatched_seq, last_error,
-                    created_at, updated_at, reset_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'working', ?10, 0, 0, 0, NULL, ?11, ?11, NULL)",
+                    created_at, updated_at, reset_at, session_origin_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'working', ?10, 0, 0, 0, NULL, ?11, ?11, NULL, ?12)",
                 params![
                     new_id,
                     claim.agent_id,
@@ -1095,6 +1113,7 @@ fn acquire_route_slot(
                     claim.worktree_branch,
                     claim.permission_profile.as_str(),
                     now,
+                    audience,
                 ],
             )
             .map_err(|err| map_sqlite_err("insert route for claim_dispatch", &err))?;
@@ -1208,7 +1227,9 @@ pub(crate) fn claim_dispatch(
         });
     }
 
-    let route_id = match acquire_route_slot(&tx, &claim, &now)? {
+    // `null` for a turn with nobody on record.
+    let audience = encode_json("session_origin_json", &origin)?;
+    let route_id = match acquire_route_slot(&tx, &claim, &audience, &now)? {
         RouteClaimSlot::Acquired(id) => id,
         RouteClaimSlot::Busy(route) => {
             tx.commit()
@@ -1275,6 +1296,20 @@ pub(crate) fn claim_dispatch(
     })
 }
 
+/// Whether a later run has claimed the route since `run_id` did, as happens when the route is
+/// reset or the run retired. The route, and its record of whom the session served, then belong to
+/// the later run, so the overtaken one must leave it alone.
+fn overtaken(conn: &Connection, route_id: &str, run_id: &str) -> BridgeResult<bool> {
+    let latest: String = conn
+        .query_row(
+            "SELECT id FROM dispatch_runs WHERE route_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![route_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("read latest run for route", &err))?;
+    Ok(latest != run_id)
+}
+
 pub(crate) fn update_dispatch_run_workspace(
     conn: &mut Connection,
     input: &UpdateDispatchRunWorkspace,
@@ -1313,6 +1348,12 @@ pub(crate) fn update_dispatch_run_workspace(
     let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
+    // An error, not the route: the caller would adopt the later run's session from it.
+    if overtaken(&tx, &route.id, &run_id)? {
+        return Err(BridgeError::Conflict(format!(
+            "dispatch run '{run_id}' was overtaken by a later run on its route"
+        )));
+    }
 
     let worktree_branch = input
         .worktree_branch
@@ -1429,6 +1470,15 @@ pub(crate) fn complete_dispatch_run(
     let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
+
+    // The run's own record is complete; an overtaken run changes nothing on the route.
+    if overtaken(&tx, &route.id, &run_id)? {
+        let updated_run = fetch_run_by_id(&tx, &run_id)?
+            .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit overtaken complete_dispatch_run tx", &err))?;
+        return Ok((updated_run, route, events));
+    }
 
     let next_session_id = if input.clear_session_id {
         String::new()

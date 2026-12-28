@@ -3,10 +3,11 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use bridge_core::{
-    ActingSession, AgentRole, BridgeStore, ClaimDispatch, ClaimDispatchOutcome, CreateItem,
-    CreateToken, DelegationGrant, HandOutTask, MemberRole, MessageSource, Origin,
-    PermissionProfile, PostMessage, ReadMessagesFilter, ReviewVerdict, SubmitReview,
-    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpsertProject,
+    ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
+    CompleteDispatchRun, CreateItem, CreateToken, DelegationGrant, HandOutTask, MemberRole,
+    MessageSource, Origin, PermissionProfile, PostMessage, ReadMessagesFilter, ReviewVerdict,
+    SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
+    UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -106,6 +107,149 @@ async fn claim_on(
         })
         .await
         .unwrap()
+}
+
+/// Runs one talk turn for a new message from `author` on a route whose driver takes `session` as a
+/// new session ID, and returns the session ID the turn is given.
+async fn session_of_turn(store: &SqliteStore, author: &str, scope: &str, session: &str) -> String {
+    let source = if author == "bridge" {
+        MessageSource::System
+    } else {
+        MessageSource::Web
+    };
+    let seq = post(store, author, source).await;
+    let outcome = store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: "opus-mac".to_string(),
+            project_slug: "bridge".to_string(),
+            scope_key: scope.to_string(),
+            reply_channel: "general".to_string(),
+            runtime: "mock".to_string(),
+            cwd: "/tmp".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::ReadReviewReply,
+            preassigned_session_id: Some(session.to_string()),
+            trigger_seq: seq,
+            trigger_source: source,
+            trigger_author_id: author.to_string(),
+            trigger_author_role: Some(AgentRole::Agent),
+            coalesced_seqs: Vec::new(),
+            worker_id: "w".to_string(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await
+        .unwrap();
+    finish(store, &outcome.run.unwrap().id, None).await;
+    outcome.route.unwrap().session_id
+}
+
+async fn finish(store: &SqliteStore, run_id: &str, session_id: Option<&str>) -> SessionRoute {
+    let input: CompleteDispatchRun = serde_json::from_value(json!({
+        "run_id": run_id, "run_state": "succeeded", "session_state": "idle",
+        "session_id": session_id
+    }))
+    .unwrap();
+    store.complete_dispatch_run(input).await.unwrap().1
+}
+
+#[tokio::test]
+async fn a_session_is_only_resumed_for_the_people_it_served() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    join(&store, "sam", MemberRole::Contributor).await;
+    join(&store, "kim", MemberRole::Contributor).await;
+    let turn = async |author: &str, session: &str| {
+        session_of_turn(&store, author, "item:a", session).await
+    };
+
+    assert_eq!(turn("zane", "s1").await, "s1");
+    assert_eq!(turn("zane", "s2").await, "s1");
+    // A member doesn't get what the owner's turns read, nor the owner what a member's turn wrote.
+    assert_eq!(turn("sam", "s3").await, "s3");
+    assert_eq!(turn("sam", "s4").await, "s3");
+    assert_eq!(turn("zane", "s5").await, "s5");
+    assert_eq!(turn("kim", "s6").await, "s6");
+    assert_eq!(turn("sam", "s7").await, "s7");
+    // Nobody on record is its own audience.
+    assert_eq!(turn("bridge", "s8").await, "s8");
+    assert_eq!(turn("bridge", "s9").await, "s8");
+    assert_eq!(turn("zane", "s10").await, "s10");
+}
+
+#[tokio::test]
+async fn a_session_shared_before_the_first_member_is_not_resumed_after() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let turn = async |author: &str, scope: &str, session: &str| {
+        session_of_turn(&store, author, scope, session).await
+    };
+
+    // Nothing to keep apart yet, so different origins share a session.
+    assert_eq!(turn("zane", "item:mixed", "s1").await, "s1");
+    assert_eq!(turn("bridge", "item:mixed", "s2").await, "s1");
+    assert_eq!(turn("zane", "item:own", "s3").await, "s3");
+
+    join(&store, "sam", MemberRole::Contributor).await;
+    assert_eq!(turn("bridge", "item:mixed", "s4").await, "s4");
+    assert_eq!(turn("zane", "item:own", "s5").await, "s3");
+}
+
+#[tokio::test]
+async fn an_overtaken_run_leaves_the_route_alone() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let first = post(&store, "zane", MessageSource::Web).await;
+    let first = claim(
+        &store,
+        "opus-mac",
+        "item:a",
+        &[first],
+        PermissionProfile::ReadReviewReply,
+    )
+    .await;
+    store
+        .reset_session_route(&first.route.unwrap().id)
+        .await
+        .unwrap();
+    let second = post(&store, "zane", MessageSource::Web).await;
+    let second = claim(
+        &store,
+        "opus-mac",
+        "item:a",
+        &[second],
+        PermissionProfile::ReadReviewReply,
+    )
+    .await;
+
+    let claimed = second.route.unwrap();
+    let first = first.run.unwrap().id;
+
+    let err = store
+        .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+            run_id: first.clone(),
+            cwd: "/tmp/elsewhere".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::ReadReviewReply,
+            clear_session_id: true,
+            session_id: Some("old".to_string()),
+            expected_agent_id: None,
+        })
+        .await
+        .expect_err("an overtaken run can't move the route");
+    assert!(matches!(err, BridgeError::Conflict(_)));
+
+    // Still the second run's: working, with nothing of the first's on it.
+    let route = finish(&store, &first, Some("old")).await;
+    assert_eq!(route.state, SessionState::Working);
+    assert_eq!(route.session_id, claimed.session_id);
+    assert_eq!(route.cwd, claimed.cwd);
+    assert_eq!(route.turn_count, 0);
+
+    let route = finish(&store, &second.run.unwrap().id, Some("new")).await;
+    assert_eq!(route.state, SessionState::Idle);
+    assert_eq!(route.session_id, "new");
+    assert_eq!(route.turn_count, 1);
 }
 
 /// Whether `agent` gets an edit session for one new message from each author. Each call needs its

@@ -7,7 +7,7 @@ use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, BridgeResult,
     GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MessageSource, Origin, SYSTEM_AUTHOR_ID,
-    WAKEUP_EXTERNAL_REF_PREFIX,
+    WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -106,8 +106,9 @@ fn of_active_runs(conn: &Connection, agent_id: &str) -> BridgeResult<Option<Orig
 
 /// Hub messages about one project's own work. Health alerts and daily reports aren't listed,
 /// because they can quote other projects.
-const OWN_WORK_REFS: [&str; 6] = [
+const OWN_WORK_REFS: [&str; 7] = [
     WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX,
     AUTOCLOSE_EXTERNAL_REF_PREFIX,
     AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_WORK_EXTERNAL_REF_PREFIX,

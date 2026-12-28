@@ -225,6 +225,10 @@ async fn on_review_submitted(state: &AppState, review: ReviewRecord) {
     let Ok(Some(item)) = state.store.get_item(&review.item_id).await else {
         return;
     };
+    // Nothing is left to push once the work is merged or closed.
+    if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
+        return;
+    }
     let rules = load_enabled_rules(
         state,
         &item.project_slug,
@@ -788,7 +792,7 @@ mod tests {
 
     use bridge_core::{
         BridgeStore, CreateAutopilotRule, CreateItem, CreateVerificationRun, Priority,
-        ProjectDispatchSettingsPatch, ReadMessagesFilter, RegisterAgent, SubmitReview,
+        ProjectDispatchSettingsPatch, ReadMessagesFilter, RegisterAgent, SubmitReview, UpdateItem,
         UpdateVerificationRun, UpsertProject,
     };
     use bridge_mcp::NoopBridgeHooks;
@@ -1498,6 +1502,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn changes_requested_resolves_bridge_branch_author_instead_of_github_placeholder() {
         let state = test_state().await;
 
@@ -1558,36 +1563,51 @@ mod tests {
             .await
             .unwrap();
 
-        let review = state
+        let creq = SubmitReview {
+            item_id: pr_item.id.clone(),
+            reviewer_id: "opus-mac".to_string(),
+            reviewer_model: Some("claude-opus-5-5".to_string()),
+            head_sha: "c".repeat(40),
+            verdict: ReviewVerdict::ChangesRequested,
+            summary: "Please fix claim ordering".to_string(),
+            findings: vec![],
+            github_comment_url: None,
+            from_github_sync: false,
+        };
+        let filter = ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some(format!("item:{}", pr_item.id)),
+            since: None,
+            before: None,
+            limit: Some(10),
+            mention: None,
+        };
+        let set_status = |status| UpdateItem {
+            status: Some(status),
+            ..Default::default()
+        };
+
+        // A late verdict on finished work must not wake the author.
+        state
             .store
-            .submit_review(SubmitReview {
-                item_id: pr_item.id.clone(),
-                reviewer_id: "opus-mac".to_string(),
-                reviewer_model: Some("claude-opus-5-5".to_string()),
-                head_sha: "c".repeat(40),
-                verdict: ReviewVerdict::ChangesRequested,
-                summary: "Please fix claim ordering".to_string(),
-                findings: vec![],
-                github_comment_url: None,
-                from_github_sync: false,
-            })
+            .update_item(&pr_item.id, set_status(ItemStatus::Closed))
             .await
             .unwrap();
+        let late = state.store.submit_review(creq.clone()).await.unwrap();
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(late)).await;
+        let msgs = state.store.read_messages(filter.clone()).await.unwrap();
+        assert_eq!(msgs, Vec::new());
+
+        state
+            .store
+            .update_item(&pr_item.id, set_status(ItemStatus::InReview))
+            .await
+            .unwrap();
+        let review = state.store.submit_review(creq).await.unwrap();
 
         handle_hub_event(&state, HubEvent::ReviewSubmitted(review)).await;
 
-        let msgs = state
-            .store
-            .read_messages(ReadMessagesFilter {
-                project_slug: Some("bridge".to_string()),
-                channel: Some(format!("item:{}", pr_item.id)),
-                since: None,
-                before: None,
-                limit: Some(10),
-                mention: None,
-            })
-            .await
-            .unwrap();
+        let msgs = state.store.read_messages(filter).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].body.starts_with("@neon-mac "));
         assert!(!msgs[0].body.contains("@github"));

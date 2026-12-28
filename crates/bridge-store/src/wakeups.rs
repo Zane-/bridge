@@ -56,7 +56,7 @@ fn dependents_of(tx: &Connection, blocker: &WorkItem) -> BridgeResult<Vec<WorkIt
 }
 
 /// `true` when every blocker of `item` is resolved (deleted/missing blockers count as resolved).
-fn all_blockers_resolved(tx: &Connection, item: &WorkItem) -> BridgeResult<bool> {
+pub(crate) fn all_blockers_resolved(tx: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     for blocker_id in &item.blocked_by {
         if let Some(blocker) = fetch_item_by_id(tx, blocker_id)?
             && !resolves_blockers(blocker.status)
@@ -79,7 +79,7 @@ fn wakeup_owner(item: &WorkItem) -> Option<String> {
 
 /// Neutralizes `@handle` text inside user-controlled titles (zero-width space after `@`) so a
 /// wakeup only ever pings the item's owner.
-fn defang_mentions(text: &str) -> String {
+pub(crate) fn defang_mentions(text: &str) -> String {
     text.replace('@', "@\u{200B}")
 }
 

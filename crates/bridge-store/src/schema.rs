@@ -358,6 +358,33 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     model_overrides_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS work_queue_shift (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    shift_id TEXT NOT NULL,
+    stop_at TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    started_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_queue_handouts (
+    id TEXT PRIMARY KEY NOT NULL,
+    shift_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    message_seq INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_queue_handouts_shift
+    ON work_queue_handouts (shift_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_work_queue_handouts_open
+    ON work_queue_handouts (state) WHERE state = 'open';
+
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

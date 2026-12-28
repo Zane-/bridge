@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActiveWaiter,
     AgentRole, Message, MessageSource, ModelSelection, PermissionProfile, ProjectDispatchSettings,
-    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX, is_expired,
+    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
 };
 use jiff::Timestamp;
 
@@ -412,6 +413,7 @@ pub fn is_bridge_system_message(msg: &Message) -> bool {
 /// `allow_agent_worktree_edit`:
 /// - `autopilot-work:...` (internal `changes_requested` or `verification_failed` autopilot wakeups)
 /// - `wakeup:...` (in-transaction blocker-unblocked task wakeups)
+/// - `work-queue:...` (tasks the hub hands out during a shift the owner started)
 #[must_use]
 pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
     is_bridge_system_message(msg)
@@ -419,6 +421,7 @@ pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
             let trimmed = raw.trim_start();
             trimmed.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX)
         })
 }
 

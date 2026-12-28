@@ -9,7 +9,7 @@ use bridge_core::{
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
 use bridge_mcp::{BridgeHooks, McpState};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::auth::AuthConfig;
 use crate::hooks::BridgeRuntimeStatus;
@@ -37,6 +37,8 @@ pub struct AppState {
     pub dispatch_baseline: DispatchBaseline,
     /// Recently fetched GitHub PR diffs, used when there's no local checkout.
     pub github_diffs: Arc<GithubDiffCache>,
+    /// Asks the work queue worker to run now instead of at its next tick.
+    pub work_queue_wake: Arc<Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -222,6 +224,7 @@ impl AppState {
             shutdown_rx,
             dispatch_baseline: DispatchBaseline::default(),
             github_diffs: Arc::default(),
+            work_queue_wake: Arc::default(),
         }
     }
 

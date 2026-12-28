@@ -8,8 +8,8 @@ use bridge_core::{
     BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
     ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
     MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, PostMessage,
-    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions,
-    now_rfc3339, resolve_mentions_against_agents,
+    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -348,8 +348,9 @@ pub(crate) fn post_message(
     input: PostMessage,
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
-    // `wakeup:`, `autoclose:`, and `goal-checkin:` refs are reserved for hub-generated messages
-    // (inserted in-transaction by internal store helpers); `autopilot:` / `autopilot-work:` /
+    // `wakeup:`, `autoclose:`, `goal-checkin:` and `work-queue:` refs are reserved for
+    // hub-generated messages (inserted in-transaction by internal store helpers); `autopilot:` /
+    // `autopilot-work:` /
     // `autopilot-health:` are reserved strictly for hub-authored `MessageSource::System` autopilot
     // posts so no external/agent caller can spoof worktree-edit wakeup or health-check
     // classification. `daily-report:` is reserved the same way so nobody can block a day's report.
@@ -368,6 +369,11 @@ pub(crate) fn post_message(
         if trimmed.starts_with(GOAL_CHECKIN_EXTERNAL_REF_PREFIX) {
             return Err(BridgeError::InvalidInput(format!(
                 "external_ref prefix '{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}' is reserved for Bridge goal check-ins"
+            )));
+        }
+        if trimmed.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX) {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{WORK_QUEUE_EXTERNAL_REF_PREFIX}' is reserved for the Bridge work queue"
             )));
         }
         let is_hub_system_author = input.source == MessageSource::System

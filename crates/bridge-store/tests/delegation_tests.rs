@@ -4,9 +4,9 @@
 
 use bridge_core::{
     ActingSession, AgentRole, BridgeStore, ClaimDispatch, ClaimDispatchOutcome, CreateItem,
-    CreateToken, DelegationGrant, MemberRole, MessageSource, Origin, PermissionProfile,
-    PostMessage, ReadMessagesFilter, ReviewVerdict, SubmitReview, TALK_ONLY_CLAIM_REASON,
-    UpdateDispatchRunWorkspace, UpsertProject,
+    CreateToken, DelegationGrant, HandOutTask, MemberRole, MessageSource, Origin,
+    PermissionProfile, PostMessage, ReadMessagesFilter, ReviewVerdict, SubmitReview,
+    TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UpsertProject,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -538,6 +538,42 @@ async fn hub_messages_are_the_owners_where_no_member_has_been() {
         .unwrap();
     assert_eq!(wakeups.len(), 1);
     assert_eq!(store.message_origin(wakeups[0].seq).await.unwrap(), owner);
+}
+
+#[tokio::test]
+async fn a_work_queue_handout_is_the_owners_until_a_member_joins() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let item: CreateItem = serde_json::from_value(json!({
+        "project_slug": "bridge", "title": "first", "kind": "task",
+        "author_id": "opus-mac", "status": "ready"
+    }))
+    .unwrap();
+    let item = store.create_item(item).await.unwrap();
+    let shift = store
+        .start_work_queue_shift("2999-01-01T00:00:00Z", "zane")
+        .await
+        .unwrap();
+    let handout = store
+        .hand_out_task(HandOutTask {
+            shift_id: shift.id,
+            item_id: item.id,
+            agent_id: "opus-mac".to_string(),
+            lease_secs: 600,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.message_origin(handout.message_seq).await.unwrap(),
+        Some(Origin::owner())
+    );
+
+    join(&store, "sam", MemberRole::Contributor).await;
+    assert_eq!(
+        store.message_origin(handout.message_seq).await.unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

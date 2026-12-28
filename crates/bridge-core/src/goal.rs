@@ -691,9 +691,19 @@ fn patch_touches_goal_fields(patch: &UpdateGoal) -> bool {
         || patch.clear_thread_id
 }
 
+fn norm_opt_str(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn checklist_item_unchanged(prev: &GoalChecklistItem, next: &GoalChecklistItem) -> bool {
+    prev.done == next.done
+        && prev.text.trim() == next.text.trim()
+        && norm_opt_str(prev.proof.as_deref()) == norm_opt_str(next.proof.as_deref())
+}
+
 /// Enforces non-admin update restrictions atomically against the freshly read `existing` row:
-/// - In `draft`, non-admins may refine the proposal except setting non-`draft` status or ticking
-///   qualitative checklist items.
+/// - In `draft`, non-admins may refine the proposal except setting non-`draft` status, adding or
+///   ticking checklist items, or unticking, removing, or editing items already marked `done`.
 /// - Once a goal leaves `draft`, non-admins may **only** pause an `active` goal (`active ->
 ///   paused`); every other status change and every field edit (title, statement, cadence,
 ///   checklist, metric definition, bounds, budget, stop threshold, thread) is admin-only.
@@ -714,10 +724,37 @@ pub fn authorize_goal_update(
         {
             return Err(BridgeError::Forbidden);
         }
-        if let Some(ref next_items) = patch.checklist
-            && next_items.iter().any(|item| item.done)
-        {
-            return Err(BridgeError::Forbidden);
+        if let Some(ref next_items) = patch.checklist {
+            // Every item already ticked (by an admin) must stay present, ticked, and unchanged.
+            for prev in existing.checklist.iter().filter(|item| item.done) {
+                let prev_id = prev.id.trim();
+                if prev_id.is_empty() {
+                    return Err(BridgeError::Forbidden);
+                }
+                let mut matched = false;
+                for next in next_items.iter().filter(|item| item.id.trim() == prev_id) {
+                    if !checklist_item_unchanged(prev, next) {
+                        return Err(BridgeError::Forbidden);
+                    }
+                    matched = true;
+                }
+                if !matched {
+                    return Err(BridgeError::Forbidden);
+                }
+            }
+            // Any ticked item in the patch must match an already-ticked stored item unchanged.
+            for next in next_items.iter().filter(|item| item.done) {
+                let next_id = next.id.trim();
+                if next_id.is_empty() {
+                    return Err(BridgeError::Forbidden);
+                }
+                let preserved = existing.checklist.iter().any(|prev| {
+                    prev.done && prev.id.trim() == next_id && checklist_item_unchanged(prev, next)
+                });
+                if !preserved {
+                    return Err(BridgeError::Forbidden);
+                }
+            }
         }
         return Ok(());
     }
@@ -893,5 +930,205 @@ mod tests {
         assert!(
             validate_numeric_bounds(Some(GoalDirection::Lower), Some(20.0), Some(10.0)).is_ok()
         );
+    }
+
+    fn draft_checklist_goal(items: Vec<GoalChecklistItem>) -> Goal {
+        Goal {
+            id: "goal-draft".into(),
+            project_slug: "bridge".into(),
+            title: "Draft checklist".into(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: GoalStatus::Draft,
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            current_value: None,
+            target_value: None,
+            checklist: items,
+            daily_turn_budget: DEFAULT_GOAL_DAILY_TURN_BUDGET,
+            checkin_cadence: GoalCheckinCadence::Manual,
+            stop_after_flat_checkins: DEFAULT_STOP_AFTER_FLAT_CHECKINS,
+            thread_id: None,
+            created_by: "agent".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            progress_pct: Some(50),
+            uses_log_scale: false,
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn draft_checklist_blocks_tampering_with_admin_ticked_items() {
+        let done_a = GoalChecklistItem {
+            id: "a".into(),
+            text: "Admin verified".into(),
+            done: true,
+            proof: Some("abc123".into()),
+        };
+        let todo_b = GoalChecklistItem {
+            id: "b".into(),
+            text: "Pending step".into(),
+            done: false,
+            proof: None,
+        };
+        let goal = draft_checklist_goal(vec![done_a.clone(), todo_b.clone()]);
+        let patch_with = |items: Vec<GoalChecklistItem>| UpdateGoal {
+            checklist: Some(items),
+            ..Default::default()
+        };
+
+        // Unticking, removing, editing, duplicating with done=false, ticking, or adding done items are refused.
+        let forbidden_cases = [
+            vec![
+                GoalChecklistItem {
+                    done: false,
+                    ..done_a.clone()
+                },
+                todo_b.clone(),
+            ],
+            vec![todo_b.clone()],
+            Vec::new(),
+            vec![
+                GoalChecklistItem {
+                    text: "Edited".into(),
+                    ..done_a.clone()
+                },
+                todo_b.clone(),
+            ],
+            vec![
+                GoalChecklistItem {
+                    proof: Some("different".into()),
+                    ..done_a.clone()
+                },
+                todo_b.clone(),
+            ],
+            vec![
+                GoalChecklistItem {
+                    proof: None,
+                    ..done_a.clone()
+                },
+                todo_b.clone(),
+            ],
+            vec![
+                done_a.clone(),
+                GoalChecklistItem {
+                    done: false,
+                    ..done_a.clone()
+                },
+            ],
+            vec![
+                done_a.clone(),
+                GoalChecklistItem {
+                    done: true,
+                    ..todo_b.clone()
+                },
+            ],
+            vec![
+                done_a.clone(),
+                todo_b,
+                GoalChecklistItem {
+                    id: "c".into(),
+                    text: "New done".into(),
+                    done: true,
+                    proof: None,
+                },
+            ],
+            vec![
+                done_a,
+                GoalChecklistItem {
+                    id: String::new(),
+                    text: "New empty id done".into(),
+                    done: true,
+                    proof: None,
+                },
+            ],
+        ];
+        for items in forbidden_cases {
+            assert!(matches!(
+                authorize_goal_update(false, &goal, &patch_with(items)),
+                Err(BridgeError::Forbidden)
+            ));
+        }
+    }
+
+    #[test]
+    fn draft_checklist_allows_unticked_edits_and_normalization_matches_store() {
+        let done_a = GoalChecklistItem {
+            id: "a".into(),
+            text: "Admin verified".into(),
+            done: true,
+            proof: Some("abc123".into()),
+        };
+        let todo_b = GoalChecklistItem {
+            id: "b".into(),
+            text: "Pending step".into(),
+            done: false,
+            proof: None,
+        };
+        let goal = draft_checklist_goal(vec![done_a.clone(), todo_b.clone()]);
+        let patch_with = |items: Vec<GoalChecklistItem>| UpdateGoal {
+            checklist: Some(items),
+            ..Default::default()
+        };
+
+        // Editing, reordering, adding, or removing unticked items succeeds when done_a stays unchanged.
+        assert!(
+            authorize_goal_update(
+                false,
+                &goal,
+                &patch_with(vec![
+                    GoalChecklistItem {
+                        id: "b".into(),
+                        text: "Refined pending step".into(),
+                        done: false,
+                        proof: Some("notes".into()),
+                    },
+                    done_a.clone(),
+                    GoalChecklistItem {
+                        id: "c".into(),
+                        text: "New pending step".into(),
+                        done: false,
+                        proof: None,
+                    },
+                ]),
+            )
+            .is_ok()
+        );
+        assert!(authorize_goal_update(false, &goal, &patch_with(vec![done_a.clone()])).is_ok());
+        // Blank/whitespace normalization matches store behavior (trimmed id/text/proof).
+        let goal_no_proof = draft_checklist_goal(vec![GoalChecklistItem {
+            proof: None,
+            ..done_a.clone()
+        }]);
+        assert!(
+            authorize_goal_update(
+                false,
+                &goal_no_proof,
+                &patch_with(vec![GoalChecklistItem {
+                    id: " a ".into(),
+                    text: " Admin verified ".into(),
+                    done: true,
+                    proof: Some("   ".into()),
+                }]),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            authorize_goal_update(
+                false,
+                &goal_no_proof,
+                &patch_with(vec![GoalChecklistItem {
+                    proof: Some("added".into()),
+                    ..done_a.clone()
+                }]),
+            ),
+            Err(BridgeError::Forbidden)
+        ));
+        // Admins may still untick or remove ticked items on drafts.
+        assert!(authorize_goal_update(true, &goal, &patch_with(vec![todo_b])).is_ok());
     }
 }

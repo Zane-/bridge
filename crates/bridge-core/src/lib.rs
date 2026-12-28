@@ -7,6 +7,7 @@ pub mod diff;
 pub mod error;
 pub mod files;
 pub mod github_repo;
+pub mod goal;
 pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
@@ -45,6 +46,18 @@ pub use files::{
 pub use github_repo::{
     CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,
     is_valid_project_slug, slug_from_repo_name,
+};
+pub use goal::{
+    AddGoalLink, CreateGoal, DEFAULT_GOAL_DAILY_TURN_BUDGET, DEFAULT_GOAL_EVIDENCE_LIMIT,
+    DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalCheckinCadence, GoalChecklistItem, GoalDirection,
+    GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus,
+    LOG_SCALE_RATIO_THRESHOLD, MAX_GOAL_CHECKLIST_ITEMS, MAX_GOAL_CHECKLIST_PROOF_CHARS,
+    MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT,
+    MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS,
+    MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS,
+    MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, UpdateGoal,
+    authorize_goal_create, authorize_goal_evidence, authorize_goal_update, compute_goal_progress,
+    validate_finite_number, validate_numeric_bounds,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,

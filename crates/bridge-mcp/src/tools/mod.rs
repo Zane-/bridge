@@ -4,6 +4,7 @@ mod approvals;
 mod attachments;
 mod forum;
 mod git_ops;
+mod goals;
 mod merge;
 mod messaging;
 mod review_lock;
@@ -19,6 +20,7 @@ use tracing::debug;
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
+pub use goals::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 pub use verify::{VerifyRequest, start_verifications};
@@ -26,8 +28,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (39 tools).
-pub const TOOL_NAMES: [&str; 39] = [
+/// All supported MCP tool names in deterministic order (44 tools).
+pub const TOOL_NAMES: [&str; 44] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -67,6 +69,11 @@ pub const TOOL_NAMES: [&str; 39] = [
     "bridge_pr_create",
     "bridge_verify",
     "bridge_verification_list",
+    "bridge_goal_list",
+    "bridge_goal_get",
+    "bridge_goal_upsert",
+    "bridge_goal_link",
+    "bridge_goal_evidence_record",
 ];
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
@@ -99,6 +106,9 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_git_branch"
             | "bridge_pr_create"
             | "bridge_verify"
+            | "bridge_goal_upsert"
+            | "bridge_goal_link"
+            | "bridge_goal_evidence_record"
     )
 }
 
@@ -140,6 +150,9 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_git_branch"
                 | "bridge_pr_create"
                 | "bridge_verify"
+                | "bridge_goal_upsert"
+                | "bridge_goal_link"
+                | "bridge_goal_evidence_record"
         ),
     }
 }
@@ -156,23 +169,9 @@ pub fn is_known_tool(tool_name: &str) -> bool {
     TOOL_NAMES.contains(&tool_name)
 }
 
-/// Dispatches an MCP `tools/call` invocation to its typed handler.
-///
-/// Returns `Err((jsonrpc_code, message))` only for protocol-level errors (unknown tool name);
-/// domain, validation, and permission errors are returned as `Ok(ToolCallResult)` with
-/// `is_error == true`.
-pub(crate) async fn dispatch_tool(
-    state: &McpState,
-    caller: &McpCaller,
-    name: &str,
-    arguments: Option<Value>,
-) -> Result<ToolCallResult, (i32, String)> {
-    if !is_known_tool(name) {
-        return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'")));
-    }
-
+fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult> {
     if is_mutating_tool(name) && !caller.role.can_write() {
-        return Ok(ToolCallResult::error_json(
+        return Some(ToolCallResult::error_json(
             "forbidden",
             format!(
                 "caller '{}' with role '{}' cannot invoke mutating tool '{name}'",
@@ -197,8 +196,29 @@ pub(crate) async fn dispatch_tool(
                     caller.agent_id
                 ),
             };
-            return Ok(ToolCallResult::error_json("forbidden", reason, None));
+            return Some(ToolCallResult::error_json("forbidden", reason, None));
         }
+    }
+    None
+}
+
+/// Dispatches an MCP `tools/call` invocation to its typed handler.
+///
+/// Returns `Err((jsonrpc_code, message))` only for protocol-level errors (unknown tool name);
+/// domain, validation, and permission errors are returned as `Ok(ToolCallResult)` with
+/// `is_error == true`.
+pub(crate) async fn dispatch_tool(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    arguments: Option<Value>,
+) -> Result<ToolCallResult, (i32, String)> {
+    if !is_known_tool(name) {
+        return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'")));
+    }
+
+    if let Some(denied) = enforce_tool_access(caller, name) {
+        return Ok(denied);
     }
 
     if name != "bridge_register"
@@ -261,6 +281,13 @@ pub(crate) async fn dispatch_tool(
         "bridge_pr_create" => git_ops::handle_pr_create(state, caller, raw_args).await,
         "bridge_verify" => verify::handle_verify(state, caller, raw_args).await,
         "bridge_verification_list" => verify::handle_verification_list(state, raw_args).await,
+        "bridge_goal_list" => goals::handle_goal_list(state, raw_args).await,
+        "bridge_goal_get" => goals::handle_goal_get(state, raw_args).await,
+        "bridge_goal_upsert" => goals::handle_goal_upsert(state, caller, raw_args).await,
+        "bridge_goal_link" => goals::handle_goal_link(state, caller, raw_args).await,
+        "bridge_goal_evidence_record" => {
+            goals::handle_goal_evidence_record(state, caller, raw_args).await
+        }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     };
 

@@ -524,6 +524,65 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_project_skills_project_name
 
 CREATE INDEX IF NOT EXISTS idx_project_skills_project_enabled
     ON project_skills (project_slug, enabled, LOWER(name));
+
+CREATE TABLE IF NOT EXISTS goals (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    statement TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'numeric',
+    status TEXT NOT NULL DEFAULT 'draft',
+    metric_name TEXT,
+    metric_unit TEXT,
+    direction TEXT,
+    verify_suite TEXT,
+    baseline_value REAL,
+    current_value REAL,
+    target_value REAL,
+    checklist_json TEXT NOT NULL DEFAULT '[]',
+    daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+    checkin_cadence TEXT NOT NULL DEFAULT 'manual',
+    stop_after_flat_checkins INTEGER NOT NULL DEFAULT 3,
+    thread_id TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goals_project_status_updated
+    ON goals (project_slug, status, updated_at DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS goal_links (
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (goal_id, target_kind, target_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_links_target
+    ON goal_links (target_kind, target_id);
+
+CREATE TABLE IF NOT EXISTS goal_evidence (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    source TEXT NOT NULL,
+    value REAL,
+    verification_run_id TEXT,
+    commit_sha TEXT,
+    attachment_id TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    recorded_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_evidence_goal_created
+    ON goal_evidence (goal_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_goal_evidence_project_created
+    ON goal_evidence (project_slug, created_at DESC, id DESC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

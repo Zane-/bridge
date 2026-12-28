@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, dispatch, files, items, locks, members, messages,
+    approvals, attachments, autopilots, dispatch, files, goals, items, locks, members, messages,
     milestones, notifications, projects, releases, reviews, runs, schema, search, skills, threads,
     tokens, verifications,
 };
@@ -1516,6 +1516,134 @@ impl BridgeStore for SqliteStore {
         let id = skill_id.to_string();
         self.with_conn(move |conn| skills::delete_project_skill(conn, &id))
             .await
+    }
+
+    async fn list_goals(
+        &self,
+        filter: bridge_core::GoalFilter,
+    ) -> BridgeResult<Vec<bridge_core::Goal>> {
+        self.with_conn(move |conn| goals::list_goals(conn, &filter))
+            .await
+    }
+
+    async fn get_goal(&self, goal_id: &str) -> BridgeResult<Option<bridge_core::Goal>> {
+        let id = goal_id.to_string();
+        self.with_conn(move |conn| goals::get_goal(conn, &id)).await
+    }
+
+    async fn create_goal(&self, input: bridge_core::CreateGoal) -> BridgeResult<bridge_core::Goal> {
+        let goal = self
+            .with_conn(move |conn| goals::create_goal(conn, &input))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: goal.project_slug.clone(),
+            goal_id: goal.id.clone(),
+        });
+        Ok(goal)
+    }
+
+    async fn update_goal(
+        &self,
+        goal_id: &str,
+        patch: bridge_core::UpdateGoal,
+        audit_actor: &str,
+        is_admin: bool,
+    ) -> BridgeResult<bridge_core::Goal> {
+        let id = goal_id.to_string();
+        let actor = audit_actor.to_string();
+        let goal = self
+            .with_conn(move |conn| goals::update_goal(conn, &id, patch, &actor, is_admin))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: goal.project_slug.clone(),
+            goal_id: goal.id.clone(),
+        });
+        Ok(goal)
+    }
+
+    async fn delete_goal(&self, goal_id: &str) -> BridgeResult<String> {
+        let id = goal_id.to_string();
+        let project_slug = self
+            .with_conn(move |conn| goals::delete_goal(conn, &id))
+            .await?;
+        self.emit(HubEvent::GoalDeleted {
+            project_slug: project_slug.clone(),
+            goal_id: goal_id.trim().to_string(),
+        });
+        Ok(project_slug)
+    }
+
+    async fn list_goal_links(&self, goal_id: &str) -> BridgeResult<Vec<bridge_core::GoalLink>> {
+        let id = goal_id.to_string();
+        self.with_conn(move |conn| goals::list_goal_links(conn, &id))
+            .await
+    }
+
+    async fn add_goal_link(
+        &self,
+        input: bridge_core::AddGoalLink,
+    ) -> BridgeResult<bridge_core::GoalLink> {
+        let (project_slug, link) = self
+            .with_conn(move |conn| goals::add_goal_link(conn, &input))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug,
+            goal_id: link.goal_id.clone(),
+        });
+        Ok(link)
+    }
+
+    async fn remove_goal_link(
+        &self,
+        goal_id: &str,
+        target_kind: bridge_core::GoalLinkKind,
+        target_id: &str,
+    ) -> BridgeResult<(String, bool)> {
+        let gid = goal_id.to_string();
+        let tid = target_id.to_string();
+        let (project_slug, removed) = self
+            .with_conn(move |conn| goals::remove_goal_link(conn, &gid, target_kind, &tid))
+            .await?;
+        if removed {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: project_slug.clone(),
+                goal_id: goal_id.trim().to_string(),
+            });
+        }
+        Ok((project_slug, removed))
+    }
+
+    async fn list_goal_evidence(
+        &self,
+        goal_id: &str,
+        source: Option<bridge_core::GoalEvidenceSource>,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::GoalEvidence>> {
+        let id = goal_id.to_string();
+        self.with_conn(move |conn| goals::list_goal_evidence(conn, &id, source, limit))
+            .await
+    }
+
+    async fn record_goal_evidence(
+        &self,
+        input: bridge_core::RecordGoalEvidence,
+    ) -> BridgeResult<(bridge_core::GoalEvidence, bridge_core::Goal)> {
+        let (evidence, goal) = self
+            .with_conn(move |conn| goals::record_goal_evidence(conn, &input))
+            .await?;
+        self.emit(HubEvent::GoalEvidenceRecorded {
+            project_slug: evidence.project_slug.clone(),
+            goal_id: evidence.goal_id.clone(),
+            evidence_id: evidence.id.clone(),
+            source: evidence.source,
+        });
+        if evidence.source == bridge_core::GoalEvidenceSource::HubMeasured {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: goal.project_slug.clone(),
+                goal_id: goal.id.clone(),
+            });
+        }
+        Ok((evidence, goal))
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

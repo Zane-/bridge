@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     AddGoalLink, BridgeError, BridgeResult, CreateGoal, DEFAULT_GOAL_DAILY_TURN_BUDGET,
-    DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalCheckinCadence,
-    GoalChecklistItem, GoalDirection, GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind,
-    GoalLink, GoalLinkKind, GoalStatus, MAX_GOAL_CHECKLIST_ITEMS, MAX_GOAL_CHECKLIST_PROOF_CHARS,
-    MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT,
-    MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS,
-    MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS,
-    MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, UpdateGoal,
-    VerificationState, authorize_goal_update, compute_goal_progress, is_full_commit_sha,
-    now_rfc3339, validate_finite_number, validate_numeric_bounds,
+    DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalAutonomy,
+    GoalCheckinCadence, GoalChecklistItem, GoalDirection, GoalEvidence, GoalEvidenceSource,
+    GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus, MAX_GOAL_CHECKLIST_ITEMS,
+    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET,
+    MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS,
+    MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS,
+    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence,
+    UpdateGoal, UpdateGoalAutonomy, VerificationState, authorize_goal_update,
+    compute_goal_progress, is_full_commit_sha, now_rfc3339, validate_finite_number,
+    validate_numeric_bounds,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 use uuid::Uuid;
@@ -24,7 +25,7 @@ use crate::helpers::{
 const GOAL_COLUMNS: &str = "id, project_slug, title, statement, kind, status, metric_name, \
      metric_unit, direction, verify_suite, baseline_value, current_value, target_value, \
      checklist_json, daily_turn_budget, checkin_cadence, stop_after_flat_checkins, thread_id, \
-     created_by, created_at, updated_at";
+     created_by, created_at, updated_at, agent_edits, auto_merge";
 
 const EVIDENCE_COLUMNS: &str = "id, goal_id, project_slug, source, value, verification_run_id, \
      commit_sha, attachment_id, summary, recorded_by, created_at";
@@ -204,6 +205,14 @@ fn row_to_goal(row: &Row<'_>) -> BridgeResult<Goal> {
         checkin_cadence,
         stop_after_flat_checkins,
         thread_id: get_opt_str(17, "thread_id")?,
+        autonomy: GoalAutonomy {
+            agent_edits: row
+                .get(21)
+                .map_err(|err| map_sqlite_err("read goals.agent_edits", &err))?,
+            auto_merge: row
+                .get(22)
+                .map_err(|err| map_sqlite_err("read goals.auto_merge", &err))?,
+        },
         created_by: get_str(18, "created_by")?,
         created_at: get_str(19, "created_at")?,
         updated_at: get_str(20, "updated_at")?,
@@ -864,8 +873,68 @@ pub(crate) fn record_pr_task_refs(
     Ok(())
 }
 
-/// Returns a goal that any task ever tied to this PR has ever belonged to, preferring one that
-/// still exists.
+pub(crate) fn set_goal_autonomy(
+    conn: &mut Connection,
+    goal_id: &str,
+    patch: UpdateGoalAutonomy,
+) -> BridgeResult<Goal> {
+    let id = require_non_empty("goal_id", goal_id)?.to_string();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_goal_autonomy tx", &err))?;
+    tx.execute(
+        "UPDATE goals
+         SET agent_edits = COALESCE(?1, agent_edits), auto_merge = COALESCE(?2, auto_merge),
+             updated_at = ?3
+         WHERE id = ?4",
+        params![patch.agent_edits, patch.auto_merge, now_rfc3339(), id],
+    )
+    .map_err(|err| map_sqlite_err("set goal autonomy", &err))?;
+    let mut goal =
+        fetch_goal_raw(&tx, &id)?.ok_or_else(|| BridgeError::NotFound(format!("goal '{id}'")))?;
+    goal.links = list_goal_links(&tx, &id)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_goal_autonomy tx", &err))?;
+    Ok(goal)
+}
+
+/// A scope is a goal's when its task or PR was ever a goal task, or its thread is a goal's thread.
+/// Channel scopes belong to no goal.
+pub(crate) fn goal_scope_allows_agent_edits(
+    conn: &Connection,
+    project_slug: &str,
+    scope_key: &str,
+) -> BridgeResult<bool> {
+    let Some((kind, id)) = scope_key.trim().split_once(':') else {
+        return Ok(true);
+    };
+    let goal_ids = match kind {
+        "item" => "SELECT goal_id FROM goal_item_holds WHERE item_id = ?2",
+        "pr" => {
+            "SELECT h.goal_id FROM pr_task_refs r
+             JOIN goal_item_holds h ON h.item_id = r.item_id
+             WHERE r.project_slug = ?1 AND r.pr_number = CAST(?2 AS INTEGER)"
+        }
+        "thread" => {
+            "SELECT goal_id FROM goal_links WHERE target_kind = 'thread' AND target_id = ?2
+             UNION SELECT id FROM goals WHERE thread_id = ?2"
+        }
+        _ => return Ok(true),
+    };
+    let sql = format!(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM goals
+             WHERE project_slug = ?1 AND agent_edits = 0 AND id IN ({goal_ids})
+         )"
+    );
+    conn.query_row(&sql, params![project_slug.trim(), id.trim()], |row| {
+        row.get(0)
+    })
+    .map_err(|err| map_sqlite_err("query goal scope autonomy", &err))
+}
+
+/// Returns a goal that any task ever tied to this PR has ever belonged to and that has not opted
+/// into auto-merge, preferring one that still exists. A deleted goal cannot opt in.
 pub(crate) fn goal_holding_pr(
     conn: &Connection,
     project_slug: &str,
@@ -876,8 +945,9 @@ pub(crate) fn goal_holding_pr(
     conn.query_row(
         "SELECT h.goal_id FROM pr_task_refs r
          JOIN goal_item_holds h ON h.item_id = r.item_id
-         WHERE r.project_slug = ?1 AND r.pr_number = ?2
-         ORDER BY EXISTS (SELECT 1 FROM goals g WHERE g.id = h.goal_id) DESC, h.goal_id
+         LEFT JOIN goals g ON g.id = h.goal_id
+         WHERE r.project_slug = ?1 AND r.pr_number = ?2 AND COALESCE(g.auto_merge, 0) = 0
+         ORDER BY (g.id IS NOT NULL) DESC, h.goal_id
          LIMIT 1",
         params![project_slug.trim(), pr_number],
         |row| row.get(0),

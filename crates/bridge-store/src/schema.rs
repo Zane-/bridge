@@ -614,6 +614,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_approval_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_goal_merge_holds(conn)?;
+    ensure_goal_autonomy_columns(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_control_columns(conn)?;
     ensure_dispatch_run_columns(conn)?;
@@ -1006,6 +1007,22 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
         SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;",
     )
     .map_err(|err| map_sqlite_err("init goal merge holds", &err))
+}
+
+/// Ensures `goals` tables written before per-goal autonomy gain its columns. The defaults keep
+/// existing goals as they were: agent edits follow the project, and PRs need an approval card.
+fn ensure_goal_autonomy_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "goals")?;
+    for (name, default) in [("agent_edits", 1), ("auto_merge", 0)] {
+        if !columns.contains(name) {
+            conn.execute(
+                &format!("ALTER TABLE goals ADD COLUMN {name} INTEGER NOT NULL DEFAULT {default}"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err("migrate goals autonomy columns", &err))?;
+        }
+    }
+    Ok(())
 }
 
 /// Ensures legacy `session_routes` tables gain Phase 2 worktree metadata columns idempotently.

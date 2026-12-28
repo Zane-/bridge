@@ -464,9 +464,18 @@ async fn auto_merge_is_admin_opt_in_and_requires_cross_model_approval_at_head() 
     Ok(())
 }
 
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn goal_prs_need_a_card_even_with_auto_merge_on() -> Result<()> {
+/// A server with auto-merge on and PR #7 approved cross-model, whose item's parent is a goal task.
+struct GoalPr {
+    srv: TestServer,
+    admin: String,
+    neon: String,
+    neon_sid: String,
+    goal_id: String,
+    task_id: String,
+    item_id: String,
+}
+
+async fn server_with_reviewed_goal_pr() -> Result<GoalPr> {
     let srv = TestServer::spawn(
         AuthConfig::default(),
         vec![pr_view(SHA), pr_view(SHA), gh_ok(String::new())],
@@ -507,8 +516,14 @@ async fn goal_prs_need_a_card_even_with_auto_merge_on() -> Result<()> {
     .await?;
     assert!(!err, "goal create: {goal}");
     let goal_id = goal["id"].as_str().context("goal id")?.to_string();
-    let link = |action: &str| json!({ "action": action, "goal_id": goal_id, "target_kind": "item", "target_id": task_id });
-    let (err, body) = call(&srv, &neon, &neon_sid, "bridge_goal_link", link("add")).await?;
+    let (err, body) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_goal_link",
+        json!({ "action": "add", "goal_id": goal_id, "target_kind": "item", "target_id": task_id }),
+    )
+    .await?;
     assert!(!err, "link: {body}");
 
     // The PR's item only reaches the goal through its parent task.
@@ -536,6 +551,29 @@ async fn goal_prs_need_a_card_even_with_auto_merge_on() -> Result<()> {
     )
     .await?;
     assert!(!err, "review submit: {body}");
+    Ok(GoalPr {
+        srv,
+        admin,
+        neon,
+        neon_sid,
+        goal_id,
+        task_id,
+        item_id,
+    })
+}
+
+#[tokio::test]
+async fn goal_prs_need_a_card_even_with_auto_merge_on() -> Result<()> {
+    let GoalPr {
+        srv,
+        admin,
+        neon,
+        neon_sid,
+        goal_id,
+        task_id,
+        item_id,
+    } = server_with_reviewed_goal_pr().await?;
+    let link = |action: &str| json!({ "action": action, "goal_id": goal_id, "target_kind": "item", "target_id": task_id });
 
     let auto_args = json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA });
     let refused = |body: &Value| body.to_string().contains("merge_pr approval card");
@@ -572,6 +610,59 @@ async fn goal_prs_need_a_card_even_with_auto_merge_on() -> Result<()> {
     )
     .await?;
     assert!(!err, "an approved card merges a goal PR: {merged}");
+    assert_eq!(merged["merged"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_owner_can_opt_a_goal_into_auto_merge() -> Result<()> {
+    let GoalPr {
+        srv,
+        admin,
+        neon,
+        neon_sid,
+        goal_id,
+        ..
+    } = server_with_reviewed_goal_pr().await?;
+    let goal_path = format!("/api/goals/{goal_id}");
+    let autonomy_path = format!("{goal_path}/autonomy");
+    let off = json!({ "agent_edits": true, "auto_merge": false });
+    assert_eq!(
+        srv.get_json(&goal_path, Some(&admin)).await?["autonomy"],
+        off
+    );
+
+    let denied = srv
+        .patch_json(&autonomy_path, Some(&neon), json!({ "auto_merge": true }))
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    // The goal update agents can reach cannot smuggle the setting in.
+    call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_goal_upsert",
+        json!({ "goal_id": goal_id, "auto_merge": true, "autonomy": { "auto_merge": true } }),
+    )
+    .await?;
+    assert_eq!(
+        srv.get_json(&goal_path, Some(&admin)).await?["autonomy"],
+        off
+    );
+
+    let allowed = srv
+        .patch_json(&autonomy_path, Some(&admin), json!({ "auto_merge": true }))
+        .await?;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let (err, merged) = call(
+        &srv,
+        &neon,
+        &neon_sid,
+        "bridge_pr_merge",
+        json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA }),
+    )
+    .await?;
+    assert!(!err, "an opted-in goal PR auto-merges: {merged}");
     assert_eq!(merged["merged"], true);
     Ok(())
 }
@@ -638,7 +729,7 @@ async fn assert_goal_pr_refused(srv: &TestServer, token: &str, sid: &str, pr: u6
     )
     .await?;
     assert!(
-        err && body.to_string().contains("goal PRs never auto-merge"),
+        err && body.to_string().contains("does not allow auto-merge"),
         "goal PR #{pr} must not auto-merge: {body}"
     );
     assert!(

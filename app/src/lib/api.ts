@@ -39,6 +39,7 @@ import type {
   HandoffPacket,
   CreateGoalInput,
   UpdateGoalInput,
+  UpdateGoalAutonomyInput,
   RecordGoalEvidenceInput,
   ItemDiffResponse,
   ItemKind,
@@ -486,6 +487,9 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     updateGoal: (id: string, patch: UpdateGoalInput) =>
       request<Goal>('PATCH', `/api/goals/${encodeURIComponent(id)}`, patch),
+
+    setGoalAutonomy: (id: string, patch: UpdateGoalAutonomyInput) =>
+      request<Goal>('PATCH', `/api/goals/${encodeURIComponent(id)}/autonomy`, patch),
 
     deleteGoal: (id: string) =>
       request<{ deleted: boolean; goal_id: string; project_slug: string }>(

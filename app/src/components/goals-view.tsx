@@ -11,16 +11,14 @@ import {
 } from 'react-native';
 
 import { Badge } from '@/components/badge';
-import {
-  BridgeFilterDropdown,
-  type BridgeFilterSection,
-} from '@/components/bridge-filter-dropdown';
+import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { GoalEditorModal } from '@/components/goal-editor-modal';
 import { GoalSettingsModal } from '@/components/goal-settings-modal';
 import { GoalsTrendChart } from '@/components/goals-trend-chart';
 import { Icon } from '@/components/icon';
+import { ListFilterHeader } from '@/components/list-filter-header';
 import { ModalHeader } from '@/components/modal-header';
 import { ApiError } from '@/lib/api';
 import {
@@ -70,6 +68,7 @@ export function GoalsView({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string[]>(['all']);
 
   // Dedicated detail page state: non-null hides KPI strip & list completely.
@@ -310,10 +309,21 @@ export function GoalsView({
     }
   }, [fetchDetail, fetchGoals]);
 
+  const queryMatchedGoals = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return goals;
+    return goals.filter((g) =>
+      [g.title, g.statement ?? '', g.metric_name ?? '', g.status]
+        .join(' ')
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [goals, query]);
+
   const filteredGoals = useMemo(() => {
-    if (statusFilter.includes('all') || statusFilter.length === 0) return goals;
-    return goals.filter((g) => statusFilter.includes(g.status));
-  }, [goals, statusFilter]);
+    if (statusFilter.includes('all') || statusFilter.length === 0) return queryMatchedGoals;
+    return queryMatchedGoals.filter((g) => statusFilter.includes(g.status));
+  }, [queryMatchedGoals, statusFilter]);
 
   const displayedEvidence = evidenceFilter === 'all' ? evidence : (timelineEvidence ?? []);
 
@@ -329,6 +339,51 @@ export function GoalsView({
       .reduce((sum, g) => sum + g.daily_turn_budget, 0);
     return { active, drafts, paused, stalled, met, archived, totalBudget };
   }, [goals]);
+
+  const queryCounts = useMemo(() => {
+    let active = 0;
+    let drafts = 0;
+    let paused = 0;
+    let stalled = 0;
+    let met = 0;
+    let archived = 0;
+    for (const g of queryMatchedGoals) {
+      if (g.status === 'active') active += 1;
+      else if (g.status === 'draft') drafts += 1;
+      else if (g.status === 'paused') paused += 1;
+      else if (g.status === 'stalled') stalled += 1;
+      else if (g.status === 'met') met += 1;
+      else if (g.status === 'archived') archived += 1;
+    }
+    return { all: queryMatchedGoals.length, active, drafts, paused, stalled, met, archived };
+  }, [queryMatchedGoals]);
+
+  const goalFilterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'status',
+        label: 'Status',
+        multi: true,
+        selected: statusFilter,
+        defaultValue: ['all'],
+        catchAllIds: ['all'],
+        onChange: setStatusFilter,
+        options: [
+          { id: 'all', label: 'All', count: queryCounts.all, icon: 'layers', tone: 'neutral' },
+          { id: 'active', label: 'Active', count: queryCounts.active, icon: 'now', tone: 'accent' },
+          { id: 'draft', label: 'Draft', count: queryCounts.drafts, icon: 'edit', tone: 'neutral' },
+          { id: 'paused', label: 'Paused', count: queryCounts.paused, icon: 'pause', tone: 'warning' },
+          { id: 'stalled', label: 'Stalled', count: queryCounts.stalled, icon: 'alert', tone: 'danger' },
+          { id: 'met', label: 'Met', count: queryCounts.met, icon: 'check-circle', tone: 'success' },
+          { id: 'archived', label: 'Archived', count: queryCounts.archived, icon: 'archive', tone: 'neutral' },
+        ],
+      },
+    ],
+    [queryCounts, statusFilter],
+  );
+
+  const hasActiveGoalFilter =
+    Boolean(query.trim()) || !(statusFilter.length === 1 && statusFilter[0] === 'all');
 
   const projectMilestones = useMemo(
     () => milestones.filter((m) => m.project_slug === projectSlug),
@@ -598,7 +653,11 @@ export function GoalsView({
         contentInsetAdjustmentBehavior="automatic"
         refreshing={refreshing}
         onRefresh={handleRefresh}
-        style={{ flex: 1 }}
+        style={{
+          flex: 1,
+          borderTopWidth: 1,
+          borderTopColor: colors.border,
+        }}
         contentContainerStyle={{
           padding: isDesktop ? spacing.lg : spacing.md,
           paddingBottom: spacing.xxl + 24,
@@ -1425,77 +1484,55 @@ export function GoalsView({
 
   // --- GOALS LIST VIEW ---
   return (
-    <BridgeRefreshScrollView
-      contentInsetAdjustmentBehavior="automatic"
-      refreshing={refreshing}
-      onRefresh={handleRefresh}
-      style={{ flex: 1 }}
-      contentContainerStyle={{
-        padding: isDesktop ? spacing.lg : spacing.md,
-        paddingBottom: spacing.xxl + 24,
-        gap: spacing.md,
-        width: '100%',
-      }}
-    >
-      {/* Single-row unified status dropdown + New Goal CTA */}
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: spacing.sm,
+    <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      {/* Merged Search + Filter Header directly below the Work tab switcher */}
+      <ListFilterHeader
+        query={query}
+        onChangeQuery={setQuery}
+        placeholder="Search goals, metrics…"
+        clearLabel="Clear goal search"
+        filterSections={goalFilterSections}
+        summary={`${filteredGoals.length} shown · ${kpis.active} active · ${kpis.totalBudget} turns/day`}
+        rightAction={
+          canWrite ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="New Goal"
+              onPress={() => setCreateOpen(true)}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                minHeight: 38,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.full,
+                backgroundColor: colors.accent,
+                opacity: pressed ? 0.8 : 1,
+                flexShrink: 0,
+              })}
+            >
+              <Icon name="plus" size={14} color={colors.onAccent} />
+              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                New Goal
+              </Text>
+            </Pressable>
+          ) : null
+        }
+      />
+
+      <BridgeRefreshScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        refreshing={refreshing}
+        onRefresh={handleRefresh}
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          padding: isDesktop ? spacing.lg : spacing.md,
+          paddingBottom: spacing.xxl + 24,
+          gap: spacing.md,
           width: '100%',
         }}
       >
-        <BridgeFilterDropdown
-          sections={
-            [
-              {
-                id: 'status',
-                label: 'Status',
-                multi: true,
-                selected: statusFilter,
-                defaultValue: ['all'],
-                catchAllIds: ['all'],
-                onChange: setStatusFilter,
-                options: [
-                  { id: 'all', label: 'All', count: goals.length, icon: 'layers', tone: 'neutral' },
-                  { id: 'active', label: 'Active', count: kpis.active, icon: 'now', tone: 'accent' },
-                  { id: 'draft', label: 'Draft', count: kpis.drafts, icon: 'edit', tone: 'neutral' },
-                  { id: 'paused', label: 'Paused', count: kpis.paused, icon: 'pause', tone: 'warning' },
-                  { id: 'stalled', label: 'Stalled', count: kpis.stalled, icon: 'alert', tone: 'danger' },
-                  { id: 'met', label: 'Met', count: kpis.met, icon: 'check-circle', tone: 'success' },
-                  { id: 'archived', label: 'Archived', count: kpis.archived, icon: 'archive', tone: 'neutral' },
-                ],
-              },
-            ] satisfies BridgeFilterSection[]
-          }
-        />
-
-        {canWrite ? (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setCreateOpen(true)}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              minHeight: 36,
-              paddingHorizontal: spacing.md,
-              borderRadius: radius.full,
-              backgroundColor: colors.accent,
-              opacity: pressed ? 0.8 : 1,
-            })}
-          >
-            <Icon name="plus" size={14} color={colors.onAccent} />
-            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-              New Goal
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
-
-      {/* Responsive KPI Strip (wraps cleanly, zero horizontal scroll) */}
+        {/* Responsive KPI Strip (wraps cleanly, zero horizontal scroll) */}
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, width: '100%' }}>
         {[
           { label: 'Active Goals', value: String(kpis.active), sub: `${kpis.drafts} draft` },
@@ -1559,15 +1596,44 @@ export function GoalsView({
         </View>
       ) : filteredGoals.length === 0 ? (
         <View style={[cardStyle, { alignItems: 'center', padding: spacing.xxl, gap: spacing.sm }]}>
-          <Icon name="sparkles" size={28} color={colors.textMuted} />
+          <Icon
+            name={hasActiveGoalFilter ? 'search' : 'sparkles'}
+            size={28}
+            color={colors.textMuted}
+          />
           <Text style={[typography.headline, { color: colors.text }]}>
             {goals.length === 0 ? 'No goals yet' : 'No matching goals'}
           </Text>
           <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
             {goals.length === 0
               ? 'Define long-running objectives with hub-measured metrics or human checklists.'
-              : 'Try switching the status filter above.'}
+              : query.trim()
+                ? `No goals match "${query.trim()}".`
+                : 'Try switching the status filter above.'}
           </Text>
+          {hasActiveGoalFilter && goals.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setQuery('');
+                setStatusFilter(['all']);
+              }}
+              style={({ pressed }) => ({
+                marginTop: spacing.xs,
+                paddingHorizontal: spacing.md,
+                paddingVertical: 7,
+                borderRadius: radius.full,
+                backgroundColor: colors.accentSoft,
+                borderWidth: 1,
+                borderColor: colors.accentBorder,
+                opacity: pressed ? 0.78 : 1,
+              })}
+            >
+              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                Clear search &amp; filters
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : (
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, width: '100%' }}>
@@ -1675,6 +1741,7 @@ export function GoalsView({
           setSelectedGoalId(created.id);
         }}
       />
-    </BridgeRefreshScrollView>
+      </BridgeRefreshScrollView>
+    </View>
   );
 }

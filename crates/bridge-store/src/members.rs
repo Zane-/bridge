@@ -106,6 +106,26 @@ pub(crate) fn list_members(conn: &Connection) -> BridgeResult<Vec<Member>> {
         .map_err(|err| map_sqlite_err("list members", &err))
 }
 
+/// See `BridgeStore::list_member_sign_in_handles`. Redeeming an invite mints the member's first
+/// token, so later ones, which are for their agents, don't count. Token rows are never deleted, so
+/// `rowid` gives the order they were minted in even if the clock stepped back.
+pub(crate) fn sign_in_handles(conn: &Connection) -> BridgeResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT LOWER(t.agent_id) FROM project_invites i
+             JOIN members m ON m.id = i.redeemed_member_id AND m.revoked_at IS NULL
+             JOIN api_tokens t ON t.id = (
+                 SELECT first.id FROM api_tokens first WHERE first.member_id = m.id
+                 ORDER BY first.rowid LIMIT 1
+             )
+             ORDER BY 1",
+        )
+        .map_err(|err| map_sqlite_err("prepare sign_in_handles", &err))?;
+    stmt.query_map([], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list sign-in handles", &err))
+}
+
 pub(crate) fn set_membership(
     conn: &mut Connection,
     member_id: &str,

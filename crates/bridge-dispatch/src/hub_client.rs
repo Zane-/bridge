@@ -54,6 +54,8 @@ struct DispatchStatusResponse {
     agent_settings: Vec<AgentDispatchSettings>,
     #[serde(default)]
     project_settings: Vec<ProjectDispatchSettings>,
+    #[serde(default)]
+    teammates: BTreeSet<String>,
 }
 
 /// Snapshot returned by `GET /api/dispatch/status`.
@@ -69,6 +71,8 @@ pub struct DispatchSnapshot {
     pub agent_settings: Vec<AgentDispatchSettings>,
     /// Live runtime-tunable per-project overrides stored on the Hub (narrow `dispatch.toml`).
     pub project_settings: Vec<ProjectDispatchSettings>,
+    /// Lowercased sign-in handles of the hub's members. Empty for a member's own dispatcher.
+    pub teammates: BTreeSet<String>,
 }
 
 impl HubClient {
@@ -284,6 +288,7 @@ impl HubClient {
             routes: parsed.routes,
             agent_settings: parsed.agent_settings,
             project_settings: parsed.project_settings,
+            teammates: parsed.teammates,
         })
     }
 

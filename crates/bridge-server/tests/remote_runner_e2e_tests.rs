@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use bridge_core::{
-    AgentRole, ClaimDispatch, CreateToken, DispatchRouteFilter, DispatchRunState, MemberRole,
-    MessageSource, PermissionProfile, ProjectDispatchSettingsPatch,
+    AgentRole, ClaimDispatch, CreateInvite, CreateToken, DispatchRouteFilter, DispatchRunState,
+    MemberRole, MessageSource, PermissionProfile, ProjectDispatchSettingsPatch, RedeemInvite,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, DispatchConfig, DispatcherRunner, DriverRuntime, MockDriver,
@@ -126,11 +126,23 @@ fn init_checkout(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Sam's machine: their own checkout, their own agent and only that agent's token. Peer agents are
-/// left unable to start edits (`allow_agent_worktree_edit = false`).
+/// Sam's machine: their own checkout, their own agent and only that agent's token.
 fn sams_runner(
     hub: &Hub,
     base: &Path,
+    max_agent_bounces: i64,
+) -> Result<(DispatcherRunner, Arc<MockDriver>)> {
+    runner_for(hub, base, AGENT, &hub.agent, &hub.agent, max_agent_bounces)
+}
+
+/// A dispatcher for one agent on `penny`, with peer agents left unable to start edits
+/// (`allow_agent_worktree_edit = false`).
+fn runner_for(
+    hub: &Hub,
+    base: &Path,
+    agent_id: &str,
+    hub_token: &str,
+    agent_token: &str,
     max_agent_bounces: i64,
 ) -> Result<(DispatcherRunner, Arc<MockDriver>)> {
     let repo = base.join("checkout");
@@ -155,7 +167,7 @@ fn sams_runner(
             },
         )]),
         agents: vec![AgentDispatchConfig {
-            agent_id: AGENT.to_string(),
+            agent_id: agent_id.to_string(),
             display_name: None,
             runtime: DriverRuntime::Mock,
             enabled: true,
@@ -175,11 +187,13 @@ fn sams_runner(
         }],
     };
     let mock = Arc::new(MockDriver::new(true));
-    let drivers: BTreeMap<String, Arc<dyn AgentDriver>> =
-        BTreeMap::from([(AGENT.to_string(), Arc::clone(&mock) as Arc<dyn AgentDriver>)]);
-    let tokens = BTreeMap::from([(AGENT.to_string(), hub.agent.clone())]);
+    let drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::from([(
+        agent_id.to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    )]);
+    let tokens = BTreeMap::from([(agent_id.to_string(), agent_token.to_string())]);
     let runner =
-        DispatcherRunner::with_tokens_and_drivers(config, &hub.agent, &tokens, &drivers, false)?
+        DispatcherRunner::with_tokens_and_drivers(config, hub_token, &tokens, &drivers, false)?
             .with_worktree_root(base.join("worktrees"));
     Ok((runner, mock))
 }
@@ -280,6 +294,95 @@ async fn a_collaborators_runner_edits_in_their_own_checkout_for_their_own_messag
         .await?;
     assert_eq!(runs.len(), 3);
     assert!(runs.iter().all(|r| r.state == DispatchRunState::Succeeded));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_teammates_sign_in_counts_as_a_person_to_the_owners_runner() -> Result<()> {
+    let hub = hub().await?;
+    let base = Laptop::new()?;
+    let store = &hub.server.store;
+    let (_, opus) = hub.server.mint_token("opus-mac", AgentRole::Agent).await?;
+    let invite = store
+        .create_invite(CreateInvite {
+            project_slug: "penny".to_string(),
+            role: MemberRole::Contributor,
+            created_by: "zane".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let kim = store
+        .redeem_invite(RedeemInvite {
+            code: invite.code,
+            handle: "kim".to_string(),
+            display_name: None,
+        })
+        .await?;
+    let kims_agent = store
+        .create_member_token(
+            &kim.member.id,
+            CreateToken {
+                name: "kim-bot".to_string(),
+                agent_id: "kim-bot".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+    // One agent turn in a row trips the cap, so only messages counted as human keep getting through.
+    let (runner, mock) = runner_for(&hub, base.path(), "opus-mac", &hub.owner, &opus, 1)?;
+    runner.run(ONCE).await?;
+
+    let ask = "@opus-mac fix the typo";
+    let profiles = || -> Vec<PermissionProfile> {
+        mock.recorded_calls()
+            .iter()
+            .map(|call| call.permission_profile)
+            .collect()
+    };
+    let (talk, work) = (
+        PermissionProfile::ReadReviewReply,
+        PermissionProfile::WorktreeEdit,
+    );
+    for _ in 0..2 {
+        hub.post(&kim.token.plaintext, "penny", "general", ask)
+            .await?;
+        runner.run(ONCE).await?;
+    }
+    assert_eq!(profiles(), [talk, talk], "no grant yet");
+
+    store.set_delegation_grant(&kim.member.id, "penny").await?;
+    hub.post(&kim.token.plaintext, "penny", "general", ask)
+        .await?;
+    runner.run(ONCE).await?;
+    assert_eq!(profiles(), [talk, talk, work]);
+
+    // Kim's agent is not Kim: it can't start edits here, and the bounce cap stops it.
+    for _ in 0..2 {
+        hub.post(&kims_agent.plaintext, "penny", "general", ask)
+            .await?;
+        runner.run(ONCE).await?;
+    }
+    assert_eq!(profiles(), [talk, talk, work, talk]);
+
+    for (token, expected) in [
+        (&hub.owner, json!(["kim"])),
+        (&kim.token.plaintext, json!([])),
+    ] {
+        let status = hub
+            .server
+            .client
+            .get(hub.server.url("/api/dispatch/status"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let status: Value = status.json().await?;
+        assert_eq!(status["teammates"], expected);
+    }
+
+    store.revoke_member(&kim.member.id).await?;
+    let none: [&str; 0] = [];
+    assert_eq!(store.list_member_sign_in_handles().await?, none);
     Ok(())
 }
 

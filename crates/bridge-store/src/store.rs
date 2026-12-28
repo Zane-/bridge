@@ -1570,6 +1570,10 @@ impl BridgeStore for SqliteStore {
         self.with_conn(|conn| members::list_members(conn)).await
     }
 
+    async fn list_member_sign_in_handles(&self) -> BridgeResult<Vec<String>> {
+        self.with_conn(|conn| members::sign_in_handles(conn)).await
+    }
+
     async fn set_project_membership(
         &self,
         member_id: &str,

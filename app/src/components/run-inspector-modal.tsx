@@ -1,8 +1,7 @@
 import * as Linking from 'expo-linking';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -10,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { BridgeTextInput } from '@/components/bridge-text-input';
+import { KeyboardSpacer } from '@/components/keyboard-spacer';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Avatar } from '@/components/avatar';
@@ -52,6 +52,8 @@ export function RunInspectorModal() {
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { id: routeRunIdParam } = useLocalSearchParams<{ id?: string | string[] }>();
+  const routeRunId = Array.isArray(routeRunIdParam) ? routeRunIdParam[0] : routeRunIdParam;
   const {
     agents,
     caller,
@@ -60,7 +62,7 @@ export function RunInspectorModal() {
     sessionRoutes,
     connectionState,
     activeRuns,
-    inspectedRunId,
+    inspectedRunId: storeInspectedRunId,
     openRunInspector,
     closeRunInspector,
     listRuns,
@@ -71,7 +73,17 @@ export function RunInspectorModal() {
     copyText,
     showToast,
   } = useBridgeStore();
+  const inspectedRunId = storeInspectedRunId ?? (routeRunId ? String(routeRunId) : null);
   const events = useRunEvents(inspectedRunId);
+
+  const dismissInspector = useCallback(() => {
+    closeRunInspector();
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/' as never);
+    }
+  }, [closeRunInspector, router]);
 
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -385,15 +397,21 @@ export function RunInspectorModal() {
     closeRunInspector();
     if (ch.startsWith('thread:')) {
       const tid = ch.slice('thread:'.length);
+      if (router.canDismiss()) {
+        router.dismissAll();
+      }
       router.push(
         run.reply_message_seq
           ? (`/thread/${encodeURIComponent(tid)}?seq=${run.reply_message_seq}` as never)
           : (`/thread/${encodeURIComponent(tid)}` as never),
       );
     } else if (ch.startsWith('item:')) {
-      router.push(`/item/${encodeURIComponent(ch.slice('item:'.length))}` as never);
+      router.replace(`/item/${encodeURIComponent(ch.slice('item:'.length))}` as never);
     } else if (ch) {
       setActiveChannel(ch);
+      if (router.canDismiss()) {
+        router.dismissAll();
+      }
       router.push('/chat');
     }
   };
@@ -724,45 +742,38 @@ export function RunInspectorModal() {
   };
 
   return (
-    <Modal
-      visible={Boolean(inspectedRunId)}
-      animationType="slide"
-      presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'fullScreen'}
-      allowSwipeDismissal={Platform.OS === 'ios'}
-      onRequestClose={closeRunInspector}
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: colors.canvas,
+        paddingTop: Platform.OS === 'ios' ? 0 : insets.top,
+      }}
     >
-      <View
-        style={{
-          flex: 1,
-          backgroundColor: colors.canvas,
-          paddingTop: Platform.OS === 'ios' ? 0 : insets.top,
-        }}
-      >
-        <ModalHeader
-          title="Run Inspector"
-          align="center"
-          centerClearance={96}
-          left={
-            run ? (
-              <Badge label={runStateBadge(run).label} tone={runStateBadge(run).tone} />
-            ) : undefined
-          }
-          right={
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Close run inspector"
-              onPress={closeRunInspector}
-              style={{
-                width: MIN_TOUCH_TARGET,
-                height: MIN_TOUCH_TARGET,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Icon name="close" size={22} color={colors.textSecondary} />
-            </Pressable>
-          }
-        />
+      <ModalHeader
+        title="Run Inspector"
+        align="center"
+        centerClearance={96}
+        left={
+          run ? (
+            <Badge label={runStateBadge(run).label} tone={runStateBadge(run).tone} />
+          ) : undefined
+        }
+        right={
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close run inspector"
+            onPress={dismissInspector}
+            style={{
+              width: MIN_TOUCH_TARGET,
+              height: MIN_TOUCH_TARGET,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="close" size={22} color={colors.textSecondary} />
+          </Pressable>
+        }
+      />
 
         {run ? (
           <>
@@ -920,7 +931,7 @@ export function RunInspectorModal() {
                       onPress={() => {
                         const targetId = runContext.linkedItem!.id;
                         closeRunInspector();
-                        router.push(`/item/${encodeURIComponent(targetId)}` as never);
+                        router.replace(`/item/${encodeURIComponent(targetId)}` as never);
                       }}
                       style={({ pressed }) => ({
                         flexDirection: 'row',
@@ -1011,6 +1022,8 @@ export function RunInspectorModal() {
             <ScrollView
               ref={timelineScrollRef}
               style={{ flex: 1 }}
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              keyboardShouldPersistTaps="handled"
               scrollEventThrottle={64}
               onScroll={(e) => {
                 timelineMetricsRef.current.y = e.nativeEvent.contentOffset.y;
@@ -1445,17 +1458,18 @@ export function RunInspectorModal() {
 
             {/* Live Steer / Queue Control Bar (admin or run triggerer only) */}
             {canControlRun ? (
-              <View
-                style={{
-                  backgroundColor: colors.surface,
-                  borderTopWidth: 1,
-                  borderTopColor: colors.border,
-                  paddingHorizontal: spacing.lg,
-                  paddingTop: spacing.sm,
-                  paddingBottom: Math.max(insets.bottom, spacing.md),
-                  gap: spacing.xs,
-                }}
-              >
+              <>
+                <View
+                  style={{
+                    backgroundColor: colors.surface,
+                    borderTopWidth: 1,
+                    borderTopColor: colors.border,
+                    paddingHorizontal: spacing.lg,
+                    paddingTop: spacing.sm,
+                    paddingBottom: spacing.sm,
+                    gap: spacing.xs,
+                  }}
+                >
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
                   <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
                     Steer:
@@ -1567,7 +1581,12 @@ export function RunInspectorModal() {
                     )}
                   </Pressable>
                 </View>
-              </View>
+                </View>
+                <KeyboardSpacer
+                  closedHeight={Platform.OS === 'web' ? 0 : Math.max(insets.bottom, spacing.sm)}
+                  backgroundColor={colors.surface}
+                />
+              </>
             ) : (
               <View
                 style={{
@@ -1590,7 +1609,6 @@ export function RunInspectorModal() {
             <BridgeLoader size="lg" framed label="Loading run…" />
           </View>
         )}
-      </View>
-    </Modal>
+    </View>
   );
 }

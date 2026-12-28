@@ -3,7 +3,6 @@ import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
@@ -11,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { BridgeTextInput } from '@/components/bridge-text-input';
+import { KeyboardSpacer } from '@/components/keyboard-spacer';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   ReduceMotion,
@@ -27,6 +27,7 @@ import { AssignRunModal } from '@/components/assign-run-modal';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
+import { ComposerBubbleMenuProvider } from '@/components/composer-bubble-menu';
 import { CopyIconButton } from '@/components/copy-button';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { DiffViewSettingsModal } from '@/components/diff-view-settings-modal';
@@ -774,11 +775,9 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const discussionCount = itemMessages.length + reviews.length;
 
   return (
-    <KeyboardAvoidingView
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      style={{ flex: 1, backgroundColor: colors.canvas }}
-    >
-      {/* Modal Header */}
+    <ComposerBubbleMenuProvider>
+      <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+        {/* Modal Header */}
       <View
         style={{
           paddingTop: Platform.OS === 'ios' ? spacing.sm : insets.top,
@@ -1253,7 +1252,9 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
           <GestureDetector gesture={verticalScrollGesture}>
             <ScrollView
               ref={scrollRef}
+              style={{ flex: 1 }}
               scrollEnabled={activeTab !== 'files' || !diffScrollLocked}
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
               keyboardShouldPersistTaps="handled"
               contentContainerStyle={{
                 padding: spacing.lg,
@@ -2612,9 +2613,19 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
               placeholder={`Message this task… (${formatMentionHint(agents, { includeAll: false })})`}
               sendLabel="Post task note"
               sendVariant="icon"
-              bottomInset={insets.bottom}
+              bottomInset={0}
             />
           ) : null}
+          <KeyboardSpacer
+            closedHeight={
+              activeTab === 'discussion'
+                ? Platform.OS === 'web'
+                  ? 0
+                  : Math.max(insets.bottom, spacing.sm)
+                : 0
+            }
+            backgroundColor={activeTab === 'discussion' ? colors.surface : colors.canvas}
+          />
 
           <CreateTaskModal
             visible={subtaskModalOpen}
@@ -2647,6 +2658,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
           />
         </>
       )}
-    </KeyboardAvoidingView>
+      </View>
+    </ComposerBubbleMenuProvider>
   );
 }

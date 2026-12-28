@@ -139,6 +139,7 @@ interface BridgeStoreValue {
   projectDispatchSettings: ProjectDispatchSettings[];
   activeRuns: DispatchRun[];
   inspectedRunId: string | null;
+  inspectedRunNonce: number;
   verifications: VerificationRun[];
   autopilots: AutopilotRule[];
   agentTelemetry: AgentTelemetry[];
@@ -779,6 +780,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [activeRuns, setActiveRuns] = useState<DispatchRun[]>([]);
   const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
+  const [inspectedRunNonce, setInspectedRunNonce] = useState<number>(0);
   const [verifications, setVerifications] = useState<VerificationRun[]>([]);
   const [autopilots, setAutopilots] = useState<AutopilotRule[]>([]);
   const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
@@ -2385,6 +2387,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const openRunInspector = useCallback((runId: string) => {
     setInspectedRunId(runId);
+    setInspectedRunNonce((n) => n + 1);
   }, []);
 
   const closeRunInspector = useCallback(() => {
@@ -2940,6 +2943,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       projectDispatchSettings,
       activeRuns,
       inspectedRunId,
+      inspectedRunNonce,
       verifications,
       autopilots,
       agentTelemetry,
@@ -3069,6 +3073,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       projectDispatchSettings,
       activeRuns,
       inspectedRunId,
+      inspectedRunNonce,
       verifications,
       autopilots,
       agentTelemetry,

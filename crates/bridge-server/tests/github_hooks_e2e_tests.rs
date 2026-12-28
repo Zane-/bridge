@@ -47,7 +47,7 @@ async fn github_sync_review_queue_and_post_review_hooks() {
         .await
         .unwrap();
 
-    srv.seed_penny_project(&opus).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
 
     let sync = srv
         .post_expect_json(
@@ -150,15 +150,11 @@ async fn github_sync_draft_pr_surfaces_in_mcp_review_queue_and_tracks_head_sha()
     )
     .await
     .unwrap();
-    let (_, opus) = srv
-        .mint_token("claude-opus", AgentRole::Agent)
-        .await
-        .unwrap();
     let (_, neon) = srv
         .mint_token("gemini-neon", AgentRole::Agent)
         .await
         .unwrap();
-    srv.seed_penny_project(&opus).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
 
     let sid = srv.mcp_initialize(&neon).await.unwrap();
     let q_args = json!({

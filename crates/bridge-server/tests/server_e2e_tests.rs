@@ -264,7 +264,7 @@ async fn rest_projects_items_claims_reviews_and_locks() {
         .await
         .unwrap();
 
-    srv.seed_penny_project(&opus).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
     let proj = srv
         .get_json("/api/projects/penny", Some(&neon))
         .await
@@ -373,7 +373,7 @@ async fn rest_threads_messages_bootstrap_and_sse_events() {
         .mint_token("gemini-neon", AgentRole::Agent)
         .await
         .unwrap();
-    srv.seed_penny_project(&opus).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
 
     let thr_body = json!({"project_slug": "penny", "title": "RFC: Lock TTLs", "category": "rfcs", "body": "Proposal"});
     let tid = srv
@@ -479,7 +479,7 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         .mint_token("gemini-neon", AgentRole::Agent)
         .await
         .unwrap();
-    srv.seed_penny_project(&opus).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
 
     let sid = srv.mcp_initialize(&opus).await.unwrap();
     let list_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
@@ -649,6 +649,90 @@ async fn rest_discord_webhook_url_requires_admin_and_strict_discord_host() {
         .unwrap(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn rest_project_repo_can_only_be_set_changed_or_cleared_by_admins() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, agent) = srv
+        .mint_token("neon-agent", AgentRole::Agent)
+        .await
+        .unwrap();
+    let (_, admin) = srv
+        .mint_token("zane-admin", AgentRole::Admin)
+        .await
+        .unwrap();
+    let no_repo = json!({ "slug": "penny", "name": "Penny" });
+    let with_repo = |repo: &str| json!({ "slug": "penny", "name": "Penny", "repo": repo });
+
+    // (token, body, expected status, repo stored afterwards; None while no project exists)
+    let steps = [
+        (&agent, with_repo("acme/penny"), StatusCode::FORBIDDEN, None),
+        (&agent, no_repo.clone(), StatusCode::OK, Some(json!(null))),
+        (
+            &agent,
+            with_repo("acme/penny"),
+            StatusCode::FORBIDDEN,
+            Some(json!(null)),
+        ),
+        (
+            &admin,
+            with_repo("acme/penny"),
+            StatusCode::OK,
+            Some(json!("acme/penny")),
+        ),
+        (
+            &agent,
+            with_repo("acme/private"),
+            StatusCode::FORBIDDEN,
+            Some(json!("acme/penny")),
+        ),
+        (
+            &agent,
+            with_repo(""),
+            StatusCode::FORBIDDEN,
+            Some(json!("acme/penny")),
+        ),
+        (
+            &agent,
+            with_repo("acme/penny"),
+            StatusCode::OK,
+            Some(json!("acme/penny")),
+        ),
+        (&agent, no_repo, StatusCode::OK, Some(json!("acme/penny"))),
+        (
+            &admin,
+            with_repo("acme/other"),
+            StatusCode::OK,
+            Some(json!("acme/other")),
+        ),
+    ];
+    for (idx, (token, body, status, stored)) in steps.into_iter().enumerate() {
+        assert_eq!(
+            srv.post_status("/api/projects", Some(token), body)
+                .await
+                .unwrap(),
+            status,
+            "step {idx}"
+        );
+        if let Some(repo) = stored {
+            let project = srv
+                .get_json("/api/projects/penny", Some(token))
+                .await
+                .unwrap();
+            assert_eq!(project["repo"], repo, "step {idx}");
+        } else {
+            assert_eq!(
+                srv.get_status("/api/projects/penny", Some(token))
+                    .await
+                    .unwrap(),
+                StatusCode::NOT_FOUND,
+                "step {idx}"
+            );
+        }
+    }
 }
 
 async fn login_with_session_cookie(srv: &TestServer, token: &str) -> anyhow::Result<String> {
@@ -827,7 +911,7 @@ async fn review_queue_returns_server_computed_summaries_and_stale_old_head_marks
         .unwrap();
     let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await.unwrap();
     let (_, neon) = srv.mint_token("neon-mac", AgentRole::Agent).await.unwrap();
-    srv.seed_penny_project(&opus).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
 
     let pr = srv
         .post_expect_json(
@@ -922,7 +1006,7 @@ async fn typing_rest_and_mcp_endpoints_autoclear_and_never_wake_bridge_wait() {
         .mint_token("observer", AgentRole::ReadOnly)
         .await
         .unwrap();
-    srv.seed_penny_project(&neon).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
 
     // ReadOnly caller cannot set typing via REST.
     assert_eq!(

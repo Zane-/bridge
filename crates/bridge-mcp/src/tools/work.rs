@@ -1,7 +1,7 @@
 //! Tool handlers for agents, projects, work items, and claim leases.
 
 use bridge_core::{
-    AcceptanceCriterion, AgentRole, BridgeError, BridgeResult, ClaimItem, CreateItem,
+    AcceptanceCriterion, AgentRole, BridgeError, BridgeResult, BridgeStore, ClaimItem, CreateItem,
     CreateMilestone, DEFAULT_MESSAGE_LIMIT, HandoffScope, ItemFilter, ItemKind, ItemStatus,
     MAX_MESSAGE_LIMIT, MilestoneStatus, Priority, Project, ReadMessagesFilter, RegisterAgent,
     ReleaseItem, UpdateItem, UpdateMilestone, UpsertProject, build_handoff_packet, is_expired,
@@ -163,13 +163,14 @@ pub(crate) async fn handle_project_upsert(
     };
     let discord_webhook_url =
         authorize_and_validate_webhook(state, caller, &slug, args.discord_webhook_url).await?;
+    let repo = authorize_project_repo(state.store.as_ref(), caller, &slug, args.repo).await?;
 
     let mut project = state
         .store
         .upsert_project(UpsertProject {
             slug,
             name,
-            repo: args.repo,
+            repo,
             default_branch,
             goal: args.goal,
             codepaths: args.codepaths,
@@ -184,6 +185,34 @@ pub(crate) async fn handle_project_upsert(
         .map(redact_webhook_url);
 
     serde_json::to_value(project).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+/// Checks who may set `project.repo` and returns the value to store (`None` keeps the current one).
+///
+/// The hub reads and merges PRs in that repo with its own GitHub credentials, so only admins may
+/// set, change or clear it. Other callers may omit it or send back the current value.
+///
+/// # Errors
+/// Returns [`BridgeError::Forbidden`] when a non-admin would change the repo, or a store error.
+pub async fn authorize_project_repo(
+    store: &dyn BridgeStore,
+    caller: &McpCaller,
+    slug: &str,
+    requested: Option<String>,
+) -> BridgeResult<Option<String>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    if caller.role == AgentRole::Admin {
+        return Ok(Some(requested));
+    }
+    let current = store.get_project(slug.trim()).await?.and_then(|p| p.repo);
+    if current.as_deref().unwrap_or_default().trim() == requested.trim() {
+        // Not written back, so a concurrent admin change can't be undone by a stale value.
+        Ok(None)
+    } else {
+        Err(BridgeError::Forbidden)
+    }
 }
 
 async fn authorize_and_validate_webhook(

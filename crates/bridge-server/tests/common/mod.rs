@@ -407,6 +407,12 @@ impl TestServer {
         Ok(buffer)
     }
 
+    /// Seeds the project for tests that only hold agent tokens, which may not set `repo`.
+    pub async fn seed_penny_project_as_admin(&self) -> Result<()> {
+        let (_, admin) = self.mint_token("seed-admin", AgentRole::Admin).await?;
+        self.seed_penny_project(&admin).await
+    }
+
     pub async fn seed_penny_project(&self, token: &str) -> Result<()> {
         let resp = self
             .post_json(

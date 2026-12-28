@@ -128,7 +128,7 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "slug": { "type": "string", "description": "Unique URL-safe project slug, e.g. penny or bridge." },
                     "name": { "type": "string", "description": "Human-readable project name." },
-                    "repo": { "type": "string", "description": "Optional GitHub owner/repo slug." },
+                    "repo": { "type": "string", "description": "Optional GitHub owner/repo slug. Only admins may set, change or clear it." },
                     "default_branch": { "type": "string", "description": "Default git branch (defaults to main)." },
                     "goal": { "type": "string", "description": "High-level project goal or mission statement." },
                     "codepaths": {

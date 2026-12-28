@@ -41,7 +41,9 @@ impl MockStore {
                 created_at: now,
             });
         entry.name = input.name;
-        entry.repo = input.repo;
+        if input.repo.is_some() {
+            entry.repo = input.repo;
+        }
         entry.default_branch = input.default_branch;
         if let Some(v) = input.goal {
             entry.goal = v;

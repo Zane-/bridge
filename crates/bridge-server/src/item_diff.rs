@@ -1,6 +1,7 @@
-//! Hub-side `git diff` for `GET /api/items/{id}/diff`.
+//! Hub-side diffs for `GET /api/items/{id}/diff`.
 //!
-//! The diff is computed read-only in the project's local checkout:
+//! The diff is normally computed read-only in the project's local checkout (with a GitHub API
+//! fallback, cached by [`GithubDiffCache`], when the checkout can't produce it):
 //! 1. make sure the exact head commit exists (`git fetch origin <sha>` if missing);
 //! 2. best-effort refresh `origin/<default_branch>` (throttled to once a minute per repo);
 //!    then resolve the base as `merge-base(origin/<default_branch>, head)` so the diff matches the
@@ -15,7 +16,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use bridge_core::{DiffLimits, ParsedDiff, is_full_commit_sha, parse_unified_diff};
@@ -251,6 +252,87 @@ async fn read_diff(
     Ok((text, clipped))
 }
 
+/// Bounds and redacts raw diff text exactly as a local diff is, flagging anything cut off at
+/// [`MAX_RAW_DIFF_BYTES`].
+#[must_use]
+pub fn parse_raw_diff(text: &str, limits: DiffLimits) -> ParsedDiff {
+    if text.len() <= MAX_RAW_DIFF_BYTES {
+        return parse_unified_diff(text, limits);
+    }
+    // Cut after the last whole line that fits; `\n` is always a char boundary.
+    let cut = text.as_bytes()[..MAX_RAW_DIFF_BYTES]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |idx| idx + 1);
+    let mut parsed = parse_unified_diff(&text[..cut], limits);
+    mark_clipped(&mut parsed);
+    parsed
+}
+
+fn mark_clipped(parsed: &mut ParsedDiff) {
+    parsed.truncated = true;
+    if let Some(last) = parsed.files.last_mut() {
+        last.truncated = true;
+    }
+}
+
+/// How long a GitHub diff is served from memory before it's fetched again.
+const GITHUB_DIFF_TTL: Duration = Duration::from_secs(300);
+const GITHUB_DIFF_CACHE_ENTRIES: usize = 32;
+
+/// A parsed diff fetched from GitHub.
+#[derive(Debug)]
+pub struct GithubDiff {
+    /// Base branch of the pull request.
+    pub base_ref: String,
+    /// Merge-base commit.
+    pub base_sha: String,
+    /// The PR's head on GitHub when the diff was fetched.
+    pub github_head_sha: String,
+    /// Parsed, bounded and redacted diff.
+    pub parsed: ParsedDiff,
+}
+
+/// Identifies one cached diff: project slug, repo, PR number and head SHA.
+pub type GithubDiffKey = (String, String, u64, String);
+
+/// Small in-memory cache so repeated views of one head don't call the GitHub API.
+#[derive(Debug, Default)]
+pub struct GithubDiffCache(Mutex<HashMap<GithubDiffKey, (Instant, Arc<GithubDiff>)>>);
+
+impl GithubDiffCache {
+    fn entries(&self) -> MutexGuard<'_, HashMap<GithubDiffKey, (Instant, Arc<GithubDiff>)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns the diff for `key` if it was fetched recently.
+    #[must_use]
+    pub fn get(&self, key: &GithubDiffKey) -> Option<Arc<GithubDiff>> {
+        self.entries()
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < GITHUB_DIFF_TTL)
+            .map(|(_, diff)| Arc::clone(diff))
+    }
+
+    /// Stores `diff`, dropping expired entries and then the oldest one when full.
+    pub fn insert(&self, key: GithubDiffKey, diff: Arc<GithubDiff>) {
+        let mut entries = self.entries();
+        entries.retain(|_, (at, _)| at.elapsed() < GITHUB_DIFF_TTL);
+        if entries.len() >= GITHUB_DIFF_CACHE_ENTRIES
+            && !entries.contains_key(&key)
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(key, (Instant::now(), diff));
+    }
+}
+
 /// Computes the bounded diff of `head` against its merge-base with `base_ref`.
 ///
 /// # Errors
@@ -279,10 +361,7 @@ pub async fn compute_local_diff(
     let (text, clipped) = read_diff(repo, &base_sha, &head, MAX_RAW_DIFF_BYTES).await?;
     let mut parsed = parse_unified_diff(&text, limits);
     if clipped {
-        parsed.truncated = true;
-        if let Some(last) = parsed.files.last_mut() {
-            last.truncated = true;
-        }
+        mark_clipped(&mut parsed);
     }
     Ok(LocalDiff { base_sha, parsed })
 }
@@ -301,6 +380,97 @@ mod tests {
             Path::new("/tmp/other-repo-throttle"),
             "main"
         ));
+    }
+
+    const FILE_HEADER: &str =
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1000000 @@\n";
+
+    /// Limits that keep every line, so only the raw byte cap can cut anything.
+    fn no_limits() -> DiffLimits {
+        DiffLimits {
+            max_files: usize::MAX,
+            max_total_bytes: usize::MAX,
+            max_lines_per_file: usize::MAX,
+            max_line_chars: usize::MAX,
+        }
+    }
+
+    #[test]
+    fn raw_diff_at_the_cap_is_kept_whole() {
+        let mut text = FILE_HEADER.to_string();
+        text.push('+');
+        text.push_str(&"x".repeat(MAX_RAW_DIFF_BYTES - text.len()));
+        assert_eq!(text.len(), MAX_RAW_DIFF_BYTES);
+        let parsed = parse_raw_diff(&text, no_limits());
+        assert!(!parsed.truncated);
+        assert!(!parsed.files[0].truncated);
+        assert_eq!(parsed.total_additions, 1);
+    }
+
+    #[test]
+    fn raw_diff_over_the_cap_is_cut_after_the_last_whole_line() {
+        let line = format!("+{}\n", "x".repeat(1022));
+        let mut text = FILE_HEADER.to_string();
+        while text.len() <= MAX_RAW_DIFF_BYTES {
+            text.push_str(&line);
+        }
+        let whole = (MAX_RAW_DIFF_BYTES - FILE_HEADER.len()) / line.len();
+        // The hub reads one byte past the cap, which leaves a partial last line.
+        for input in [&text[..], &text[..=MAX_RAW_DIFF_BYTES]] {
+            let parsed = parse_raw_diff(input, no_limits());
+            assert!(parsed.truncated);
+            assert!(parsed.files[0].truncated);
+            assert_eq!(parsed.total_additions, u32::try_from(whole).unwrap());
+            let lines = &parsed.files[0].hunks[0].lines;
+            assert_eq!(lines.len(), whole);
+            assert!(lines.iter().all(|l| l.text.len() == 1022));
+        }
+    }
+
+    #[test]
+    fn raw_diff_over_the_cap_without_a_newline_is_empty_and_truncated() {
+        // In `shifted` a multi-byte character straddles the cap, so slicing there would panic.
+        let text = "é".repeat(MAX_RAW_DIFF_BYTES / 2 + 1);
+        let shifted = format!("x{text}");
+        for input in [text, shifted] {
+            let parsed = parse_raw_diff(&input, DiffLimits::default());
+            assert!(parsed.truncated);
+            assert_eq!(parsed.files.len(), 0);
+        }
+    }
+
+    fn cache_key(pr: u64) -> GithubDiffKey {
+        ("penny".into(), "acme/penny".into(), pr, "c".repeat(40))
+    }
+
+    fn cached_diff() -> Arc<GithubDiff> {
+        Arc::new(GithubDiff {
+            base_ref: "main".into(),
+            base_sha: "d".repeat(40),
+            github_head_sha: "c".repeat(40),
+            parsed: ParsedDiff::default(),
+        })
+    }
+
+    #[test]
+    fn github_diff_cache_evicts_only_the_oldest_entry_when_full() {
+        let cache = GithubDiffCache::default();
+        let max = u64::try_from(GITHUB_DIFF_CACHE_ENTRIES).unwrap();
+        for pr in 0..max {
+            cache.insert(cache_key(pr), cached_diff());
+            // Keeps insertion times distinct on coarse clocks.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!((0..max).all(|pr| cache.get(&cache_key(pr)).is_some()));
+
+        // Replacing an entry in a full cache evicts nothing, and makes it the newest.
+        cache.insert(cache_key(0), cached_diff());
+        assert!((0..max).all(|pr| cache.get(&cache_key(pr)).is_some()));
+
+        cache.insert(cache_key(max), cached_diff());
+        assert_eq!(cache.entries().len(), GITHUB_DIFF_CACHE_ENTRIES);
+        assert!(cache.get(&cache_key(1)).is_none());
+        assert!((0..=max).all(|pr| pr == 1 || cache.get(&cache_key(pr)).is_some()));
     }
 
     #[test]

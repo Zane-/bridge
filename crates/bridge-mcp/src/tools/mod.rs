@@ -22,6 +22,7 @@ use crate::state::{McpCaller, McpState};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 pub use verify::{VerifyRequest, start_verifications};
+pub use work::authorize_project_repo;
 
 /// All supported MCP tool names in deterministic order (39 tools).
 pub const TOOL_NAMES: [&str; 39] = [

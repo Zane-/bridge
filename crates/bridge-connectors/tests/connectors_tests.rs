@@ -1144,6 +1144,95 @@ async fn github_merge_pr_refuses_moved_head_drafts_closed_and_short_shas_without
 }
 
 #[tokio::test]
+async fn system_runner_reads_are_capped_and_report_failures() {
+    use bridge_connectors::{CommandRunner, SystemGhRunner};
+
+    let sh = |script: &str| vec!["-c".to_string(), script.to_string()];
+    let runner = SystemGhRunner::new();
+
+    // `yes` never exits by itself, so this only finishes if the cap stops it.
+    let capped = tokio::time::timeout(
+        Duration::from_secs(20),
+        runner.run_read("yes", &[], 100_000),
+    )
+    .await
+    .expect("capped read must stop the command")
+    .expect("run yes");
+    assert!(capped.is_success());
+    assert_eq!(capped.stdout.len(), 100_000);
+
+    let short = runner
+        .run_read("sh", &sh("printf out; printf err >&2"), 100)
+        .await
+        .expect("run sh");
+    assert!(short.is_success());
+    assert_eq!(
+        (short.stdout.as_str(), short.stderr.as_str()),
+        ("out", "err")
+    );
+
+    let failed = runner
+        .run_read("sh", &sh("printf nope >&2; exit 3"), 100)
+        .await
+        .expect("run sh");
+    assert_eq!(failed.status_code, 3);
+    assert_eq!(failed.stderr, "nope");
+}
+
+#[tokio::test]
+async fn system_runner_kills_a_read_that_times_out() {
+    use bridge_connectors::{CommandRunner, SystemGhRunner};
+
+    let pid_file =
+        std::env::temp_dir().join(format!("bridge-gh-read-timeout-{}", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let args = vec![
+        "-c".to_string(),
+        "echo $$ > \"$0\"; exec sleep 60".to_string(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let runner = SystemGhRunner::new();
+    let started = async {
+        loop {
+            let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if pid.ends_with('\n') {
+                break pid.trim().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    // Dropping the read once the command is running is what a timeout does.
+    let pid = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            pid = started => Some(pid),
+            _ = runner.run_read("sh", &args, 100) => None,
+        }
+    })
+    .await
+    .expect("command must start")
+    .expect("command must not end by itself");
+    let _ = std::fs::remove_file(&pid_file);
+
+    let alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run kill")
+            .success()
+    };
+    let mut running = alive();
+    for _ in 0..500 {
+        if !running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        running = alive();
+    }
+    assert!(!running, "process {pid} outlived its dropped read");
+}
+
+#[tokio::test]
 async fn create_branch_from_base_creates_cleanly_and_never_overwrites() {
     use bridge_connectors::SystemGhRunner;
     use std::fs;

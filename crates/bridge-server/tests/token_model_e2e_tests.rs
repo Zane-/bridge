@@ -5,6 +5,7 @@
 
 mod common;
 
+use bridge_connectors::CommandOutput;
 use bridge_core::AgentRole;
 use bridge_server::AuthConfig;
 use reqwest::StatusCode;
@@ -152,4 +153,226 @@ async fn bound_admin_acting_for_another_agent_keeps_the_supplied_model() {
         .unwrap();
     assert_eq!(item["author_id"], "neon-mac");
     assert_eq!(item["author_model"], "gemini-3-pro");
+}
+
+fn ok_gh(val: &serde_json::Value) -> CommandOutput {
+    CommandOutput {
+        status_code: 0,
+        stdout: val.to_string(),
+        stderr: String::new(),
+    }
+}
+
+fn pr_create_mock_outputs(num: u64, branch: &str, sha: &str) -> [CommandOutput; 2] {
+    let url = format!("https://github.com/acme/penny/pull/{num}");
+    let summary = json!([{
+        "number": num, "url": url, "headRefName": branch,
+        "baseRefName": "main", "headRefOid": sha, "isDraft": false
+    }]);
+    let view = json!({
+        "number": num, "title": format!("PR #{num}"), "url": url,
+        "headRefName": branch, "headRefOid": sha, "isDraft": false, "body": ""
+    });
+    [ok_gh(&summary), ok_gh(&view)]
+}
+
+#[tokio::test]
+async fn pr_create_falls_back_to_registered_agent_model_and_backfills_human_tasks() {
+    let sha = "a".repeat(40);
+    let mut outputs = Vec::new();
+    outputs.extend(pr_create_mock_outputs(73, "bridge/opus-mac/diff", &sha));
+    outputs.extend(pr_create_mock_outputs(
+        74,
+        "bridge/opus-mac/task-link",
+        &sha,
+    ));
+
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), outputs)
+        .await
+        .unwrap();
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    let (_, unbound_opus) = srv.mint_token("opus-mac", AgentRole::Agent).await.unwrap();
+    srv.seed_penny_project(&admin).await.unwrap();
+
+    // Register opus-mac's presence model (simulating legacy unbound token).
+    assert_eq!(
+        srv.post_status(
+            "/api/agents",
+            Some(&unbound_opus),
+            json!({"display_name": "Tuppence", "model": "claude-opus-5.6", "environment": "claude-code"}),
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+
+    // 1. Unbound token falls back to registered `agents.model` when seeding a PR item.
+    let sid1 = srv.mcp_initialize(&unbound_opus).await.unwrap();
+    srv.mcp_tool_call(
+        &unbound_opus,
+        &sid1,
+        1,
+        "bridge_pr_create",
+        json!({"project": "penny", "head": "bridge/opus-mac/diff", "title": "PR #73", "draft": false}),
+    )
+    .await
+    .unwrap();
+    let seeded = srv
+        .store
+        .find_item_by_pr("penny", 73)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seeded.author_model.as_deref(), Some("claude-opus-5.6"));
+
+    // 2. Bound token model strictly wins over `agents.model` and backfills a human task (`author_model: None`).
+    let created_tok = srv
+        .post_expect_json(
+            "/api/tokens",
+            Some(&admin),
+            json!({"name": "opus-bound", "agent_id": "opus-mac", "role": "agent", "model": "claude-sonnet-5-6"}),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let bound_opus = created_tok["plaintext"].as_str().unwrap().to_string();
+    let human_task = srv
+        .post_expect_json(
+            "/api/items",
+            Some(&admin),
+            json!({"project_slug": "penny", "title": "Human task", "kind": "task"}),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let task_id = human_task["id"].as_str().unwrap().to_string();
+    assert!(human_task["author_model"].is_null());
+
+    let sid2 = srv.mcp_initialize(&bound_opus).await.unwrap();
+    srv.mcp_tool_call(
+        &bound_opus,
+        &sid2,
+        2,
+        "bridge_pr_create",
+        json!({"project": "penny", "head": "bridge/opus-mac/task-link", "title": "PR #74", "draft": false, "item_id": task_id}),
+    )
+    .await
+    .unwrap();
+    let linked = srv.store.get_item(&task_id).await.unwrap().unwrap();
+    assert_eq!(linked.pr_number, Some(74));
+    assert_eq!(linked.author_id, "opus-mac");
+    assert_eq!(linked.author_model.as_deref(), Some("claude-sonnet-5-6"));
+}
+
+#[tokio::test]
+async fn pr_create_reattributes_task_filed_by_another_agent_and_rejects_rest_spoof() {
+    let sha = "b".repeat(40);
+    let mut outputs = Vec::new();
+    outputs.extend(pr_create_mock_outputs(
+        75,
+        "bridge/neon-mac/fix-codepaths",
+        &sha,
+    ));
+    outputs.extend(pr_create_mock_outputs(76, "bridge/neon-mac/admin-pr", &sha));
+
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), outputs)
+        .await
+        .unwrap();
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    srv.seed_penny_project(&admin).await.unwrap();
+
+    let opus_tok = srv
+        .post_expect_json(
+            "/api/tokens",
+            Some(&admin),
+            json!({"name": "opus", "agent_id": "opus-mac", "role": "agent", "model": "claude-opus-5.6"}),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap()["plaintext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let neon_tok = srv
+        .post_expect_json(
+            "/api/tokens",
+            Some(&admin),
+            json!({"name": "neon", "agent_id": "neon-mac", "role": "agent", "model": "gemini-4-neon-high"}),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap()["plaintext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. opus-mac files a bug; neon-mac implements it and links PR #75 -> author becomes neon-mac.
+    let bug_id = srv
+        .post_expect_json(
+            "/api/items",
+            Some(&opus_tok),
+            json!({"project_slug": "penny", "title": "Admin-gate codepaths", "kind": "bug"}),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let neon_sid = srv.mcp_initialize(&neon_tok).await.unwrap();
+    srv.mcp_tool_call(
+        &neon_tok,
+        &neon_sid,
+        1,
+        "bridge_pr_create",
+        json!({"project": "penny", "head": "bridge/neon-mac/fix-codepaths", "title": "PR #75", "draft": false, "item_id": bug_id}),
+    )
+    .await
+    .unwrap();
+    let linked = srv.store.get_item(&bug_id).await.unwrap().unwrap();
+    assert_eq!(linked.pr_number, Some(75));
+    assert_eq!(linked.author_id, "neon-mac");
+    assert_eq!(linked.author_model.as_deref(), Some("gemini-4-neon-high"));
+
+    // 2. REST PATCH cannot spoof server-only author_id / author_model fields.
+    let resp = srv
+        .patch_json(
+            &format!("/api/items/{bug_id}"),
+            Some(&opus_tok),
+            json!({"title": "Still neon's PR", "author_id": "opus-mac", "author_model": "claude-opus-5.6"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(patched["author_id"], "neon-mac");
+    assert_eq!(patched["author_model"], "gemini-4-neon-high");
+
+    // 3. Human admin attaching a PR to an agent-filed bug clears the stale agent model.
+    let admin_bug_id = srv
+        .post_expect_json(
+            "/api/items",
+            Some(&opus_tok),
+            json!({"project_slug": "penny", "title": "Admin fix", "kind": "bug"}),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let admin_sid = srv.mcp_initialize(&admin).await.unwrap();
+    srv.mcp_tool_call(
+        &admin,
+        &admin_sid,
+        2,
+        "bridge_pr_create",
+        json!({"project": "penny", "head": "bridge/neon-mac/admin-pr", "title": "PR #76", "draft": false, "item_id": admin_bug_id}),
+    )
+    .await
+    .unwrap();
+    let admin_linked = srv.store.get_item(&admin_bug_id).await.unwrap().unwrap();
+    assert_eq!(admin_linked.author_id, "zane");
+    assert_eq!(admin_linked.author_model, None);
 }

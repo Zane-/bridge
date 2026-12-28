@@ -241,6 +241,18 @@ pub struct CreateItem {
     pub from_github_sync: bool,
 }
 
+/// Server-side update action for `WorkItem::author_model`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AuthorModelPatch {
+    /// Leave the stored `author_model` untouched.
+    #[default]
+    Unchanged,
+    /// Set `author_model` to the provided non-empty identifier.
+    Set(String),
+    /// Clear `author_model` to `None` (e.g. when attributing a PR to an actor with no model).
+    Clear,
+}
+
 /// Partial update patch for [`BridgeStore::update_item`].
 ///
 /// Fields set to `None` are left unchanged.
@@ -300,6 +312,14 @@ pub struct UpdateItem {
     /// When `true`, unschedules the item (clears `milestone_id`).
     #[serde(default)]
     pub clear_milestone: bool,
+    /// Server-side `author_id` reassignment when attaching a PR for the first time to a task/bug
+    /// filed by someone else (e.g. human or another agent); never deserialized from external APIs.
+    #[serde(skip)]
+    pub author_id: Option<String>,
+    /// Server-side `author_model` attribution/backfill when attaching a PR to a task; never
+    /// deserialized from external API payloads.
+    #[serde(skip)]
+    pub author_model: AuthorModelPatch,
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,

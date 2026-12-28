@@ -10,7 +10,8 @@
 //! - `read_review_reply` dispatched sessions are blocked at the MCP permission gate.
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateItem, ItemKind, ItemStatus, Priority, UpdateItem, WorkItem,
+    AuthorModelPatch, BridgeError, BridgeResult, CreateItem, ItemKind, ItemStatus, Priority,
+    UpdateItem, WorkItem,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -317,6 +318,57 @@ pub(crate) async fn handle_pr_create(
     }))
 }
 
+/// Resolves the caller's authoritative model for PR creation: the admin-bound token model
+/// strictly wins when present; for legacy/unbound tokens, falls back to the caller's registered
+/// presence model in `agents` so PR items aren't silently seeded with `author_model = None`.
+async fn resolve_caller_author_model(
+    state: &McpState,
+    caller: &McpCaller,
+) -> BridgeResult<Option<String>> {
+    if let Some(bound) = caller.effective_model(&caller.agent_id, None) {
+        return Ok(Some(bound));
+    }
+    let registered = state
+        .store
+        .get_agent(&caller.agent_id)
+        .await?
+        .map(|agent| agent.model.trim().to_string())
+        .filter(|model| !model.is_empty());
+    Ok(caller.effective_model(&caller.agent_id, registered))
+}
+
+/// Computes server-side `(author_id, author_model)` updates when attaching a PR to an existing
+/// work item:
+/// - On first PR attachment (`item.pr_number.is_none()`), attributes the PR to the verified caller
+///   who owns the PR branch (`bridge/<caller.agent_id>/*`) so tasks/bugs filed by a human or
+///   another agent don't misattribute the PR (which would either block cross-model review by the
+///   filer or let the PR author bypass self-review checks).
+/// - On idempotent retries for the same PR, keeps `author_id` immutable and only backfills a
+///   missing `author_model`.
+fn pr_author_patch(
+    item: &WorkItem,
+    caller: &McpCaller,
+    resolved_author_model: Option<String>,
+) -> (Option<String>, AuthorModelPatch) {
+    if item.pr_number.is_none() {
+        let model_patch =
+            resolved_author_model.map_or(AuthorModelPatch::Clear, AuthorModelPatch::Set);
+        return (Some(caller.agent_id.clone()), model_patch);
+    }
+    let can_backfill =
+        !caller.role.is_admin() || caller.agent_id.eq_ignore_ascii_case(&item.author_id);
+    let missing_model = item
+        .author_model
+        .as_deref()
+        .is_none_or(|m| m.trim().is_empty());
+    let model_patch = if can_backfill && missing_model {
+        resolved_author_model.map_or(AuthorModelPatch::Unchanged, AuthorModelPatch::Set)
+    } else {
+        AuthorModelPatch::Unchanged
+    };
+    (None, model_patch)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn link_or_seed_pr_item(
     state: &McpState,
@@ -329,6 +381,7 @@ async fn link_or_seed_pr_item(
     body: String,
 ) -> BridgeResult<bool> {
     let mut seed_parent_id = explicit_parent_id;
+    let resolved_author_model = resolve_caller_author_model(state, caller).await?;
 
     if let Some(item) = item_to_link {
         // If this task already tracks a DIFFERENT PR (multi-PR task), keep the original link
@@ -348,6 +401,7 @@ async fn link_or_seed_pr_item(
             } else {
                 None
             };
+            let (author_id, author_model) = pr_author_patch(&item, caller, resolved_author_model);
             let patch = UpdateItem {
                 status: next_status,
                 pr_number: Some(pr.pr_number),
@@ -355,6 +409,8 @@ async fn link_or_seed_pr_item(
                 branch: Some(pr.head.clone()),
                 head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
                 is_draft: Some(pr.is_draft),
+                author_id,
+                author_model,
                 ..Default::default()
             };
             let _ = state.store.update_item(&item.id, patch).await?;
@@ -371,10 +427,11 @@ async fn link_or_seed_pr_item(
         return Ok(false);
     }
 
-    // Pre-seed the PR work item with the verified token-bound caller identity so GitHub sync
-    // updates it in place instead of creating a placeholder `"github"` / `"Unknown"` author.
+    // Pre-seed the PR work item with the verified token-bound caller identity (falling back to
+    // the caller's registered agent model when unbound) so GitHub sync updates it in place
+    // instead of creating a placeholder `"github"` / `"Unknown"` author or leaving `author_model`
+    // unset for cross-model auto-merge checks.
     let author_id = caller.agent_id.clone();
-    let author_model = caller.effective_model(&author_id, None);
     let initial_status = if pr.is_draft {
         ItemStatus::InProgress
     } else {
@@ -391,7 +448,7 @@ async fn link_or_seed_pr_item(
             priority: Priority::P2,
             description: body,
             author_id,
-            author_model,
+            author_model: resolved_author_model,
             pr_number: Some(pr.pr_number),
             pr_url: (!pr.url.is_empty()).then(|| pr.url.clone()),
             branch: Some(pr.head.clone()),

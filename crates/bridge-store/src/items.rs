@@ -485,6 +485,19 @@ fn apply_update_fields(
     if let Some(description) = patch.description {
         item.description = description;
     }
+    if let Some(author_id) = patch.author_id {
+        item.author_id = require_non_empty("author_id", &author_id)?.to_string();
+    }
+    match patch.author_model {
+        bridge_core::AuthorModelPatch::Unchanged => {}
+        bridge_core::AuthorModelPatch::Clear => item.author_model = None,
+        bridge_core::AuthorModelPatch::Set(model) => {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                item.author_model = Some(trimmed.to_string());
+            }
+        }
+    }
     if let Some(external_id) = patch.external_id {
         item.external_id = Some(external_id);
     }
@@ -636,6 +649,47 @@ fn maybe_auto_complete_parent(
     Ok((Some(parent), messages))
 }
 
+fn finalize_item_transitions(
+    tx: &Connection,
+    item: &WorkItem,
+    previous_status: ItemStatus,
+    previous_parent_id: Option<&str>,
+) -> BridgeResult<(Vec<WorkItem>, Vec<PostedMessageOutcome>)> {
+    let mut wakeups = Vec::new();
+    let mut auto_completed = Vec::new();
+    let mut candidate_parents: Vec<String> = Vec::new();
+
+    if just_resolved(previous_status, item.status) {
+        wakeups.extend(wake_unblocked_dependents(tx, item)?);
+        if let Some(ref pid) = item.parent_id {
+            candidate_parents.push(pid.clone());
+        }
+    }
+    if previous_parent_id != item.parent_id.as_deref() {
+        if let Some(old_pid) = previous_parent_id
+            && !candidate_parents.iter().any(|p| p == old_pid)
+        {
+            candidate_parents.push(old_pid.to_string());
+        }
+        if resolves_blockers(item.status)
+            && let Some(ref new_pid) = item.parent_id
+            && !candidate_parents.contains(new_pid)
+        {
+            candidate_parents.push(new_pid.clone());
+        }
+    }
+
+    for parent_id in candidate_parents {
+        let (completed_parent, parent_msgs) = maybe_auto_complete_parent(tx, &parent_id, item)?;
+        if let Some(parent) = completed_parent {
+            auto_completed.push(parent);
+        }
+        wakeups.extend(parent_msgs);
+    }
+
+    Ok((auto_completed, wakeups))
+}
+
 /// Applies a partial update patch to an existing work item. When the update resolves the item
 /// (merged/closed), also auto-completes its parent if all sibling work finished and returns any
 /// `[Auto-Completed]` / `[Unblocked]` system messages committed in the same transaction.
@@ -682,7 +736,7 @@ pub(crate) fn update_item(
              external_id = ?6, pr_number = ?7, pr_url = ?8, branch = ?9,
              head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
              blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16,
-             milestone_id = ?18
+             milestone_id = ?18, author_model = ?19, author_id = ?20
          WHERE id = ?17",
         params![
             item.title,
@@ -703,6 +757,8 @@ pub(crate) fn update_item(
             item.updated_at,
             item.id,
             item.milestone_id,
+            item.author_model,
+            item.author_id,
         ],
     );
 
@@ -716,37 +772,8 @@ pub(crate) fn update_item(
         return Err(map_sqlite_err("update work item", &err));
     }
 
-    let mut wakeups = Vec::new();
-    let mut auto_completed = Vec::new();
-    let mut candidate_parents: Vec<String> = Vec::new();
-
-    if just_resolved(previous_status, item.status) {
-        wakeups.extend(wake_unblocked_dependents(&tx, &item)?);
-        if let Some(ref pid) = item.parent_id {
-            candidate_parents.push(pid.clone());
-        }
-    }
-    if previous_parent_id != item.parent_id {
-        if let Some(ref old_pid) = previous_parent_id
-            && !candidate_parents.contains(old_pid)
-        {
-            candidate_parents.push(old_pid.clone());
-        }
-        if resolves_blockers(item.status)
-            && let Some(ref new_pid) = item.parent_id
-            && !candidate_parents.contains(new_pid)
-        {
-            candidate_parents.push(new_pid.clone());
-        }
-    }
-
-    for parent_id in candidate_parents {
-        let (completed_parent, parent_msgs) = maybe_auto_complete_parent(&tx, &parent_id, &item)?;
-        if let Some(parent) = completed_parent {
-            auto_completed.push(parent);
-        }
-        wakeups.extend(parent_msgs);
-    }
+    let (auto_completed, wakeups) =
+        finalize_item_transitions(&tx, &item, previous_status, previous_parent_id.as_deref())?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;

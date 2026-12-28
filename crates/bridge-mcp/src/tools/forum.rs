@@ -1,9 +1,9 @@
 //! Tool schemas and handlers for rich project context and project-organized forum threads.
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT,
-    MessageSource, PostMessage, ReadMessagesFilter, ThreadFilter, UpdateThread, extract_mentions,
-    redact_webhook_url, thread_channel, thread_op_external_ref,
+    BridgeError, BridgeResult, CreateThread, DEFAULT_MESSAGE_LIMIT, MAX_MESSAGE_LIMIT, PostMessage,
+    ReadMessagesFilter, ThreadFilter, UpdateThread, extract_mentions, redact_webhook_url,
+    thread_channel, thread_op_external_ref,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -199,18 +199,20 @@ pub(crate) async fn handle_thread_create(
             format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
         };
         let _ = state
-            .store
-            .post_message(PostMessage {
-                project_slug: thread.project_slug.clone(),
-                channel: thread_channel(&thread.id),
-                author_id: thread.author_id.clone(),
-                author_display: None,
-                author_role: Some(caller.role),
-                body: op_body,
-                mentions: Vec::new(),
-                source: MessageSource::Mcp,
-                external_ref: Some(thread_op_external_ref(&thread.id)),
-            })
+            .post_as(
+                caller,
+                PostMessage {
+                    project_slug: thread.project_slug.clone(),
+                    channel: thread_channel(&thread.id),
+                    author_id: thread.author_id.clone(),
+                    author_display: None,
+                    author_role: Some(caller.role),
+                    body: op_body,
+                    mentions: Vec::new(),
+                    source: caller.message_source(),
+                    external_ref: Some(thread_op_external_ref(&thread.id)),
+                },
+            )
             .await;
     }
 

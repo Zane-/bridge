@@ -30,6 +30,7 @@ fn sample_claim(
         trigger_source: MessageSource::Web,
         trigger_author_id: "zane".to_string(),
         trigger_author_role: Some(AgentRole::Admin),
+        coalesced_seqs: Vec::new(),
         worker_id: worker_id.to_string(),
         force_rotate: false,
         streams_events: false,

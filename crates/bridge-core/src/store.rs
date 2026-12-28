@@ -625,6 +625,10 @@ pub struct ClaimDispatch {
     /// Verified author role of the trigger.
     #[serde(default)]
     pub trigger_author_role: Option<AgentRole>,
+    /// Earlier triggering messages that were folded into this turn. Each one can only lower the
+    /// run's [`crate::Origin`].
+    #[serde(default)]
+    pub coalesced_seqs: Vec<i64>,
     /// Worker process identifier claiming this turn.
     pub worker_id: String,
     /// When `true`, forces rotating the underlying `session_id` before starting this turn.
@@ -1222,6 +1226,23 @@ pub trait BridgeStore: Send + Sync {
 
     /// Appends a message to a channel and broadcasts [`HubEvent::MessagePosted`].
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message>;
+
+    /// Like [`BridgeStore::post_message`], for a dispatched session that named the run it is
+    /// serving, so the message takes that run's [`crate::Origin`].
+    async fn post_session_message(
+        &self,
+        input: PostMessage,
+        run_id: &str,
+    ) -> BridgeResult<Message> {
+        let _ = run_id;
+        self.post_message(input).await
+    }
+
+    /// Whom message `seq` started from. `None` when that isn't on record.
+    async fn message_origin(&self, seq: i64) -> BridgeResult<Option<crate::Origin>> {
+        let _ = seq;
+        Ok(None)
+    }
 
     /// Reads messages matching `filter` in ascending `seq` order.
     async fn read_messages(&self, filter: ReadMessagesFilter) -> BridgeResult<Vec<Message>>;

@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS messages (
     source TEXT NOT NULL,
     external_ref TEXT,
     pinned INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    origin_json TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external_ref
@@ -728,6 +729,10 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
             "worktree_branch",
             "ALTER TABLE dispatch_runs ADD COLUMN worktree_branch TEXT",
         ),
+        (
+            "origin_json",
+            "ALTER TABLE dispatch_runs ADD COLUMN origin_json TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -821,6 +826,11 @@ fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate messages.pinned", &err))?;
+    }
+    // NULL means nobody is on record, so rows from before this column get the least access.
+    if !columns.contains("origin_json") {
+        conn.execute("ALTER TABLE messages ADD COLUMN origin_json TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate messages.origin_json", &err))?;
     }
     Ok(())
 }
@@ -1064,6 +1074,32 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn messages_from_before_origins_migrate_with_nobody_on_record() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_slug TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                author_display TEXT,
+                body TEXT NOT NULL,
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL,
+                external_ref TEXT,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO messages (project_slug, channel, author_id, body, source, created_at)
+            VALUES ('bridge', 'general', 'zane', 'hi', 'web', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        assert_eq!(crate::origin::of_message(&conn, 1).unwrap(), None);
+    }
 
     #[test]
     fn init_schema_migrates_legacy_work_items_and_approvals_tables_cleanly() {

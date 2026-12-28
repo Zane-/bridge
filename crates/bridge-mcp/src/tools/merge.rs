@@ -293,11 +293,7 @@ pub(super) async fn handle_pr_merge(
         ));
     }
 
-    let source = if caller.dispatched {
-        MessageSource::Dispatched
-    } else {
-        MessageSource::Mcp
-    };
+    let source = caller.message_source();
     match args
         .approval_id
         .as_deref()

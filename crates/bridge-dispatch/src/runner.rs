@@ -67,6 +67,17 @@ struct PendingTrigger {
     /// `Some(roster)` when this agent is the project's triage lead handling an `@all` message;
     /// `roster` lists the other agents it can hand off to.
     lead_roster: Option<Vec<String>>,
+    /// Earlier triggers folded into this one while the scope was busy.
+    coalesced_seqs: Vec<i64>,
+}
+
+impl PendingTrigger {
+    /// The oldest message this trigger stands for.
+    fn first_seq(&self) -> i64 {
+        self.coalesced_seqs
+            .iter()
+            .fold(self.message.seq, |first, &seq| first.min(seq))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1033,6 +1044,7 @@ impl DispatcherRunner {
             escalate_worktree,
             allow_approval_gated_merge,
             lead_roster,
+            coalesced_seqs: Vec::new(),
         };
 
         let spawn_trigger = {
@@ -1053,6 +1065,11 @@ impl DispatcherRunner {
                 if trigger.lead_roster.is_none() {
                     trigger.lead_roster =
                         entry.pending.as_ref().and_then(|p| p.lead_roster.clone());
+                }
+                // The hub gives the turn the least access of everyone in the batch.
+                if let Some(prev) = entry.pending.take() {
+                    trigger.coalesced_seqs = prev.coalesced_seqs;
+                    trigger.coalesced_seqs.push(prev.message.seq);
                 }
                 entry.pending = Some(trigger);
                 None
@@ -1208,10 +1225,11 @@ async fn run_scope_loop(
 
         let mut guard = scopes.lock().await;
         if outcome == TriggerOutcome::Requeue {
-            let mut min_seq = trigger.message.seq;
+            // Redeliver the whole batch, so no message drops out of a later claim.
+            let mut min_seq = trigger.first_seq();
             if let Some(state) = guard.get_mut(&scope_map_key) {
                 if let Some(pending) = state.pending.take() {
-                    min_seq = min_seq.min(pending.message.seq);
+                    min_seq = min_seq.min(pending.first_seq());
                 }
                 state.running = false;
                 state.active_seq = None;
@@ -1520,6 +1538,7 @@ async fn execute_single_trigger(
         trigger_source: trigger.message.source,
         trigger_author_id: trigger.message.author_id.clone(),
         trigger_author_role: trigger.message.author_role,
+        coalesced_seqs: trigger.coalesced_seqs.clone(),
         worker_id: worker_id.to_string(),
         force_rotate,
         streams_events: caps.streams_events,
@@ -1805,6 +1824,7 @@ async fn execute_single_trigger(
     );
     let turn_req = DriverTurnRequest {
         agent_id: agent_id.clone(),
+        run_id: run.id.clone(),
         project_slug: project_slug.clone(),
         scope_key: scope.scope_key.clone(),
         reply_channel: scope.reply_channel.clone(),

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bridge_core::{
-    DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile,
-    RunEventData, RunUsage, UsdCost,
+    DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER,
+    DriverCapabilities, PermissionProfile, RunEventData, RunUsage, UsdCost,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -157,6 +157,8 @@ pub enum DriverError {
 pub struct DriverTurnRequest {
     /// Bridge agent handle.
     pub agent_id: String,
+    /// Claimed dispatch run this turn executes.
+    pub run_id: String,
     /// Owning project slug.
     pub project_slug: String,
     /// Persistent routing scope key (`thread:<id>`, `pr:<num>`, etc.).
@@ -294,17 +296,31 @@ pub fn build_bridge_only_mcp_json_for_profile(
     bearer_token: &str,
     profile: PermissionProfile,
 ) -> String {
+    mcp_json(hub_url, bearer_token, profile, None)
+}
+
+/// The Bridge-only MCP config, naming the dispatch run when the session is serving one.
+fn mcp_json(
+    hub_url: &str,
+    bearer_token: &str,
+    profile: PermissionProfile,
+    run_id: Option<&str>,
+) -> String {
     let base = hub_url.trim().trim_end_matches('/');
+    let mut headers = json!({
+        "Authorization": format!("Bearer {}", bearer_token.trim()),
+        DISPATCHED_SESSION_HEADER: "1",
+        DISPATCHED_PROFILE_HEADER: profile.as_str(),
+    });
+    if let Some(run_id) = run_id {
+        headers[DISPATCHED_RUN_HEADER] = json!(run_id);
+    }
     let payload = json!({
         "mcpServers": {
             "bridge": {
                 "type": "http",
                 "url": format!("{base}/mcp"),
-                "headers": {
-                    "Authorization": format!("Bearer {}", bearer_token.trim()),
-                    DISPATCHED_SESSION_HEADER: "1",
-                    DISPATCHED_PROFILE_HEADER: profile.as_str(),
-                }
+                "headers": headers,
             }
         }
     });
@@ -752,12 +768,13 @@ impl AgentDriver for ClaudeDriver {
     }
 
     async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
-        let mcp_json = build_bridge_only_mcp_json_for_profile(
+        let config = mcp_json(
             &req.hub_url,
             &req.bridge_token,
             req.permission_profile,
+            Some(&req.run_id),
         );
-        let guard = TempFileGuard::write_restricted("bridge-claude-mcp", &mcp_json)?;
+        let guard = TempFileGuard::write_restricted("bridge-claude-mcp", &config)?;
         let spec = self.build_command_spec(&req, guard.path())?;
         let raw = execute_command_spec_with_hooks(&spec, req.timeout_secs, &req.hooks).await?;
         let parsed = parse_cli_json_output(&raw);
@@ -1603,6 +1620,24 @@ pub async fn execute_command_spec_with_hooks(
     }
 
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod mcp_config_tests {
+    use bridge_core::{DISPATCHED_RUN_HEADER, PermissionProfile};
+
+    use super::{build_bridge_only_mcp_json_for_profile, mcp_json};
+
+    #[test]
+    fn the_run_is_named_only_when_the_session_serves_one() {
+        let profile = PermissionProfile::ReadReviewReply;
+        let header = format!("\"{DISPATCHED_RUN_HEADER}\": \"drun-1\"");
+        let named = mcp_json("http://127.0.0.1:7777", "tok", profile, Some("drun-1"));
+        assert!(named.contains(&header), "{named}");
+
+        let unnamed = build_bridge_only_mcp_json_for_profile("http://127.0.0.1:7777", "t", profile);
+        assert!(!unnamed.contains(DISPATCHED_RUN_HEADER), "{unnamed}");
+    }
 }
 
 #[cfg(test)]

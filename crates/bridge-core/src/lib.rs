@@ -11,6 +11,7 @@ pub mod goal;
 pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
+pub mod origin;
 pub mod runs;
 pub mod skill;
 pub mod store;
@@ -73,6 +74,7 @@ pub use model_catalog::{
 pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
+pub use origin::Origin;
 pub use runs::{
     AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
     RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,
@@ -109,9 +111,9 @@ pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest,
     ApprovalState, AttachmentMeta, ChatSearchHit, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
-    DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
-    DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
-    ItemKind, ItemStatus, LocalProjectDispatch, Member, MemberRole, Message, MessageRead,
+    DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl,
+    DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket,
+    HubEvent, ItemKind, ItemStatus, LocalProjectDispatch, Member, MemberRole, Message, MessageRead,
     MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
     NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
     ProjectDispatchSettings, ProjectMembership, PushDevice, ReleaseSeen, ResourceLock,

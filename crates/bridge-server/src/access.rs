@@ -4,7 +4,7 @@
 //! their own table in `bridge_mcp::access`. Auth middleware applies these rules to member tokens.
 
 use axum::http::Method;
-use bridge_core::MemberRole::{Admin, Contributor, Viewer};
+use bridge_core::MemberRole::{Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
 use bridge_core::access::ProjectFrom::{
     Approval, Attachment, Autopilot, Goal, HandoffTarget, Item, Message, Milestone, Named, Run,
@@ -18,7 +18,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/bootstrap", MemberProjects(Viewer)),
     (Method::GET, "/api/bridges/status", OwnerOnly),
     (Method::GET, "/api/config-snippets", OwnerOnly),
-    (Method::GET, "/api/releases", OwnData),
+    // Carries the pending approval count of every project until it is filtered by membership.
+    (Method::GET, "/api/releases", MemberProjects(Viewer)),
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
     (Method::POST, "/api/github/sync", OwnerOnly),
@@ -72,7 +73,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::PATCH, "/api/messages/{seq}/pin", Project(Message, Contributor)),
     (Method::GET, "/api/typing", MemberProjects(Viewer)),
     (Method::POST, "/api/typing", Project(Named, Contributor)),
-    (Method::GET, "/api/channels", MemberProjects(Viewer)),
+    (Method::GET, "/api/channels", Project(Named, Viewer)),
     (Method::POST, "/api/channels", Project(Named, Contributor)),
     (Method::GET, "/api/threads", MemberProjects(Viewer)),
     (Method::POST, "/api/threads", Project(Named, Contributor)),
@@ -91,11 +92,11 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),
 
-    // Approval cards. Only project admins decide; consuming one spends it.
+    // Approval cards. Deciding one needs the hub admin, as a card can authorize a merge.
     (Method::GET, "/api/approvals", MemberProjects(Viewer)),
     (Method::POST, "/api/approvals", Project(Named, Contributor)),
     (Method::GET, "/api/approvals/{id}", Project(Approval, Viewer)),
-    (Method::POST, "/api/approvals/{id}/decide", Project(Approval, Admin)),
+    (Method::POST, "/api/approvals/{id}/decide", OwnerOnly),
     (Method::POST, "/api/approvals/{id}/consume", OwnerOnly),
     (Method::POST, "/api/approvals/{id}/cancel", Project(Approval, Contributor)),
 
@@ -104,7 +105,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/{slug}/milestones", Project(Named, Contributor)),
     (Method::GET, "/api/milestones/{id}", Project(Milestone, Viewer)),
     (Method::PATCH, "/api/milestones/{id}", Project(Milestone, Contributor)),
-    (Method::DELETE, "/api/milestones/{id}", Project(Milestone, Admin)),
+    (Method::DELETE, "/api/milestones/{id}", OwnerOnly),
 
     // Goals. Deleting one already requires the hub admin.
     (Method::GET, "/api/projects/{slug}/goals", Project(Named, Viewer)),
@@ -118,9 +119,9 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/goals/{id}/evidence", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
 
-    // Verification and autopilots. Autopilots start agents, which is delegation.
+    // Verification runs a commit's own code on the hub machine; autopilots start agents.
     (Method::GET, "/api/verifications", MemberProjects(Viewer)),
-    (Method::POST, "/api/verifications", Project(Named, Contributor)),
+    (Method::POST, "/api/verifications", OwnerOnly),
     (Method::GET, "/api/verifications/{id}", Project(Verification, Viewer)),
     (Method::GET, "/api/autopilots", MemberProjects(Viewer)),
     (Method::POST, "/api/autopilots", OwnerOnly),

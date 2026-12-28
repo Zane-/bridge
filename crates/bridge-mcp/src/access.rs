@@ -54,7 +54,8 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_git_push", OwnerOnly),
     ("bridge_git_branch", OwnerOnly),
     ("bridge_pr_create", OwnerOnly),
-    ("bridge_verify", Project(Named, Contributor)),
+    // Runs the commit's own code on the hub machine.
+    ("bridge_verify", OwnerOnly),
     ("bridge_verification_list", Project(Named, Viewer)),
     ("bridge_goal_list", Project(Named, Viewer)),
     ("bridge_goal_get", Project(Goal, Viewer)),
@@ -105,6 +106,7 @@ mod tests {
             "bridge_pr_create",
             "bridge_pr_merge",
             "bridge_github_sync",
+            "bridge_verify",
         ] {
             assert_eq!(tool_access(tool), OwnerOnly, "{tool}");
         }

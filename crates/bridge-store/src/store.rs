@@ -1592,6 +1592,34 @@ impl BridgeStore for SqliteStore {
         Ok(goal)
     }
 
+    async fn set_goal_autonomy(
+        &self,
+        goal_id: &str,
+        patch: bridge_core::UpdateGoalAutonomy,
+    ) -> BridgeResult<bridge_core::Goal> {
+        let id = goal_id.to_string();
+        let goal = self
+            .with_conn(move |conn| goals::set_goal_autonomy(conn, &id, patch))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: goal.project_slug.clone(),
+            goal_id: goal.id.clone(),
+        });
+        Ok(goal)
+    }
+
+    async fn goal_scope_allows_agent_edits(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+    ) -> BridgeResult<bool> {
+        let (project_slug, scope_key) = (project_slug.to_string(), scope_key.to_string());
+        self.with_conn(move |conn| {
+            goals::goal_scope_allows_agent_edits(conn, &project_slug, &scope_key)
+        })
+        .await
+    }
+
     async fn delete_goal(&self, goal_id: &str) -> BridgeResult<String> {
         let id = goal_id.to_string();
         let project_slug = self

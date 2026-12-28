@@ -1365,6 +1365,13 @@ export interface GoalLink {
   created_at: string;
 }
 
+export interface GoalAutonomy {
+  agent_edits: boolean;
+  auto_merge: boolean;
+}
+
+export type UpdateGoalAutonomyInput = Partial<GoalAutonomy>;
+
 export interface Goal {
   id: string;
   project_slug: string;
@@ -1384,6 +1391,8 @@ export interface Goal {
   checkin_cadence: GoalCheckinCadence;
   stop_after_flat_checkins: number;
   thread_id?: string | null;
+  /** Absent on hubs older than per-goal autonomy. */
+  autonomy?: GoalAutonomy;
   created_by: string;
   created_at: string;
   updated_at: string;

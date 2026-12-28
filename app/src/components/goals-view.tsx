@@ -14,6 +14,7 @@ import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { GoalEditorModal } from '@/components/goal-editor-modal';
+import { GoalSettingsModal } from '@/components/goal-settings-modal';
 import { GoalsTrendChart } from '@/components/goals-trend-chart';
 import { Icon } from '@/components/icon';
 import { ModalHeader } from '@/components/modal-header';
@@ -39,6 +40,7 @@ import type {
   GoalLink,
   GoalLinkKind,
   GoalStatus,
+  UpdateGoalAutonomyInput,
 } from '@/types/bridge';
 
 type EvidenceFilter = 'all' | GoalEvidenceSource;
@@ -57,7 +59,8 @@ export function GoalsView({
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
-  const { api, caller, items, milestones, threads, showToast } = useBridgeStore();
+  const { api, caller, items, milestones, threads, projectDispatchSettings, showToast } =
+    useBridgeStore();
   const isAdmin = caller?.role === 'admin';
 
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -76,6 +79,9 @@ export function GoalsView({
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter>('all');
   const [mutating, setMutating] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Screen offset of the settings dropdown; null while it is closed.
+  const [settingsTop, setSettingsTop] = useState<number | null>(null);
+  const gearRef = useRef<React.ComponentRef<typeof View>>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
@@ -257,6 +263,7 @@ export function GoalsView({
     detailReqRef.current += 1;
     evidenceReqRef.current += 1;
     setRefreshing(false);
+    setSettingsTop(null);
     if (!selectedGoalId) {
       setSelectedGoal(null);
       selectedGoalRef.current = null;
@@ -377,6 +384,33 @@ export function GoalsView({
     } catch (err) {
       if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
         showToast(err instanceof Error ? err.message : 'Status update failed', 'danger');
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleOpenSettings = () => {
+    gearRef.current?.measureInWindow((_x, y, _w, h) => {
+      setSettingsTop(Number.isFinite(y) && h > 0 ? y + h + 6 : 106);
+    });
+  };
+
+  const handleAutonomyChange = async (goal: Goal, patch: UpdateGoalAutonomyInput) => {
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
+    setMutating(true);
+    try {
+      const updated = await api.setGoalAutonomy(reqGoalId, patch);
+      if (activeProjectRef.current !== reqProject) return;
+      setGoals((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+      if (activeGoalIdRef.current === reqGoalId) {
+        setSelectedGoal(updated);
+        selectedGoalRef.current = updated;
+      }
+    } catch (err) {
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Settings update failed', 'danger');
       }
     } finally {
       setMutating(false);
@@ -529,6 +563,9 @@ export function GoalsView({
     const canActivate = isAdmin && goal && (goal.status === 'draft' || goal.status === 'paused' || goal.status === 'stalled');
     const canMarkMet = isAdmin && goal && (goal.status === 'active' || goal.status === 'paused' || goal.status === 'stalled');
     const canArchive = isAdmin && goal && goal.status !== 'archived';
+    const projectSettings = projectDispatchSettings.find(
+      (p) => p.project_slug.toLowerCase() === projectSlug.toLowerCase(),
+    );
 
     const pickerCandidates: { id: string; title: string; subtitle: string }[] =
       linkKind === 'milestone'
@@ -601,14 +638,59 @@ export function GoalsView({
           </View>
         ) : (
           <>
+            {settingsTop !== null && goal.autonomy ? (
+              <GoalSettingsModal
+                topOffset={settingsTop}
+                autonomy={goal.autonomy}
+                projectAgentEdits={projectSettings?.allow_agent_worktree_edit !== false}
+                projectAutoMerge={projectSettings?.auto_merge === true}
+                saving={mutating}
+                onChange={(patch) => void handleAutonomyChange(goal, patch)}
+                onClose={() => setSettingsTop(null)}
+              />
+            ) : null}
+
             {/* Detail Header Card */}
             <View style={[cardStyle, { gap: spacing.md }]}>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, alignItems: 'center' }}>
                 <Badge label={goalStatusLabel(goal.status)} tone={goalStatusTone(goal.status)} />
-                <Badge label="Planned: approval card per PR" tone="neutral" icon="shield" />
+                {goal.autonomy ? (
+                  <Badge
+                    label={goal.autonomy.auto_merge ? 'Auto-merge PRs' : 'Approval card per PR'}
+                    tone="neutral"
+                    icon="shield"
+                  />
+                ) : null}
                 <Badge label={goalCadenceLabel(goal.checkin_cadence)} tone="muted" icon="clock" />
                 {goal.verify_suite ? (
                   <Badge label={`suite: ${goal.verify_suite}`} tone="accent" mono />
+                ) : null}
+                {isAdmin && goal.autonomy ? (
+                  <View ref={gearRef} collapsable={false} style={{ marginLeft: 'auto' }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Goal settings"
+                      onPress={handleOpenSettings}
+                      style={({ pressed }) => ({
+                        width: MIN_TOUCH_TARGET,
+                        height: MIN_TOUCH_TARGET,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderRadius: radius.full,
+                        borderWidth: 1,
+                        borderColor: settingsTop !== null ? colors.accentBorder : colors.border,
+                        backgroundColor:
+                          settingsTop !== null || pressed ? colors.accentSoft : colors.surface,
+                      })}
+                    >
+                      <Icon
+                        name="settings"
+                        size={18}
+                        filled={settingsTop !== null}
+                        color={settingsTop !== null ? colors.accent : colors.textSecondary}
+                      />
+                    </Pressable>
+                  </View>
                 ) : null}
               </View>
 
@@ -1113,7 +1195,9 @@ export function GoalsView({
                     PERMISSIONS &amp; TRUST
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {'• PR merging: Planned policy is an approval card per goal PR — not yet enforced by the hub when auto-merge is enabled.'}
+                    {goal.autonomy?.auto_merge
+                      ? '• PR merging: PRs may auto-merge when the project allows it.'
+                      : '• PR merging: Each goal PR needs your approval card.'}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
                     {'• Progress: Only passing hub verification runs move numeric goals.'}

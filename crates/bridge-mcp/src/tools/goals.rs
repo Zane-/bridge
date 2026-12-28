@@ -450,6 +450,7 @@ mod tests {
             checkin_cadence: GoalCheckinCadence::Manual,
             stop_after_flat_checkins: 3,
             thread_id: None,
+            autonomy: bridge_core::GoalAutonomy::default(),
             created_by: "neon-mac".to_string(),
             created_at: String::new(),
             updated_at: String::new(),

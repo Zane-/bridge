@@ -1,0 +1,87 @@
+# CI parity for the gates in CONTRIBUTING.md.
+#
+# Assumptions:
+# - The Rust toolchain comes from rust-toolchain.toml, so CI and local builds match.
+# - The Rust job needs no Node: app/dist is committed and embedded at compile time.
+# - Tests talk to servers on 127.0.0.1. NO_PROXY keeps a runner-level HTTP proxy
+#   from intercepting those requests.
+# - Tests set their own git identity; the runner needs no git configuration.
+# - Tests marked #[ignore] (live CLI and npm-installing checks) are not run.
+# - timeout-minutes bounds a hung test. A cold cache build fits well inside it.
+# - Known flake: dispatch_config_enforces_optimistic_lock_and_hot_reloads can
+#   return 500 in a full test run (Bridge item 83156b86). It is deliberately not
+#   skipped or retried here; fix it in the test or server, or re-run the job.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Every main commit runs to completion.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust fmt, clippy, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      NO_PROXY: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  app:
+    name: App typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck

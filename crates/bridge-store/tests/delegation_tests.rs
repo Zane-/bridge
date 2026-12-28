@@ -596,6 +596,102 @@ async fn repointing_a_repository_keeps_shared_work_shared() {
     another_project(&store, "solo", Some("ACME/app")).await;
     assert_eq!(store.message_origin(waiting).await.unwrap(), None);
     assert_eq!(hub_post(&store, "solo", "autopilot:a:5").await.1, None);
-    another_project(&store, "late", Some("acme/other")).await;
+    another_project(&store, "late", Some("\tacme/other\n")).await;
     assert_eq!(hub_post(&store, "late", "autopilot:a:6").await.1, None);
+    // Slugs match however they're cased.
+    assert_eq!(hub_post(&store, "Shared", "autopilot:a:7").await.1, None);
+}
+
+#[tokio::test]
+async fn projects_without_a_repo_share_the_hubs_default() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    another_project(&store, "shared", Some("acme/app")).await;
+    another_project(&store, "solo", None).await;
+    another_project(&store, "own", Some("acme/own")).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store
+        .set_project_membership(&sam, "shared", MemberRole::Contributor)
+        .await
+        .unwrap();
+
+    let (waiting, origin) = hub_post(&store, "solo", "autopilot:a:1").await;
+    assert_eq!(origin, Some(Origin::owner()));
+    store
+        .set_default_repo(Some("Acme/App".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(store.message_origin(waiting).await.unwrap(), None);
+    assert_eq!(hub_post(&store, "solo", "autopilot:a:2").await.1, None);
+    assert_eq!(
+        hub_post(&store, "own", "autopilot:a:3").await.1,
+        Some(Origin::owner())
+    );
+}
+
+#[tokio::test]
+async fn projects_on_one_checkout_are_shared_together() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let checkout = |slug: &str, paths: &[&str]| -> UpsertProject {
+        serde_json::from_value(json!({ "slug": slug, "name": slug, "codepaths": paths })).unwrap()
+    };
+    let url = "https://github.com/acme/app";
+    for (slug, paths) in [
+        ("shared", vec!["/work/app", url]),
+        ("twin", vec!["/work/app/"]),
+        ("linked", vec![url, "work/app"]),
+        ("moved", vec!["/work/other"]),
+    ] {
+        store.upsert_project(checkout(slug, &paths)).await.unwrap();
+    }
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store
+        .set_project_membership(&sam, "shared", MemberRole::Contributor)
+        .await
+        .unwrap();
+
+    assert_eq!(hub_post(&store, "twin", "autopilot:a:1").await.1, None);
+    // URLs and relative paths aren't checkouts.
+    assert_eq!(
+        hub_post(&store, "linked", "autopilot:a:2").await.1,
+        Some(Origin::owner())
+    );
+    let (waiting, origin) = hub_post(&store, "moved", "autopilot:a:3").await;
+    assert_eq!(origin, Some(Origin::owner()));
+    store
+        .upsert_project(checkout("moved", &["/work/app"]))
+        .await
+        .unwrap();
+    assert_eq!(store.message_origin(waiting).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn upgrading_remembers_members_who_were_already_removed() {
+    let dir = std::env::temp_dir().join(format!("bridge-shared-{}", std::process::id()));
+    let path = dir.join("bridge.db");
+    let store = SqliteStore::open(&path).unwrap();
+    project(&store).await;
+    another_project(&store, "solo", None).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    post(&store, "sam", MessageSource::Web).await;
+    store
+        .remove_project_membership(&sam, "bridge")
+        .await
+        .unwrap();
+    drop(store);
+
+    // A database from before shared projects were recorded.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM shared_projects; DELETE FROM shared_places;")
+        .unwrap();
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(hub_post(&store, "bridge", "autopilot:a:1").await.1, None);
+    assert_eq!(
+        hub_post(&store, "solo", "autopilot:a:2").await.1,
+        Some(Origin::owner())
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }

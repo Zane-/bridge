@@ -91,6 +91,10 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         SqliteStore::open(&cfg.db_path)
             .with_context(|| format!("failed to open SQLite DB '{}'", cfg.db_path.display()))?,
     );
+    // Before anything posts: projects naming no repo share the default one.
+    store
+        .set_default_repo(cfg.github.default_repo.clone())
+        .await?;
     let store_dyn: Arc<dyn BridgeStore> = store;
 
     if cfg.dev_no_auth {

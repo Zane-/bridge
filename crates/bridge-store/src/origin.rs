@@ -117,7 +117,7 @@ const OWN_WORK_REFS: [&str; 6] = [
 
 /// The origin of a message the hub generated itself, such as a wakeup: the hub owner's, when it is
 /// about a project's own work and no member has ever been on that project or one sharing its
-/// repository, so nobody else can have had a hand in it. Otherwise unrecorded.
+/// repository or checkout, so nobody else can have had a hand in it. Otherwise unrecorded.
 pub(crate) fn for_hub_message(
     conn: &Connection,
     project_slug: &str,
@@ -131,7 +131,7 @@ pub(crate) fn for_hub_message(
     }
     let shared: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM shared_projects WHERE project_slug = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM shared_projects WHERE project_slug = LOWER(?1))",
             params![project_slug],
             |row| row.get(0),
         )

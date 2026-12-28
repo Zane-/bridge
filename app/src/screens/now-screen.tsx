@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -141,16 +141,19 @@ export function NowScreen() {
     setDispatchPaused,
     resetSessionRoute,
     loading,
+    lastSyncedAt,
     refreshAll,
     activeProject,
     copyText,
     showToast,
   } = useBridgeStore();
 
-  const [activeTab, setActiveTab] = useState<ActivityTab>('needs_you');
+  const [activeTab, setActiveTab] = useState<ActivityTab>('sessions');
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>('all');
   const [togglingPause, setTogglingPause] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
+  const settledProjectRef = useRef<string | null>(null);
+  const userSelectedRef = useRef(false);
 
   useEffect(() => {
     void listRuns({
@@ -280,6 +283,37 @@ export function NowScreen() {
   const totalNeedsYou =
     totalPendingApprovals + needsYouItems.length + needsInputRoutes.length;
 
+  const projectScopeKey = activeProject?.slug ?? '__all__';
+
+  // Reset tab latch when switching projects so each project opens on Sessions by default,
+  // or Needs You when something actually needs attention.
+  useEffect(() => {
+    settledProjectRef.current = null;
+    userSelectedRef.current = false;
+  }, [projectScopeKey]);
+
+  useEffect(() => {
+    if (userSelectedRef.current || settledProjectRef.current === projectScopeKey) {
+      return;
+    }
+    if (totalNeedsYou > 0) {
+      setActiveTab('needs_you');
+      settledProjectRef.current = projectScopeKey;
+    } else if (lastSyncedAt) {
+      setActiveTab('sessions');
+      settledProjectRef.current = projectScopeKey;
+    }
+  }, [lastSyncedAt, projectScopeKey, totalNeedsYou]);
+
+  const handleSelectTab = useCallback(
+    (tab: ActivityTab) => {
+      userSelectedRef.current = true;
+      settledProjectRef.current = projectScopeKey;
+      setActiveTab(tab);
+    },
+    [projectScopeKey],
+  );
+
   const heroTitle =
     totalNeedsYou === 0
       ? 'Nothing needs you'
@@ -372,7 +406,7 @@ export function NowScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
-      {/* Top Segmented Tab Switcher: Needs You | Sessions */}
+      {/* Top Segmented Tab Switcher: Sessions | Needs You */}
       <View
         style={{
           backgroundColor: colors.surface,
@@ -412,16 +446,16 @@ export function NowScreen() {
             {(
               [
                 {
-                  key: 'needs_you' as const,
-                  label: 'Needs You',
-                  count: totalNeedsYou,
-                  tone: totalNeedsYou > 0 ? 'warning' : 'neutral',
-                },
-                {
                   key: 'sessions' as const,
                   label: 'Sessions',
                   count: inProgressSessions.length,
                   tone: inProgressSessions.length > 0 ? 'accent' : 'neutral',
+                },
+                {
+                  key: 'needs_you' as const,
+                  label: 'Needs You',
+                  count: totalNeedsYou,
+                  tone: totalNeedsYou > 0 ? 'warning' : 'neutral',
                 },
               ] as const
             ).map((tab) => {
@@ -431,7 +465,7 @@ export function NowScreen() {
                   key={tab.key}
                   accessibilityRole="tab"
                   accessibilityState={{ selected }}
-                  onPress={() => setActiveTab(tab.key)}
+                  onPress={() => handleSelectTab(tab.key)}
                   style={({ pressed }) => ({
                     flex: 1,
                     flexDirection: 'row',
@@ -566,7 +600,7 @@ export function NowScreen() {
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginTop: spacing.xs }}>
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => setActiveTab('sessions')}
+                    onPress={() => handleSelectTab('sessions')}
                     style={({ pressed }) => ({
                       flexDirection: 'row',
                       alignItems: 'center',

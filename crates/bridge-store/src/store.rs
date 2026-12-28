@@ -14,14 +14,15 @@ use bridge_core::{
     CreatedToken, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval,
     DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent,
     ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, Message,
-    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, PostMessage, Project,
-    ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectMembership,
-    PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
-    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem,
-    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem,
-    is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, PostMessage,
+    Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
+    ProjectMembership, PushDevice, ReadMessagesFilter, RegisterAgent, RegisterPushDevice,
+    ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
+    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
+    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
+    UpdateThread, UpsertProject, WorkItem, is_expired, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -31,8 +32,8 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, autopilots, dispatch, files, goal_checkins, goals, items, locks,
-    members, messages, milestones, notifications, projects, releases, reviews, runs, schema,
-    search, skills, threads, tokens, verifications,
+    members, messages, milestones, notifications, origin, projects, releases, reviews, runs,
+    schema, search, skills, threads, tokens, verifications,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -115,6 +116,45 @@ impl SqliteStore {
             .map_err(|err| map_sqlite_err("open in-memory sqlite db", &err))?;
         debug!("opened in-memory sqlite bridge store");
         Self::from_connection(conn)
+    }
+
+    /// Persists a message, then runs the live side effects of a new one.
+    async fn post_and_emit(
+        &self,
+        input: PostMessage,
+        session_run_id: Option<String>,
+    ) -> BridgeResult<Message> {
+        let outcome = self
+            .with_conn(move |conn| messages::post_message(conn, input, session_run_id.as_deref()))
+            .await?;
+        if outcome.is_new {
+            if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
+                let tid = tid.to_string();
+                let author = outcome.message.author_id.clone();
+                let _ = self
+                    .with_conn(move |conn| {
+                        approvals::auto_follow_thread_if_unset(conn, &tid, &author)
+                    })
+                    .await;
+            }
+            self.clear_typing_for(
+                &outcome.message.project_slug,
+                &outcome.message.channel,
+                &outcome.message.author_id,
+            );
+            self.emit(HubEvent::MessagePosted(outcome.message.clone()));
+            if let Some(updated_thread) = outcome.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+            if outcome.message.source != MessageSource::System {
+                match self.link_run_reply(&outcome.message).await {
+                    Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
+                    Ok(None) => {}
+                    Err(err) => debug!(error = %err, "failed to link run reply"),
+                }
+            }
+        }
+        Ok(outcome.message)
     }
 
     fn from_connection(conn: Connection) -> BridgeResult<Self> {
@@ -605,37 +645,20 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
-        let outcome = self
-            .with_conn(move |conn| messages::post_message(conn, input))
-            .await?;
-        if outcome.is_new {
-            if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
-                let tid = tid.to_string();
-                let author = outcome.message.author_id.clone();
-                let _ = self
-                    .with_conn(move |conn| {
-                        approvals::auto_follow_thread_if_unset(conn, &tid, &author)
-                    })
-                    .await;
-            }
-            self.clear_typing_for(
-                &outcome.message.project_slug,
-                &outcome.message.channel,
-                &outcome.message.author_id,
-            );
-            self.emit(HubEvent::MessagePosted(outcome.message.clone()));
-            if let Some(updated_thread) = outcome.updated_thread {
-                self.emit(HubEvent::ThreadUpdated(updated_thread));
-            }
-            if outcome.message.source != MessageSource::System {
-                match self.link_run_reply(&outcome.message).await {
-                    Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
-                    Ok(None) => {}
-                    Err(err) => debug!(error = %err, "failed to link run reply"),
-                }
-            }
-        }
-        Ok(outcome.message)
+        self.post_and_emit(input, None).await
+    }
+
+    async fn post_session_message(
+        &self,
+        input: PostMessage,
+        run_id: &str,
+    ) -> BridgeResult<Message> {
+        self.post_and_emit(input, Some(run_id.to_string())).await
+    }
+
+    async fn message_origin(&self, seq: i64) -> BridgeResult<Option<Origin>> {
+        self.with_conn(move |conn| origin::of_message(conn, seq))
+            .await
     }
 
     async fn read_messages(&self, filter: ReadMessagesFilter) -> BridgeResult<Vec<Message>> {
@@ -1559,9 +1582,12 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<bridge_core::Goal> {
         let id = goal_id.to_string();
         let actor = audit_actor.to_string();
-        let goal = self
+        let (goal, cancelled_cards) = self
             .with_conn(move |conn| goals::update_goal(conn, &id, patch, &actor, is_admin))
             .await?;
+        for card in cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
+        }
         self.emit(HubEvent::GoalUpdated {
             project_slug: goal.project_slug.clone(),
             goal_id: goal.id.clone(),
@@ -1685,9 +1711,87 @@ impl BridgeStore for SqliteStore {
 
     async fn list_unposted_finalized_goal_checkins(
         &self,
+        min_age_secs: u64,
     ) -> BridgeResult<Vec<bridge_core::GoalCheckin>> {
-        self.with_conn(|conn| goal_checkins::list_unposted_finalized_goal_checkins(conn))
+        self.with_conn(move |conn| {
+            goal_checkins::list_unposted_finalized_goal_checkins(conn, min_age_secs)
+        })
+        .await
+    }
+
+    async fn post_goal_checkin_message(
+        &self,
+        checkin_id: &str,
+        thread_id: Option<&str>,
+        input: PostMessage,
+    ) -> BridgeResult<(Message, bridge_core::GoalCheckin)> {
+        let cid = checkin_id.to_string();
+        let tid = thread_id.map(ToString::to_string);
+        let (outcome, updated_checkin) = self
+            .with_conn(move |conn| {
+                goal_checkins::post_goal_checkin_message(conn, &cid, tid.as_deref(), input)
+            })
+            .await?;
+        if outcome.is_new {
+            self.emit(HubEvent::MessagePosted(outcome.message.clone()));
+            if let Some(updated_thread) = outcome.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
+        Ok((outcome.message, updated_checkin))
+    }
+
+    async fn ensure_goal_checkin_decision_card(
+        &self,
+        checkin_id: &str,
+        input: CreateApproval,
+    ) -> BridgeResult<String> {
+        let cid = checkin_id.to_string();
+        let outcome = self
+            .with_conn(move |conn| {
+                goal_checkins::ensure_goal_checkin_decision_card(conn, &cid, &input)
+            })
+            .await?;
+        if let Some(posted) = outcome.posted
+            && posted.is_new
+        {
+            self.emit(HubEvent::MessagePosted(posted.message));
+            if let Some(updated_thread) = posted.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
+        if let Some(created) = outcome.created {
+            self.emit(HubEvent::ApprovalUpdated(created));
+        }
+        for cancelled in outcome.cancelled {
+            self.emit(HubEvent::ApprovalUpdated(cancelled));
+        }
+        Ok(outcome.decision_id)
+    }
+
+    async fn list_unapplied_goal_checkin_decisions(&self) -> BridgeResult<Vec<String>> {
+        self.with_conn(|conn| goal_checkins::list_unapplied_goal_checkin_decisions(conn))
             .await
+    }
+
+    async fn apply_goal_checkin_decision(
+        &self,
+        approval_id: &str,
+    ) -> BridgeResult<Option<bridge_core::Goal>> {
+        let aid = approval_id.to_string();
+        let (updated_goal, cancelled_cards) = self
+            .with_conn(move |conn| goal_checkins::apply_goal_checkin_decision(conn, &aid))
+            .await?;
+        for card in cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
+        }
+        if let Some(ref goal) = updated_goal {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: goal.project_slug.clone(),
+                goal_id: goal.id.clone(),
+            });
+        }
+        Ok(updated_goal)
     }
 
     async fn count_daily_goal_turns(

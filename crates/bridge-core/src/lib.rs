@@ -12,6 +12,7 @@ pub mod goal_checkin;
 pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
+pub mod origin;
 pub mod runs;
 pub mod skill;
 pub mod store;
@@ -66,7 +67,7 @@ pub use goal_checkin::{
     GoalCheckin, GoalCheckinHistory, GoalCheckinStatus, GoalCheckinTrigger, GoalStopReason,
     MAX_GOAL_CHECKIN_SUMMARY_CHARS, MAX_GOAL_CHECKINS_LIMIT, evaluate_goal_checkin,
     goal_observed_value, goal_target_met, is_metric_improvement, is_metric_regression,
-    parse_metric_from_log, validate_checkin_summary,
+    parse_metric_from_log, resolve_goal_decision_transition, validate_checkin_summary,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
@@ -82,6 +83,7 @@ pub use model_catalog::{
 pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
+pub use origin::Origin;
 pub use runs::{
     AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
     RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,
@@ -118,9 +120,9 @@ pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest,
     ApprovalState, AttachmentMeta, ChatSearchHit, ClaimDispatchOutcome, DEFAULT_THREAD_CATEGORY,
-    DISPATCHED_PROFILE_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun,
-    DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket, HubEvent,
-    ItemKind, ItemStatus, LocalProjectDispatch, Member, MemberRole, Message, MessageRead,
+    DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DispatchControl,
+    DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, ForumThread, HandoffPacket,
+    HubEvent, ItemKind, ItemStatus, LocalProjectDispatch, Member, MemberRole, Message, MessageRead,
     MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
     NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
     ProjectDispatchSettings, ProjectMembership, PushDevice, ReleaseSeen, ResourceLock,

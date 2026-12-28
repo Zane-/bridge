@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS messages (
     source TEXT NOT NULL,
     external_ref TEXT,
     pinned INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    origin_json TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external_ref
@@ -609,6 +610,7 @@ CREATE TABLE IF NOT EXISTS goal_checkins (
     regressed INTEGER NOT NULL DEFAULT 0,
     stop_reason TEXT,
     decision_id TEXT,
+    decision_applied_at TEXT,
     summary TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     completed_at TEXT
@@ -646,7 +648,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures `goals` gains the internal `checkin_reset_round` column for deterministic flat-streak resets.
+/// Ensures `goals` gains `checkin_reset_round` and `goal_checkins` gains `decision_applied_at`.
 fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "goals")?;
     if !columns.contains("checkin_reset_round") {
@@ -655,6 +657,14 @@ fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate goals.checkin_reset_round", &err))?;
+    }
+    let checkin_cols = table_columns(conn, "goal_checkins")?;
+    if !checkin_cols.contains("decision_applied_at") {
+        conn.execute(
+            "ALTER TABLE goal_checkins ADD COLUMN decision_applied_at TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate goal_checkins.decision_applied_at", &err))?;
     }
     Ok(())
 }
@@ -781,6 +791,10 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
             "worktree_branch",
             "ALTER TABLE dispatch_runs ADD COLUMN worktree_branch TEXT",
         ),
+        (
+            "origin_json",
+            "ALTER TABLE dispatch_runs ADD COLUMN origin_json TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -874,6 +888,11 @@ fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate messages.pinned", &err))?;
+    }
+    // NULL means nobody is on record, so rows from before this column get the least access.
+    if !columns.contains("origin_json") {
+        conn.execute("ALTER TABLE messages ADD COLUMN origin_json TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate messages.origin_json", &err))?;
     }
     Ok(())
 }
@@ -1119,6 +1138,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn messages_from_before_origins_migrate_with_nobody_on_record() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_slug TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                author_display TEXT,
+                body TEXT NOT NULL,
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL,
+                external_ref TEXT,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO messages (project_slug, channel, author_id, body, source, created_at)
+            VALUES ('bridge', 'general', 'zane', 'hi', 'web', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        assert_eq!(crate::origin::of_message(&conn, 1).unwrap(), None);
+    }
+
+    #[test]
     fn init_schema_migrates_legacy_work_items_and_approvals_tables_cleanly() {
         let conn = Connection::open_in_memory().unwrap();
         // Simulate a legacy DB created before Step 2 and Step 3 columns existed.
@@ -1219,5 +1264,72 @@ mod tests {
             control_cols.contains("cursor_seq"),
             "missing dispatch_control.cursor_seq"
         );
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_goal_checkins_decision_applied_at() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE goals (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                statement TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'numeric',
+                status TEXT NOT NULL DEFAULT 'draft',
+                metric_name TEXT,
+                metric_unit TEXT,
+                direction TEXT,
+                verify_suite TEXT,
+                baseline_value REAL,
+                current_value REAL,
+                target_value REAL,
+                checklist_json TEXT NOT NULL DEFAULT '[]',
+                daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+                checkin_cadence TEXT NOT NULL DEFAULT 'manual',
+                stop_after_flat_checkins INTEGER NOT NULL DEFAULT 3,
+                thread_id TEXT,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE goal_checkins (
+                id TEXT PRIMARY KEY NOT NULL,
+                goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+                project_slug TEXT NOT NULL,
+                round_number INTEGER NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                trigger_ref TEXT NOT NULL,
+                thread_id TEXT,
+                message_seq INTEGER,
+                status TEXT NOT NULL DEFAULT 'awaiting_measurement',
+                target_sha TEXT,
+                verification_run_id TEXT,
+                expected_command_json TEXT NOT NULL DEFAULT '[]',
+                evidence_id TEXT,
+                baseline_value REAL,
+                previous_value REAL,
+                measured_value REAL,
+                delta REAL,
+                flat_streak INTEGER NOT NULL DEFAULT 0,
+                turns_used_today INTEGER NOT NULL DEFAULT 0,
+                daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+                regressed INTEGER NOT NULL DEFAULT 0,
+                stop_reason TEXT,
+                decision_id TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                completed_at TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let goal_cols = table_columns(&conn, "goals").unwrap();
+        assert!(goal_cols.contains("checkin_reset_round"));
+        let checkin_cols = table_columns(&conn, "goal_checkins").unwrap();
+        assert!(checkin_cols.contains("decision_applied_at"));
     }
 }

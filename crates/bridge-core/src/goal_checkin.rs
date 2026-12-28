@@ -15,7 +15,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BridgeError, BridgeResult};
-use crate::goal::{Goal, GoalDirection, GoalKind};
+use crate::goal::{Goal, GoalDirection, GoalKind, GoalStatus};
 
 /// Default check-in rounds returned per query.
 pub const DEFAULT_GOAL_CHECKINS_LIMIT: usize = 50;
@@ -181,6 +181,9 @@ pub struct GoalCheckin {
     /// Decision card ID created for stop or regression escalation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_id: Option<String>,
+    /// RFC 3339 UTC timestamp when a decided `decision_id` card was reconciled (applied or retired).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_applied_at: Option<String>,
     /// Concise human-readable status or measurement note.
     #[serde(default)]
     pub summary: String,
@@ -570,6 +573,22 @@ pub fn parse_metric_from_log(
         return val;
     }
     named_line.flatten()
+}
+
+/// Maps a hub-created goal decision card choice to `(expected_current_status, next_status)`.
+#[must_use]
+pub fn resolve_goal_decision_transition(
+    action_kind: &str,
+    selected_option: &str,
+) -> Option<(GoalStatus, GoalStatus)> {
+    match (action_kind, selected_option.trim()) {
+        ("goal_met_signoff", "Mark met") => Some((GoalStatus::Paused, GoalStatus::Met)),
+        ("goal_met_signoff", "Resume goal") => Some((GoalStatus::Paused, GoalStatus::Active)),
+        ("goal_stalled", "Resume and pivot") => Some((GoalStatus::Stalled, GoalStatus::Active)),
+        ("goal_stalled", "Archive goal") => Some((GoalStatus::Stalled, GoalStatus::Archived)),
+        ("goal_regression", "Pause goal") => Some((GoalStatus::Active, GoalStatus::Paused)),
+        _ => None,
+    }
 }
 
 /// Returns `true` when `goal` has met its target (numeric bound reached, or non-empty checklist all done).

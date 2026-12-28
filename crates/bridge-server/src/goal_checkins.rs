@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
+#[cfg(test)]
+use bridge_core::resolve_goal_decision_transition;
 use bridge_core::{
     AgentDispatchSettings, AgentPresence, AgentRole, ApprovalKind, ApprovalOptionInput,
     ApprovalOptionSpec, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, CreateApproval,
@@ -24,7 +26,7 @@ use bridge_core::{
     GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, Goal, GoalCheckin,
     GoalCheckinCadence, GoalCheckinStatus, GoalCheckinTrigger, GoalEvidence, GoalEvidenceSource,
     GoalKind, GoalLinkKind, GoalStatus, GoalStopReason, HubEvent, ItemFilter, ItemKind, ItemStatus,
-    MessageSource, Milestone, PostMessage, ProjectDispatchSettings, SYSTEM_AUTHOR_ID, UpdateGoal,
+    MessageSource, Milestone, PostMessage, ProjectDispatchSettings, SYSTEM_AUTHOR_ID,
     VerificationFilter, VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired,
     model_family, now_utc, parse_metric_from_log, parse_timestamp, start_of_utc_day,
     thread_channel, utc_date_key,
@@ -39,6 +41,7 @@ use crate::verify::resolve_default_branch_sha;
 
 const CHECKIN_TICK_INTERVAL: Duration = Duration::from_secs(60);
 const ORPHAN_PENDING_NO_RUN_SECS: i64 = 60;
+const UNPOSTED_RETRY_MIN_AGE_SECS: u64 = 60;
 const FALLBACK_CHANNEL: &str = "general";
 const MAX_HYPOTHESES_IN_ROUND: usize = 8;
 const MAX_LINKED_ITEMS_IN_ROUND: usize = 12;
@@ -310,10 +313,15 @@ async fn sweep_pending_checkins(state: &AppState) {
         }
     }
     retry_unposted_finalized_checkins(state).await;
+    reconcile_pending_goal_decisions(state).await;
 }
 
 async fn retry_unposted_finalized_checkins(state: &AppState) {
-    let Ok(unposted) = state.store.list_unposted_finalized_goal_checkins().await else {
+    let Ok(unposted) = state
+        .store
+        .list_unposted_finalized_goal_checkins(UNPOSTED_RETRY_MIN_AGE_SECS)
+        .await
+    else {
         return;
     };
     for checkin in unposted {
@@ -331,6 +339,25 @@ async fn retry_unposted_finalized_checkins(state: &AppState) {
             None
         };
         let _ = post_checkin_round_and_decisions(state, &checkin, &goal, fresh_ev.as_ref()).await;
+    }
+}
+
+async fn reconcile_pending_goal_decisions(state: &AppState) {
+    let Ok(approval_ids) = state.store.list_unapplied_goal_checkin_decisions().await else {
+        return;
+    };
+    for approval_id in approval_ids {
+        reconcile_goal_decision(state, &approval_id).await;
+    }
+}
+
+async fn reconcile_goal_decision(state: &AppState, approval_id: &str) {
+    if let Err(err) = state.store.apply_goal_checkin_decision(approval_id).await {
+        warn!(
+            approval = %approval_id,
+            error = %err,
+            "failed to apply goal decision card choice"
+        );
     }
 }
 
@@ -984,91 +1011,122 @@ async fn maybe_followup_on_merge(state: &AppState, goal: &Goal, finalized: &Goal
     }
 }
 
+async fn select_round_mentions(
+    state: &AppState,
+    checkin: &GoalCheckin,
+    goal: &Goal,
+    primary_channel: &str,
+    paused: bool,
+) -> Vec<String> {
+    if primary_channel == FALLBACK_CHANNEL
+        || checkin.status != GoalCheckinStatus::Completed
+        || paused
+        || checkin.turns_used_today >= checkin.daily_turn_budget
+    {
+        return Vec::new();
+    }
+    let agents = state.store.list_agents().await.unwrap_or_default();
+    let agent_settings = state
+        .store
+        .list_agent_dispatch_settings()
+        .await
+        .unwrap_or_default();
+    let project_settings = state
+        .store
+        .list_project_dispatch_settings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.project_slug.eq_ignore_ascii_case(&goal.project_slug));
+    select_checkin_agents_for_project(
+        &agents,
+        &goal.project_slug,
+        &agent_settings,
+        project_settings.as_ref(),
+    )
+}
+
 async fn post_checkin_round_message(
     state: &AppState,
     checkin: &GoalCheckin,
     goal: &Goal,
     fresh_evidence: Option<&GoalEvidence>,
+    attached_thread_id: Option<&str>,
     primary_channel: &str,
-) -> (Option<i64>, String) {
+) -> (Option<GoalCheckin>, String) {
     let prev_completed_at = find_previous_completed_at(state, &goal.id, &checkin.id).await;
     let hypotheses = load_recent_hypotheses(state, &goal.id, prev_completed_at.as_deref()).await;
     let (linked_items, linked_milestones) = load_linked_entities(state, goal).await;
     let paused = is_dispatch_paused(state).await;
+    let thread_mentions =
+        select_round_mentions(state, checkin, goal, primary_channel, paused).await;
 
-    let mentions = if checkin.status == GoalCheckinStatus::Completed
-        && !paused
-        && checkin.turns_used_today < checkin.daily_turn_budget
-    {
-        let agents = state.store.list_agents().await.unwrap_or_default();
-        let agent_settings = state
-            .store
-            .list_agent_dispatch_settings()
-            .await
-            .unwrap_or_default();
-        let project_settings = state
-            .store
-            .list_project_dispatch_settings()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|p| p.project_slug.eq_ignore_ascii_case(&goal.project_slug));
-        select_checkin_agents_for_project(
-            &agents,
-            &goal.project_slug,
-            &agent_settings,
-            project_settings.as_ref(),
-        )
-    } else {
-        Vec::new()
-    };
-
-    let body = render_checkin_message(
-        goal,
-        checkin,
-        fresh_evidence,
-        &hypotheses,
-        &linked_items,
-        &linked_milestones,
-        &mentions,
-        paused,
-    );
     let external_ref = Some(format!(
         "{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}{}:round-{}",
         goal.id, checkin.round_number
     ));
-    let make_msg = |channel: String| PostMessage {
-        project_slug: goal.project_slug.clone(),
-        channel,
-        author_id: SYSTEM_AUTHOR_ID.to_string(),
-        author_display: Some("Bridge Goal Check-in".to_string()),
-        author_role: Some(AgentRole::Agent),
-        body: body.clone(),
-        mentions: mentions.clone(),
-        source: MessageSource::System,
-        external_ref: external_ref.clone(),
+    let make_msg = |channel: &str, channel_mentions: &[String]| {
+        let mut body = render_checkin_message(
+            goal,
+            checkin,
+            fresh_evidence,
+            &hypotheses,
+            &linked_items,
+            &linked_milestones,
+            channel_mentions,
+            paused,
+        );
+        if channel == FALLBACK_CHANNEL && checkin.stop_reason.is_none() && !paused {
+            body.push_str(
+                "\n\n**Round note:** Posted to fallback #general because the goal check-in thread is unavailable or locked; no agents woken so turns stay within the goal's daily budget.",
+            );
+        }
+        PostMessage {
+            project_slug: goal.project_slug.clone(),
+            channel: channel.to_string(),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge Goal Check-in".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body,
+            mentions: channel_mentions.to_vec(),
+            source: MessageSource::System,
+            external_ref: external_ref.clone(),
+        }
     };
 
+    let primary_mentions: &[String] = if primary_channel == FALLBACK_CHANNEL {
+        &[]
+    } else {
+        &thread_mentions
+    };
     match state
         .store
-        .post_message(make_msg(primary_channel.to_string()))
+        .post_goal_checkin_message(
+            &checkin.id,
+            attached_thread_id,
+            make_msg(primary_channel, primary_mentions),
+        )
         .await
     {
-        Ok(msg) => (Some(msg.seq), primary_channel.to_string()),
+        Ok((_msg, updated)) => (Some(updated), primary_channel.to_string()),
         Err(err) if primary_channel != FALLBACK_CHANNEL => {
             warn!(
                 goal = %goal.id,
                 round = checkin.round_number,
                 channel = %primary_channel,
                 error = %err,
-                "failed to post goal check-in round to thread; retrying on #general"
+                "failed to post goal check-in round to thread; retrying on #general without agent mentions"
             );
             match state
                 .store
-                .post_message(make_msg(FALLBACK_CHANNEL.to_string()))
+                .post_goal_checkin_message(
+                    &checkin.id,
+                    attached_thread_id,
+                    make_msg(FALLBACK_CHANNEL, &[]),
+                )
                 .await
             {
-                Ok(msg) => (Some(msg.seq), FALLBACK_CHANNEL.to_string()),
+                Ok((_msg, updated)) => (Some(updated), FALLBACK_CHANNEL.to_string()),
                 Err(fb_err) => {
                     warn!(
                         goal = %goal.id,
@@ -1122,35 +1180,42 @@ async fn post_checkin_round_and_decisions(
         }
     };
 
-    let (posted_seq, card_channel) = if checkin.message_seq.is_some() {
-        (None, primary_channel)
+    let mut updated = checkin.clone();
+    let card_channel = if updated.message_seq.is_some() {
+        primary_channel
     } else {
-        post_checkin_round_message(state, checkin, goal, fresh_evidence, &primary_channel).await
+        let (after_post, ch) = post_checkin_round_message(
+            state,
+            &updated,
+            goal,
+            fresh_evidence,
+            attached_thread_id.as_deref(),
+            &primary_channel,
+        )
+        .await;
+        if let Some(c) = after_post {
+            updated = c;
+        }
+        ch
     };
 
-    let decision_id = if checkin.decision_id.is_some() {
-        None
-    } else {
-        maybe_create_decision_card(state, goal, checkin, &card_channel).await
-    };
-
-    if attached_thread_id.is_none() && posted_seq.is_none() && decision_id.is_none() {
-        return checkin.clone();
+    if updated.thread_id.is_none()
+        && let Some(ref tid) = attached_thread_id
+        && let Ok(c) = state
+            .store
+            .attach_goal_checkin_message(&updated.id, Some(tid.as_str()), None, None)
+            .await
+    {
+        updated = c;
     }
 
-    state
-        .store
-        .attach_goal_checkin_message(
-            &checkin.id,
-            attached_thread_id.as_deref(),
-            posted_seq,
-            decision_id,
-        )
-        .await
-        .unwrap_or_else(|err| {
-            warn!(checkin = %checkin.id, error = %err, "failed to attach check-in message seq");
-            checkin.clone()
-        })
+    if updated.decision_id.is_none()
+        && let Some(did) = maybe_create_decision_card(state, goal, &updated, &card_channel).await
+    {
+        updated.decision_id = Some(did);
+    }
+
+    updated
 }
 
 struct DecisionSpec {
@@ -1261,89 +1326,11 @@ fn build_decision_spec(goal: &Goal, checkin: &GoalCheckin) -> Option<DecisionSpe
     None
 }
 
-/// Maps a hub-created goal decision card choice to `(expected_current_status, next_status)`.
-#[must_use]
-pub(crate) fn resolve_goal_decision_transition(
-    action_kind: &str,
-    selected_option: &str,
-) -> Option<(GoalStatus, GoalStatus)> {
-    match (action_kind, selected_option.trim()) {
-        ("goal_met_signoff", "Mark met") => Some((GoalStatus::Paused, GoalStatus::Met)),
-        ("goal_met_signoff", "Resume goal") => Some((GoalStatus::Paused, GoalStatus::Active)),
-        ("goal_stalled", "Resume and pivot") => Some((GoalStatus::Stalled, GoalStatus::Active)),
-        ("goal_stalled", "Archive goal") => Some((GoalStatus::Stalled, GoalStatus::Archived)),
-        ("goal_regression", "Pause goal") => Some((GoalStatus::Active, GoalStatus::Paused)),
-        _ => None,
-    }
-}
-
 async fn apply_goal_decision(state: &AppState, approval: &ApprovalRequest) {
-    if approval.requester_id != SYSTEM_AUTHOR_ID || approval.selected_options.len() != 1 {
+    if approval.requester_id != SYSTEM_AUTHOR_ID {
         return;
     }
-    let Some(decided_by) = approval
-        .decided_by
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    let Some((expected_status, next_status)) =
-        resolve_goal_decision_transition(&approval.action_kind, &approval.selected_options[0])
-    else {
-        return;
-    };
-    let Some(goal_id) = approval
-        .target
-        .strip_prefix("goal:")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    let Ok(Some(goal)) = state.store.get_goal(goal_id).await else {
-        return;
-    };
-    if !goal
-        .project_slug
-        .eq_ignore_ascii_case(&approval.project_slug)
-        || goal.status != expected_status
-    {
-        return;
-    }
-    let linked_card = state
-        .store
-        .list_goal_checkins(&goal.id, 100)
-        .await
-        .is_ok_and(|rows| {
-            rows.iter()
-                .any(|c| c.decision_id.as_deref() == Some(approval.id.as_str()))
-        });
-    if !linked_card {
-        return;
-    }
-    if let Err(err) = state
-        .store
-        .update_goal(
-            &goal.id,
-            UpdateGoal {
-                status: Some(next_status),
-                ..Default::default()
-            },
-            decided_by,
-            true,
-        )
-        .await
-    {
-        warn!(
-            goal = %goal.id,
-            approval = %approval.id,
-            choice = %approval.selected_options[0],
-            error = %err,
-            "failed to apply goal decision card choice"
-        );
-    }
+    reconcile_goal_decision(state, &approval.id).await;
 }
 
 async fn maybe_create_decision_card(
@@ -1371,25 +1358,30 @@ async fn maybe_create_decision_card(
         ttl_secs: Some(DECISION_TTL_SECS),
         post_message,
         source: MessageSource::System,
+        session_run_id: None,
     };
 
-    if let Ok(card) = state.store.create_approval(make_req(channel, true)).await {
-        return Some(card.id);
+    if let Ok(card_id) = state
+        .store
+        .ensure_goal_checkin_decision_card(&checkin.id, make_req(channel, true))
+        .await
+    {
+        return Some(card_id);
     }
     if channel != FALLBACK_CHANNEL
-        && let Ok(card) = state
+        && let Ok(card_id) = state
             .store
-            .create_approval(make_req(FALLBACK_CHANNEL, true))
+            .ensure_goal_checkin_decision_card(&checkin.id, make_req(FALLBACK_CHANNEL, true))
             .await
     {
-        return Some(card.id);
+        return Some(card_id);
     }
     match state
         .store
-        .create_approval(make_req(FALLBACK_CHANNEL, false))
+        .ensure_goal_checkin_decision_card(&checkin.id, make_req(FALLBACK_CHANNEL, false))
         .await
     {
-        Ok(card) => Some(card.id),
+        Ok(card_id) => Some(card_id),
         Err(err) => {
             warn!(goal = %goal.id, action_kind = spec.action_kind, error = %err, "failed to create goal decision card");
             None
@@ -1967,7 +1959,7 @@ async fn is_dispatch_paused(state: &AppState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
 
     use super::*;
     use bridge_core::GoalDirection;
@@ -2270,6 +2262,7 @@ mod tests {
             regressed: false,
             stop_reason: Some(GoalStopReason::FlatStreak),
             decision_id: None,
+            decision_applied_at: None,
             summary: "No improvement".to_string(),
             created_at: String::new(),
             completed_at: None,
@@ -2305,5 +2298,603 @@ mod tests {
         assert!(!rendered.contains("@all"));
         assert!(!rendered.contains("@opus-mac"));
         assert!(rendered.contains("No agents woken"));
+    }
+
+    struct TempGitRepo(std::path::PathBuf);
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn make_temp_repo(tag: &str, metric_line: &str) -> TempGitRepo {
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-goal-checkin-unit-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = TempGitRepo(dir.canonicalize().unwrap());
+        run_git(&repo.0, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(repo.0.join("metric.txt"), format!("{metric_line}\n")).unwrap();
+        run_git(&repo.0, &["add", "metric.txt"]);
+        run_git(&repo.0, &["commit", "--quiet", "-m", "init"]);
+        repo
+    }
+
+    async fn spawn_in_process_state(
+        repo: &std::path::Path,
+        start_worker: bool,
+    ) -> (
+        AppState,
+        watch::Sender<bool>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        use crate::{
+            AuthConfig, BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks,
+            GitHubBridgeStatus,
+        };
+        use bridge_connectors::{CommandRunner, GitHubBridge, SystemGhRunner};
+        use bridge_core::{BridgeStore, ProjectDispatchSettingsPatch, UpsertProject, VerifySuite};
+        use bridge_store::SqliteStore;
+        use std::sync::Arc;
+
+        let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let gh_bridge = Arc::new(GitHubBridge::new(
+            Arc::clone(&store),
+            Arc::new(SystemGhRunner) as Arc<dyn CommandRunner>,
+        ));
+        let bridges = BridgeRuntimeStatus::new(
+            GitHubBridgeStatus {
+                enabled: false,
+                connected: false,
+                repo: None,
+                last_sync_at: None,
+                error: None,
+            },
+            DiscordBridgeStatus::default(),
+        );
+        let hooks = Arc::new(GitHubBridgeHooks::new(
+            Arc::clone(&store),
+            gh_bridge,
+            None,
+            bridges.clone(),
+        ));
+        let state = AppState::new(
+            Arc::clone(&store),
+            hooks,
+            AuthConfig::fail_closed(),
+            bridges,
+            "http://127.0.0.1:0".to_string(),
+        );
+        store
+            .upsert_project(UpsertProject {
+                slug: "bridge".into(),
+                name: "Bridge".into(),
+                repo: None,
+                default_branch: Some("main".into()),
+                goal: None,
+                codepaths: Some(vec![repo.display().to_string()]),
+                conventions: None,
+                discord_channel_id: None,
+                discord_webhook_url: None,
+            })
+            .await
+            .unwrap();
+        store
+            .patch_project_dispatch_settings(
+                "bridge",
+                ProjectDispatchSettingsPatch {
+                    enabled: Some(Some(true)),
+                    verify_suites: Some(Some(vec![VerifySuite {
+                        name: "bench".into(),
+                        command: vec!["cat".into(), "metric.txt".into()],
+                        timeout_secs: Some(15),
+                        required: false,
+                        paths: Vec::new(),
+                        env: BTreeMap::new(),
+                        link_paths: Vec::new(),
+                        npm_dirs: Vec::new(),
+                    }])),
+                    ..Default::default()
+                },
+                "zane",
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = watch::channel(false);
+        let handle = if start_worker {
+            let ws = state.clone();
+            Some(tokio::spawn(async move {
+                run_goal_checkin_worker(ws, rx).await;
+            }))
+        } else {
+            None
+        };
+        (state, tx, handle)
+    }
+
+    async fn wait_checkin_done(state: &AppState, goal_id: &str, checkin_id: &str) -> GoalCheckin {
+        for _ in 0..200 {
+            if let Some(c) = state
+                .store
+                .list_goal_checkins(goal_id, 20)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == checkin_id)
+                && c.status != GoalCheckinStatus::AwaitingMeasurement
+            {
+                let needs_card = c.stop_reason.is_some() || c.regressed;
+                if c.message_seq.is_some() && (!needs_card || c.decision_id.is_some()) {
+                    return c;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out waiting for check-in {checkin_id}");
+    }
+
+    async fn create_active_numeric_goal(state: &AppState, target: f64) -> Goal {
+        state
+            .store
+            .create_goal(bridge_core::CreateGoal {
+                project_slug: "bridge".into(),
+                title: "Perf target".into(),
+                statement: String::new(),
+                kind: GoalKind::Numeric,
+                status: Some(GoalStatus::Active),
+                metric_name: Some("p95 latency".into()),
+                metric_unit: Some("ms".into()),
+                direction: Some(GoalDirection::Lower),
+                verify_suite: Some("bench".into()),
+                baseline_value: None,
+                target_value: Some(target),
+                checklist: Vec::new(),
+                daily_turn_budget: Some(10),
+                checkin_cadence: Some(GoalCheckinCadence::Manual),
+                stop_after_flat_checkins: Some(3),
+                thread_id: None,
+                created_by: "zane".into(),
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn worker_blocks_stale_signoff_target_changed_and_older_regression_cards() {
+        let repo = make_temp_repo("stale", "BRIDGE_METRIC: 5 ms");
+        let (state, tx, handle) = spawn_in_process_state(&repo.0, true).await;
+        let goal = create_active_numeric_goal(&state, 10.0).await;
+
+        // Exact repro: 10ms target -> round 1 5ms pauses & opens sign-off card1.
+        let (c1, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        let c1 = wait_checkin_done(&state, &goal.id, &c1.id).await;
+        let card1 = c1.decision_id.clone().unwrap();
+        assert_eq!(
+            state
+                .store
+                .get_goal(&goal.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            GoalStatus::Paused
+        );
+
+        // Resume in Goals -> card1 is cancelled; round 2 measures 900ms; pause again.
+        state
+            .store
+            .update_goal(
+                &goal.id,
+                bridge_core::UpdateGoal {
+                    status: Some(GoalStatus::Active),
+                    ..Default::default()
+                },
+                "zane",
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .get_approval(&card1)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Cancelled
+        );
+
+        std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 900 ms\n").unwrap();
+        run_git(&repo.0, &["commit", "--quiet", "-am", "900ms"]);
+        let (c2, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        wait_checkin_done(&state, &goal.id, &c2.id).await;
+        state
+            .store
+            .update_goal(
+                &goal.id,
+                bridge_core::UpdateGoal {
+                    status: Some(GoalStatus::Paused),
+                    ..Default::default()
+                },
+                "zane",
+                true,
+            )
+            .await
+            .unwrap();
+        let err = state
+            .store
+            .decide_approval(bridge_core::DecideApproval {
+                approval_id: card1.clone(),
+                decision: "Mark met".into(),
+                selected_options: vec!["Mark met".into()],
+                other_text: None,
+                note: None,
+                decided_by: "zane".into(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Conflict(_)));
+        let g = state.store.get_goal(&goal.id).await.unwrap().unwrap();
+        assert_eq!(g.status, GoalStatus::Paused);
+        assert_eq!(g.current_value, Some(900.0));
+
+        // Tighten target while paused -> Mark met must re-check goal_target_met.
+        state
+            .store
+            .update_goal(
+                &goal.id,
+                bridge_core::UpdateGoal {
+                    status: Some(GoalStatus::Active),
+                    ..Default::default()
+                },
+                "zane",
+                true,
+            )
+            .await
+            .unwrap();
+        std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 5 ms\n").unwrap();
+        run_git(&repo.0, &["commit", "--quiet", "-am", "5ms"]);
+        let (c3, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        let c3 = wait_checkin_done(&state, &goal.id, &c3.id).await;
+        let card3 = c3.decision_id.clone().unwrap();
+        state
+            .store
+            .update_goal(
+                &goal.id,
+                bridge_core::UpdateGoal {
+                    target_value: Some(2.0),
+                    ..Default::default()
+                },
+                "zane",
+                true,
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .decide_approval(bridge_core::DecideApproval {
+                approval_id: card3.clone(),
+                decision: "Mark met".into(),
+                selected_options: vec!["Mark met".into()],
+                other_text: None,
+                note: None,
+                decided_by: "zane".into(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            })
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if state
+                .store
+                .list_goal_checkins(&goal.id, 10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c.decision_id.as_deref() == Some(&card3) && c.decision_applied_at.is_some()
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            state
+                .store
+                .get_goal(&goal.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            GoalStatus::Paused
+        );
+
+        // Newer regression card cancels older regression card; older card after newer round is ignored.
+        state
+            .store
+            .update_goal(
+                &goal.id,
+                bridge_core::UpdateGoal {
+                    status: Some(GoalStatus::Active),
+                    ..Default::default()
+                },
+                "zane",
+                true,
+            )
+            .await
+            .unwrap();
+        std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 50 ms\n").unwrap();
+        run_git(&repo.0, &["commit", "--quiet", "-am", "50ms"]);
+        let (c4, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        let c4 = wait_checkin_done(&state, &goal.id, &c4.id).await;
+        let card4 = c4.decision_id.clone().unwrap();
+
+        std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 120 ms\n").unwrap();
+        run_git(&repo.0, &["commit", "--quiet", "-am", "120ms"]);
+        let (c5, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        let c5 = wait_checkin_done(&state, &goal.id, &c5.id).await;
+        let card5 = c5.decision_id.clone().unwrap();
+        assert_eq!(
+            state
+                .store
+                .get_approval(&card4)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Cancelled
+        );
+
+        std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 40 ms\n").unwrap();
+        run_git(&repo.0, &["commit", "--quiet", "-am", "40ms"]);
+        let (c6, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        wait_checkin_done(&state, &goal.id, &c6.id).await;
+        state
+            .store
+            .decide_approval(bridge_core::DecideApproval {
+                approval_id: card5.clone(),
+                decision: "Pause goal".into(),
+                selected_options: vec!["Pause goal".into()],
+                other_text: None,
+                note: None,
+                decided_by: "zane".into(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            })
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if state
+                .store
+                .list_goal_checkins(&goal.id, 10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c.decision_id.as_deref() == Some(&card5) && c.decision_applied_at.is_some()
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            state
+                .store
+                .get_goal(&goal.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            GoalStatus::Active
+        );
+
+        let _ = tx.send(true);
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_reconciles_missed_decision_and_fallback_omits_mentions_and_prefix_reserved() {
+        let repo = make_temp_repo("sweep-fb", "BRIDGE_METRIC: 100 ms");
+        // No live worker running during the first phase -> tests sweep reconciliation directly.
+        let (state, tx, _) = spawn_in_process_state(&repo.0, false).await;
+
+        for (id, model) in [
+            ("opus-mac", "claude-opus-5.6"),
+            ("neon-mac", "gemini-neon-high"),
+        ] {
+            state
+                .store
+                .register_agent(bridge_core::RegisterAgent {
+                    agent_id: id.into(),
+                    display_name: id.into(),
+                    model: model.into(),
+                    environment: "mac".into(),
+                    capabilities: Vec::new(),
+                    avatar_url: None,
+                })
+                .await
+                .unwrap();
+            state
+                .store
+                .upsert_agent_dispatch_settings(
+                    AgentDispatchSettings {
+                        agent_id: id.into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                    "zane",
+                )
+                .await
+                .unwrap();
+        }
+
+        let goal = create_active_numeric_goal(&state, 10.0).await;
+        let reserved = format!("{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}{}:round-1", goal.id);
+        let err = state
+            .store
+            .post_message(PostMessage {
+                project_slug: "bridge".into(),
+                channel: "general".into(),
+                author_id: "neon-mac".into(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "squat".into(),
+                mentions: Vec::new(),
+                source: MessageSource::Mcp,
+                external_ref: Some(reserved.clone()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::InvalidInput(_)));
+
+        // Start live worker for round 1 (unlocked thread -> mentions both) and round 2 (locked -> #general, 0 mentions).
+        let ws = state.clone();
+        let rx = tx.subscribe();
+        let worker = tokio::spawn(async move {
+            run_goal_checkin_worker(ws, rx).await;
+        });
+
+        let (c1, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        let c1 = wait_checkin_done(&state, &goal.id, &c1.id).await;
+        let tid = c1.thread_id.clone().unwrap();
+        let t_msgs = state
+            .store
+            .read_messages(bridge_core::ReadMessagesFilter {
+                project_slug: Some("bridge".into()),
+                channel: Some(thread_channel(&tid)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(t_msgs.len(), 1);
+        assert_eq!(t_msgs[0].external_ref.as_deref(), Some(reserved.as_str()));
+        assert_ne!(t_msgs[0].mentions, Vec::<String>::new());
+
+        state
+            .store
+            .update_thread(
+                &tid,
+                bridge_core::UpdateThread {
+                    locked: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 80 ms\n").unwrap();
+        run_git(&repo.0, &["commit", "--quiet", "-am", "80ms"]);
+        let (c2, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        let c2 = wait_checkin_done(&state, &goal.id, &c2.id).await;
+        let gen_msgs = state
+            .store
+            .read_messages(bridge_core::ReadMessagesFilter {
+                project_slug: Some("bridge".into()),
+                channel: Some("general".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let fb = gen_msgs
+            .iter()
+            .find(|m| Some(m.seq) == c2.message_seq)
+            .unwrap();
+        assert_eq!(fb.mentions, Vec::<String>::new());
+        assert!(!fb.body.contains("@opus-mac") && !fb.body.contains("@neon-mac"));
+
+        // Meet target on round 3 -> stop worker BEFORE deciding -> sweep_pending_checkins recovers!
+        std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 5 ms\n").unwrap();
+        run_git(&repo.0, &["commit", "--quiet", "-am", "5ms"]);
+        let (c3, _) = trigger_goal_checkin_now(&state, &goal.id, "zane")
+            .await
+            .unwrap();
+        let c3 = wait_checkin_done(&state, &goal.id, &c3.id).await;
+        let card3 = c3.decision_id.clone().unwrap();
+
+        let _ = tx.send(true);
+        let _ = worker.await;
+
+        state
+            .store
+            .decide_approval(bridge_core::DecideApproval {
+                approval_id: card3,
+                decision: "Mark met".into(),
+                selected_options: vec!["Mark met".into()],
+                other_text: None,
+                note: None,
+                decided_by: "zane".into(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .get_goal(&goal.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            GoalStatus::Paused
+        );
+
+        sweep_pending_checkins(&state).await;
+        assert_eq!(
+            state
+                .store
+                .get_goal(&goal.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            GoalStatus::Met
+        );
     }
 }

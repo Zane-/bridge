@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bridge_core::{
-    AgentRole, CreateThread, DispatchRouteFilter, MessageSource, PermissionProfile, PostMessage,
-    SessionState, UpsertProject,
+    AgentRole, CreateThread, CreateToken, DispatchRouteFilter, MessageSource, Origin,
+    PermissionProfile, PostMessage, SessionState, UpsertProject,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, DispatchConfig, DispatcherRunner, DriverRuntime, MockDriver,
@@ -519,6 +519,86 @@ async fn lead_agent_alone_triages_all_only_messages() -> Result<()> {
     runner.run(once).await?;
     assert_eq!(neon.recorded_calls().len(), 1);
     assert!(!neon.recorded_calls()[0].prompt.contains("[LEAD TRIAGE]"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_coalesced_turn_is_recorded_with_everyone_in_the_batch() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+    let sam = server.store.create_member("Sam").await?;
+    server
+        .store
+        .create_member_token(
+            &sam.id,
+            CreateToken {
+                name: "Sam".to_string(),
+                agent_id: "sam".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+
+    let mock = Arc::new(MockDriver::new(true));
+    mock.set_delay(Some(std::time::Duration::from_millis(80)));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        make_test_config(&server.base_url, 6),
+        &admin_tok,
+        &agent_tokens,
+        &drivers,
+        false,
+    )?;
+
+    // The owner's first message starts a turn; the other two wait behind it as one batch.
+    let mut seqs = Vec::new();
+    for (author, role) in [
+        ("zane", AgentRole::Admin),
+        ("sam", AgentRole::Agent),
+        ("zane", AgentRole::Admin),
+    ] {
+        let message = server
+            .store
+            .post_message(PostMessage {
+                project_slug: "penny".to_string(),
+                channel: "general".to_string(),
+                author_id: author.to_string(),
+                author_display: None,
+                author_role: Some(role),
+                body: "@opus-mac go".to_string(),
+                mentions: vec!["opus-mac".to_string()],
+                source: MessageSource::Web,
+                external_ref: None,
+            })
+            .await?;
+        seqs.push(message.seq);
+    }
+
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(0),
+        })
+        .await?;
+
+    let runs = server.store.list_dispatch_runs(None, None, 10).await?;
+    let origin_of = |seq: i64| {
+        runs.iter()
+            .find(|run| run.trigger_seq == seq)
+            .and_then(|run| run.origin.clone())
+    };
+    assert_eq!(runs.len(), 2);
+    assert_eq!(origin_of(seqs[0]), Some(Origin::owner()));
+    assert_eq!(origin_of(seqs[2]), Some(Origin::member(sam.id)));
     Ok(())
 }
 

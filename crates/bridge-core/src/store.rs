@@ -625,6 +625,10 @@ pub struct ClaimDispatch {
     /// Verified author role of the trigger.
     #[serde(default)]
     pub trigger_author_role: Option<AgentRole>,
+    /// Earlier triggering messages that were folded into this turn. Each one can only lower the
+    /// run's [`crate::Origin`].
+    #[serde(default)]
+    pub coalesced_seqs: Vec<i64>,
     /// Worker process identifier claiming this turn.
     pub worker_id: String,
     /// When `true`, forces rotating the underlying `session_id` before starting this turn.
@@ -783,6 +787,9 @@ pub struct CreateApproval {
     /// Originating transport for the linked request message.
     #[serde(default = "default_approval_source")]
     pub source: MessageSource,
+    /// The run a dispatched session named when raising the card. Never read from a request body.
+    #[serde(skip)]
+    pub session_run_id: Option<String>,
 }
 
 /// Deserializes a field so that "absent" (`None`) and explicit `null` (`Some(None)`) differ.
@@ -1222,6 +1229,23 @@ pub trait BridgeStore: Send + Sync {
 
     /// Appends a message to a channel and broadcasts [`HubEvent::MessagePosted`].
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message>;
+
+    /// Like [`BridgeStore::post_message`], for a dispatched session that named the run it is
+    /// serving, so the message takes that run's [`crate::Origin`].
+    async fn post_session_message(
+        &self,
+        input: PostMessage,
+        run_id: &str,
+    ) -> BridgeResult<Message> {
+        let _ = run_id;
+        self.post_message(input).await
+    }
+
+    /// Whom message `seq` started from. `None` when that isn't on record.
+    async fn message_origin(&self, seq: i64) -> BridgeResult<Option<crate::Origin>> {
+        let _ = seq;
+        Ok(None)
+    }
 
     /// Reads messages matching `filter` in ascending `seq` order.
     async fn read_messages(&self, filter: ReadMessagesFilter) -> BridgeResult<Vec<Message>>;
@@ -2272,10 +2296,62 @@ pub trait BridgeStore: Send + Sync {
 
     /// Lists finalized (`completed`/`stopped`) check-in rounds that still need their round
     /// message posted (`message_seq IS NULL`) or their stop/regression decision card created
-    /// (`decision_id IS NULL`), so background sweeps recover cleanly after transient failures or
-    /// hub restarts.
-    async fn list_unposted_finalized_goal_checkins(&self) -> BridgeResult<Vec<crate::GoalCheckin>> {
+    /// (`decision_id IS NULL`), optionally skipping rounds finalized within the last
+    /// `min_age_secs` seconds so background sweeps do not race in-flight posting.
+    async fn list_unposted_finalized_goal_checkins(
+        &self,
+        min_age_secs: u64,
+    ) -> BridgeResult<Vec<crate::GoalCheckin>> {
+        let _ = min_age_secs;
         Ok(Vec::new())
+    }
+
+    /// Hub-internal posting of a structured `goal-checkin:` round message, atomically inserting
+    /// (or deduplicating) the message and attaching `thread_id`/`message_seq` to `checkin_id`.
+    async fn post_goal_checkin_message(
+        &self,
+        checkin_id: &str,
+        thread_id: Option<&str>,
+        input: PostMessage,
+    ) -> BridgeResult<(Message, crate::GoalCheckin)> {
+        let _ = (checkin_id, thread_id, input);
+        Err(crate::BridgeError::Storage(
+            "post_goal_checkin_message is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Atomically creates a hub decision card for `checkin_id` and records `decision_id` only
+    /// when `goal_checkins.decision_id IS NULL`, cancelling any older pending hub decision cards
+    /// for the same goal. Returns the existing `decision_id` without creating a duplicate if one
+    /// is already attached.
+    async fn ensure_goal_checkin_decision_card(
+        &self,
+        checkin_id: &str,
+        input: CreateApproval,
+    ) -> BridgeResult<String> {
+        let _ = (checkin_id, input);
+        Err(crate::BridgeError::Storage(
+            "ensure_goal_checkin_decision_card is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists approval IDs of decided hub-created goal decision cards linked to `goal_checkins`
+    /// that have not yet been reconciled (`decision_applied_at IS NULL`).
+    async fn list_unapplied_goal_checkin_decisions(&self) -> BridgeResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically validates and reconciles a decided hub-created goal decision card once,
+    /// transitioning the goal only when the card belongs to its latest finalized round after
+    /// `checkin_reset_round` (and re-checking `goal_target_met` for `"Mark met"`), cancelling
+    /// any remaining pending goal cards on transition, and stamping `decision_applied_at`.
+    /// Returns `Some(updated_goal)` when the goal's status changed, or `None` otherwise.
+    async fn apply_goal_checkin_decision(
+        &self,
+        approval_id: &str,
+    ) -> BridgeResult<Option<crate::Goal>> {
+        let _ = approval_id;
+        Ok(None)
     }
 
     /// Counts non-retired dispatched turns for `project_slug` whose `scope_key` matches any of

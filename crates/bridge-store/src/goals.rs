@@ -3,16 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
-    AddGoalLink, BridgeError, BridgeResult, CreateGoal, DEFAULT_GOAL_DAILY_TURN_BUDGET,
-    DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalCheckinCadence,
-    GoalChecklistItem, GoalDirection, GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind,
-    GoalLink, GoalLinkKind, GoalStatus, MAX_GOAL_CHECKLIST_ITEMS, MAX_GOAL_CHECKLIST_PROOF_CHARS,
-    MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT,
-    MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS,
-    MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS,
-    MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, UpdateGoal,
-    VerificationState, authorize_goal_update, compute_goal_progress, is_full_commit_sha,
-    now_rfc3339, validate_finite_number, validate_numeric_bounds,
+    AddGoalLink, ApprovalRequest, BridgeError, BridgeResult, CreateGoal,
+    DEFAULT_GOAL_DAILY_TURN_BUDGET, DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_STOP_AFTER_FLAT_CHECKINS,
+    Goal, GoalCheckinCadence, GoalChecklistItem, GoalDirection, GoalEvidence, GoalEvidenceSource,
+    GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus, MAX_GOAL_CHECKLIST_ITEMS,
+    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET,
+    MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS,
+    MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS,
+    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence,
+    UpdateGoal, VerificationState, authorize_goal_update, compute_goal_progress,
+    is_full_commit_sha, now_rfc3339, validate_finite_number, validate_numeric_bounds,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 use uuid::Uuid;
@@ -671,7 +671,7 @@ pub(crate) fn update_goal(
     patch: UpdateGoal,
     audit_actor: &str,
     is_admin: bool,
-) -> BridgeResult<Goal> {
+) -> BridgeResult<(Goal, Vec<ApprovalRequest>)> {
     let id = require_non_empty("goal_id", goal_id)?.to_string();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -714,6 +714,7 @@ pub(crate) fn update_goal(
     )
     .map_err(|err| map_sqlite_err("update goal", &err))?;
 
+    let mut cancelled_cards = Vec::new();
     if old_status != GoalStatus::Active && g.status == GoalStatus::Active {
         tx.execute(
             "UPDATE goals
@@ -725,6 +726,11 @@ pub(crate) fn update_goal(
             params![g.id],
         )
         .map_err(|err| map_sqlite_err("reset goal flat streak round", &err))?;
+        cancelled_cards =
+            crate::approvals::cancel_pending_goal_decision_cards_in_tx(&tx, &g.id, None, &now)?;
+    } else if old_status != g.status && matches!(g.status, GoalStatus::Met | GoalStatus::Archived) {
+        cancelled_cards =
+            crate::approvals::cancel_pending_goal_decision_cards_in_tx(&tx, &g.id, None, &now)?;
     }
 
     if g.kind == GoalKind::Checklist
@@ -753,7 +759,7 @@ pub(crate) fn update_goal(
     refreshed.links = list_goal_links(&tx, &g.id)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_goal tx", &err))?;
-    Ok(refreshed)
+    Ok((refreshed, cancelled_cards))
 }
 
 pub(crate) fn delete_goal(conn: &mut Connection, goal_id: &str) -> BridgeResult<String> {

@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, DEFAULT_MESSAGE_LIMIT,
-    ForumThread, MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource,
-    PostMessage, ReadMessagesFilter, WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339,
-    resolve_mentions_against_agents,
+    ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead,
+    MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, WAKEUP_EXTERNAL_REF_PREFIX,
+    extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -213,6 +213,15 @@ pub(crate) fn insert_message_in_tx(
     tx: &Connection,
     input: PostMessage,
 ) -> BridgeResult<PostedMessageOutcome> {
+    insert_session_message_in_tx(tx, input, None)
+}
+
+/// [`insert_message_in_tx`] for a dispatched session that named the run it is serving.
+pub(crate) fn insert_session_message_in_tx(
+    tx: &Connection,
+    input: PostMessage,
+    session_run_id: Option<&str>,
+) -> BridgeResult<PostedMessageOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let channel = require_non_empty("channel", &input.channel)?.to_string();
     let author_id = require_non_empty("author_id", &input.author_id)?.to_string();
@@ -251,12 +260,15 @@ pub(crate) fn insert_message_in_tx(
         None => lookup_verified_token_role(tx, &author_id)?,
     };
 
+    let origin = crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?;
+    let origin_json = crate::origin::encode(origin.as_ref())?;
+
     let created_at = now_rfc3339();
     tx.execute(
         "INSERT INTO messages (
             project_slug, channel, author_id, author_display, author_role, body,
-            mentions_json, source, external_ref, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            mentions_json, source, external_ref, created_at, origin_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             project_slug,
             channel,
@@ -268,6 +280,7 @@ pub(crate) fn insert_message_in_tx(
             input.source.as_str(),
             external_ref,
             created_at,
+            origin_json,
         ],
     )
     .map_err(|err| map_sqlite_err("insert message", &err))?;
@@ -325,10 +338,11 @@ pub(crate) fn insert_message_in_tx(
 pub(crate) fn post_message(
     conn: &mut Connection,
     input: PostMessage,
+    session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
-    // `wakeup:` and `autoclose:` refs are reserved for hub-generated messages (inserted
-    // in-transaction by `items::update_item` / `wakeups::wake_unblocked_dependents`); a client
-    // squatting on one could otherwise collide with or spoof hub lifecycle transitions.
+    // `wakeup:`, `autoclose:`, and `goal-checkin:` refs are reserved for hub-generated messages
+    // (inserted in-transaction by internal store helpers); a client squatting on one could
+    // otherwise collide with, block, or spoof hub lifecycle transitions.
     if let Some(raw_ref) = input.external_ref.as_deref() {
         let trimmed = raw_ref.trim_start();
         if trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX) {
@@ -341,11 +355,16 @@ pub(crate) fn post_message(
                 "external_ref prefix '{AUTOCLOSE_EXTERNAL_REF_PREFIX}' is reserved for Bridge auto-completion audits"
             )));
         }
+        if trimmed.starts_with(GOAL_CHECKIN_EXTERNAL_REF_PREFIX) {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}' is reserved for Bridge goal check-ins"
+            )));
+        }
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
-    let outcome = insert_message_in_tx(&tx, input)?;
+    let outcome = insert_session_message_in_tx(&tx, input, session_run_id)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
     Ok(outcome)

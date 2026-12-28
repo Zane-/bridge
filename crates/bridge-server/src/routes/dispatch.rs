@@ -341,6 +341,8 @@ pub struct ClaimDispatchRequest {
     pub trigger_author_id: String,
     #[serde(default)]
     pub trigger_author_role: Option<AgentRole>,
+    #[serde(default)]
+    pub coalesced_seqs: Vec<i64>,
     pub worker_id: String,
     #[serde(default)]
     pub force_rotate: bool,
@@ -375,6 +377,7 @@ pub async fn claim_dispatch(
             trigger_source: body.trigger_source,
             trigger_author_id: body.trigger_author_id,
             trigger_author_role: body.trigger_author_role,
+            coalesced_seqs: body.coalesced_seqs,
             worker_id: body.worker_id,
             force_rotate: body.force_rotate,
             streams_events: body.streams_events,

@@ -727,6 +727,7 @@ async fn budget_exhaustion_stops_goal_counting_only_today_non_retired_goal_turns
                 preassigned_session_id: None,
                 force_rotate: false,
                 streams_events: false,
+                coalesced_seqs: Vec::new(),
             })
             .await?;
         if seq == 3 {
@@ -773,6 +774,7 @@ async fn budget_exhaustion_stops_goal_counting_only_today_non_retired_goal_turns
                 preassigned_session_id: None,
                 force_rotate: false,
                 streams_events: false,
+                coalesced_seqs: Vec::new(),
             })
             .await?;
     }
@@ -1265,6 +1267,7 @@ async fn daily_turn_budget_counts_pr_review_turns_and_child_items() -> Result<()
                 preassigned_session_id: None,
                 force_rotate: false,
                 streams_events: false,
+                coalesced_seqs: Vec::new(),
             })
             .await?;
     }
@@ -1318,6 +1321,7 @@ async fn decision_cards_apply_admin_choices_and_ignore_forged_cards() -> Result<
             ttl_secs: Some(3600),
             post_message: false,
             source: MessageSource::Mcp,
+            session_run_id: None,
         })
         .await?;
     let _ = srv
@@ -1377,6 +1381,578 @@ async fn decision_cards_apply_admin_choices_and_ignore_forged_cards() -> Result<
         srv.store.get_goal(&goal.id).await?.unwrap().status,
         GoalStatus::Met,
         "deciding 'Mark met' on goal_met_signoff card must transition goal to Met"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_signoff_and_regression_cards_cannot_act_on_current_goal_state() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (repo, _) = temp_repo("stale-cards", "BRIDGE_METRIC: 5 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+
+    // Target 10 ms (lower is better).
+    let goal = mk_goal(&srv, GoalCheckinCadence::Manual, 3).await?;
+
+    // Part A (exact repro): Round 1 measures 5 ms -> goal pauses and opens sign-off card.
+    let (_, b1) = srv.post_checkin(&goal.id, &admin).await?;
+    let c1 = wait_checkin_finalized(&srv, &goal.id, b1["checkin"]["id"].as_str().unwrap()).await?;
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Paused
+    );
+    let card1_id = c1["decision_id"]
+        .as_str()
+        .expect("round 1 target_met must open sign-off card")
+        .to_string();
+
+    // Leave round 1 card undecided; resume the goal in Goals -> round 1 card is cancelled.
+    srv.store
+        .update_goal(
+            &goal.id,
+            bridge_core::UpdateGoal {
+                status: Some(GoalStatus::Active),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await?;
+    assert_eq!(
+        srv.store.get_approval(&card1_id).await?.unwrap().state,
+        ApprovalState::Cancelled,
+        "resuming a goal must cancel its older pending decision card"
+    );
+
+    // Round 2 measures 900 ms, then admin pauses the goal again.
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 900 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "regressed 900ms"])?;
+    let (_, b2) = srv.post_checkin(&goal.id, &admin).await?;
+    wait_checkin_finalized(&srv, &goal.id, b2["checkin"]["id"].as_str().unwrap()).await?;
+    srv.store
+        .update_goal(
+            &goal.id,
+            bridge_core::UpdateGoal {
+                status: Some(GoalStatus::Paused),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await?;
+
+    // Choosing "Mark met" on the round 1 card must be rejected and leave goal Paused @ 900 ms.
+    let resp = srv
+        .client
+        .post(format!("{}/api/approvals/{card1_id}/decide", srv.base_url))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "decision": "Mark met",
+            "selected_options": ["Mark met"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let g_after_a = srv.store.get_goal(&goal.id).await?.unwrap();
+    assert_eq!(g_after_a.status, GoalStatus::Paused);
+    assert_eq!(g_after_a.current_value, Some(900.0));
+
+    // Part B: Even on the latest round without resuming, tightening target_value so target is
+    // no longer met must stop "Mark met" from transitioning the goal to Met.
+    srv.store
+        .update_goal(
+            &goal.id,
+            bridge_core::UpdateGoal {
+                status: Some(GoalStatus::Active),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await?;
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 5 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "back to 5ms"])?;
+    let (_, b3) = srv.post_checkin(&goal.id, &admin).await?;
+    let c3 = wait_checkin_finalized(&srv, &goal.id, b3["checkin"]["id"].as_str().unwrap()).await?;
+    let card3_id = c3["decision_id"]
+        .as_str()
+        .expect("round 3 target_met must open sign-off card")
+        .to_string();
+    // Tighten target from 10 ms to 2 ms while still Paused -> 5 ms no longer meets target.
+    srv.store
+        .update_goal(
+            &goal.id,
+            bridge_core::UpdateGoal {
+                target_value: Some(2.0),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await?;
+    let resp = srv
+        .client
+        .post(format!("{}/api/approvals/{card3_id}/decide", srv.base_url))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "decision": "Mark met",
+            "selected_options": ["Mark met"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    for _ in 0..50 {
+        let rows = srv.store.list_goal_checkins(&goal.id, 10).await?;
+        if rows.iter().any(|c| {
+            c.decision_id.as_deref() == Some(card3_id.as_str()) && c.decision_applied_at.is_some()
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Paused,
+        "Mark met must re-check goal_target_met and leave unmet goal Paused"
+    );
+
+    // Part C: An older round's pending regression card must NOT act after a newer round finalizes
+    // (even when the goal stayed Active with no resume in between).
+    srv.store
+        .update_goal(
+            &goal.id,
+            bridge_core::UpdateGoal {
+                status: Some(GoalStatus::Active),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await?;
+    // Round 4: 50 ms (regression from 5 ms -> opens `goal_regression` card4, goal stays Active).
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 50 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "50ms"])?;
+    let (_, b4) = srv.post_checkin(&goal.id, &admin).await?;
+    let c4 = wait_checkin_finalized(&srv, &goal.id, b4["checkin"]["id"].as_str().unwrap()).await?;
+    let card4_id = c4["decision_id"]
+        .as_str()
+        .expect("round 4 regression must open goal_regression card")
+        .to_string();
+    // Round 5: 120 ms (regression from 50 ms -> opens card5 and cancels older pending card4).
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 120 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "120ms regressed"])?;
+    let (_, b5) = srv.post_checkin(&goal.id, &admin).await?;
+    let c5 = wait_checkin_finalized(&srv, &goal.id, b5["checkin"]["id"].as_str().unwrap()).await?;
+    let reg_card_id = c5["decision_id"]
+        .as_str()
+        .expect("regression round must open goal_regression card")
+        .to_string();
+    assert_eq!(
+        srv.store.get_approval(&card4_id).await?.unwrap().state,
+        ApprovalState::Cancelled,
+        "opening a newer decision card must cancel older pending cards for the same goal"
+    );
+    // Round 6: 40 ms (improves -> no new card, goal stays Active, round 5 card still Pending).
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 40 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "40ms improved"])?;
+    let (_, b6) = srv.post_checkin(&goal.id, &admin).await?;
+    wait_checkin_finalized(&srv, &goal.id, b6["checkin"]["id"].as_str().unwrap()).await?;
+    assert_eq!(
+        srv.store.get_approval(&reg_card_id).await?.unwrap().state,
+        ApprovalState::Pending
+    );
+
+    // Deciding the outdated round-5 regression card "Pause goal" must NOT pause the Active goal.
+    let resp = srv
+        .client
+        .post(format!(
+            "{}/api/approvals/{reg_card_id}/decide",
+            srv.base_url
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "decision": "Pause goal",
+            "selected_options": ["Pause goal"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    for _ in 0..50 {
+        let rows = srv.store.list_goal_checkins(&goal.id, 10).await?;
+        if rows.iter().any(|c| {
+            c.decision_id.as_deref() == Some(reg_card_id.as_str())
+                && c.decision_applied_at.is_some()
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        srv.store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Active,
+        "outdated regression card from an older round must not pause the goal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unapplied_decided_card_is_reconciled_once_when_live_event_is_missed() -> Result<()> {
+    // Standalone store with NO live background worker -> simulates hub restart / lagged stream.
+    let store = Arc::new(SqliteStore::open_in_memory()?);
+    store
+        .upsert_project(UpsertProject {
+            slug: "bridge".into(),
+            name: "Bridge".into(),
+            repo: None,
+            default_branch: Some("main".into()),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".into(),
+            title: "Checklist target".into(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![bridge_core::GoalChecklistItem {
+                id: "c1".into(),
+                text: "Ship".into(),
+                done: true,
+                proof: None,
+            }],
+            daily_turn_budget: Some(10),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "zane".into(),
+        })
+        .await?;
+
+    let checkin = store
+        .create_goal_checkin(bridge_core::CreateGoalCheckin {
+            goal_id: goal.id.clone(),
+            trigger_kind: bridge_core::GoalCheckinTrigger::Manual,
+            trigger_ref: "manual:recover:1".into(),
+            target_sha: None,
+            verification_run_id: None,
+            expected_command: Vec::new(),
+            turns_used_today: 0,
+            summary: "Checklist done".into(),
+            skip_if_pending: true,
+        })
+        .await?
+        .unwrap();
+    let (finalized, paused_goal, _) = store
+        .finalize_goal_checkin(bridge_core::FinalizeGoalCheckin {
+            checkin_id: checkin.id.clone(),
+            parsed_metric: None,
+            verification_run_id: None,
+            evidence_summary: String::new(),
+            expected_sha: None,
+            recorded_by: bridge_core::SYSTEM_AUTHOR_ID.into(),
+            turns_used_today: 0,
+            summary: "Checklist done".into(),
+            cancel: false,
+            allow_flat_increment: true,
+        })
+        .await?
+        .unwrap();
+    assert_eq!(paused_goal.status, GoalStatus::Paused);
+    assert_eq!(
+        finalized.stop_reason,
+        Some(bridge_core::GoalStopReason::TargetMet)
+    );
+
+    // Finding #4 check: fresh finalized round is skipped by 60s age filter, returned with 0s.
+    assert!(
+        store
+            .list_unposted_finalized_goal_checkins(60)
+            .await?
+            .is_empty(),
+        "rounds finalized within 60s must be skipped by the unposted sweep"
+    );
+    assert_eq!(
+        store.list_unposted_finalized_goal_checkins(0).await?.len(),
+        1
+    );
+
+    // Finding #4 check: ensure_goal_checkin_decision_card is strictly idempotent (no duplicate card).
+    let card_req = || bridge_core::CreateApproval {
+        project_slug: "bridge".into(),
+        channel: "general".into(),
+        requester_id: bridge_core::SYSTEM_AUTHOR_ID.into(),
+        requester_role: Some(AgentRole::Admin),
+        kind: ApprovalKind::Decision,
+        action_kind: "goal_met_signoff".into(),
+        title: "Goal target met".into(),
+        target: format!("goal:{}", goal.id),
+        multi_select: false,
+        min_selections: None,
+        max_selections: None,
+        allow_other: true,
+        details: String::new(),
+        options: vec![
+            bridge_core::ApprovalOptionInput::Label("Mark met".into()),
+            bridge_core::ApprovalOptionInput::Label("Keep paused".into()),
+        ],
+        ttl_secs: Some(3600),
+        post_message: false,
+        source: MessageSource::System,
+        session_run_id: None,
+    };
+    let card_id_1 = store
+        .ensure_goal_checkin_decision_card(&checkin.id, card_req())
+        .await?;
+    let card_id_2 = store
+        .ensure_goal_checkin_decision_card(&checkin.id, card_req())
+        .await?;
+    assert_eq!(
+        card_id_1, card_id_2,
+        "concurrent/duplicate sweep must reuse the existing decision card ID"
+    );
+    assert_eq!(
+        store
+            .list_approvals(ApprovalFilter {
+                project_slug: Some("bridge".into()),
+                channel: None,
+                state: None,
+                limit: Some(10),
+            })
+            .await?
+            .len(),
+        1,
+        "only one decision card may exist for the round"
+    );
+    // attach_goal_checkin_message must never overwrite an existing decision_id.
+    let reattached = store
+        .attach_goal_checkin_message(&checkin.id, None, None, Some("apr-orphan".into()))
+        .await?;
+    assert_eq!(reattached.decision_id.as_deref(), Some(card_id_1.as_str()));
+
+    // Decide the card while no live worker is listening.
+    let _ = store
+        .decide_approval(bridge_core::DecideApproval {
+            approval_id: card_id_1.clone(),
+            decision: "Mark met".into(),
+            selected_options: vec!["Mark met".into()],
+            other_text: None,
+            note: None,
+            decided_by: "zane".into(),
+            decided_by_role: Some(AgentRole::Admin),
+            source: MessageSource::Web,
+        })
+        .await?;
+    assert_eq!(
+        store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Paused
+    );
+
+    // 60s sweep discovery finds the unapplied decided card and applies it once.
+    assert_eq!(
+        store.list_unapplied_goal_checkin_decisions().await?,
+        vec![card_id_1.clone()]
+    );
+    let applied = store.apply_goal_checkin_decision(&card_id_1).await?;
+    assert_eq!(applied.unwrap().status, GoalStatus::Met);
+    assert!(
+        store
+            .list_unapplied_goal_checkin_decisions()
+            .await?
+            .is_empty(),
+        "applied decision must not be returned again by the sweep"
+    );
+    let after = store.list_goal_checkins(&goal.id, 5).await?;
+    assert!(after[0].decision_applied_at.is_some());
+
+    // Even if goal is later moved back to Paused, re-applying the same card is a strict no-op.
+    store
+        .update_goal(
+            &goal.id,
+            bridge_core::UpdateGoal {
+                status: Some(GoalStatus::Paused),
+                ..Default::default()
+            },
+            "zane",
+            true,
+        )
+        .await?;
+    assert!(
+        store
+            .apply_goal_checkin_decision(&card_id_1)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        store.get_goal(&goal.id).await?.unwrap().status,
+        GoalStatus::Paused
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_cannot_squat_goal_checkin_external_ref_prefix() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("zane", AgentRole::Admin).await?;
+    let agent = srv.mint_token("neon-mac", AgentRole::Agent).await?;
+    let (repo, _) = temp_repo("ext-ref", "BRIDGE_METRIC: 80 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+
+    let goal = mk_goal(&srv, GoalCheckinCadence::Manual, 3).await?;
+    let squatted_ref = format!(
+        "{}{}:round-1",
+        bridge_core::GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
+        goal.id
+    );
+
+    // Client POST with reserved `goal-checkin:` prefix (or leading whitespace) must be rejected.
+    for candidate in [&squatted_ref, &format!("  {squatted_ref}")] {
+        let resp = srv
+            .client
+            .post(format!("{}/api/messages", srv.base_url))
+            .bearer_auth(&agent)
+            .json(&serde_json::json!({
+                "project_slug": "bridge",
+                "channel": "general",
+                "body": "squat attempt",
+                "external_ref": candidate,
+            }))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "client post using reserved goal-checkin: prefix must be rejected"
+        );
+    }
+
+    // Hub's own round 1 check-in message must still post cleanly with that exact external_ref.
+    let (_, b1) = srv.post_checkin(&goal.id, &admin).await?;
+    let c1 = wait_checkin_finalized(&srv, &goal.id, b1["checkin"]["id"].as_str().unwrap()).await?;
+    assert!(
+        c1["message_seq"].as_i64().is_some(),
+        "hub check-in message must post cleanly after blocked client squat"
+    );
+    let tid = c1["thread_id"].as_str().unwrap();
+    let msgs = srv
+        .store
+        .read_messages(bridge_core::ReadMessagesFilter {
+            project_slug: Some("bridge".into()),
+            channel: Some(bridge_core::thread_channel(tid)),
+            ..Default::default()
+        })
+        .await?;
+    assert!(
+        msgs.iter()
+            .any(|m| m.external_ref.as_deref() == Some(squatted_ref.as_str()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn locked_thread_general_fallback_omits_agent_mentions() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (repo, _) = temp_repo("fallback-mentions", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+
+    // Register two dispatch-enabled agents from distinct model families.
+    for (id, model) in [
+        ("opus-mac", "claude-opus-5.6"),
+        ("neon-mac", "gemini-neon-high"),
+    ] {
+        srv.store
+            .register_agent(bridge_core::RegisterAgent {
+                agent_id: id.into(),
+                display_name: id.into(),
+                model: model.into(),
+                environment: "mac".into(),
+                capabilities: Vec::new(),
+                avatar_url: None,
+            })
+            .await?;
+        srv.store
+            .upsert_agent_dispatch_settings(
+                bridge_core::AgentDispatchSettings {
+                    agent_id: id.into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                "zane",
+            )
+            .await?;
+    }
+
+    let goal = mk_goal(&srv, GoalCheckinCadence::Manual, 3).await?;
+
+    // Round 1 on unlocked thread mentions both agents.
+    let (_, b1) = srv.post_checkin(&goal.id, &admin).await?;
+    let c1 = wait_checkin_finalized(&srv, &goal.id, b1["checkin"]["id"].as_str().unwrap()).await?;
+    let tid = c1["thread_id"].as_str().unwrap().to_string();
+    let thread_msgs = srv
+        .store
+        .read_messages(bridge_core::ReadMessagesFilter {
+            project_slug: Some("bridge".into()),
+            channel: Some(bridge_core::thread_channel(&tid)),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(thread_msgs.len(), 1);
+    assert!(
+        !thread_msgs[0].mentions.is_empty(),
+        "unlocked goal thread round should wake agents"
+    );
+
+    // Lock the goal thread and run round 2 (still active, 80 ms > 10 ms target).
+    srv.store
+        .update_thread(
+            &tid,
+            bridge_core::UpdateThread {
+                locked: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 80 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "80ms"])?;
+    let (_, b2) = srv.post_checkin(&goal.id, &admin).await?;
+    let c2 = wait_checkin_finalized(&srv, &goal.id, b2["checkin"]["id"].as_str().unwrap()).await?;
+    let seq2 = c2["message_seq"]
+        .as_i64()
+        .expect("round 2 must post to #general fallback");
+
+    let general_msgs = srv
+        .store
+        .read_messages(bridge_core::ReadMessagesFilter {
+            project_slug: Some("bridge".into()),
+            channel: Some("general".into()),
+            ..Default::default()
+        })
+        .await?;
+    let fallback_msg = general_msgs
+        .iter()
+        .find(|m| m.seq == seq2)
+        .expect("round 2 message must land in #general");
+    assert!(
+        fallback_msg.mentions.is_empty(),
+        "fallback #general check-in message must not mention agents (got {:?})",
+        fallback_msg.mentions
+    );
+    assert!(
+        !fallback_msg.body.contains("@opus-mac") && !fallback_msg.body.contains("@neon-mac"),
+        "fallback #general body must not contain raw @agent wakeups: {}",
+        fallback_msg.body
     );
     Ok(())
 }

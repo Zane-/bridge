@@ -4,7 +4,7 @@
 //! their own table in `bridge_mcp::access`. Auth middleware applies these rules to member tokens.
 
 use axum::http::Method;
-use bridge_core::MemberRole::{Contributor, Viewer};
+use bridge_core::MemberRole::{Admin, Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
 use bridge_core::access::ProjectFrom::{
     Approval, Attachment, Autopilot, Goal, HandoffTarget, Item, Message, Milestone, Named, Route,
@@ -127,12 +127,14 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),
 
-    // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, and
-    // consuming one spends it, so both stay with the owner.
+    // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, so it
+    // takes the project's Admin role, and the handler takes the member's sign-in alone. The store
+    // also holds it to projects that share no code with one the member isn't Admin on. Consuming
+    // one spends it, which stays with the owner.
     (Method::GET, "/api/approvals", MemberProjects(Viewer)),
     (Method::POST, "/api/approvals", Project(Named, Contributor)),
     (Method::GET, "/api/approvals/{id}", Project(Approval, Viewer)),
-    (Method::POST, "/api/approvals/{id}/decide", OwnerOnly),
+    (Method::POST, "/api/approvals/{id}/decide", Project(Approval, Admin)),
     (Method::POST, "/api/approvals/{id}/consume", OwnerOnly),
     (Method::POST, "/api/approvals/{id}/cancel", Project(Approval, Contributor)),
 
@@ -417,9 +419,12 @@ mod tests {
                 assert_eq!(*access, OwnerOnly, "{method} {path}");
             }
         }
+        assert_eq!(
+            route_access(&Method::POST, "/api/approvals/{id}/decide"),
+            Project(Approval, Admin)
+        );
         for (method, path) in [
             (Method::POST, "/api/verifications"),
-            (Method::POST, "/api/approvals/{id}/decide"),
             (Method::POST, "/api/approvals/{id}/consume"),
             (Method::DELETE, "/api/milestones/{id}"),
             (Method::DELETE, "/api/goals/{id}"),

@@ -368,6 +368,8 @@ export interface AuthStatus {
 export interface CallerInfo {
   agent_id: string;
   role: AgentRole;
+  /** Projects whose approval cards a member may decide; empty for the hub owner. */
+  approves_in?: string[];
 }
 
 export interface TokenRecord {

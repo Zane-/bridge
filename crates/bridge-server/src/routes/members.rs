@@ -221,6 +221,7 @@ async fn set_grant(
     Path((slug, member_id)): Path<(String, String)>,
 ) -> ApiResult<Json<DelegationGrant>> {
     require_owner(caller_ext)?;
+    require_project(&state, slug.trim()).await?;
     Ok(Json(
         state
             .store

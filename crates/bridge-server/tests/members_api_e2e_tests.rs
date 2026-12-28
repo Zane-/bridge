@@ -188,6 +188,14 @@ async fn only_the_hub_admin_may_grant_work_on_the_owners_agents() -> Result<()> 
         StatusCode::NOT_FOUND
     );
     assert_eq!(server.get_json(list, owner).await?, json!([]));
+
+    let missing = server
+        .client
+        .put(server.url(&format!("/api/projects/nope/delegation/{}", sam.id)))
+        .bearer_auth(&owner_token)
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     Ok(())
 }
 

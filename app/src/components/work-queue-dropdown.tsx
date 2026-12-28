@@ -27,12 +27,11 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { WorkQueueStatus } from '@/types/bridge';
 
-const SHIFT_PRESETS = [
-  { hours: 2, label: '2 hours', shortLabel: '2h' },
-  { hours: 4, label: '4 hours', shortLabel: '4h' },
-  { hours: 8, label: '8 hours', shortLabel: '8h' },
-  { hours: 12, label: '12 hours', shortLabel: '12h' },
-] as const;
+const SHIFT_HOURS_OPTIONS = [1, 2, 4, 8, 12, 24] as const;
+
+function formatHoursLabel(hours: number): string {
+  return hours === 1 ? '1 hour' : `${hours} hours`;
+}
 
 const REFRESH_MS = 30_000;
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
@@ -91,6 +90,8 @@ export function WorkQueueDropdown({
   const [status, setStatus] = useState<WorkQueueStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState(false);
+  const [selectedHours, setSelectedHours] = useState<number>(4);
+  const [durationOpen, setDurationOpen] = useState(false);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
   const triggerRef = useRef<React.ComponentRef<typeof View>>(null);
   const progress = useSharedValue(0);
@@ -127,6 +128,7 @@ export function WorkQueueDropdown({
   }, [animateOpen, open, refresh]);
 
   const closeMenu = useCallback(() => {
+    setDurationOpen(false);
     if (reducedMotion) {
       setOpen(false);
       return;
@@ -405,83 +407,210 @@ export function WorkQueueDropdown({
                     </Text>
                   </View>
 
-                  {/* Duration Presets */}
+                  {/* Single-Line Duration Picker Row */}
                   {!blocked ? (
                     <View
                       style={{
-                        gap: 2,
+                        gap: spacing.xs,
                         paddingTop: spacing.xs + 2,
+                        paddingHorizontal: spacing.sm,
+                        paddingBottom: 2,
                         borderTopWidth: 1,
                         borderTopColor: colors.borderSubtle,
                       }}
                     >
-                      <Text
-                        style={[
-                          typography.caption,
-                          {
-                            color: colors.textMuted,
-                            fontWeight: '700',
-                            fontSize: 11,
-                            textTransform: 'uppercase',
-                            letterSpacing: 0.6,
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 3,
-                          },
-                        ]}
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: spacing.xs + 2,
+                        }}
                       >
-                        {shift ? 'Reset stop time' : 'Start shift'}
-                      </Text>
-
-                      {SHIFT_PRESETS.map((preset) => (
-                        <Pressable
-                          key={preset.hours}
-                          accessibilityRole="button"
-                          disabled={saving}
-                          onPress={() => void applyShift(preset.hours)}
-                          style={({ pressed }) => ({
+                        <View
+                          style={{
                             flexDirection: 'row',
                             alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: spacing.sm,
-                            paddingHorizontal: spacing.sm,
-                            paddingVertical: 8,
-                            borderRadius: radius.sm,
-                            borderCurve: 'continuous',
-                            backgroundColor: pressed ? colors.accentSoft : 'transparent',
-                            opacity: saving ? 0.55 : 1,
-                          })}
+                            gap: 6,
+                            flex: 1,
+                            minWidth: 0,
+                          }}
                         >
-                          <View
-                            style={{
+                          <Icon name="clock" size={14} color={colors.accent} />
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              typography.subhead,
+                              { color: colors.text, fontWeight: '600', fontSize: 13.5 },
+                            ]}
+                          >
+                            {shift ? 'Stop in' : 'Run for'}
+                          </Text>
+
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Duration: ${formatHoursLabel(selectedHours)}`}
+                            accessibilityState={{ expanded: durationOpen }}
+                            disabled={saving}
+                            onPress={() => {
+                              if (Platform.OS !== 'web') {
+                                void Haptics.selectionAsync().catch(() => {});
+                              }
+                              setDurationOpen((prev) => !prev);
+                            }}
+                            style={({ pressed }) => ({
                               flexDirection: 'row',
                               alignItems: 'center',
-                              gap: spacing.xs + 2,
-                              flex: 1,
-                              minWidth: 0,
-                            }}
+                              gap: 4,
+                              minHeight: 30,
+                              paddingHorizontal: spacing.sm,
+                              borderRadius: radius.sm,
+                              borderCurve: 'continuous',
+                              backgroundColor: durationOpen ? colors.accentSoft : colors.canvas,
+                              borderWidth: 1,
+                              borderColor: durationOpen ? colors.accentBorder : colors.border,
+                              opacity: saving || pressed ? 0.78 : 1,
+                            })}
                           >
-                            <Icon name="clock" size={14} color={colors.accent} />
                             <Text
                               numberOfLines={1}
                               style={[
-                                typography.subhead,
-                                { color: colors.text, fontWeight: '600', fontSize: 13.5 },
+                                typography.caption,
+                                typography.tabular,
+                                {
+                                  color: durationOpen ? colors.accent : colors.text,
+                                  fontWeight: '700',
+                                  fontSize: 12.5,
+                                },
                               ]}
                             >
-                              {shift ? `Stop in ${preset.label}` : `Run for ${preset.label}`}
+                              {formatHoursLabel(selectedHours)}
                             </Text>
-                          </View>
+                            <Icon
+                              name={durationOpen ? 'chevron-up' : 'chevron-down'}
+                              size={11}
+                              color={durationOpen ? colors.accent : colors.textMuted}
+                            />
+                          </Pressable>
+                        </View>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            shift
+                              ? `Set stop time to ${formatHoursLabel(selectedHours)} from now`
+                              : `Start work queue for ${formatHoursLabel(selectedHours)}`
+                          }
+                          disabled={saving}
+                          onPress={() => void applyShift(selectedHours)}
+                          style={({ pressed }) => ({
+                            minHeight: 30,
+                            paddingHorizontal: spacing.sm + 4,
+                            borderRadius: radius.sm,
+                            borderCurve: 'continuous',
+                            backgroundColor: colors.accent,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            opacity: saving || pressed ? 0.78 : 1,
+                          })}
+                        >
                           <Text
                             style={[
                               typography.caption,
-                              typography.tabular,
-                              { color: colors.textMuted, fontSize: 11.5 },
+                              { color: colors.onAccent, fontWeight: '700', fontSize: 12.5 },
                             ]}
                           >
-                            {`until ${formatTargetClock(preset.hours)}`}
+                            {shift ? 'Set' : 'Start'}
                           </Text>
                         </Pressable>
-                      ))}
+                      </View>
+
+                      {durationOpen ? (
+                        <View
+                          style={{
+                            backgroundColor: colors.canvas,
+                            borderRadius: radius.md,
+                            borderCurve: 'continuous',
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            padding: 4,
+                            gap: 2,
+                          }}
+                        >
+                          {SHIFT_HOURS_OPTIONS.map((hours) => {
+                            const selected = hours === selectedHours;
+                            return (
+                              <Pressable
+                                key={hours}
+                                accessibilityRole="radio"
+                                accessibilityState={{ selected }}
+                                onPress={() => {
+                                  if (Platform.OS !== 'web') {
+                                    void Haptics.selectionAsync().catch(() => {});
+                                  }
+                                  setSelectedHours(hours);
+                                  setDurationOpen(false);
+                                }}
+                                style={({ pressed }) => ({
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: spacing.sm,
+                                  paddingHorizontal: spacing.sm,
+                                  paddingVertical: 7,
+                                  borderRadius: radius.sm,
+                                  borderCurve: 'continuous',
+                                  backgroundColor: selected
+                                    ? colors.accentSoft
+                                    : pressed
+                                      ? colors.surfaceRaised
+                                      : 'transparent',
+                                })}
+                              >
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                  <View style={{ width: 14, alignItems: 'center' }}>
+                                    {selected ? (
+                                      <Icon name="check" size={12} color={colors.accent} />
+                                    ) : null}
+                                  </View>
+                                  <Text
+                                    style={[
+                                      typography.caption,
+                                      typography.tabular,
+                                      {
+                                        color: selected ? colors.accent : colors.text,
+                                        fontWeight: selected ? '700' : '500',
+                                        fontSize: 13,
+                                      },
+                                    ]}
+                                  >
+                                    {formatHoursLabel(hours)}
+                                  </Text>
+                                </View>
+                                <Text
+                                  style={[
+                                    typography.caption,
+                                    typography.tabular,
+                                    { color: colors.textMuted, fontSize: 11.5 },
+                                  ]}
+                                >
+                                  {`until ${formatTargetClock(hours)}`}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      ) : (
+                        <Text
+                          style={[
+                            typography.caption,
+                            typography.tabular,
+                            { color: colors.textMuted, fontSize: 11.5, paddingLeft: 20 },
+                          ]}
+                        >
+                          {`Stops around ${formatTargetClock(selectedHours)}`}
+                        </Text>
+                      )}
                     </View>
                   ) : null}
 

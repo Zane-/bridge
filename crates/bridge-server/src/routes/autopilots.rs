@@ -13,7 +13,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use bridge_core::{
-    AutopilotRule, AutopilotRun, BridgeError, CreateAutopilotRule, UpdateAutopilotRule,
+    AutopilotRule, AutopilotRun, BridgeError, CreateAutopilotRule, MemberRole, UpdateAutopilotRule,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -56,9 +56,12 @@ async fn list_autopilots(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListAutopilotsQuery>,
 ) -> ApiResult<Json<Vec<AutopilotRule>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project = clean_opt(query.project);
-    let rules = state.store.list_autopilot_rules(project.as_deref()).await?;
+    let mut rules = state.store.list_autopilot_rules(project.as_deref()).await?;
+    caller
+        .reach(MemberRole::Viewer)
+        .retain(&mut rules, |rule| &rule.project_slug);
     Ok(Json(rules))
 }
 

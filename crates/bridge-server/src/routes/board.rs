@@ -4,12 +4,12 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
-    AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, Message, MessageReadEvent,
-    MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock, SYSTEM_AUTHOR_ID,
-    SetTyping, ThreadFilter, TypingIndicator, UpdateThread, extract_mentions, thread_channel,
-    thread_op_external_ref,
+    AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, MemberRole, Message,
+    MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock,
+    SYSTEM_AUTHOR_ID, SetTyping, ThreadFilter, TypingIndicator, UpdateThread, extract_mentions,
+    thread_channel, thread_op_external_ref,
 };
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, reach};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -32,9 +32,12 @@ pub async fn list_locks(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListLocksQuery>,
 ) -> ApiResult<Json<Vec<ResourceLock>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project = clean_opt(query.project);
-    let locks = state.store.list_locks(project.as_deref()).await?;
+    let mut locks = state.store.list_locks(project.as_deref()).await?;
+    caller
+        .reach(MemberRole::Viewer)
+        .retain(&mut locks, |lock| &lock.project_slug);
     Ok(Json(locks))
 }
 
@@ -135,18 +138,17 @@ pub async fn list_messages(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListMessagesQuery>,
 ) -> ApiResult<Json<Vec<Message>>> {
-    let _caller = extract_caller(caller_ext)?;
-    let messages = state
-        .store
-        .read_messages(ReadMessagesFilter {
-            project_slug: clean_opt(query.project),
-            channel: clean_opt(query.channel),
-            since: query.since,
-            before: query.before,
-            mention: clean_opt(query.mention),
-            limit: query.limit,
-        })
-        .await?;
+    let caller = extract_caller(caller_ext)?;
+    let filter = ReadMessagesFilter {
+        project_slug: clean_opt(query.project),
+        channel: clean_opt(query.channel),
+        since: query.since,
+        before: query.before,
+        mention: clean_opt(query.mention),
+        limit: query.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let messages = reach::read_messages(state.store.as_ref(), &reach, filter).await?;
     Ok(Json(messages))
 }
 
@@ -363,17 +365,17 @@ pub async fn list_message_reads(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListReadsQuery>,
 ) -> ApiResult<Json<Vec<MessageReadEvent>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project = clean_opt(query.project);
     let since = clean_opt(query.since);
-    let reads = state
-        .store
-        .list_message_reads_since(
-            project.as_deref(),
-            since.as_deref(),
-            query.limit.unwrap_or(200),
-        )
-        .await?;
+    let reads = reach::list_message_reads(
+        state.store.as_ref(),
+        &caller.reach(MemberRole::Viewer),
+        project,
+        since.as_deref(),
+        query.limit.unwrap_or(200),
+    )
+    .await?;
     Ok(Json(reads))
 }
 
@@ -395,13 +397,16 @@ pub async fn list_typing(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListTypingQuery>,
 ) -> ApiResult<Json<Vec<TypingIndicator>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project = clean_opt(query.project);
     let channel = clean_opt(query.channel);
-    let active = state
+    let mut active = state
         .store
         .list_typing(project.as_deref(), channel.as_deref())
         .await?;
+    caller
+        .reach(MemberRole::Viewer)
+        .retain(&mut active, |typing| &typing.project_slug);
     Ok(Json(active))
 }
 
@@ -473,16 +478,15 @@ pub async fn list_threads(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListThreadsQuery>,
 ) -> ApiResult<Json<Vec<ForumThread>>> {
-    let _caller = extract_caller(caller_ext)?;
-    let threads = state
-        .store
-        .list_threads(ThreadFilter {
-            project_slug: clean_opt(query.project),
-            category: clean_opt(query.category),
-            tag: clean_opt(query.tag),
-            limit: query.limit,
-        })
-        .await?;
+    let caller = extract_caller(caller_ext)?;
+    let filter = ThreadFilter {
+        project_slug: clean_opt(query.project),
+        category: clean_opt(query.category),
+        tag: clean_opt(query.tag),
+        limit: query.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let threads = reach::list_threads(state.store.as_ref(), &reach, filter).await?;
     Ok(Json(threads))
 }
 

@@ -1,12 +1,13 @@
 //! Tool handlers for cross-model reviews, resource locks, and GitHub synchronization.
 
 use bridge_core::{
-    AcquireLock, BridgeError, BridgeResult, ReleaseLock, ReviewFinding, ReviewQueueFilter,
-    ReviewVerdict, SubmitReview,
+    AcquireLock, BridgeError, BridgeResult, MemberRole, ReleaseLock, ReviewFinding,
+    ReviewQueueFilter, ReviewVerdict, SubmitReview,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::reach;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty, resolve_actor, resolve_self_actor};
 
@@ -101,18 +102,21 @@ struct ReviewQueueArgs {
     limit: Option<usize>,
 }
 
-pub(crate) async fn handle_review_queue(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_review_queue(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ReviewQueueArgs = parse_args(raw)?;
-    let items = state
-        .store
-        .review_queue(ReviewQueueFilter {
-            project_slug: args.project_slug,
-            reviewer_id: args.reviewer_id,
-            reviewer_model: args.reviewer_model,
-            prefer_cross_model: args.prefer_cross_model,
-            limit: args.limit,
-        })
-        .await?;
+    let filter = ReviewQueueFilter {
+        project_slug: args.project_slug,
+        reviewer_id: args.reviewer_id,
+        reviewer_model: args.reviewer_model,
+        prefer_cross_model: args.prefer_cross_model,
+        limit: args.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let items = reach::review_queue(state.store.as_ref(), &reach, filter).await?;
 
     Ok(json!({
         "count": items.len(),

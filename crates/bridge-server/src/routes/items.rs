@@ -7,10 +7,10 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
     AcceptanceCriterion, BridgeError, ClaimItem, CreateItem, ItemFilter, ItemKind, ItemStatus,
-    Priority, ReleaseItem, ReviewFinding, ReviewQueueFilter, ReviewRecord, ReviewVerdict,
-    SubmitReview, UpdateItem, WorkItem,
+    MemberRole, Priority, ReleaseItem, ReviewFinding, ReviewQueueFilter, ReviewRecord,
+    ReviewVerdict, SubmitReview, UpdateItem, WorkItem,
 };
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, reach};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -45,7 +45,7 @@ pub async fn list_items(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ListItemsQuery>,
 ) -> ApiResult<Json<Vec<WorkItem>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let kind = clean_opt(query.kind)
         .map(|s| ItemKind::from_str(&s))
         .transpose()?;
@@ -56,18 +56,17 @@ pub async fn list_items(
         .map(|s| Priority::from_str(&s))
         .transpose()?;
 
-    let items = state
-        .store
-        .list_items(ItemFilter {
-            project_slug: clean_opt(query.project),
-            kind,
-            status,
-            priority,
-            assignee_id: clean_opt(query.assignee_id),
-            milestone_id: clean_opt(query.milestone_id),
-            limit: query.limit,
-        })
-        .await?;
+    let filter = ItemFilter {
+        project_slug: clean_opt(query.project),
+        kind,
+        status,
+        priority,
+        assignee_id: clean_opt(query.assignee_id),
+        milestone_id: clean_opt(query.milestone_id),
+        limit: query.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let items = reach::list_items(state.store.as_ref(), &reach, filter).await?;
     Ok(Json(items))
 }
 
@@ -382,22 +381,21 @@ pub async fn get_review_queue(
     caller_ext: Option<Extension<McpCaller>>,
     Query(query): Query<ReviewQueueQuery>,
 ) -> ApiResult<Json<Vec<ReviewQueueEntry>>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let reviewer_model = clean_opt(query.reviewer_model);
     let prefer_cross_model = query
         .prefer_cross_model
         .unwrap_or_else(|| reviewer_model.is_some());
 
-    let items = state
-        .store
-        .review_queue(ReviewQueueFilter {
-            project_slug: clean_opt(query.project),
-            reviewer_id: clean_opt(query.reviewer_id),
-            reviewer_model,
-            prefer_cross_model,
-            limit: query.limit,
-        })
-        .await?;
+    let filter = ReviewQueueFilter {
+        project_slug: clean_opt(query.project),
+        reviewer_id: clean_opt(query.reviewer_id),
+        reviewer_model,
+        prefer_cross_model,
+        limit: query.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let items = reach::review_queue(state.store.as_ref(), &reach, filter).await?;
 
     let mut entries = Vec::with_capacity(items.len());
     for item in items {

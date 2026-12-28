@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
-    DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, PostMessage,
-    ReadMessagesFilter, SYSTEM_AUTHOR_ID, SetTyping, extract_mentions,
+    DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, MemberRole,
+    PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID, SetTyping, extract_mentions,
     resolve_mentions_against_agents, thread_channel,
 };
 use serde::Deserialize;
@@ -16,6 +16,8 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
 use tracing::debug;
 
+use crate::member::MemberScope;
+use crate::reach::{self, ProjectReach};
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty, resolve_actor};
 
@@ -115,22 +117,25 @@ struct ReadArgs {
     limit: Option<usize>,
 }
 
-pub(crate) async fn handle_read(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_read(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ReadArgs = parse_args(raw)?;
     let limit = args.limit.map(|n| n.clamp(1, MAX_MESSAGE_LIMIT));
     let mention = normalize_mention(args.mention);
 
-    let messages = state
-        .store
-        .read_messages(ReadMessagesFilter {
-            project_slug: args.project_slug,
-            channel: args.channel,
-            since: args.since_seq,
-            before: None,
-            mention,
-            limit,
-        })
-        .await?;
+    let filter = ReadMessagesFilter {
+        project_slug: args.project_slug,
+        channel: args.channel,
+        since: args.since_seq,
+        before: None,
+        mention,
+        limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let messages = reach::read_messages(state.store.as_ref(), &reach, filter).await?;
     let latest_seq = state.store.latest_seq().await?;
 
     Ok(json!({
@@ -249,11 +254,21 @@ struct WaitMatcher {
     channel: Option<String>,
     mention: Option<String>,
     include_item_events: bool,
+    /// Set for a member, who only wakes on what their projects hold.
+    member_id: Option<String>,
 }
 
 impl WaitMatcher {
     #[allow(clippy::too_many_lines)]
     async fn matches(&self, store: &dyn BridgeStore, event: &HubEvent) -> BridgeResult<bool> {
+        if let Some(ref member_id) = self.member_id
+            && !MemberScope::load(store, member_id)
+                .await?
+                .sees(store, event)
+                .await?
+        {
+            return Ok(false);
+        }
         match event {
             HubEvent::MessagePosted(msg) => Ok(self.matches_message(msg)),
             HubEvent::ItemUpdated(item) => {
@@ -404,16 +419,22 @@ async fn read_missed_messages(
     matcher: &WaitMatcher,
     since_seq: i64,
 ) -> BridgeResult<Vec<HubEvent>> {
-    let msgs = store
-        .read_messages(ReadMessagesFilter {
-            project_slug: matcher.project_slug.clone(),
-            channel: matcher.channel.clone(),
-            since: Some(since_seq),
-            before: None,
-            mention: matcher.mention.clone(),
-            limit: Some(DEFAULT_MESSAGE_LIMIT),
-        })
-        .await?;
+    let filter = ReadMessagesFilter {
+        project_slug: matcher.project_slug.clone(),
+        channel: matcher.channel.clone(),
+        since: Some(since_seq),
+        before: None,
+        mention: matcher.mention.clone(),
+        limit: Some(DEFAULT_MESSAGE_LIMIT),
+    };
+    // Read again here, so a role lost during the wait already applies.
+    let reach = match matcher.member_id {
+        Some(ref member_id) => MemberScope::load(store, member_id)
+            .await?
+            .reach(MemberRole::Viewer),
+        None => ProjectReach::All,
+    };
+    let msgs = reach::read_messages(store, &reach, filter).await?;
     Ok(msgs.into_iter().map(HubEvent::MessagePosted).collect())
 }
 
@@ -491,6 +512,7 @@ pub(crate) async fn handle_wait(
         channel: args.channel,
         mention,
         include_item_events: args.include_item_events,
+        member_id: caller.member.as_ref().map(|m| m.member_id.clone()),
     };
 
     // CRITICAL ORDERING: subscribe to live events FIRST, then read persisted backlog

@@ -8,8 +8,8 @@ use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
-use bridge_core::{VerificationFilter, VerificationRun};
-use bridge_mcp::{McpCaller, VerifyRequest, start_verifications};
+use bridge_core::{MemberRole, VerificationFilter, VerificationRun};
+use bridge_mcp::{McpCaller, VerifyRequest, reach, start_verifications};
 use serde_json::Value;
 
 use crate::auth::require_write;
@@ -32,8 +32,10 @@ async fn list_verifications(
     caller_ext: Option<Extension<McpCaller>>,
     Query(filter): Query<VerificationFilter>,
 ) -> ApiResult<Json<Vec<VerificationRun>>> {
-    let _caller = extract_caller(caller_ext)?;
-    Ok(Json(state.store.list_verification_runs(filter).await?))
+    let caller = extract_caller(caller_ext)?;
+    let reach = caller.reach(MemberRole::Viewer);
+    let runs = reach::list_verification_runs(state.store.as_ref(), &reach, filter).await?;
+    Ok(Json(runs))
 }
 
 /// `GET /api/verifications/{id}`

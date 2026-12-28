@@ -3,14 +3,15 @@
 use bridge_core::{
     AcceptanceCriterion, AgentRole, BridgeError, BridgeResult, BridgeStore, ClaimItem, CreateItem,
     CreateMilestone, DEFAULT_MESSAGE_LIMIT, HandoffScope, ItemFilter, ItemKind, ItemStatus,
-    MAX_MESSAGE_LIMIT, MilestoneStatus, Priority, Project, ReadMessagesFilter, RegisterAgent,
-    ReleaseItem, UpdateItem, UpdateMilestone, UpsertProject, build_handoff_packet, is_expired,
-    now_rfc3339, now_utc, redact_webhook_url, thread_channel, validate_discord_webhook_url,
-    validate_http_url,
+    MAX_MESSAGE_LIMIT, MemberRole, MilestoneStatus, Priority, Project, ReadMessagesFilter,
+    RegisterAgent, ReleaseItem, UpdateItem, UpdateMilestone, UpsertProject, build_handoff_packet,
+    is_expired, now_rfc3339, now_utc, redact_webhook_url, thread_channel,
+    validate_discord_webhook_url, validate_http_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::reach;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty, resolve_actor, resolve_self_actor};
 
@@ -83,20 +84,23 @@ struct WhoArgs {
     online_only: bool,
 }
 
-pub(crate) async fn handle_who(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_who(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: WhoArgs = parse_args(raw)?;
+    let reach = caller.reach(MemberRole::Viewer);
     let mut agents = state.store.list_agents().await?;
     if args.online_only {
         agents.retain(|agent| agent.online);
     }
 
-    let items = state
-        .store
-        .list_items(ItemFilter {
-            project_slug: args.project_slug.clone(),
-            ..Default::default()
-        })
-        .await?;
+    let filter = ItemFilter {
+        project_slug: args.project_slug.clone(),
+        ..Default::default()
+    };
+    let items = reach::list_items(state.store.as_ref(), &reach, filter).await?;
     let now = now_utc();
     let active_claims: Vec<Value> = items
         .into_iter()
@@ -120,7 +124,8 @@ pub(crate) async fn handle_who(state: &McpState, raw: Value) -> BridgeResult<Val
         })
         .collect();
 
-    let active_locks = state.store.list_locks(args.project_slug.as_deref()).await?;
+    let mut active_locks = state.store.list_locks(args.project_slug.as_deref()).await?;
+    reach.retain(&mut active_locks, |lock| &lock.project_slug);
 
     Ok(json!({
         "agents": agents,
@@ -659,20 +664,23 @@ struct ItemListArgs {
     limit: Option<usize>,
 }
 
-pub(crate) async fn handle_item_list(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_item_list(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ItemListArgs = parse_args(raw)?;
-    let items = state
-        .store
-        .list_items(ItemFilter {
-            project_slug: args.project_slug,
-            kind: args.kind,
-            status: args.status,
-            priority: args.priority,
-            assignee_id: args.assignee_id,
-            milestone_id: args.milestone_id,
-            limit: args.limit,
-        })
-        .await?;
+    let filter = ItemFilter {
+        project_slug: args.project_slug,
+        kind: args.kind,
+        status: args.status,
+        priority: args.priority,
+        assignee_id: args.assignee_id,
+        milestone_id: args.milestone_id,
+        limit: args.limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let items = reach::list_items(state.store.as_ref(), &reach, filter).await?;
 
     Ok(json!({
         "count": items.len(),

@@ -4,6 +4,7 @@ pub mod access;
 pub mod hooks;
 pub mod member;
 pub mod protocol;
+pub mod reach;
 pub mod server;
 pub mod state;
 pub mod stdio;
@@ -18,6 +19,7 @@ pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
     MCP_SESSION_HEADER, SERVER_NAME, SERVER_VERSION, ToolCallResult, ToolDefinition,
 };
+pub use reach::ProjectReach;
 pub use server::mcp_router;
 pub use state::{McpCaller, McpState};
 pub use stdio::{run_stdio_bridge, run_stdio_bridge_with_io};

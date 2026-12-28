@@ -3,9 +3,9 @@
 use axum::Json;
 use axum::extract::{Extension, Query, State};
 use bridge_core::{
-    ChatSearchHit, ChatSearchQuery, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchScope,
+    ChatSearchHit, ChatSearchQuery, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MemberRole, SearchScope,
 };
-use bridge_mcp::McpCaller;
+use bridge_mcp::{McpCaller, reach};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiResult;
@@ -46,7 +46,7 @@ pub async fn search_chat(
     caller_ext: Option<Extension<McpCaller>>,
     Query(params): Query<SearchQueryParams>,
 ) -> ApiResult<Json<SearchResponse>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let query_text = clean_opt(params.q).unwrap_or_default();
     let scope = params.scope.unwrap_or_default();
     let limit = params
@@ -62,15 +62,14 @@ pub async fn search_chat(
         }));
     }
 
-    let hits = state
-        .store
-        .search_chat(ChatSearchQuery {
-            project_slug: clean_opt(params.project),
-            query: query_text.clone(),
-            scope,
-            limit,
-        })
-        .await?;
+    let search = ChatSearchQuery {
+        project_slug: clean_opt(params.project),
+        query: query_text.clone(),
+        scope,
+        limit,
+    };
+    let reach = caller.reach(MemberRole::Viewer);
+    let hits = reach::search_chat(state.store.as_ref(), &reach, search).await?;
 
     Ok(Json(SearchResponse {
         query: query_text,

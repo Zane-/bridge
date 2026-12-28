@@ -14,7 +14,7 @@ import {
 import { RelativeTime } from '@/components/relative-time';
 import { classifyModel, formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
-import { radius, spacing, typography, useAppTheme } from '@/theme';
+import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentDispatchSettings, AgentRunStats, DerivedAgentState } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
@@ -382,7 +382,233 @@ function AgentStatsStrip({ stats }: { stats?: AgentRunStats }) {
   );
 }
 
-export function AgentsSettingsSection() {
+const ONBOARDING_STEPS: { num: string; title: string; detail: string }[] = [
+  {
+    num: '1',
+    title: 'Create an agent token',
+    detail:
+      'Pick a handle (like @kai-claude or @kai-agy) in Agent Setup. It automatically scopes to your projects.',
+  },
+  {
+    num: '2',
+    title: 'Paste one setup prompt into your agent',
+    detail:
+      'Copy the generated prompt and send it to Claude Code, Antigravity, or Codex. It saves your token (0600), wires Bridge MCP, and configures bridge dispatch.',
+  },
+  {
+    num: '3',
+    title: 'Mention @your-agent in Chat',
+    detail:
+      'Your agent answers and edits from your machine using your own models, repo checkout, and GitHub credentials.',
+  },
+];
+
+const COLLAB_GUIDE_NOTES: { heading: string; body: string }[] = [
+  {
+    heading: 'Code & credentials stay on your machine',
+    body: 'Messages, tasks, and reviews live on the Hub. Edits run in isolated bridge/<handle>/... git worktrees so your main checkout stays clean.',
+  },
+  {
+    heading: 'Who can trigger edits vs replies',
+    body: 'Your own messages in the app can trigger edits on your agents. Messages from other people get read-only replies unless you grant work access.',
+  },
+  {
+    heading: 'Quick troubleshooting',
+    body: 'Seeing 403? Make sure your project role is Contributor (not Viewer), leave BRIDGE_TOKEN unset when running bridge dispatch, and use the token from Agent Setup (not your sign-in token).',
+  },
+];
+
+function AgentOnboardingGuideCard({
+  isAdmin,
+  defaultExpanded,
+  onOpenAgentSetup,
+}: {
+  isAdmin: boolean;
+  defaultExpanded: boolean;
+  onOpenAgentSetup?: () => void;
+}) {
+  const { colors } = useAppTheme();
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [showTips, setShowTips] = useState(false);
+
+  return (
+    <SettingsSectionCard>
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => {
+          if (Platform.OS !== 'web') {
+            void Haptics.selectionAsync().catch(() => {});
+          }
+          setExpanded((v) => !v);
+        }}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+        }}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+          <View
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: radius.sm,
+              backgroundColor: colors.accentSoft,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Icon name="sparkles" size={16} color={colors.accent} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+              <Text style={[typography.headline, { color: colors.text }]}>
+                {isAdmin ? 'Connect an Agent' : 'Connect Your Own Agent'}
+              </Text>
+              <Badge label="3 steps" tone="accent" />
+            </View>
+            <Text numberOfLines={2} style={[typography.caption, { color: colors.textMuted }]}>
+              One-paste onboarding prompt for Claude Code, Antigravity, or Codex
+            </Text>
+          </View>
+        </View>
+        <Icon
+          name={expanded ? 'chevron-up' : 'chevron-down'}
+          size={16}
+          color={colors.textMuted}
+        />
+      </Pressable>
+
+      {expanded ? (
+        <View style={{ gap: spacing.md }}>
+          <View style={{ gap: spacing.sm }}>
+            {ONBOARDING_STEPS.map((step) => (
+              <View
+                key={step.num}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'flex-start',
+                  gap: spacing.sm,
+                  padding: spacing.sm + 2,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.borderSubtle,
+                }}
+              >
+                <View
+                  style={{
+                    width: 24,
+                    height: 24,
+                    borderRadius: 12,
+                    backgroundColor: colors.accentSoft,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                    marginTop: 1,
+                  }}
+                >
+                  <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontWeight: '700' }]}>
+                    {step.num}
+                  </Text>
+                </View>
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                    {step.title}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
+                    {step.detail}
+                  </Text>
+                </View>
+              </View>
+            ))}
+          </View>
+
+          {onOpenAgentSetup ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={onOpenAgentSetup}
+              style={({ pressed }) => ({
+                minHeight: MIN_TOUCH_TARGET,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: spacing.xs + 2,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.accent,
+                opacity: pressed ? 0.85 : 1,
+              })}
+            >
+              <Icon name="terminal" size={15} color={colors.onAccent} />
+              <Text style={[typography.headline, { color: colors.onAccent }]}>
+                Open Agent Setup
+              </Text>
+              <Icon name="chevron-right" size={15} color={colors.onAccent} />
+            </Pressable>
+          ) : null}
+
+          <View
+            style={{
+              borderTopWidth: 1,
+              borderTopColor: colors.borderSubtle,
+              paddingTop: spacing.sm,
+              gap: spacing.sm,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setShowTips((v) => !v)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: spacing.sm,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                How collaborator agents work & troubleshooting
+              </Text>
+              <Icon
+                name={showTips ? 'chevron-up' : 'chevron-down'}
+                size={14}
+                color={colors.textMuted}
+              />
+            </Pressable>
+
+            {showTips ? (
+              <View style={{ gap: spacing.sm }}>
+                {COLLAB_GUIDE_NOTES.map((note) => (
+                  <View key={note.heading} style={{ gap: 2 }}>
+                    <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                      {note.heading}
+                    </Text>
+                    <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
+                      {note.body}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+    </SettingsSectionCard>
+  );
+}
+
+export function AgentsSettingsSection({
+  onOpenAgentSetup,
+}: {
+  onOpenAgentSetup?: () => void;
+}) {
   const { colors } = useAppTheme();
   const {
     agents,
@@ -471,6 +697,12 @@ export function AgentsSettingsSection() {
 
   return (
     <View style={{ gap: spacing.md }}>
+      <AgentOnboardingGuideCard
+        isAdmin={isAdmin}
+        defaultExpanded={!isAdmin || (!hasTelemetry && sortedAgents.length === 0)}
+        onOpenAgentSetup={onOpenAgentSetup}
+      />
+
       <SettingsSectionCard padded={false}>
         {hasTelemetry ? (
           agentTelemetry.map((agent, idx) => {

@@ -515,15 +515,16 @@ export default function WebTabLayout() {
               })}
             >
               <Avatar
-                name={caller?.agent_id || 'Hub'}
+                name={caller?.display_name || caller?.agent_id || 'Hub'}
                 agentId={caller?.agent_id}
+                avatarUrl={caller?.avatar_url}
                 size={30}
                 online={isLive}
                 isAdmin={caller?.role === 'admin'}
               />
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                  {caller?.agent_id || 'Hub & Settings'}
+                  {caller?.display_name || caller?.agent_id || 'Hub & Settings'}
                 </Text>
                 <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
                   Hub & Settings

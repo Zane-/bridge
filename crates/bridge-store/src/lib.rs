@@ -20,6 +20,7 @@ mod messages;
 mod milestones;
 mod notifications;
 mod origin;
+mod profiles;
 mod projects;
 mod releases;
 mod reviews;

@@ -90,7 +90,9 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMyProfileInput,
   UpsertProjectInput,
+  UserProfile,
   VerificationRun,
   WorkItem,
   WorkQueueStatus,
@@ -330,6 +332,9 @@ export function createBridgeApi(config: ApiClientConfig) {
       ),
 
     getMyAccount: () => request<MyAccount>('GET', '/api/me'),
+
+    updateMyProfile: (payload: UpdateMyProfileInput) =>
+      request<UserProfile>('PATCH', '/api/me/profile', payload),
 
     createMyAgentToken: (payload: { handle: string; model?: string }) =>
       request<CreatedAgentToken>('POST', '/api/me/agents', payload),

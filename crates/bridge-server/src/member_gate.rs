@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::access::route_access;
 use crate::error::ApiError;
-use crate::routes::MAX_ATTACHMENT_UPLOAD_BODY_BYTES;
+use crate::routes::{MAX_ATTACHMENT_UPLOAD_BODY_BYTES, MAX_PROFILE_AVATAR_BODY_BYTES};
 
 /// Largest JSON body read for any other route (axum's own default for `Json`).
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -81,6 +81,8 @@ pub(crate) async fn authorize_request(
 
     let limit = if path == "/api/attachments" {
         MAX_ATTACHMENT_UPLOAD_BODY_BYTES
+    } else if path == "/api/me/profile" {
+        MAX_PROFILE_AVATAR_BODY_BYTES
     } else {
         MAX_BODY_BYTES
     };
@@ -103,6 +105,14 @@ pub(crate) async fn authorize_request(
         fields.extend(map);
     }
 
+    let is_profile_update = matches!(
+        (&method, path.as_str()),
+        (&Method::PATCH, "/api/me/profile")
+    );
+    if is_profile_update {
+        // Human profile display names never touch the agent roster or mention routing.
+        fields.retain(|(key, _)| key != "display_name");
+    }
     let writes_item = matches!(
         (&method, path.as_str()),
         (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}")

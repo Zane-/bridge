@@ -431,6 +431,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
             member.handle.charAt(0).toUpperCase() + member.handle.slice(1),
           subtitle: member.role === 'owner' ? 'Human · owner' : `Human · ${member.role}`,
           kind: 'human',
+          avatarUrl: member.avatar_url,
         });
       }
 

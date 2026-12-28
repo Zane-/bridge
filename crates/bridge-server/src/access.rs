@@ -18,7 +18,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Bootstrap leaves the owner's dispatcher and bridges out for members.
     (Method::GET, "/api/bootstrap", MemberProjects(Viewer)),
     (Method::GET, "/api/bridges/status", OwnerOnly),
-    (Method::GET, "/api/config-snippets", OwnerOnly),
+    (Method::GET, "/api/config-snippets", MemberProjects(Viewer)),
     (Method::GET, "/api/releases", MemberProjects(Viewer)),
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
@@ -44,6 +44,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // A member's own account, including tokens for their own agents. Those reach no further than
     // the member does.
     (Method::GET, "/api/me", OwnData),
+    (Method::PATCH, "/api/me/profile", OwnData),
+    (Method::GET, "/api/profiles/{handle}/avatar", MemberProjects(Viewer)),
     (Method::POST, "/api/me/agents", OwnData),
     (Method::DELETE, "/api/me/agents/{id}", OwnData),
     // Who may hand work to a member's agents. The handlers take the member's sign-in alone, so an

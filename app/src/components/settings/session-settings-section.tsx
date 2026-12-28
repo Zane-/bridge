@@ -10,7 +10,13 @@ import { MyAgentsCard } from './my-agents-card';
 import { SettingsSectionCard } from './settings-primitives';
 import { TokensSettingsCard } from './tokens-settings-card';
 
-export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => void }) {
+export function SessionSettingsSection({
+  onSignedOut,
+  onOpenAgentSetup,
+}: {
+  onSignedOut: () => void;
+  onOpenAgentSetup?: () => void;
+}) {
   const { colors } = useAppTheme();
   const { caller, devNoAuth, serverUrl, connectionState, signOut, copyText } = useBridgeStore();
 
@@ -56,15 +62,15 @@ export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => voi
         >
           <View style={{ gap: 4 }}>
             <Text style={[typography.caption, { color: colors.textMuted }]}>SIGNED IN AS</Text>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
               <Text style={[typography.headline, { color: colors.text }]}>
-                {caller?.agent_id || 'Unknown'}
+                {caller?.display_name || caller?.agent_id || 'Unknown'}
               </Text>
               {caller?.role ? (
                 <Badge
-                  label={caller.role}
-                  tone={caller.role === 'admin' ? 'accent' : 'neutral'}
-                  icon={caller.role === 'admin' ? 'shield' : undefined}
+                  label={caller.role === 'admin' ? 'admin' : 'human'}
+                  tone="accent"
+                  icon="shield"
                 />
               ) : null}
             </View>
@@ -116,7 +122,44 @@ export function SessionSettingsSection({ onSignedOut }: { onSignedOut: () => voi
         ) : null}
       </SettingsSectionCard>
 
-      {caller?.role === 'admin' ? <TokensSettingsCard /> : <MyAgentsCard />}
+      {caller?.role === 'admin' ? (
+        <TokensSettingsCard />
+      ) : onOpenAgentSetup ? (
+        <SettingsSectionCard>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={[typography.headline, { color: colors.text }]}>My Agents</Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Mint agent tokens, copy the one-paste setup prompt, or revoke agents in Agent Setup.
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={onOpenAgentSetup}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.xs + 2,
+                borderRadius: radius.full,
+                backgroundColor: colors.accentSoft,
+                borderWidth: 1,
+                borderColor: colors.accentBorder,
+                opacity: pressed ? 0.8 : 1,
+                flexShrink: 0,
+              })}
+            >
+              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                Agent Setup
+              </Text>
+              <Icon name="chevron-right" size={13} color={colors.accent} />
+            </Pressable>
+          </View>
+        </SettingsSectionCard>
+      ) : (
+        <MyAgentsCard />
+      )}
     </View>
   );
 }

@@ -20,10 +20,11 @@ use bridge_core::{
     ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
     RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
     ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
-    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, SubmitReview, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem,
-    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, WorkItem,
-    WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar,
+    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
+    UpdateThread, UpsertProject, UpsertUserProfile, UserProfile, WorkItem, WorkQueueHandout,
+    WorkQueueShift, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -33,8 +34,9 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
     approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, goal_checkins,
-    goals, invites, items, locks, members, messages, milestones, notifications, origin, projects,
-    releases, reviews, runs, schema, search, skills, threads, tokens, verifications, work_queue,
+    goals, invites, items, locks, members, messages, milestones, notifications, origin, profiles,
+    projects, releases, reviews, runs, schema, search, skills, threads, tokens, verifications,
+    work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -2266,6 +2268,40 @@ impl BridgeStore for SqliteStore {
             )
         })
         .await
+    }
+
+    async fn get_user_profile(&self, handle: &str) -> BridgeResult<Option<UserProfile>> {
+        let handle = handle.to_string();
+        self.with_conn(move |conn| profiles::get_user_profile(conn, &handle))
+            .await
+    }
+
+    async fn list_user_profiles(&self) -> BridgeResult<Vec<UserProfile>> {
+        self.with_conn(|conn| profiles::list_user_profiles(conn))
+            .await
+    }
+
+    async fn get_user_avatar(&self, handle: &str) -> BridgeResult<Option<StoredUserAvatar>> {
+        let handle = handle.to_string();
+        self.with_conn(move |conn| profiles::get_user_avatar(conn, &handle))
+            .await
+    }
+
+    async fn upsert_user_profile(
+        &self,
+        handle: &str,
+        member_id: Option<&str>,
+        input: UpsertUserProfile,
+    ) -> BridgeResult<UserProfile> {
+        let handle = handle.to_string();
+        let member_id = member_id.map(ToString::to_string);
+        let profile = self
+            .with_conn(move |conn| {
+                profiles::upsert_user_profile(conn, &handle, member_id.as_deref(), &input)
+            })
+            .await?;
+        self.emit(HubEvent::UserProfileUpdated(profile.clone()));
+        Ok(profile)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

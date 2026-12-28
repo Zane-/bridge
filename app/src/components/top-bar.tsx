@@ -205,8 +205,9 @@ export function TopBar({
                   {onlineCount}
                 </Text>
                 <Avatar
-                  name={caller?.agent_id || 'Bridge'}
+                  name={caller?.display_name || caller?.agent_id || 'Bridge'}
                   agentId={caller?.agent_id}
+                  avatarUrl={caller?.avatar_url}
                   size={30}
                   statusColor={connectionDotColor}
                   isAdmin={caller?.role === 'admin'}

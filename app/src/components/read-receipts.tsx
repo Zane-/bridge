@@ -6,8 +6,9 @@ import { Avatar } from '@/components/avatar';
 import { Icon } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import { formatExactTimestamp } from '@/lib/format';
+import { useOptionalBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { AgentPresence, MessageRead } from '@/types/bridge';
+import type { AgentPresence, MessageRead, ProjectMemberProfile } from '@/types/bridge';
 
 export interface ReadReceiptsStackProps {
   reads?: MessageRead[];
@@ -93,8 +94,15 @@ const styles = StyleSheet.create({
   },
 });
 
-function formatReaderDisplayName(readerId: string, agent?: AgentPresence): string {
+function formatReaderDisplayName(
+  readerId: string,
+  agent?: AgentPresence,
+  humanMember?: ProjectMemberProfile,
+  callerDisplayName?: string | null,
+): string {
   if (agent?.display_name) return agent.display_name;
+  if (humanMember?.display_name) return humanMember.display_name;
+  if (callerDisplayName) return callerDisplayName;
   const trimmed = readerId.trim();
   if (!trimmed) return 'Unknown';
   if (/^[a-z0-9]+$/.test(trimmed)) {
@@ -110,6 +118,7 @@ export const ReadReceiptsStack = React.memo(function ReadReceiptsStack({
   ringColor,
 }: ReadReceiptsStackProps) {
   const { colors } = useAppTheme();
+  const media = useOptionalBridgeMedia();
   const [open, setOpen] = useState(false);
 
   const visibleReads = useMemo(() => {
@@ -125,12 +134,28 @@ export const ReadReceiptsStack = React.memo(function ReadReceiptsStack({
     return <View />;
   }
 
+  const resolveReader = (readerId: string) => {
+    const lower = readerId.toLowerCase();
+    const agent = agentsById.get(lower);
+    const human = media?.humanMembersById.get(lower);
+    const isCaller = media?.caller?.agent_id?.toLowerCase() === lower;
+    const displayName = formatReaderDisplayName(
+      readerId,
+      agent,
+      human,
+      isCaller ? media?.caller?.display_name : null,
+    );
+    const avatarUrl =
+      agent?.avatar_url || human?.avatar_url || (isCaller ? media?.caller?.avatar_url : null);
+    return { agent, displayName, avatarUrl };
+  };
+
   const stacked = visibleReads.slice(0, MAX_VISIBLE_AVATARS);
   const overflowCount = Math.max(0, visibleReads.length - stacked.length);
   const borderBg = ringColor ?? colors.canvas;
 
   const accessibilityNames = visibleReads
-    .map((r) => formatReaderDisplayName(r.reader_id, agentsById.get(r.reader_id.toLowerCase())))
+    .map((r) => resolveReader(r.reader_id).displayName)
     .join(', ');
 
   return (
@@ -155,8 +180,7 @@ export const ReadReceiptsStack = React.memo(function ReadReceiptsStack({
       >
         <View style={styles.avatarStack}>
           {stacked.map((entry, idx) => {
-            const agent = agentsById.get(entry.reader_id.toLowerCase());
-            const displayName = formatReaderDisplayName(entry.reader_id, agent);
+            const { agent, displayName, avatarUrl } = resolveReader(entry.reader_id);
             return (
               <View
                 key={`${entry.reader_id}-${idx}`}
@@ -172,7 +196,7 @@ export const ReadReceiptsStack = React.memo(function ReadReceiptsStack({
                 <Avatar
                   name={displayName}
                   agentId={entry.reader_id}
-                  avatarUrl={agent?.avatar_url}
+                  avatarUrl={avatarUrl}
                   size={21}
                   isAdmin={!agent}
                 />
@@ -250,8 +274,7 @@ export const ReadReceiptsStack = React.memo(function ReadReceiptsStack({
 
               <ScrollView>
                 {visibleReads.map((entry, idx) => {
-                  const agent = agentsById.get(entry.reader_id.toLowerCase());
-                  const displayName = formatReaderDisplayName(entry.reader_id, agent);
+                  const { agent, displayName, avatarUrl } = resolveReader(entry.reader_id);
                   return (
                     <View
                       key={entry.reader_id}
@@ -267,7 +290,7 @@ export const ReadReceiptsStack = React.memo(function ReadReceiptsStack({
                         <Avatar
                           name={displayName}
                           agentId={entry.reader_id}
-                          avatarUrl={agent?.avatar_url}
+                          avatarUrl={avatarUrl}
                           size={34}
                           online={agent?.online}
                           isAdmin={!agent}

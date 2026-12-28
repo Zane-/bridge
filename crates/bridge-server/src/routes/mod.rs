@@ -33,6 +33,7 @@ use axum::extract::{DefaultBodyLimit, Extension};
 use axum::routing::{delete, get, patch, post};
 use bridge_core::BridgeError;
 use bridge_mcp::McpCaller;
+pub(crate) use me::MAX_PROFILE_AVATAR_BODY_BYTES;
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;

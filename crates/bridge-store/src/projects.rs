@@ -472,9 +472,24 @@ pub(crate) fn get_agent(conn: &Connection, agent_id: &str) -> BridgeResult<Optio
 
 /// Lists all known agents ordered deterministically by `agent_id`, with computed `online` flag.
 pub(crate) fn list_agents(conn: &Connection) -> BridgeResult<Vec<AgentPresence>> {
+    list_agents_where(conn, "")
+}
+
+/// Lists agents whose handle no member has ever held, in [`list_agents`] order.
+pub(crate) fn list_owner_agents(conn: &Connection) -> BridgeResult<Vec<AgentPresence>> {
+    list_agents_where(
+        conn,
+        "WHERE NOT EXISTS (
+             SELECT 1 FROM api_tokens
+             WHERE LOWER(api_tokens.agent_id) = LOWER(agents.agent_id) AND member_id IS NOT NULL
+         )",
+    )
+}
+
+fn list_agents_where(conn: &Connection, filter: &str) -> BridgeResult<Vec<AgentPresence>> {
     let cutoff = online_cutoff(now_utc())?;
 
-    let sql = format!("{AGENT_SELECT} ORDER BY agent_id ASC");
+    let sql = format!("{AGENT_SELECT} {filter} ORDER BY agent_id ASC");
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| map_sqlite_err("prepare list_agents", &err))?;

@@ -17,6 +17,7 @@ use crate::types::{
     ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
     TokenRecord, TypingIndicator, WorkItem,
 };
+use crate::work_queue::{CloseHandout, HandOutTask, WorkQueueHandout, WorkQueueShift};
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
 /// thread's opening post trigger auto-routing, `bridge_wait`, and read receipts without
@@ -1202,6 +1203,14 @@ pub trait BridgeStore: Send + Sync {
     /// Lists all known agents with computed `online` status.
     async fn list_agents(&self) -> BridgeResult<Vec<AgentPresence>>;
 
+    /// Lists the hub owner's agents: [`BridgeStore::list_agents`] without members' handles.
+    ///
+    /// The hub picks from these when it chooses whom to wake, because anyone who joins can
+    /// register an agent with any model.
+    async fn list_owner_agents(&self) -> BridgeResult<Vec<AgentPresence>> {
+        self.list_agents().await
+    }
+
     // --- Work items ---
 
     /// Creates a new work item and broadcasts [`HubEvent::ItemUpdated`].
@@ -1365,6 +1374,65 @@ pub trait BridgeStore: Send + Sync {
     async fn list_active_waiters(&self, agent_id: Option<&str>) -> BridgeResult<Vec<ActiveWaiter>> {
         let _ = agent_id;
         Ok(Vec::new())
+    }
+
+    // --- Work queue ---
+
+    /// Whether the hub has ever had a member besides its owner.
+    async fn hub_has_members(&self) -> BridgeResult<bool> {
+        Err(crate::BridgeError::Storage(
+            "hub_has_members is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// The current shift, which may already have reached its stop time.
+    async fn get_work_queue_shift(&self) -> BridgeResult<Option<WorkQueueShift>> {
+        Ok(None)
+    }
+
+    /// Starts a shift that stops at `stop_at`, or moves the stop time of the one running.
+    async fn start_work_queue_shift(
+        &self,
+        stop_at: &str,
+        started_by: &str,
+    ) -> BridgeResult<WorkQueueShift> {
+        let _ = (stop_at, started_by);
+        Err(crate::BridgeError::Storage(
+            "start_work_queue_shift is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Ends the shift. Turns already handed out still finish.
+    async fn stop_work_queue_shift(&self) -> BridgeResult<()> {
+        Err(crate::BridgeError::Storage(
+            "stop_work_queue_shift is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// The handouts of `shift_id` and any still open from earlier ones, oldest first.
+    async fn list_work_queue_handouts(
+        &self,
+        shift_id: Option<&str>,
+    ) -> BridgeResult<Vec<WorkQueueHandout>> {
+        let _ = shift_id;
+        Ok(Vec::new())
+    }
+
+    /// Claims a ready task for an agent and posts the message that starts its turn, in one step.
+    /// Returns `None` when the task or the shift no longer allows it.
+    async fn hand_out_task(&self, input: HandOutTask) -> BridgeResult<Option<WorkQueueHandout>> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "hand_out_task is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Ends an open handout, releasing the task's claim when asked to.
+    async fn close_work_queue_handout(&self, input: CloseHandout) -> BridgeResult<()> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "close_work_queue_handout is not implemented for this store".to_string(),
+        ))
     }
 
     // --- Auto-routing dispatcher state, routes, and record-first claims ---

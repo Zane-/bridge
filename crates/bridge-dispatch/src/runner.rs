@@ -187,7 +187,9 @@ impl Drop for DynamicPermit {
     }
 }
 
-fn effective_agent_config(
+/// An agent's `dispatch.toml` entry with the live settings saved in the hub applied over it.
+#[must_use]
+pub fn effective_agent_config(
     base: &AgentDispatchConfig,
     overrides: &[AgentDispatchSettings],
 ) -> AgentDispatchConfig {

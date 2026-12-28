@@ -8,8 +8,8 @@ use bridge_core::{
     BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
     ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
     MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, PostMessage,
-    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX, extract_mentions,
-    now_rfc3339, resolve_mentions_against_agents,
+    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -220,6 +220,7 @@ pub(crate) fn insert_message_in_tx(
 }
 
 /// [`insert_message_in_tx`] for a dispatched session that named the run it is serving.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn insert_session_message_in_tx(
     tx: &Connection,
     input: PostMessage,
@@ -263,7 +264,11 @@ pub(crate) fn insert_session_message_in_tx(
         None => lookup_verified_token_role(tx, &author_id)?,
     };
 
-    let origin = crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?;
+    let origin = if input.source == MessageSource::System {
+        crate::origin::for_hub_message(tx, &project_slug, &author_id, external_ref.as_deref())?
+    } else {
+        crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?
+    };
     let origin_json = crate::origin::encode(origin.as_ref())?;
 
     let created_at = now_rfc3339();
@@ -343,8 +348,9 @@ pub(crate) fn post_message(
     input: PostMessage,
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
-    // `wakeup:`, `autoclose:`, and `goal-checkin:` refs are reserved for hub-generated messages
-    // (inserted in-transaction by internal store helpers); `autopilot:` / `autopilot-work:` /
+    // `wakeup:`, `autoclose:`, `goal-checkin:` and `work-queue:` refs are reserved for
+    // hub-generated messages (inserted in-transaction by internal store helpers); `autopilot:` /
+    // `autopilot-work:` /
     // `autopilot-health:` are reserved strictly for hub-authored `MessageSource::System` autopilot
     // posts so no external/agent caller can spoof worktree-edit wakeup or health-check
     // classification. `daily-report:` is reserved the same way so nobody can block a day's report.
@@ -363,6 +369,11 @@ pub(crate) fn post_message(
         if trimmed.starts_with(GOAL_CHECKIN_EXTERNAL_REF_PREFIX) {
             return Err(BridgeError::InvalidInput(format!(
                 "external_ref prefix '{GOAL_CHECKIN_EXTERNAL_REF_PREFIX}' is reserved for Bridge goal check-ins"
+            )));
+        }
+        if trimmed.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX) {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{WORK_QUEUE_EXTERNAL_REF_PREFIX}' is reserved for the Bridge work queue"
             )));
         }
         let is_hub_system_author = input.source == MessageSource::System

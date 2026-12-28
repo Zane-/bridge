@@ -26,6 +26,7 @@ pub mod snippets;
 pub mod state;
 pub mod telemetry;
 mod verify;
+pub mod work_queue;
 
 pub use auth::{AuthConfig, is_loopback_host, validate_startup_security};
 pub use error::ApiError;

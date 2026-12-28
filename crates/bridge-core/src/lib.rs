@@ -20,6 +20,7 @@ pub mod store;
 pub mod time;
 pub mod types;
 pub mod verify;
+pub mod work_queue;
 
 pub use auth::{
     INVITE_PREFIX, TOKEN_PREFIX, extract_mentions, generate_invite_code, generate_token,
@@ -140,4 +141,8 @@ pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,
     UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
+};
+pub use work_queue::{
+    CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueHandout,
+    WorkQueueShift,
 };

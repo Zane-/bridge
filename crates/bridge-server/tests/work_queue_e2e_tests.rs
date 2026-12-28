@@ -1,0 +1,573 @@
+//! The work queue, against a real store.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod common;
+
+use anyhow::{Context, Result};
+use bridge_core::{
+    AgentRole, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateItem, DispatchRunState,
+    HandoutState, ItemKind, ItemStatus, MessageSource, PermissionProfile, PostMessage, Priority,
+    ReadMessagesFilter, SessionState, UpdateItem, UpsertProject, WorkItem, WorkQueueHandout,
+    format_timestamp,
+};
+use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
+use bridge_server::AuthConfig;
+use bridge_server::work_queue::run_queue_pass;
+use jiff::{Timestamp, ToSpan};
+use reqwest::StatusCode;
+
+use crate::common::TestServer;
+
+/// Two agents that may edit `penny`, one task at a time each.
+fn config(allow_edit: bool, daily_cap: u64) -> DispatchConfig {
+    let agent = |id: &str| {
+        format!(
+            "[[agents]]\nagent_id = \"{id}\"\nruntime = \"claude\"\nenabled = true\n\
+             allowed_projects = [\"penny\"]\npermission_profile = \"worktree_edit\"\n\
+             max_concurrent = 1\ndaily_turn_cap = {daily_cap}\n"
+        )
+    };
+    DispatchConfig::from_toml_str(&format!(
+        "enabled = true\n[projects.penny]\nenabled = true\ncwd = \"/tmp/penny\"\n\
+         allow_agent_worktree_edit = {allow_edit}\n{}{}",
+        agent("ada"),
+        agent("bo"),
+    ))
+    .expect("test config is valid")
+}
+
+async fn server() -> Result<TestServer> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    server
+        .store
+        .upsert_project(UpsertProject {
+            slug: "penny".to_string(),
+            name: "Penny".to_string(),
+            repo: None,
+            default_branch: None,
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+    Ok(server)
+}
+
+/// A server with a shift that stops in two hours.
+async fn on_shift() -> Result<TestServer> {
+    let server = server().await?;
+    let stop_at = format_timestamp(Timestamp::now().checked_add(2.hours())?);
+    server
+        .store
+        .start_work_queue_shift(&stop_at, "zane")
+        .await?;
+    Ok(server)
+}
+
+fn new_task(title: &str, priority: Priority) -> CreateItem {
+    CreateItem {
+        project_slug: "penny".to_string(),
+        external_id: None,
+        title: title.to_string(),
+        kind: ItemKind::Task,
+        status: Some(ItemStatus::Ready),
+        priority,
+        description: String::new(),
+        author_id: "zane".to_string(),
+        author_model: None,
+        pr_number: None,
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        parent_id: None,
+        blocked_by: vec![],
+        acceptance_criteria: vec![],
+        external_readonly: false,
+        milestone_id: None,
+        from_github_sync: false,
+    }
+}
+
+async fn task(server: &TestServer, title: &str, priority: Priority) -> Result<WorkItem> {
+    Ok(server.store.create_item(new_task(title, priority)).await?)
+}
+
+async fn item(server: &TestServer, id: &str) -> Result<WorkItem> {
+    server.store.get_item(id).await?.context("item exists")
+}
+
+async fn pass_at(server: &TestServer, config: &DispatchConfig, now: Timestamp) -> Result<usize> {
+    Ok(run_queue_pass(server.store.as_ref(), Some(config), now).await?)
+}
+
+async fn pass(server: &TestServer, config: &DispatchConfig) -> Result<usize> {
+    pass_at(server, config, Timestamp::now()).await
+}
+
+async fn handouts(server: &TestServer) -> Result<Vec<WorkQueueHandout>> {
+    let shift = server.store.get_work_queue_shift().await?;
+    Ok(server
+        .store
+        .list_work_queue_handouts(shift.as_ref().map(|s| s.id.as_str()))
+        .await?)
+}
+
+/// Runs the turn a handout asks for, failing it when there is an `error`.
+async fn turn(server: &TestServer, handout: &WorkQueueHandout, error: Option<&str>) -> Result<()> {
+    let claim = server
+        .store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: handout.agent_id.clone(),
+            project_slug: handout.project_slug.clone(),
+            scope_key: format!("item:{}", handout.item_id),
+            reply_channel: format!("item:{}", handout.item_id),
+            runtime: "mock".to_string(),
+            cwd: "/tmp/penny".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::WorktreeEdit,
+            preassigned_session_id: None,
+            trigger_seq: handout.message_seq,
+            trigger_source: MessageSource::System,
+            trigger_author_id: "bridge".to_string(),
+            trigger_author_role: Some(AgentRole::Agent),
+            coalesced_seqs: vec![],
+            worker_id: "test".to_string(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await?;
+    server
+        .store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: claim.run.context("claimed")?.id,
+            run_state: if error.is_some() {
+                DispatchRunState::Failed
+            } else {
+                DispatchRunState::Succeeded
+            },
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: None,
+            human_triggered: false,
+            summary: None,
+            error: error.map(ToString::to_string),
+            expected_agent_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_for_an_earlier_message_does_not_settle_the_handout() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    let earlier = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: format!("item:{}", work.id),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "a question".to_string(),
+            mentions: vec![],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 1);
+    let handout = handouts(&server).await?.remove(0);
+
+    // The turn for the earlier message starts after the handout.
+    let before = WorkQueueHandout {
+        message_seq: earlier.seq,
+        ..handout.clone()
+    };
+    turn(&server, &before, Some("boom")).await?;
+    pass(&server, &config).await?;
+
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    assert_eq!(
+        item(&server, &work.id).await?.assignee_id,
+        Some(handout.agent_id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_turn_keeps_the_claim_on_a_task_with_a_pull_request() -> Result<()> {
+    let server = on_shift().await?;
+    let own = task(&server, "has its own", Priority::P0).await?;
+    let split = task(&server, "has one in a subtask", Priority::P1).await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 2);
+
+    server
+        .store
+        .update_item(
+            &own.id,
+            UpdateItem {
+                pr_number: Some(7),
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    server
+        .store
+        .create_item(CreateItem {
+            kind: ItemKind::Pr,
+            status: Some(ItemStatus::InReview),
+            parent_id: Some(split.id.clone()),
+            pr_number: Some(8),
+            ..new_task("child PR", Priority::P1)
+        })
+        .await?;
+    for handout in handouts(&server).await? {
+        turn(&server, &handout, Some("boom")).await?;
+    }
+    pass(&server, &config).await?;
+
+    for work in [own, split] {
+        let kept = item(&server, &work.id).await?;
+        assert_eq!(kept.status, ItemStatus::InProgress, "{}", kept.title);
+        assert!(kept.assignee_id.is_some(), "{}", kept.title);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_turn_with_nothing_to_show_puts_the_task_back() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 1);
+
+    turn(&server, &handouts(&server).await?[0], Some("boom")).await?;
+
+    assert_eq!(pass(&server, &config).await?, 0, "it had its turn");
+    let back = item(&server, &work.id).await?;
+    assert_eq!(back.status, ItemStatus::Ready);
+    assert_eq!(back.assignee_id, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ready_tasks_go_out_by_priority_one_per_free_agent() -> Result<()> {
+    let server = on_shift().await?;
+    let low = task(&server, "low", Priority::P2).await?;
+    let top = task(&server, "top", Priority::P0).await?;
+    let mid = task(&server, "mid", Priority::P1).await?;
+    let blocked = server
+        .store
+        .create_item(CreateItem {
+            blocked_by: vec![low.id.clone()],
+            ..new_task("blocked", Priority::P0)
+        })
+        .await?;
+    let taken = task(&server, "taken", Priority::P0).await?;
+    server
+        .store
+        .claim_item(ClaimItem {
+            item_id: taken.id.clone(),
+            agent_id: "cy".to_string(),
+            lease_secs: None,
+            note: None,
+            force: false,
+        })
+        .await?;
+    let config = config(true, 0);
+
+    assert_eq!(pass(&server, &config).await?, 2);
+    assert_eq!(pass(&server, &config).await?, 0, "both agents are busy");
+
+    let handed = handouts(&server).await?;
+    let ids: Vec<&str> = handed.iter().map(|h| h.item_id.as_str()).collect();
+    assert_eq!(ids, [top.id.as_str(), mid.id.as_str()]);
+    assert_ne!(handed[0].agent_id, handed[1].agent_id);
+    let claimed = item(&server, &top.id).await?;
+    assert_eq!(claimed.status, ItemStatus::InProgress);
+    assert_eq!(
+        claimed.assignee_id.as_deref(),
+        Some(handed[0].agent_id.as_str())
+    );
+    for untouched in [&low, &blocked] {
+        assert_eq!(
+            item(&server, &untouched.id).await?.status,
+            ItemStatus::Ready
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_handout_message_starts_an_edit_turn_and_cannot_ping_others() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "tell @all about it", Priority::P1).await?;
+
+    assert_eq!(pass(&server, &config(true, 0)).await?, 1);
+
+    let message = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            channel: Some(format!("item:{}", work.id)),
+            ..ReadMessagesFilter::default()
+        })
+        .await?
+        .pop()
+        .context("message posted")?;
+    assert!(is_bridge_system_work_wakeup(&message));
+    assert_eq!(
+        message.mentions,
+        [handouts(&server).await?[0].agent_id.clone()]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_hub_can_post_a_work_queue_message() -> Result<()> {
+    let server = server().await?;
+    let forged = server
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "general".to_string(),
+            author_id: "ada".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "@bo do this".to_string(),
+            mentions: vec![],
+            source: MessageSource::Mcp,
+            external_ref: Some("work-queue:forged".to_string()),
+        })
+        .await;
+    assert!(forged.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_turn_frees_the_agent_and_its_task_is_not_offered_again() -> Result<()> {
+    let server = on_shift().await?;
+    let first = task(&server, "first", Priority::P0).await?;
+    task(&server, "second", Priority::P1).await?;
+    task(&server, "third", Priority::P2).await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 2);
+
+    turn(&server, &handouts(&server).await?[0], None).await?;
+    // Even put back to ready, the task has had its turn this shift.
+    server
+        .store
+        .release_item(bridge_core::ReleaseItem {
+            item_id: first.id.clone(),
+            agent_id: handouts(&server).await?[0].agent_id.clone(),
+            next_status: Some(ItemStatus::Ready),
+            force: false,
+        })
+        .await?;
+
+    assert_eq!(pass(&server, &config).await?, 1);
+    let handed = handouts(&server).await?;
+    assert_eq!(handed.len(), 3);
+    assert_eq!(handed[0].state, HandoutState::Finished);
+    assert_eq!(handed[2].agent_id, handed[0].agent_id);
+    assert_eq!(item(&server, &first.id).await?.status, ItemStatus::Ready);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_from_a_signed_out_agent_goes_to_another() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    let config = config(true, 0);
+    assert_eq!(pass(&server, &config).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+
+    turn(&server, &first, Some("Please run /login")).await?;
+
+    assert_eq!(pass(&server, &config).await?, 1);
+    let handed = handouts(&server).await?;
+    assert_eq!(handed[0].state, HandoutState::Returned);
+    assert_ne!(handed[1].agent_id, first.agent_id);
+    assert_eq!(
+        item(&server, &work.id).await?.assignee_id.as_deref(),
+        Some(handed[1].agent_id.as_str())
+    );
+    // The signed out agent gets nothing new.
+    task(&server, "more", Priority::P1).await?;
+    assert_eq!(pass(&server, &config).await?, 0);
+    Ok(())
+}
+
+/// Fails another turn of the handout's agent, in a channel of its own, a moment later.
+async fn another_failed_turn(
+    server: &TestServer,
+    handout: &WorkQueueHandout,
+    nth: i64,
+    error: &str,
+) -> Result<()> {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Not ready, so the queue leaves it alone.
+    let elsewhere = server
+        .store
+        .create_item(CreateItem {
+            status: Some(ItemStatus::Backlog),
+            ..new_task("elsewhere", Priority::P3)
+        })
+        .await?;
+    let other = WorkQueueHandout {
+        item_id: elsewhere.id,
+        // An agent claims each message once.
+        message_seq: handout.message_seq + nth,
+        ..handout.clone()
+    };
+    turn(server, &other, Some(error)).await
+}
+
+#[tokio::test]
+async fn a_later_failure_does_not_hide_a_sign_in_failure() -> Result<()> {
+    let server = on_shift().await?;
+    task(&server, "work", Priority::P1).await?;
+    let mut config = config(true, 0);
+    config.agents.truncate(1);
+    assert_eq!(pass(&server, &config).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+
+    turn(&server, &first, Some("Please run /login")).await?;
+    another_failed_turn(&server, &first, 1, "boom").await?;
+
+    assert_eq!(pass(&server, &config).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_rate_limited_several_times_gets_work_again_after_an_hour() -> Result<()> {
+    let server = on_shift().await?;
+    task(&server, "work", Priority::P1).await?;
+    let mut config = config(true, 0);
+    config.agents.truncate(1);
+    assert_eq!(pass(&server, &config).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+
+    turn(&server, &first, Some("rate limit exceeded")).await?;
+    another_failed_turn(&server, &first, 1, "rate limit exceeded").await?;
+    another_failed_turn(&server, &first, 2, "rate limit exceeded").await?;
+
+    assert_eq!(pass(&server, &config).await?, 0);
+    let later = Timestamp::now().checked_add(61.minutes())?;
+    assert_eq!(pass_at(&server, &config, later).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_handout_nobody_picks_up_goes_back() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    let mut config = config(true, 0);
+    config.agents.truncate(1);
+    assert_eq!(pass(&server, &config).await?, 1);
+
+    // No new agent is free to take it until the old handout is given up on.
+    let later = Timestamp::now().checked_add(31.minutes())?;
+    assert_eq!(pass_at(&server, &config, later).await?, 1);
+
+    let handed = handouts(&server).await?;
+    assert_eq!(handed[0].state, HandoutState::Returned);
+    assert_eq!(handed[1].item_id, work.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_goes_out_after_the_stop_time_or_while_paused() -> Result<()> {
+    let server = on_shift().await?;
+    task(&server, "work", Priority::P1).await?;
+    let config = config(true, 0);
+
+    let after = Timestamp::now().checked_add(3.hours())?;
+    assert_eq!(pass_at(&server, &config, after).await?, 0);
+    server.store.set_dispatch_paused(true, "zane").await?;
+    assert_eq!(pass(&server, &config).await?, 0);
+    server.store.set_dispatch_paused(false, "zane").await?;
+    server.store.stop_work_queue_shift().await?;
+    assert_eq!(pass(&server, &config).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_goes_out_where_agents_may_not_edit_or_have_no_turns_left() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+
+    assert_eq!(pass(&server, &config(false, 0)).await?, 0);
+
+    // Each agent uses its one turn for the day.
+    let config = config(true, 1);
+    task(&server, "other", Priority::P1).await?;
+    assert_eq!(pass(&server, &config).await?, 2);
+    for handout in handouts(&server).await? {
+        turn(&server, &handout, None).await?;
+    }
+    task(&server, "third", Priority::P0).await?;
+    assert_eq!(pass(&server, &config).await?, 0);
+    assert_eq!(
+        item(&server, &work.id).await?.status,
+        ItemStatus::InProgress
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_goes_out_on_a_hub_with_members() -> Result<()> {
+    let server = on_shift().await?;
+    task(&server, "work", Priority::P1).await?;
+    let member = server.store.create_member("Sam").await?;
+    server
+        .store
+        .create_member_token(
+            &member.id,
+            bridge_core::CreateToken {
+                name: "Sam".to_string(),
+                agent_id: "sam".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+
+    assert_eq!(pass(&server, &config(true, 0)).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_owner_can_start_a_shift_and_only_with_a_dispatcher() -> Result<()> {
+    let server = server().await?;
+    let (_, owner) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, agent) = server.mint_token("ada", AgentRole::Agent).await?;
+    let put = |token: &str, stop_at: Timestamp| {
+        reqwest::Client::new()
+            .put(server.url("/api/dispatch/queue"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "stop_at": format_timestamp(stop_at) }))
+            .send()
+    };
+    let soon = Timestamp::now().checked_add(1.hour())?;
+
+    assert_eq!(put(&agent, soon).await?.status(), StatusCode::FORBIDDEN);
+    let past = Timestamp::now().checked_sub(1.hour())?;
+    assert_eq!(put(&owner, past).await?.status(), StatusCode::BAD_REQUEST);
+    // The test server runs no dispatcher.
+    assert_eq!(put(&owner, soon).await?.status(), StatusCode::CONFLICT);
+
+    let status = server.get_json("/api/dispatch/queue", Some(&owner)).await?;
+    assert!(status["shift"].is_null());
+    assert!(status["blocked"].is_string());
+    Ok(())
+}

@@ -24,6 +24,7 @@ mod search;
 mod skills;
 mod telemetry;
 mod verifications;
+mod work_queue;
 mod workspace;
 
 pub(crate) use attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES;
@@ -216,6 +217,12 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
         .route("/api/dispatch/pause", post(dispatch::set_dispatch_paused))
         .route("/api/dispatch/cursor", post(dispatch::set_dispatch_cursor))
         .route("/api/dispatch/waiters", get(dispatch::list_waiters))
+        .route(
+            "/api/dispatch/queue",
+            get(work_queue::get_queue)
+                .put(work_queue::start_shift)
+                .delete(work_queue::stop_shift),
+        )
         .route("/api/dispatch/goal-autonomy", get(dispatch::goal_autonomy))
         .route("/api/dispatch/routes", get(dispatch::list_routes))
         .route(

@@ -99,10 +99,13 @@ pub(crate) fn submit_review(
     )
     .map_err(|err| map_sqlite_err("insert review", &err))?;
 
-    match input.verdict {
-        ReviewVerdict::Approved => item.status = ItemStatus::Approved,
-        ReviewVerdict::ChangesRequested => item.status = ItemStatus::ChangesRequested,
-        ReviewVerdict::Commented => {}
+    // A review that arrives late is still recorded, but must not reopen finished work.
+    if !matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
+        match input.verdict {
+            ReviewVerdict::Approved => item.status = ItemStatus::Approved,
+            ReviewVerdict::ChangesRequested => item.status = ItemStatus::ChangesRequested,
+            ReviewVerdict::Commented => {}
+        }
     }
     item.updated_at.clone_from(&created_at);
 

@@ -134,7 +134,7 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
                     "codepaths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Relevant local workspace paths and/or repository URLs."
+                        "description": "Relevant local workspace paths and/or repository URLs. Only admins may set, change, reorder or clear them."
                     },
                     "conventions": { "type": "string", "description": "Concise rules, build commands, and pointers for agents." },
                     "discord_channel_id": { "type": "string", "description": "Optional per-project Discord channel snowflake ID for bridge routing." },

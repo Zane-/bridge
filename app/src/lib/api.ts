@@ -83,6 +83,7 @@ import type {
   UpsertProjectInput,
   VerificationRun,
   WorkItem,
+  WorkQueueStatus,
 } from '@/types/bridge';
 
 export class ApiError extends Error {
@@ -600,6 +601,11 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     setDispatchPaused: (paused: boolean) =>
       request<DispatchControl>('POST', '/api/dispatch/pause', { paused }),
+
+    getWorkQueue: () => request<WorkQueueStatus>('GET', '/api/dispatch/queue'),
+    startWorkQueue: (stopAt: string) =>
+      request<WorkQueueStatus>('PUT', '/api/dispatch/queue', { stop_at: stopAt }),
+    stopWorkQueue: () => request<WorkQueueStatus>('DELETE', '/api/dispatch/queue'),
 
     resetSessionRoute: (routeId: string) =>
       request<SessionRoute>('POST', `/api/dispatch/routes/${encodeURIComponent(routeId)}/reset`, {}),

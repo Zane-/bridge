@@ -84,7 +84,7 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     SignIn,
     RateLimit,
 }
@@ -94,7 +94,7 @@ fn plain_words(text: &str) -> String {
     text.to_ascii_lowercase().replace(['_', '-'], " ")
 }
 
-fn classify_failure(error: &str) -> Option<Failure> {
+pub(crate) fn classify_failure(error: &str) -> Option<Failure> {
     let error = plain_words(error);
     // These quote the refused command, which may itself mention logging in.
     if error.contains("denied actions") {

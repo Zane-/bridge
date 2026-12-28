@@ -299,6 +299,14 @@ export function createBridgeApi(config: ApiClientConfig) {
     revokeMember: (memberId: string) =>
       request<unknown>('DELETE', `/api/members/${encodeURIComponent(memberId)}`),
 
+    /** `null` removes the limit. */
+    setDailyTurnLimit: (memberId: string, limit: number | null) =>
+      request<unknown>(
+        limit === null ? 'DELETE' : 'PUT',
+        `/api/members/${encodeURIComponent(memberId)}/daily-turn-limit`,
+        limit === null ? undefined : { limit },
+      ),
+
     setMemberRole: (project: string, memberId: string, role: MemberRole) =>
       request<ProjectMembership>(
         'PUT',

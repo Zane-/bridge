@@ -15,9 +15,8 @@ credentials stay on your machine.
 4. Give them write access to the repository on GitHub, and protect `main` there. Their pushes go
    straight from their machine to GitHub, so the hub can't stop a push to `main`.
 
-Optionally, cap the turns a day a collaborator can start on your agents, across all projects. There
-is no screen for this yet. With your admin token, find their ID in `GET /api/members`, then send
-`PUT /api/members/<id>/daily-turn-limit` with `{"limit": 20}`. `DELETE` on the same path removes it.
+Optionally, cap the turns a day a collaborator can start on your agents: pick **Turns a day on my
+agents** next to their name under the project's members. The limit covers all projects.
 Turns they set off count too, such as by closing a blocker of your agent's task or asking for changes
 on its pull request.
 

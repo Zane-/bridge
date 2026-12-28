@@ -14,6 +14,7 @@ pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
 pub mod origin;
+pub mod pr_refs;
 pub mod runs;
 pub mod skill;
 pub mod store;
@@ -87,6 +88,7 @@ pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
 pub use origin::Origin;
+pub use pr_refs::extract_pr_numbers;
 pub use runs::{
     AgentActivity, AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS,
     MAX_STEER_CHARS, RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate,
@@ -117,6 +119,7 @@ pub use store::{
     UpdateThread, UpsertProject, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel,
     thread_op_external_ref, validate_target_date,
 };
+pub use store::{GOAL_BUDGET_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,

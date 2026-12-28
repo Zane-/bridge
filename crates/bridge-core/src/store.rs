@@ -616,6 +616,14 @@ pub struct ActingSession {
 /// dispatcher claims again as `read_review_reply`.
 pub const TALK_ONLY_CLAIM_REASON: &str = "talk_only";
 
+/// Why a claim is refused when a goal behind its scope has used up today's turns. The dispatcher
+/// holds the turn.
+pub const GOAL_BUDGET_CLAIM_REASON: &str = "goal_budget";
+
+/// Why a `worktree_edit` claim is refused while another editing turn is on the same PR or item. The
+/// dispatcher holds the turn.
+pub const WORK_BUSY_CLAIM_REASON: &str = "work_busy";
+
 /// Record-first atomic claim input for [`BridgeStore::claim_dispatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimDispatch {
@@ -2718,6 +2726,25 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<u64> {
         let _ = (project_slug, scope_keys, since_iso);
         Ok(0)
+    }
+
+    /// The dispatch scope keys whose turns count against `goal_id`: its check-in thread, linked
+    /// threads and items, those items' direct children, and `pr:<n>` for any of them with a PR.
+    async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {
+        let _ = goal_id;
+        Ok(Vec::new())
+    }
+
+    /// Whether a goal behind `scope_key` has no turn left today, counting one turn for each of
+    /// `waiting_scopes` that has been asked for but has not started.
+    async fn goal_budget_spent(
+        &self,
+        project_slug: &str,
+        scope_key: &str,
+        waiting_scopes: Vec<String>,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, scope_key, waiting_scopes);
+        Ok(false)
     }
 
     /// Ensures `goal_id` has an existing same-project check-in forum thread, creating and linking

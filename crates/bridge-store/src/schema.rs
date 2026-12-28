@@ -1004,6 +1004,10 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
             "origin_json",
             "ALTER TABLE dispatch_runs ADD COLUMN origin_json TEXT",
         ),
+        (
+            "coalesced_seqs_json",
+            "ALTER TABLE dispatch_runs ADD COLUMN coalesced_seqs_json TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {

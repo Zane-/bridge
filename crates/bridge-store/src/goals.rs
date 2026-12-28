@@ -3,17 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
-    AddGoalLink, BridgeError, BridgeResult, CreateGoal, DEFAULT_GOAL_DAILY_TURN_BUDGET,
-    DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalAutonomy,
-    GoalCheckinCadence, GoalChecklistItem, GoalDirection, GoalEvidence, GoalEvidenceSource,
-    GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus, MAX_GOAL_CHECKLIST_ITEMS,
-    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET,
-    MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS,
-    MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS,
-    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence,
-    UpdateGoal, UpdateGoalAutonomy, VerificationState, authorize_goal_update,
-    compute_goal_progress, is_full_commit_sha, now_rfc3339, validate_finite_number,
-    validate_numeric_bounds,
+    AddGoalLink, ApprovalRequest, BridgeError, BridgeResult, CreateGoal,
+    DEFAULT_GOAL_DAILY_TURN_BUDGET, DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_STOP_AFTER_FLAT_CHECKINS,
+    Goal, GoalAutonomy, GoalCheckinCadence, GoalChecklistItem, GoalDirection, GoalEvidence,
+    GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus,
+    MAX_GOAL_CHECKLIST_ITEMS, MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS,
+    MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS,
+    MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS,
+    MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT,
+    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
+    VerificationState, authorize_goal_update, compute_goal_progress, is_full_commit_sha,
+    now_rfc3339, validate_finite_number, validate_numeric_bounds,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 use uuid::Uuid;
@@ -22,15 +22,15 @@ use crate::helpers::{
     decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64,
 };
 
-const GOAL_COLUMNS: &str = "id, project_slug, title, statement, kind, status, metric_name, \
+pub(crate) const GOAL_COLUMNS: &str = "id, project_slug, title, statement, kind, status, metric_name, \
      metric_unit, direction, verify_suite, baseline_value, current_value, target_value, \
      checklist_json, daily_turn_budget, checkin_cadence, stop_after_flat_checkins, thread_id, \
      created_by, created_at, updated_at, agent_edits, auto_merge";
 
-const EVIDENCE_COLUMNS: &str = "id, goal_id, project_slug, source, value, verification_run_id, \
+pub(crate) const EVIDENCE_COLUMNS: &str = "id, goal_id, project_slug, source, value, verification_run_id, \
      commit_sha, attachment_id, summary, recorded_by, created_at";
 
-fn validate_max_len(field: &str, raw: &str, max_chars: usize) -> BridgeResult<String> {
+pub(crate) fn validate_max_len(field: &str, raw: &str, max_chars: usize) -> BridgeResult<String> {
     if raw.chars().count() > max_chars {
         return Err(BridgeError::InvalidInput(format!(
             "{field} exceeds {max_chars} characters"
@@ -135,7 +135,7 @@ fn ensure_same_project_target(
     Ok(())
 }
 
-fn row_to_goal(row: &Row<'_>) -> BridgeResult<Goal> {
+pub(crate) fn row_to_goal(row: &Row<'_>) -> BridgeResult<Goal> {
     let get_str = |idx: usize, name: &str| -> BridgeResult<String> {
         row.get(idx)
             .map_err(|err| map_sqlite_err(&format!("read goals.{name}"), &err))
@@ -243,7 +243,7 @@ fn row_to_link(row: &Row<'_>) -> BridgeResult<GoalLink> {
     })
 }
 
-fn row_to_evidence(row: &Row<'_>) -> BridgeResult<GoalEvidence> {
+pub(crate) fn row_to_evidence(row: &Row<'_>) -> BridgeResult<GoalEvidence> {
     let get_str = |idx: usize, name: &str| -> BridgeResult<String> {
         row.get(idx)
             .map_err(|err| map_sqlite_err(&format!("read goal_evidence.{name}"), &err))
@@ -271,7 +271,7 @@ fn row_to_evidence(row: &Row<'_>) -> BridgeResult<GoalEvidence> {
     })
 }
 
-fn fetch_goal_raw(conn: &Connection, goal_id: &str) -> BridgeResult<Option<Goal>> {
+pub(crate) fn fetch_goal_raw(conn: &Connection, goal_id: &str) -> BridgeResult<Option<Goal>> {
     conn.query_row(
         &format!("SELECT {GOAL_COLUMNS} FROM goals WHERE id = ?1"),
         params![goal_id.trim()],
@@ -299,6 +299,37 @@ pub(crate) fn list_goal_links(conn: &Connection, goal_id: &str) -> BridgeResult<
         out.push(row.map_err(|err| map_sqlite_err("read goal_links row", &err))??);
     }
     Ok(out)
+}
+
+pub(crate) fn attach_links_for_goals(
+    conn: &Connection,
+    mut goals: Vec<Goal>,
+) -> BridgeResult<Vec<Goal>> {
+    if goals.is_empty() {
+        return Ok(goals);
+    }
+    let mut by_goal: BTreeMap<String, Vec<GoalLink>> = BTreeMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT l.goal_id, l.target_kind, l.target_id, l.created_by, l.created_at
+             FROM goal_links l
+             JOIN goals g ON g.id = l.goal_id
+             WHERE g.status = 'active'
+             ORDER BY l.target_kind ASC, l.created_at ASC, l.target_id ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare attach active goal_links", &err))?;
+    let rows = stmt
+        .query_map([], |row| Ok(row_to_link(row)))
+        .map_err(|err| map_sqlite_err("query attach active goal_links", &err))?;
+    for row in rows {
+        let link =
+            row.map_err(|err| map_sqlite_err("read attach active goal_links row", &err))??;
+        by_goal.entry(link.goal_id.clone()).or_default().push(link);
+    }
+    for goal in &mut goals {
+        goal.links = by_goal.remove(&goal.id).unwrap_or_default();
+    }
+    Ok(goals)
 }
 
 fn attach_links(conn: &Connection, mut goals: Vec<Goal>) -> BridgeResult<Vec<Goal>> {
@@ -649,7 +680,7 @@ pub(crate) fn update_goal(
     patch: UpdateGoal,
     audit_actor: &str,
     is_admin: bool,
-) -> BridgeResult<Goal> {
+) -> BridgeResult<(Goal, Vec<ApprovalRequest>)> {
     let id = require_non_empty("goal_id", goal_id)?.to_string();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -658,6 +689,7 @@ pub(crate) fn update_goal(
         fetch_goal_raw(&tx, &id)?.ok_or_else(|| BridgeError::NotFound(format!("goal '{id}'")))?;
     // Enforce authorization atomically against the freshly read row to avoid TOCTOU races.
     authorize_goal_update(is_admin, &g, &patch)?;
+    let old_status = g.status;
     let old_checklist = g.checklist.clone();
     apply_goal_patch(&tx, &mut g, patch)?;
 
@@ -691,6 +723,26 @@ pub(crate) fn update_goal(
     )
     .map_err(|err| map_sqlite_err("update goal", &err))?;
 
+    let mut cancelled_cards = Vec::new();
+    if old_status != GoalStatus::Active && g.status == GoalStatus::Active {
+        tx.execute(
+            "UPDATE goals
+             SET checkin_reset_round = COALESCE(
+                 (SELECT MAX(round_number) FROM goal_checkins
+                  WHERE goal_id = ?1 AND status IN ('completed', 'stopped')),
+                 0
+             )
+             WHERE id = ?1",
+            params![g.id],
+        )
+        .map_err(|err| map_sqlite_err("reset goal flat streak round", &err))?;
+        cancelled_cards =
+            crate::approvals::cancel_pending_goal_decision_cards_in_tx(&tx, &g.id, None, &now)?;
+    } else if old_status != g.status && matches!(g.status, GoalStatus::Met | GoalStatus::Archived) {
+        cancelled_cards =
+            crate::approvals::cancel_pending_goal_decision_cards_in_tx(&tx, &g.id, None, &now)?;
+    }
+
     if g.kind == GoalKind::Checklist
         && let Some(summary) = checklist_done_delta(&old_checklist, &g.checklist)
     {
@@ -717,7 +769,7 @@ pub(crate) fn update_goal(
     refreshed.links = list_goal_links(&tx, &g.id)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_goal tx", &err))?;
-    Ok(refreshed)
+    Ok((refreshed, cancelled_cards))
 }
 
 pub(crate) fn delete_goal(conn: &mut Connection, goal_id: &str) -> BridgeResult<String> {
@@ -998,7 +1050,7 @@ pub(crate) fn list_goal_evidence(
     Ok(out)
 }
 
-fn verify_and_apply_hub_measurement(
+pub(crate) fn verify_and_apply_hub_measurement(
     tx: &Connection,
     goal: &Goal,
     value: Option<f64>,

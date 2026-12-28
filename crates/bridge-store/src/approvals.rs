@@ -230,7 +230,10 @@ fn row_to_approval(row: &Row<'_>) -> BridgeResult<ApprovalRequest> {
     })
 }
 
-fn fetch_approval_by_id(conn: &Connection, id: &str) -> BridgeResult<Option<ApprovalRequest>> {
+pub(crate) fn fetch_approval_by_id(
+    conn: &Connection,
+    id: &str,
+) -> BridgeResult<Option<ApprovalRequest>> {
     let sql = format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1");
     conn.query_row(&sql, params![id], |row| Ok(row_to_approval(row)))
         .optional()
@@ -656,9 +659,9 @@ fn insert_approval_row(
 }
 
 /// Atomically validates all fields, optionally inserts the linked channel message, and persists
-/// the new approval/decision card in a single `BEGIN IMMEDIATE` transaction.
-pub(crate) fn create_approval(
-    conn: &mut Connection,
+/// the new approval/decision card inside an existing `BEGIN IMMEDIATE` transaction.
+pub(crate) fn create_approval_in_tx(
+    tx: &Connection,
     input: &CreateApproval,
 ) -> BridgeResult<(ApprovalRequest, Option<PostedMessageOutcome>)> {
     let kind = input.kind;
@@ -725,13 +728,9 @@ pub(crate) fn create_approval(
         updated_at: now,
     };
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin create_approval tx", &err))?;
-
     let posted = if input.post_message {
         let outcome = insert_session_message_in_tx(
-            &tx,
+            tx,
             PostMessage {
                 project_slug: created.project_slug.clone(),
                 channel: created.channel.clone(),
@@ -746,7 +745,7 @@ pub(crate) fn create_approval(
             input.session_run_id.as_deref(),
         )?;
         if let Some(tid) = created.channel.strip_prefix("thread:") {
-            let _ = auto_follow_thread_if_unset(&tx, tid, &created.requester_id);
+            let _ = auto_follow_thread_if_unset(tx, tid, &created.requester_id);
         }
         created.message_seq = Some(outcome.message.seq);
         Some(outcome)
@@ -754,10 +753,73 @@ pub(crate) fn create_approval(
         None
     };
 
-    insert_approval_row(&tx, &created, &options_json, &option_specs_json)?;
+    insert_approval_row(tx, &created, &options_json, &option_specs_json)?;
+    Ok((created, posted))
+}
+
+/// Atomically validates all fields, optionally inserts the linked channel message, and persists
+/// the new approval/decision card in a single `BEGIN IMMEDIATE` transaction.
+pub(crate) fn create_approval(
+    conn: &mut Connection,
+    input: &CreateApproval,
+) -> BridgeResult<(ApprovalRequest, Option<PostedMessageOutcome>)> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_approval tx", &err))?;
+    let outcome = create_approval_in_tx(&tx, input)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_approval tx", &err))?;
-    Ok((created, posted))
+    Ok(outcome)
+}
+
+/// Cancels any pending hub-created (`requester_id = 'bridge'`) goal decision cards linked to
+/// `goal_checkins` for `goal_id`, optionally excluding `exclude_approval_id`.
+pub(crate) fn cancel_pending_goal_decision_cards_in_tx(
+    tx: &Connection,
+    goal_id: &str,
+    exclude_approval_id: Option<&str>,
+    now: &str,
+) -> BridgeResult<Vec<ApprovalRequest>> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT DISTINCT a.id
+             FROM approvals a
+             JOIN goal_checkins c ON c.decision_id = a.id
+             WHERE c.goal_id = ?1
+               AND a.state = 'pending'
+               AND a.kind = 'decision'
+               AND a.requester_id = ?2",
+        )
+        .map_err(|err| map_sqlite_err("prepare cancel pending goal decision cards", &err))?;
+    let rows = stmt
+        .query_map(params![goal_id, bridge_core::SYSTEM_AUTHOR_ID], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|err| map_sqlite_err("query pending goal decision cards", &err))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let id = row.map_err(|err| map_sqlite_err("read pending goal decision id", &err))?;
+        if exclude_approval_id != Some(id.as_str()) {
+            ids.push(id);
+        }
+    }
+    let mut cancelled = Vec::with_capacity(ids.len());
+    for id in ids {
+        let changed = tx
+            .execute(
+                "UPDATE approvals
+                 SET state = 'cancelled', updated_at = ?1
+                 WHERE id = ?2 AND state = 'pending'",
+                params![now, id],
+            )
+            .map_err(|err| map_sqlite_err("cancel stale goal decision card", &err))?;
+        if changed > 0
+            && let Some(updated) = fetch_approval_by_id(tx, &id)?
+        {
+            cancelled.push(updated);
+        }
+    }
+    Ok(cancelled)
 }
 
 pub(crate) fn get_approval(conn: &Connection, id: &str) -> BridgeResult<Option<ApprovalRequest>> {

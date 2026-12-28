@@ -131,6 +131,7 @@ fn load_files(
     project: &str,
     refs: &RefMap,
     channel_only: bool,
+    same_project_only: bool,
 ) -> BridgeResult<Vec<ProjectFile>> {
     let mut files = Vec::new();
     let mut seen = BTreeSet::new();
@@ -152,12 +153,14 @@ fn load_files(
 
     let mut by_id = conn
         .prepare(&format!(
-            "SELECT {METADATA_COLUMNS} FROM attachments WHERE id = ?1"
+            "SELECT {METADATA_COLUMNS} FROM attachments
+             WHERE id = ?1 AND (?2 IS NULL OR project_slug = ?2)"
         ))
         .map_err(|err| map_sqlite_err("prepare linked file", &err))?;
+    let owner = same_project_only.then_some(project);
     for id in refs.keys().filter(|id| !seen.contains(*id)) {
         let found = by_id
-            .query_row(params![id], row_to_file)
+            .query_row(params![id, owner], row_to_file)
             .optional()
             .map_err(|err| map_sqlite_err("query linked file", &err))?;
         if let Some(found) = found {
@@ -185,7 +188,13 @@ pub(crate) fn list_project_files(
         .map(str::to_lowercase);
 
     let mut refs = collect_refs(conn, project, channel)?;
-    let mut files = load_files(conn, project, &refs, channel.is_some())?;
+    let mut files = load_files(
+        conn,
+        project,
+        &refs,
+        channel.is_some(),
+        query.same_project_only,
+    )?;
     if let Some(needle) = needle {
         let matches = |text: &str| text.to_lowercase().contains(&needle);
         files.retain(|f| {

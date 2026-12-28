@@ -26,6 +26,7 @@ import {
   normalizeDiffPath,
   parseFileLineReferences,
   resolveDiffLineDraftTarget,
+  resolveDiffStaleness,
 } from '@/lib/diff-anchors';
 import {
   createSingleLineSelection,
@@ -747,6 +748,11 @@ export function PrDiffViewer({
     void loadDiff();
   }, [loadDiff, item.head_sha, refreshNonce]);
 
+  const diffStaleness = useMemo(
+    () => resolveDiffStaleness(diff, item.id, item.head_sha),
+    [diff, item.id, item.head_sha],
+  );
+
   useEffect(() => {
     if (!onDiffStateChange) return;
     if (!diff || diff.item_id !== item.id) {
@@ -754,11 +760,12 @@ export function PrDiffViewer({
       return;
     }
     onDiffStateChange({
-      stale: Boolean(diff.stale),
+      stale: diffStaleness.stale,
       diffHeadSha: diff.head_sha,
-      remoteHeadSha: diff.current_head_sha ?? null,
+      remoteHeadSha: diffStaleness.latestHeadSha,
+      targetMismatch: diffStaleness.headMismatch,
     });
-  }, [diff, item.id, onDiffStateChange]);
+  }, [diff, diffStaleness, item.id, onDiffStateChange]);
 
   useEffect(() => {
     if (!onDiffSummary) return;
@@ -1100,7 +1107,7 @@ export function PrDiffViewer({
       ) : !diff ? null : (
         <View style={{ gap: spacing.sm }}>
           {/* Stale head warning */}
-          {diff.stale ? (
+          {diffStaleness.stale ? (
             <View
               style={{
                 backgroundColor: colors.warningSoft,
@@ -1119,9 +1126,11 @@ export function PrDiffViewer({
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
                 <Icon name="alert" size={13} color={colors.warning} />
                 <Text style={[typography.caption, { color: colors.warning, flex: 1 }]}>
-                  {diff.current_head_sha
-                    ? `PR head moved to ${shortSha(diff.current_head_sha, 8)} while loading this diff.`
-                    : 'PR head moved while loading this diff.'}
+                  {diffStaleness.headMismatch && item.head_sha
+                    ? `Viewing diff for ${shortSha(diff.head_sha, 8)}, while PR head is ${shortSha(item.head_sha, 8)}. Approval targets ${shortSha(item.head_sha, 8)}, not the displayed diff.`
+                    : diff.current_head_sha
+                      ? `PR head moved to ${shortSha(diff.current_head_sha, 8)} while loading this diff.`
+                      : 'PR head moved while loading this diff.'}
                 </Text>
               </View>
               <Pressable

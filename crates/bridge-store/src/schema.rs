@@ -600,6 +600,46 @@ CREATE INDEX IF NOT EXISTS idx_goal_evidence_goal_created
 
 CREATE INDEX IF NOT EXISTS idx_goal_evidence_project_created
     ON goal_evidence (project_slug, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS goal_checkins (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    round_number INTEGER NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    trigger_ref TEXT NOT NULL,
+    thread_id TEXT,
+    message_seq INTEGER,
+    status TEXT NOT NULL DEFAULT 'awaiting_measurement',
+    target_sha TEXT,
+    verification_run_id TEXT,
+    expected_command_json TEXT NOT NULL DEFAULT '[]',
+    evidence_id TEXT,
+    baseline_value REAL,
+    previous_value REAL,
+    measured_value REAL,
+    delta REAL,
+    flat_streak INTEGER NOT NULL DEFAULT 0,
+    turns_used_today INTEGER NOT NULL DEFAULT 0,
+    daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+    regressed INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    decision_id TEXT,
+    decision_applied_at TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_checkins_trigger
+    ON goal_checkins (goal_id, trigger_ref);
+
+CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_round
+    ON goal_checkins (goal_id, round_number DESC);
+
+CREATE INDEX IF NOT EXISTS idx_goal_checkins_pending_run
+    ON goal_checkins (verification_run_id)
+    WHERE status = 'awaiting_measurement';
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -620,7 +660,29 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_dispatch_run_columns(conn)?;
     ensure_project_settings_columns(conn)?;
     ensure_token_columns(conn)?;
+    ensure_goal_checkin_columns(conn)?;
     ensure_search_fts(conn)?;
+    Ok(())
+}
+
+/// Ensures `goals` gains `checkin_reset_round` and `goal_checkins` gains `decision_applied_at`.
+fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "goals")?;
+    if !columns.contains("checkin_reset_round") {
+        conn.execute(
+            "ALTER TABLE goals ADD COLUMN checkin_reset_round INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate goals.checkin_reset_round", &err))?;
+    }
+    let checkin_cols = table_columns(conn, "goal_checkins")?;
+    if !checkin_cols.contains("decision_applied_at") {
+        conn.execute(
+            "ALTER TABLE goal_checkins ADD COLUMN decision_applied_at TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate goal_checkins.decision_applied_at", &err))?;
+    }
     Ok(())
 }
 
@@ -1359,5 +1421,72 @@ mod tests {
             control_cols.contains("cursor_seq"),
             "missing dispatch_control.cursor_seq"
         );
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_goal_checkins_decision_applied_at() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE goals (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                statement TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'numeric',
+                status TEXT NOT NULL DEFAULT 'draft',
+                metric_name TEXT,
+                metric_unit TEXT,
+                direction TEXT,
+                verify_suite TEXT,
+                baseline_value REAL,
+                current_value REAL,
+                target_value REAL,
+                checklist_json TEXT NOT NULL DEFAULT '[]',
+                daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+                checkin_cadence TEXT NOT NULL DEFAULT 'manual',
+                stop_after_flat_checkins INTEGER NOT NULL DEFAULT 3,
+                thread_id TEXT,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE goal_checkins (
+                id TEXT PRIMARY KEY NOT NULL,
+                goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+                project_slug TEXT NOT NULL,
+                round_number INTEGER NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                trigger_ref TEXT NOT NULL,
+                thread_id TEXT,
+                message_seq INTEGER,
+                status TEXT NOT NULL DEFAULT 'awaiting_measurement',
+                target_sha TEXT,
+                verification_run_id TEXT,
+                expected_command_json TEXT NOT NULL DEFAULT '[]',
+                evidence_id TEXT,
+                baseline_value REAL,
+                previous_value REAL,
+                measured_value REAL,
+                delta REAL,
+                flat_streak INTEGER NOT NULL DEFAULT 0,
+                turns_used_today INTEGER NOT NULL DEFAULT 0,
+                daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+                regressed INTEGER NOT NULL DEFAULT 0,
+                stop_reason TEXT,
+                decision_id TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                completed_at TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let goal_cols = table_columns(&conn, "goals").unwrap();
+        assert!(goal_cols.contains("checkin_reset_round"));
+        let checkin_cols = table_columns(&conn, "goal_checkins").unwrap();
+        assert!(checkin_cols.contains("decision_applied_at"));
     }
 }

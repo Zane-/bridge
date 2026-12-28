@@ -4,11 +4,12 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, patch};
+use axum::routing::{delete, get, patch, post};
 use bridge_core::{
-    AddGoalLink, CreateGoal, DEFAULT_GOAL_EVIDENCE_LIMIT, Goal, GoalCheckinCadence,
-    GoalChecklistItem, GoalDirection, GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind,
-    GoalLink, GoalLinkKind, GoalStatus, RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
+    AddGoalLink, CreateGoal, DEFAULT_GOAL_CHECKINS_LIMIT, DEFAULT_GOAL_EVIDENCE_LIMIT, Goal,
+    GoalCheckin, GoalCheckinCadence, GoalCheckinStatus, GoalChecklistItem, GoalDirection,
+    GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus,
+    RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
 };
 use bridge_mcp::{McpCaller, authorize_goal_create, authorize_goal_evidence};
 use serde::Deserialize;
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
+use crate::goal_checkins::trigger_goal_checkin_now;
 use crate::routes::extract_caller;
 use crate::state::AppState;
 
@@ -42,6 +44,8 @@ pub fn routes() -> Router<AppState> {
             "/api/goals/{id}/evidence",
             get(list_goal_evidence).post(record_goal_evidence),
         )
+        .route("/api/goals/{id}/checkins", get(list_goal_checkins))
+        .route("/api/goals/{id}/checkin", post(run_goal_checkin))
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,4 +341,49 @@ async fn record_goal_evidence(
         StatusCode::CREATED,
         Json(json!({ "evidence": evidence, "goal": goal })),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListCheckinsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// `GET /api/goals/{id}/checkins`
+async fn list_goal_checkins(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Query(query): Query<ListCheckinsQuery>,
+) -> ApiResult<Json<Vec<GoalCheckin>>> {
+    let _caller = extract_caller(caller_ext)?;
+    let exists = state.store.get_goal(id.trim()).await?;
+    if exists.is_none() {
+        return Err(ApiError::not_found(format!("goal '{id}'")));
+    }
+    let rows = state
+        .store
+        .list_goal_checkins(
+            id.trim(),
+            query.limit.unwrap_or(DEFAULT_GOAL_CHECKINS_LIMIT),
+        )
+        .await?;
+    Ok(Json(rows))
+}
+
+/// `POST /api/goals/{id}/checkin` (admin only).
+async fn run_goal_checkin(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let (checkin, goal) = trigger_goal_checkin_now(&state, id.trim(), &caller.agent_id).await?;
+    let status = if checkin.status == GoalCheckinStatus::AwaitingMeasurement {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(json!({ "checkin": checkin, "goal": goal }))))
 }

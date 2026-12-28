@@ -25,6 +25,7 @@ mod telemetry;
 mod verifications;
 mod workspace;
 
+pub(crate) use attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Extension};
 use axum::routing::{delete, get, patch, post};

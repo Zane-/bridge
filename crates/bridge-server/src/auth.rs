@@ -12,6 +12,7 @@ use serde_json::json;
 use tracing::error;
 
 use crate::error::ApiError;
+use crate::member_gate::{authorize_request, load_scope};
 use crate::state::AppState;
 
 pub use bridge_core::DEV_NO_AUTH_AGENT_ID;
@@ -220,7 +221,6 @@ pub async fn create_session(
     }
 
     match state.store.authenticate_token(token).await {
-        Ok(Some(record)) if record.member_id.is_some() => member_access_disabled_response(),
         Ok(Some(record)) => {
             let cookie_str = build_session_cookie(token, SESSION_COOKIE_MAX_AGE_SECS, secure);
             let mut resp = (
@@ -267,6 +267,7 @@ pub async fn clear_session(headers: HeaderMap) -> Response {
 /// Axum middleware enforcing bearer or `HttpOnly` session-cookie authentication across `/api/*` and `/mcp`.
 ///
 /// Never logs raw bearer tokens or cookie values. On success attaches [`McpCaller`] as a request extension.
+/// A member's token also has to pass [`crate::member_gate`].
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut req: Request,
@@ -285,10 +286,21 @@ pub async fn auth_middleware(
     };
 
     match state.store.authenticate_token(token).await {
-        Ok(Some(record)) if record.member_id.is_some() => member_access_disabled_response(),
         Ok(Some(record)) => {
-            req.extensions_mut()
-                .insert(McpCaller::new(record.agent_id, record.role).with_model(record.model));
+            let mut caller = McpCaller::new(record.agent_id, record.role).with_model(record.model);
+            if let Some(member_id) = record.member_id {
+                let store = state.store.as_ref();
+                let scope = match load_scope(store, &member_id).await {
+                    Ok(scope) => scope,
+                    Err(err) => return ApiError(err).into_response(),
+                };
+                req = match authorize_request(store, &caller, &scope, req).await {
+                    Ok(req) => req,
+                    Err(refused) => return refused,
+                };
+                caller = caller.with_member(scope);
+            }
+            req.extensions_mut().insert(caller);
             next.run(req).await
         }
         Ok(None) => unauthorized_response("invalid or revoked bearer token"),
@@ -328,19 +340,6 @@ pub fn require_admin(caller: &McpCaller) -> Result<(), ApiError> {
     } else {
         Err(ApiError(BridgeError::Forbidden))
     }
-}
-
-/// Member tokens are refused everywhere until routes and tools declare which project role they
-/// need; the hub's global roles would otherwise give a member access to every project.
-fn member_access_disabled_response() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({
-            "error": "member access is not enabled on this hub yet",
-            "code": "forbidden",
-        })),
-    )
-        .into_response()
 }
 
 fn unauthorized_response(message: &str) -> Response {

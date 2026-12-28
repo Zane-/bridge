@@ -48,6 +48,7 @@ import {
   VerificationPanel,
 } from '@/components/verification-panel';
 import { formatItemDeepLink } from '@/lib/bridge-links';
+import { type ItemHeadContext, reconcileItemHeadContext } from '@/lib/diff-anchors';
 import {
   countActiveDiffViewOverrides,
   defaultDiffViewPrefs,
@@ -650,32 +651,28 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     [item, postMessage, showToast],
   );
 
-  const prevHeadContextRef = useRef<{ itemId?: string; headSha?: string | null }>({
+  const prevHeadContextRef = useRef<ItemHeadContext>({
     itemId: item?.id,
     headSha: item?.head_sha,
   });
 
-  // Clear batched draft findings when switching items or when PR head advances
+  // Clear batched draft findings when switching items or when PR head advances.
+  // Keep the last non-null item id so drafts never carry over across a transient null item,
+  // and only clear diffStaleInfo when switching items (never on a same-item head advance,
+  // because PrDiffViewer's child effect sets stale/targetMismatch earlier in the same commit).
   useEffect(() => {
-    const prev = prevHeadContextRef.current;
-    const nextItemId = item?.id;
-    const nextHeadSha = item?.head_sha;
-    prevHeadContextRef.current = { itemId: nextItemId, headSha: nextHeadSha };
-
-    const itemChanged = Boolean(prev.itemId && nextItemId && prev.itemId !== nextItemId);
-    const headChangedOnSameItem = Boolean(
-      prev.itemId &&
-        nextItemId &&
-        prev.itemId === nextItemId &&
-        prev.headSha &&
-        prev.headSha !== nextHeadSha,
+    const transition = reconcileItemHeadContext(
+      prevHeadContextRef.current,
+      item?.id,
+      item?.head_sha,
     );
+    prevHeadContextRef.current = transition.nextContext;
 
-    if (itemChanged || headChangedOnSameItem) {
+    if (transition.clearDrafts) {
       const clearedCount = draftCountRef.current;
       setDraftFindings([]);
-      setDiffStaleInfo(null);
-      if (headChangedOnSameItem && clearedCount > 0) {
+      if (transition.headChangedOnSameItem && clearedCount > 0) {
+        const nextHeadSha = item?.head_sha;
         showToast(
           nextHeadSha
             ? `PR head moved to ${shortSha(nextHeadSha, 7)} — cleared ${clearedCount} draft ${clearedCount === 1 ? 'finding' : 'findings'}`
@@ -683,6 +680,9 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
           'warning',
         );
       }
+    }
+    if (transition.clearDiffStaleInfo) {
+      setDiffStaleInfo(null);
     }
   }, [item?.id, item?.head_sha, showToast]);
 

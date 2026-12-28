@@ -1,8 +1,7 @@
 //! Member access rule for every authenticated REST route (see [`bridge_core::access`]).
 //!
 //! Paths are the router's templates, so a lookup can use axum's `MatchedPath`. MCP tools have
-//! their own table in `bridge_mcp::access`. Member tokens are still refused outright; these
-//! rules are what enforcement will apply.
+//! their own table in `bridge_mcp::access`. Auth middleware applies these rules to member tokens.
 
 use axum::http::Method;
 use bridge_core::MemberRole::{Contributor, Viewer};
@@ -16,11 +15,11 @@ use bridge_core::access::ProjectFrom::{
 #[rustfmt::skip]
 pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Workspace. Bootstrap also carries dispatcher settings, routes and runs, which are closed to
-    // members on their own routes; enforcement must leave them out.
+    // members on their own routes; filtering it for members has to leave them out.
     (Method::GET, "/api/bootstrap", MemberProjects(Viewer)),
     (Method::GET, "/api/bridges/status", OwnerOnly),
     (Method::GET, "/api/config-snippets", OwnerOnly),
-    // `pending_approvals_total` counts every project; enforcement must filter it.
+    // `pending_approvals_total` counts every project, so this waits for that count to be filtered.
     (Method::GET, "/api/releases", MemberProjects(Viewer)),
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
@@ -53,7 +52,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/projects/{slug}/members/{member_id}", OwnerOnly),
 
     // Skills are instructions fed to the owner's agents, so only the owner writes them. Reading
-    // them runs `git fetch` in the hub's checkout; enforcement must skip that for members.
+    // them runs `git fetch` in the hub's checkout, which the handler skips for members.
     (Method::GET, "/api/projects/{slug}/skills", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/skills", OwnerOnly),
     (Method::PATCH, "/api/skills/{id}", OwnerOnly),
@@ -61,7 +60,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
 
     // Work items and reviews. Assigning starts an agent on work, which is delegation.
     // Setting a PR item's `head_sha` picks the commit that diffs read and that a `run_verify`
-    // autopilot executes on the hub machine; enforcement must restrict it for members.
+    // autopilot executes on the hub machine, so members may not write an item's GitHub fields.
     (Method::GET, "/api/items", MemberProjects(Viewer)),
     (Method::POST, "/api/items", Project(Named, Contributor)),
     (Method::GET, "/api/items/{id}", Project(Item, Viewer)),
@@ -70,8 +69,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/items/{id}/release", Project(Item, Contributor)),
     (Method::POST, "/api/items/{id}/assign", OwnerOnly),
     (Method::GET, "/api/items/{id}/reviews", Project(Item, Viewer)),
-    // Enforcement must refuse `post_to_github: true` from members: it uses the hub's GitHub login.
+    // Members may not set `post_to_github`: it uses the hub's GitHub login.
     (Method::POST, "/api/items/{id}/reviews", Project(Item, Contributor)),
+    // May fetch with the hub's GitHub login, but only a PR head that the owner or GitHub sync put on
+    // the item, since members cannot write those fields.
     (Method::GET, "/api/items/{id}/diff", Project(Item, Viewer)),
     (Method::GET, "/api/review-queue", MemberProjects(Viewer)),
 
@@ -95,14 +96,16 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/threads/{id}", Project(Thread, Viewer)),
     (Method::PATCH, "/api/threads/{id}", Project(Thread, Contributor)),
     (Method::POST, "/api/threads/{id}/follow", Project(Thread, Viewer)),
-    // Without a `project_slug` the upload goes to "default"; enforcement must check that project.
+    // Without a project the upload goes to "default", so a member has to name theirs.
     (Method::POST, "/api/attachments", Project(Named, Contributor)),
     (Method::GET, "/api/attachments/{id}", Project(Attachment, Viewer)),
 
     // Notification settings
     (Method::GET, "/api/notifications/prefs", OwnData),
     (Method::PATCH, "/api/notifications/prefs", OwnData),
-    (Method::POST, "/api/push/devices", OwnData),
+    // A registered device is pushed every project's approvals and merges, so it waits for
+    // notifications to be filtered by membership.
+    (Method::POST, "/api/push/devices", MemberProjects(Viewer)),
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),
 
@@ -134,6 +137,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/goals/{id}/links/{kind}/{target_id}", Project(Goal, Contributor)),
     (Method::GET, "/api/goals/{id}/evidence", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
+    (Method::GET, "/api/goals/{id}/checkins", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/checkin", OwnerOnly),
 
     // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
     // unsandboxed. Autopilots start agents, which is delegation.
@@ -354,6 +359,7 @@ mod tests {
                 "/api/messages/ack",
                 "/api/messages/{seq}/ack",
                 "/api/threads/{id}/follow",
+                "/api/push/devices",
             ]
         );
     }

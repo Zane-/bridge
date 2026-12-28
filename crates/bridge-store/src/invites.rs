@@ -1,8 +1,9 @@
 //! Invitations to join a project. Only the hash of an invite code is stored.
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateInvite, CreatedInvite, DEFAULT_INVITE_TTL_SECS,
-    MAX_INVITE_TTL_SECS, MIN_INVITE_TTL_SECS, MemberRole, ProjectInvite, format_timestamp,
+    AgentRole, BridgeError, BridgeResult, CreateInvite, CreateToken, CreatedInvite,
+    DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MAX_MEMBER_HANDLE_LEN, MAX_MEMBER_NAME_LEN,
+    MIN_INVITE_TTL_SECS, MemberRole, ProjectInvite, RedeemInvite, RedeemedInvite, format_timestamp,
     generate_invite_code, hash_token, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
 
 const INVITE_SELECT: &str = "SELECT id, project_slug, role, code_prefix, created_by, created_at, \
-     expires_at, revoked_at FROM project_invites";
+     expires_at, revoked_at, redeemed_at, redeemed_member_id FROM project_invites";
 
 fn row_to_invite(row: &Row<'_>) -> rusqlite::Result<(ProjectInvite, String)> {
     let role_raw: String = row.get(2)?;
@@ -25,6 +26,8 @@ fn row_to_invite(row: &Row<'_>) -> rusqlite::Result<(ProjectInvite, String)> {
         created_at: row.get(5)?,
         expires_at: row.get(6)?,
         revoked_at: row.get(7)?,
+        redeemed_at: row.get(8)?,
+        redeemed_member_id: row.get(9)?,
     };
     Ok((invite, role_raw))
 }
@@ -60,6 +63,8 @@ pub(crate) fn create_invite(
         created_at: format_timestamp(now),
         expires_at: rfc3339_after_secs_from(now, ttl)?,
         revoked_at: None,
+        redeemed_at: None,
+        redeemed_member_id: None,
     };
 
     let tx = conn
@@ -123,13 +128,17 @@ pub(crate) fn revoke_invite(conn: &Connection, invite_id: &str) -> BridgeResult<
     with_role(stored)
 }
 
-/// Looks up a code by its hash. Timestamps are fixed width, so text order is time order.
+/// Looks up a code by its hash. Timestamps are fixed width, so text order is time order. A code
+/// that has been used counts as inactive.
 pub(crate) fn find_active_invite(
     conn: &Connection,
     code: &str,
 ) -> BridgeResult<Option<ProjectInvite>> {
     conn.query_row(
-        &format!("{INVITE_SELECT} WHERE code_hash = ?1 AND revoked_at IS NULL AND expires_at > ?2"),
+        &format!(
+            "{INVITE_SELECT} WHERE code_hash = ?1 AND revoked_at IS NULL
+             AND redeemed_at IS NULL AND expires_at > ?2"
+        ),
         params![hash_token(code), now_rfc3339()],
         row_to_invite,
     )
@@ -137,4 +146,69 @@ pub(crate) fn find_active_invite(
     .map_err(|err| map_sqlite_err("find invite", &err))?
     .map(with_role)
     .transpose()
+}
+
+/// Joins the invite's project as a new member. See `BridgeStore::redeem_invite`.
+pub(crate) fn redeem_invite(
+    conn: &mut Connection,
+    input: &RedeemInvite,
+) -> BridgeResult<RedeemedInvite> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin redeem_invite tx", &err))?;
+    // Checked first, so someone without a usable code learns nothing about which handles exist.
+    let invite = find_active_invite(&tx, input.code.trim())?.ok_or_else(|| {
+        BridgeError::NotFound("invite (it may be used, expired or revoked)".to_string())
+    })?;
+
+    // Mentions are matched in lowercase.
+    let handle = require_non_empty("handle", &input.handle)?.to_ascii_lowercase();
+    if handle.len() > MAX_MEMBER_HANDLE_LEN {
+        return Err(BridgeError::InvalidInput(format!(
+            "a handle can be at most {MAX_MEMBER_HANDLE_LEN} characters"
+        )));
+    }
+    let display_name = input
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&handle)
+        .to_string();
+    if display_name.chars().count() > MAX_MEMBER_NAME_LEN
+        || display_name.chars().any(char::is_control)
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "a display name is one line of at most {MAX_MEMBER_NAME_LEN} characters"
+        )));
+    }
+
+    let member = crate::members::create_member(&tx, &display_name)?;
+    let membership =
+        crate::members::write_membership(&tx, &member.id, &invite.project_slug, invite.role)?;
+    // The project role decides what they may do. The token only needs to be able to write what
+    // every member can, such as their own read marks.
+    let token = crate::tokens::write_member_token(
+        &tx,
+        &member.id,
+        &CreateToken {
+            name: format!("{display_name} (sign-in)"),
+            agent_id: handle,
+            role: AgentRole::Agent,
+            model: None,
+        },
+    )?;
+    tx.execute(
+        "UPDATE project_invites SET redeemed_at = ?1, redeemed_member_id = ?2 WHERE id = ?3",
+        params![now_rfc3339(), member.id, invite.id],
+    )
+    .map_err(|err| map_sqlite_err("mark invite redeemed", &err))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit redeem_invite tx", &err))?;
+
+    Ok(RedeemedInvite {
+        member,
+        membership,
+        token,
+    })
 }

@@ -79,6 +79,7 @@ export function ProjectDetailView({
   onOpenAutopilots,
   onOpenModelRouting,
   onOpenSkills,
+  onOpenMembers,
   onOpenDispatchConfig,
 }: {
   project: Project;
@@ -87,6 +88,7 @@ export function ProjectDetailView({
   onOpenAutopilots: () => void;
   onOpenModelRouting: () => void;
   onOpenSkills: () => void;
+  onOpenMembers: () => void;
   onOpenDispatchConfig?: () => void;
 }) {
   const { colors } = useAppTheme();
@@ -397,6 +399,21 @@ export function ProjectDetailView({
           </Pressable>
         )}
       </View>
+
+      {isAdmin ? (
+        <SettingsGroup title="People">
+          <SettingsRow
+            isFirst
+            icon="hub"
+            iconTone="success"
+            title="Members & invites"
+            subtitle="Invite collaborators, set roles and choose who can give your agents work"
+            showChevron
+            onPress={onOpenMembers}
+            accessibilityLabel={`Manage members of ${project.name}`}
+          />
+        </SettingsGroup>
+      ) : null}
 
       {/* Project Overview & Sync Actions */}
       <SettingsSectionCard>

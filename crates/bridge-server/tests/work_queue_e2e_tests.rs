@@ -6,10 +6,10 @@ mod common;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    AgentRole, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateItem, DispatchRunState,
-    HandoutState, ItemKind, ItemStatus, MessageSource, PermissionProfile, PostMessage, Priority,
-    ReadMessagesFilter, SessionState, UpdateItem, UpsertProject, WorkItem, WorkQueueHandout,
-    format_timestamp,
+    AddGoalLink, AgentRole, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateGoal, CreateItem,
+    DispatchRunState, GoalKind, GoalLinkKind, GoalStatus, HandoutState, ItemKind, ItemStatus,
+    MessageSource, PermissionProfile, PostMessage, Priority, ReadMessagesFilter, SessionState,
+    UpdateItem, UpsertProject, WorkItem, WorkQueueHandout, format_timestamp,
 };
 use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
 use bridge_server::AuthConfig;
@@ -162,6 +162,56 @@ async fn turn(server: &TestServer, handout: &WorkQueueHandout, error: Option<&st
             usage: None,
         })
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hands_out_no_more_goal_tasks_than_the_goal_has_turns_for() -> Result<()> {
+    let server = on_shift().await?;
+    let goal = server
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "penny".to_string(),
+            title: "Goal".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![],
+            daily_turn_budget: Some(1),
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "zane".to_string(),
+        })
+        .await?;
+    for title in ["first", "second"] {
+        let work = task(&server, title, Priority::P1).await?;
+        server
+            .store
+            .add_goal_link(AddGoalLink {
+                goal_id: goal.id.clone(),
+                target_kind: GoalLinkKind::Item,
+                target_id: work.id,
+                created_by: "zane".to_string(),
+            })
+            .await?;
+    }
+    let config = config(true, 0);
+
+    // Two free agents, one turn left: one task goes out, and it holds that turn while it waits.
+    assert_eq!(pass(&server, &config).await?, 1);
+    assert_eq!(pass(&server, &config).await?, 0);
+
+    // Once that turn has run, the budget is spent.
+    let handout = handouts(&server).await?.remove(0);
+    turn(&server, &handout, None).await?;
+    assert_eq!(pass(&server, &config).await?, 0);
     Ok(())
 }
 

@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    AgentRole, CreateThread, CreateToken, DispatchRouteFilter, MemberRole, MessageSource, Origin,
-    PermissionProfile, PostMessage, SessionState, UpsertProject,
+    AddGoalLink, AgentRole, CreateGoal, CreateItem, CreateThread, CreateToken, DispatchRouteFilter,
+    GoalKind, GoalLinkKind, GoalStatus, ItemKind, MemberRole, MessageSource, Origin,
+    PermissionProfile, PostMessage, Priority, SessionState, UpsertProject,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, AgentDriver, DispatchConfig, DispatcherRunner, DriverRuntime, MockDriver,
@@ -1709,6 +1710,158 @@ async fn messages_sent_while_paused_or_across_dispatcher_restart_are_guaranteed_
         server.store.get_dispatch_control().await?.cursor_seq,
         Some(m_offline.seq)
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn an_owner_message_releases_a_turn_held_on_a_spent_goal_budget() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_penny(&server).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+
+    let task = server
+        .store
+        .create_item(CreateItem {
+            project_slug: "penny".to_string(),
+            external_id: None,
+            title: "Task".to_string(),
+            kind: ItemKind::Task,
+            status: None,
+            priority: Priority::P2,
+            description: String::new(),
+            author_id: "zane".to_string(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+        })
+        .await?;
+    let goal = server
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "penny".to_string(),
+            title: "Goal".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: Vec::new(),
+            daily_turn_budget: Some(1),
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "zane".to_string(),
+        })
+        .await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id,
+            target_kind: GoalLinkKind::Item,
+            target_id: task.id.clone(),
+            created_by: "zane".to_string(),
+        })
+        .await?;
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+    let runner = Arc::new(
+        DispatcherRunner::with_tokens_and_drivers(
+            make_test_config(&server.base_url, 4),
+            &admin_tok,
+            &agent_tokens,
+            &drivers,
+            false,
+        )?
+        .with_capped_retry(std::time::Duration::from_millis(50)),
+    );
+    let in_task = |author: &str, role, body: &str| PostMessage {
+        project_slug: "penny".to_string(),
+        channel: format!("item:{}", task.id),
+        author_id: author.to_string(),
+        author_display: None,
+        author_role: Some(role),
+        body: body.to_string(),
+        mentions: vec!["opus-mac".to_string()],
+        source: MessageSource::Web,
+        external_ref: None,
+    };
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let handle = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move {
+            runner
+                .run_until_shutdown(RunOptions::default(), stop_rx)
+                .await
+        })
+    };
+    let turns = async |count: usize| -> Result<()> {
+        for _ in 0..100 {
+            if mock.recorded_calls().len() >= count {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("turn {count} never ran");
+    };
+
+    // Let the dispatcher take its starting cursor before anything is posted.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // The budget's one turn.
+    server
+        .store
+        .post_message(in_task("neon-mac", AgentRole::Agent, "@opus-mac one"))
+        .await?;
+    turns(1).await?;
+
+    let held = server
+        .store
+        .post_message(in_task("neon-mac", AgentRole::Agent, "@opus-mac two"))
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(mock.recorded_calls().len(), 1);
+
+    let asked = server
+        .store
+        .post_message(in_task("zane", AgentRole::Admin, "@opus-mac do it now"))
+        .await?;
+    turns(2).await?;
+    let _ = stop_tx.send(true);
+    handle.await??;
+
+    // Both went out in one turn.
+    assert_eq!(mock.recorded_calls().len(), 2);
+    let runs = server
+        .store
+        .list_dispatch_runs(Some("penny"), Some("opus-mac"), 10)
+        .await?;
+    let seqs: Vec<i64> = runs.iter().map(|r| r.trigger_seq).collect();
+    assert_eq!(seqs.len(), 2, "{seqs:?}");
+    assert!(seqs.contains(&asked.seq), "{seqs:?}");
+    assert!(!seqs.contains(&held.seq), "{seqs:?}");
     Ok(())
 }
 

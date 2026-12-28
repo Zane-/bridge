@@ -258,7 +258,7 @@ pub(crate) async fn dispatch_tool(
     let raw_args = arguments.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     if name == "bridge_attachment_read" {
         return Ok(
-            match attachments::handle_attachment_read(state, raw_args).await {
+            match attachments::handle_attachment_read(state, caller, raw_args).await {
                 Ok(res) => res,
                 Err(err) => ToolCallResult::from_bridge_error(&err),
             },

@@ -341,5 +341,14 @@ async fn files_archive_restore_and_permanent_delete_enforce_rbac() -> Result<()>
     assert_eq!(names(&empty_after), Vec::<&str>::new());
     assert_eq!(empty_after["total"], 0);
     assert_eq!(empty_after["archived_total"], 0);
+    assert_eq!(empty_after["storage"]["used_bytes"], 0);
+    assert_eq!(
+        empty_after["storage"]["limit_bytes"],
+        bridge_core::DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES
+    );
+    assert_eq!(
+        empty_after["storage"]["max_file_bytes"],
+        bridge_core::MAX_ATTACHMENT_BYTES
+    );
     Ok(())
 }

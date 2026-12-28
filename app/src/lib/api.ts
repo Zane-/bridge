@@ -404,7 +404,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       filename: string;
       content_type?: string;
       data_base64: string;
-    }) => request<AttachmentMeta>('POST', '/api/attachments', payload),
+    }) => request<AttachmentMeta>('POST', '/api/attachments', payload, { timeoutMs: 180_000 }),
 
     setAttachmentArchived: (id: string, archived: boolean) =>
       request<AttachmentMeta>('PATCH', `/api/attachments/${encodeURIComponent(id)}`, { archived }),

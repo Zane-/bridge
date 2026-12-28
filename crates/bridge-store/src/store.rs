@@ -2,29 +2,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
-    AgentRunStats, ApprovalFilter, ApprovalRequest, AttachmentMeta, BridgeError, BridgeResult,
-    BridgeStore, ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
-    CloseHandout, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
-    CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
-    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
-    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask,
-    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole,
-    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
-    Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
-    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar,
-    SubmitReview, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
-    UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone, UpdateNotificationPreferences,
-    UpdateThread, UpsertProject, UpsertUserProfile, UserProfile, WorkItem, WorkQueueHandout,
-    WorkQueueShift, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    AgentRunStats, ApprovalFilter, ApprovalRequest, AttachmentMeta, AttachmentStorageUsage,
+    BridgeError, BridgeResult, BridgeStore, ChatSearchHit, ChatSearchQuery, ClaimDispatch,
+    ClaimDispatchOutcome, ClaimItem, CloseHandout, CompleteDispatchRun, CreateApproval,
+    CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread, CreateToken,
+    CreatedInvite, CreatedToken, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS,
+    DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant, DispatchControl,
+    DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask, HubEvent,
+    ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole, MemberWorkGrant,
+    Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin,
+    PostMessage, Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
+    ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite,
+    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ResourceLock,
+    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
+    SetTyping, SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview, ThreadFilter,
+    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem,
+    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile,
+    UserProfile, WorkItem, WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -80,6 +82,8 @@ pub struct SqliteStore {
     events: broadcast::Sender<HubEvent>,
     typing: Arc<Mutex<BTreeMap<TypingKey, TypingIndicator>>>,
     waiters: Arc<Mutex<BTreeMap<String, ActiveWaiter>>>,
+    attachment_dir: Option<PathBuf>,
+    max_attachment_storage_bytes: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for SqliteStore {
@@ -106,8 +110,12 @@ impl SqliteStore {
         }
         let conn = Connection::open(path)
             .map_err(|err| map_sqlite_err(&format!("open sqlite db '{}'", path.display()), &err))?;
+        let attachment_dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => Some(parent.join("attachments")),
+            _ => Some(PathBuf::from("attachments")),
+        };
         debug!(path = %path.display(), "opened sqlite bridge store");
-        Self::from_connection(conn)
+        Self::from_connection(conn, attachment_dir)
     }
 
     /// Opens an isolated in-memory `SQLite` database for fast hermetic tests.
@@ -118,7 +126,19 @@ impl SqliteStore {
         let conn = Connection::open_in_memory()
             .map_err(|err| map_sqlite_err("open in-memory sqlite db", &err))?;
         debug!("opened in-memory sqlite bridge store");
-        Self::from_connection(conn)
+        Self::from_connection(conn, None)
+    }
+
+    /// Configures the Hub-wide total attachment storage quota in bytes (default 50 GiB).
+    pub fn set_max_attachment_storage_bytes(&self, limit_bytes: u64) {
+        self.max_attachment_storage_bytes
+            .store(limit_bytes, Ordering::Relaxed);
+    }
+
+    /// Returns the configured Hub-wide total attachment storage quota in bytes.
+    #[must_use]
+    pub fn max_attachment_storage_bytes(&self) -> u64 {
+        self.max_attachment_storage_bytes.load(Ordering::Relaxed)
     }
 
     /// Records the repository that projects naming none are synced with, so that hub messages in
@@ -170,7 +190,7 @@ impl SqliteStore {
         Ok(outcome.message)
     }
 
-    fn from_connection(conn: Connection) -> BridgeResult<Self> {
+    fn from_connection(conn: Connection, attachment_dir: Option<PathBuf>) -> BridgeResult<Self> {
         schema::init_schema(&conn)?;
         let (events, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
@@ -178,6 +198,10 @@ impl SqliteStore {
             events,
             typing: Arc::new(Mutex::new(BTreeMap::new())),
             waiters: Arc::new(Mutex::new(BTreeMap::new())),
+            attachment_dir,
+            max_attachment_storage_bytes: Arc::new(AtomicU64::new(
+                DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
+            )),
         })
     }
 
@@ -1279,14 +1303,74 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {
-        self.with_conn(move |conn| attachments::create_attachment(conn, &input))
+        let prepared = attachments::prepare_attachment(&input)?;
+        let max_total = self.max_attachment_storage_bytes();
+        let adding = prepared.meta.size_bytes;
+
+        // Fast-fail before touching disk if the Hub quota is already full.
+        self.with_conn(move |conn| attachments::ensure_quota(conn, adding, max_total))
+            .await?;
+
+        if let Some(dir) = self.attachment_dir.clone() {
+            let id = prepared.meta.id.clone();
+            let data = input.data;
+            let write_dir = dir.clone();
+            let tmp_path = tokio::task::spawn_blocking(move || {
+                attachments::write_blob_temp(&write_dir, &id, &data)
+            })
             .await
+            .map_err(|err| storage_err("join attachment blob writer", err))??;
+
+            let commit_dir = dir.clone();
+            let commit_tmp = tmp_path.clone();
+            let res = self
+                .with_conn(move |conn| {
+                    attachments::insert_prepared_attachment(
+                        conn,
+                        &prepared,
+                        &[],
+                        Some((&commit_tmp, &commit_dir)),
+                        max_total,
+                    )
+                })
+                .await;
+            if res.is_err() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(tmp_path);
+                })
+                .await;
+            }
+            return res;
+        }
+
+        let data = input.data;
+        self.with_conn(move |conn| {
+            attachments::insert_prepared_attachment(conn, &prepared, &data, None, max_total)
+        })
+        .await
     }
 
     async fn get_attachment(&self, id: &str) -> BridgeResult<StoredAttachment> {
         let id = id.to_string();
-        self.with_conn(move |conn| attachments::get_attachment(conn, &id))
-            .await
+        let record = self
+            .with_conn(move |conn| attachments::load_attachment_record(conn, &id))
+            .await?;
+        if let Some(rel_id) = record.blob_path {
+            let Some(dir) = self.attachment_dir.clone() else {
+                return Err(BridgeError::Storage(format!(
+                    "attachment {} references disk blob without an attachment directory",
+                    record.meta.id
+                )));
+            };
+            let data = tokio::task::spawn_blocking(move || attachments::read_blob(&dir, &rel_id))
+                .await
+                .map_err(|err| storage_err("join attachment blob reader", err))??;
+            return Ok(StoredAttachment {
+                meta: record.meta,
+                data,
+            });
+        }
+        Ok(attachments::into_inline_attachment(record))
     }
 
     async fn set_attachment_archived(
@@ -1301,7 +1385,21 @@ impl BridgeStore for SqliteStore {
 
     async fn delete_attachment(&self, id: &str) -> BridgeResult<()> {
         let id = id.to_string();
-        self.with_conn(move |conn| attachments::delete_attachment(conn, &id))
+        let blob_path = self
+            .with_conn(move |conn| attachments::delete_attachment(conn, &id))
+            .await?;
+        if let (Some(rel_id), Some(dir)) = (blob_path, self.attachment_dir.clone()) {
+            let _ = tokio::task::spawn_blocking(move || {
+                attachments::remove_blob_best_effort(&dir, &rel_id);
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn attachment_storage_usage(&self) -> BridgeResult<AttachmentStorageUsage> {
+        let max_total = self.max_attachment_storage_bytes();
+        self.with_conn(move |conn| attachments::storage_usage(conn, max_total, None))
             .await
     }
 
@@ -1309,7 +1407,8 @@ impl BridgeStore for SqliteStore {
         &self,
         query: bridge_core::ProjectFilesQuery,
     ) -> BridgeResult<bridge_core::ProjectFilesResponse> {
-        self.with_conn(move |conn| files::list_project_files(conn, &query))
+        let max_total = self.max_attachment_storage_bytes();
+        self.with_conn(move |conn| files::list_project_files(conn, &query, max_total))
             .await
     }
 

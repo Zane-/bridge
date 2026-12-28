@@ -87,8 +87,9 @@ pub use model_family::{
 };
 pub use origin::Origin;
 pub use runs::{
-    AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, MAX_STEER_CHARS,
-    RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost,
+    AgentActivity, AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS,
+    MAX_STEER_CHARS, RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate,
+    UsdCost, redact_secrets,
 };
 pub use skill::{
     CreateProjectSkill, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, MAX_SKILL_BODY_CHARS,

@@ -856,7 +856,44 @@ pub struct ProjectInvite {
     /// RFC 3339 UTC revocation timestamp, if revoked.
     #[serde(default)]
     pub revoked_at: Option<String>,
+    /// RFC 3339 UTC timestamp when someone joined with the code. A code works once.
+    #[serde(default)]
+    pub redeemed_at: Option<String>,
+    /// Member who joined with the code.
+    #[serde(default)]
+    pub redeemed_member_id: Option<String>,
 }
+
+/// What a person sends to join with an invite code.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemInvite {
+    /// Plaintext invite code.
+    pub code: String,
+    /// Handle they will be known and mentioned by.
+    pub handle: String,
+    /// Name shown to other people; the handle when `None` or blank.
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+impl std::fmt::Debug for RedeemInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedeemInvite")
+            .field("code", &"[REDACTED]")
+            .field("handle", &self.handle)
+            .field("display_name", &self.display_name)
+            .finish()
+    }
+}
+
+/// Longest handle a person can join with.
+pub const MAX_MEMBER_HANDLE_LEN: usize = 32;
+/// Longest display name a person can join with, in characters.
+pub const MAX_MEMBER_NAME_LEN: usize = 60;
+/// Most bearer tokens a member may have active at once, counting their sign-in token.
+pub const MAX_MEMBER_TOKENS: usize = 10;
+/// Most handles a member may ever claim. A claimed handle stays taken after its token is revoked.
+pub const MAX_MEMBER_HANDLES: usize = 20;
 
 /// Input for a new [`ProjectInvite`].
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -594,7 +594,7 @@ export function HubScreen() {
               isFirst
               icon="terminal"
               iconTone="warning"
-              title="Connect MCP"
+              title="MCP Config"
               showChevron
               onPress={() => setSelectedModule('mcp')}
             />

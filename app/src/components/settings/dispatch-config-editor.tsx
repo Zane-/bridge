@@ -350,11 +350,10 @@ export function DispatchConfigEditorSection() {
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
-              flexWrap: 'wrap',
               gap: spacing.xs,
             }}
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
               <Badge
                 label={doc?.dispatcher_active ? 'Hot-Reload Active' : 'Restart on Start'}
                 tone={doc?.dispatcher_active ? 'success' : 'warning'}
@@ -368,9 +367,38 @@ export function DispatchConfigEditorSection() {
               {isDirty ? <Badge label="Unsaved" tone="warning" /> : null}
               {!doc?.exists ? <Badge label="New File" tone="accent" /> : null}
             </View>
-            {validating ? (
-              <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Validating TOML" />
-            ) : null}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexShrink: 0 }}>
+              {validating ? (
+                <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Validating TOML" />
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Reload dispatch.toml from disk"
+                disabled={loading}
+                onPress={() => void loadConfig()}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: 6,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  opacity: loading ? 0.5 : pressed ? 0.75 : 1,
+                })}
+              >
+                {loading ? (
+                  <BridgeLoader size="xs" color={colors.textSecondary} accessibilityLabel="Reloading" />
+                ) : (
+                  <Icon name="refresh" size={12} color={colors.textSecondary} />
+                )}
+                <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                  Reload
+                </Text>
+              </Pressable>
+            </View>
           </View>
 
           {doc?.path ? (
@@ -771,106 +799,84 @@ export function DispatchConfigEditorSection() {
           </View>
         ) : null}
 
-        {/* Action bar */}
+        {/* Single-row Action bar: Validate | Revert | Save & Apply */}
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: spacing.sm,
+            gap: spacing.xs,
             paddingTop: spacing.xs,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-            <Pressable
-              accessibilityRole="button"
-              disabled={validating}
-              onPress={() => void runValidate(draft, true)}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                minHeight: MIN_TOUCH_TARGET,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                backgroundColor: colors.surfaceRaised,
-                borderWidth: 1,
-                borderColor: colors.border,
-                opacity: validating ? 0.5 : pressed ? 0.75 : 1,
-              })}
-            >
-              <Icon name="check" size={14} color={colors.text} />
-              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                Validate
-              </Text>
-            </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            disabled={validating}
+            onPress={() => void runValidate(draft, true)}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 5,
+              minHeight: MIN_TOUCH_TARGET,
+              paddingHorizontal: spacing.sm + 4,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              backgroundColor: colors.surfaceRaised,
+              borderWidth: 1,
+              borderColor: colors.border,
+              flexShrink: 0,
+              opacity: validating ? 0.5 : pressed ? 0.75 : 1,
+            })}
+          >
+            <Icon name="check" size={13} color={colors.text} />
+            <Text numberOfLines={1} style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 13.5 }]}>
+              Validate
+            </Text>
+          </Pressable>
 
-            <Pressable
-              accessibilityRole="button"
-              disabled={!isDirty}
-              onPress={() => {
-                if (doc) {
-                  setDraft(doc.content);
-                  setValidation(doc.validation);
-                  setSaveNotice(null);
-                  setConflictActive(false);
-                }
-              }}
-              style={({ pressed }) => ({
-                minHeight: MIN_TOUCH_TARGET,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                justifyContent: 'center',
-                backgroundColor: colors.surfaceRaised,
-                borderWidth: 1,
-                borderColor: colors.border,
-                opacity: !isDirty ? 0.45 : pressed ? 0.75 : 1,
-              })}
-            >
-              <Text style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600' }]}>
-                Revert
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              disabled={loading}
-              onPress={() => void loadConfig()}
-              style={({ pressed }) => ({
-                minHeight: MIN_TOUCH_TARGET,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                backgroundColor: colors.surfaceRaised,
-                borderWidth: 1,
-                borderColor: colors.border,
-                opacity: loading ? 0.5 : pressed ? 0.75 : 1,
-              })}
-            >
-              <Icon name="refresh" size={14} color={colors.textSecondary} />
-              <Text style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600' }]}>
-                Reload
-              </Text>
-            </Pressable>
-          </View>
+          <Pressable
+            accessibilityRole="button"
+            disabled={!isDirty}
+            onPress={() => {
+              if (doc) {
+                setDraft(doc.content);
+                setValidation(doc.validation);
+                setSaveNotice(null);
+                setConflictActive(false);
+              }
+            }}
+            style={({ pressed }) => ({
+              minHeight: MIN_TOUCH_TARGET,
+              paddingHorizontal: spacing.sm + 4,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: colors.surfaceRaised,
+              borderWidth: 1,
+              borderColor: colors.border,
+              flexShrink: 0,
+              opacity: !isDirty ? 0.45 : pressed ? 0.75 : 1,
+            })}
+          >
+            <Text numberOfLines={1} style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600', fontSize: 13.5 }]}>
+              Revert
+            </Text>
+          </Pressable>
 
           <Pressable
             accessibilityRole="button"
             disabled={saving || (validation !== null && !validation.valid)}
             onPress={() => void handleSave(false)}
             style={({ pressed }) => ({
+              flex: 1,
+              minWidth: 0,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'center',
-              gap: spacing.xs,
+              gap: 5,
               minHeight: MIN_TOUCH_TARGET,
-              paddingHorizontal: spacing.lg,
+              paddingHorizontal: spacing.sm + 4,
               borderRadius: radius.md,
               borderCurve: 'continuous',
               backgroundColor: colors.accent,
@@ -885,10 +891,10 @@ export function DispatchConfigEditorSection() {
             {saving ? (
               <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Saving dispatch.toml" />
             ) : (
-              <Icon name="check" size={15} color={colors.onAccent} />
+              <Icon name="check" size={14} color={colors.onAccent} />
             )}
-            <Text style={[typography.headline, { color: colors.onAccent, fontSize: 15 }]}>
-              {doc?.dispatcher_active ? 'Save & Apply Live' : 'Save dispatch.toml'}
+            <Text numberOfLines={1} style={[typography.headline, { color: colors.onAccent, fontSize: 14 }]}>
+              {doc?.dispatcher_active ? 'Save & Apply' : 'Save'}
             </Text>
           </Pressable>
         </View>

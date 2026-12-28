@@ -94,16 +94,6 @@ export function BoardScreen() {
     return map;
   }, [milestones]);
 
-  const activeMilestonesCount = useMemo(
-    () =>
-      milestones.filter(
-        (m) =>
-          (!activeProjectSlug || m.project_slug === activeProjectSlug) &&
-          m.status !== 'archived',
-      ).length,
-    [milestones, activeProjectSlug],
-  );
-
   const projectItems = useMemo(() => {
     return items
       .filter((i) => !activeProjectSlug || i.project_slug === activeProjectSlug)
@@ -371,16 +361,17 @@ export function BoardScreen() {
 
   const modeSwitcher = (
     <View
+      accessibilityRole="tablist"
       style={{
         flexDirection: 'row',
-        flexWrap: isDesktop ? 'nowrap' : 'wrap',
         alignItems: 'center',
         backgroundColor: colors.surfaceMuted,
         borderRadius: isDesktop ? radius.full : radius.md,
+        borderCurve: 'continuous',
         borderWidth: 1,
         borderColor: colors.border,
         padding: 3,
-        gap: isDesktop ? 2 : 3,
+        gap: 2,
         flex: isDesktop ? undefined : 1,
         width: isDesktop ? undefined : '100%',
       }}
@@ -389,11 +380,7 @@ export function BoardScreen() {
         [
           { key: 'tasks', label: 'Tasks' },
           { key: 'board', label: 'Board' },
-          {
-            key: 'milestones',
-            label:
-              activeMilestonesCount > 0 ? `Milestones (${activeMilestonesCount})` : 'Milestones',
-          },
+          { key: 'milestones', label: 'Milestones' },
           { key: 'goals', label: 'Goals' },
         ] as const
       ).map((tab) => {
@@ -410,13 +397,12 @@ export function BoardScreen() {
               setViewMode(tab.key);
             }}
             style={({ pressed }) => ({
-              flexGrow: isDesktop ? undefined : 1,
-              flexBasis: isDesktop ? undefined : '46%',
-              minWidth: isDesktop ? undefined : 0,
+              flex: isDesktop ? undefined : 1,
+              minWidth: 0,
               alignItems: 'center',
               justifyContent: 'center',
-              paddingHorizontal: spacing.md,
-              paddingVertical: isDesktop ? 6 : 7,
+              paddingHorizontal: isDesktop ? spacing.md : 4,
+              paddingVertical: isDesktop ? 6 : 8,
               borderRadius: isDesktop ? radius.full : radius.sm,
               backgroundColor: active ? colors.surface : 'transparent',
               borderWidth: active ? 1 : 0,
@@ -426,9 +412,12 @@ export function BoardScreen() {
           >
             <Text
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.85}
               style={[
                 typography.caption,
                 {
+                  fontSize: 12.5,
                   color: active ? colors.text : colors.textMuted,
                   fontWeight: active ? '700' : '600',
                 },

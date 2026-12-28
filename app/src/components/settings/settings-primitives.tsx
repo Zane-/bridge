@@ -76,7 +76,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
   {
     id: 'mcp',
     category: 'developer',
-    title: 'Connect MCP',
+    title: 'MCP Config',
     subtitle: 'Ready-to-paste client configs for Claude Code, Antigravity, and Codex',
     icon: 'terminal',
     iconTone: 'warning',

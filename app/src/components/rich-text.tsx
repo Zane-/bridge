@@ -6,10 +6,7 @@ import { Modal, Platform, Pressable, ScrollView, Text, View } from 'react-native
 
 import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
-import {
-  SandboxedHtmlAttachmentModal,
-  SandboxedHtmlPreview,
-} from '@/components/sandboxed-html-preview';
+import { SandboxedHtmlPreview } from '@/components/sandboxed-html-preview';
 import { useSelectText } from '@/components/select-text-modal';
 import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import {
@@ -65,6 +62,7 @@ export const RichText = React.memo(function RichText({
   const nativeLongPressSelect = Platform.OS !== 'web' && selectable;
   const {
     setQuickRef,
+    openFileAttachment,
     serverUrl,
     authToken,
     resolveBridgeTarget,
@@ -110,10 +108,6 @@ export const RichText = React.memo(function RichText({
     [resolveBridgeTarget, router, setActiveChannel, setQuickRef, showToast],
   );
   const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
-  const [openHtmlAttachment, setOpenHtmlAttachment] = useState<{
-    url: string;
-    label: string;
-  } | null>(null);
   const [previewedCodeIndices, setPreviewedCodeIndices] = useState<Record<number, boolean>>({});
 
   const useFastFolded = foldLong && !expanded;
@@ -350,16 +344,19 @@ export const RichText = React.memo(function RichText({
             const fullUrl = resolveMediaUrl(run.url);
             const isHtmlMockup = isHtmlAttachmentLabel(run.label);
             const safeLabel = run.label.trim().replace(/ /g, '\u00A0');
+            const attachmentIdMatch = run.url.match(/\/api\/attachments\/([^/?#]+)/i);
+            const attachmentId = attachmentIdMatch?.[1] ?? run.url;
             return (
               <Text
                 key={key}
-                accessibilityRole={isHtmlMockup ? 'button' : 'link'}
+                accessibilityRole="button"
+                accessibilityLabel={`Open attachment ${run.label} in Files`}
                 onPress={() => {
-                  if (isHtmlMockup) {
-                    setOpenHtmlAttachment({ url: fullUrl, label: run.label });
-                  } else {
-                    void Linking.openURL(fullUrl);
-                  }
+                  openFileAttachment({
+                    id: attachmentId,
+                    url: fullUrl,
+                    filename: run.label.trim() || attachmentId,
+                  });
                 }}
                 style={{
                   color: colors.accent,
@@ -374,12 +371,23 @@ export const RichText = React.memo(function RichText({
               </Text>
             );
           }
-          case 'link':
+          case 'link': {
+            const attachmentIdMatch = run.url.match(/\/api\/attachments\/([^/?#]+)/i);
             return (
               <Text
                 key={key}
-                accessibilityRole="link"
-                onPress={() => void Linking.openURL(run.url)}
+                accessibilityRole={attachmentIdMatch ? 'button' : 'link'}
+                onPress={() => {
+                  if (attachmentIdMatch) {
+                    openFileAttachment({
+                      id: attachmentIdMatch[1]!,
+                      url: resolveMediaUrl(run.url),
+                      filename: run.label.trim() || attachmentIdMatch[1]!,
+                    });
+                  } else {
+                    void Linking.openURL(run.url);
+                  }
+                }}
                 style={{
                   color: colors.accent,
                   textDecorationLine: 'underline',
@@ -388,6 +396,7 @@ export const RichText = React.memo(function RichText({
                 {run.label}
               </Text>
             );
+          }
         }
       })}
     </Text>
@@ -703,16 +712,6 @@ export const RichText = React.memo(function RichText({
             {expanded ? 'Show less' : 'Show more'}
           </Text>
         </Pressable>
-      ) : null}
-
-      {/* Fullscreen Sandboxed HTML Attachment Viewer — mounted strictly on demand */}
-      {openHtmlAttachment ? (
-        <SandboxedHtmlAttachmentModal
-          url={openHtmlAttachment.url}
-          title={openHtmlAttachment.label}
-          authHeaders={mediaHeaders}
-          onClose={() => setOpenHtmlAttachment(null)}
-        />
       ) : null}
 
       {/* Fullscreen Image Lightbox — mounted strictly on demand so list cells never allocate hidden native Modals */}

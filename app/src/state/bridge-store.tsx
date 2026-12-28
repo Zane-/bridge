@@ -320,6 +320,9 @@ interface BridgeStoreValue {
   refreshAgentTelemetry: () => Promise<void>;
   openRunInspector: (runId: string) => void;
   closeRunInspector: () => void;
+  openedFileAttachment: OpenedFileAttachment | null;
+  openFileAttachment: (target: OpenedFileAttachment) => void;
+  closeFileAttachment: () => void;
   listRuns: (params?: {
     project?: string;
     scope_key?: string;
@@ -374,12 +377,20 @@ export type ResolvedBridgeNavigation =
   | { kind: 'quick_ref'; target: QuickRefTarget }
   | { kind: 'not_found'; message: string };
 
+export interface OpenedFileAttachment {
+  id: string;
+  url: string;
+  filename: string;
+  projectSlug?: string;
+}
+
 interface BridgeMediaValue {
   serverUrl: string;
   authToken: string;
   caller: CallerInfo | null;
   agentProfilesById: Map<string, AgentPresence>;
   setQuickRef: (target: QuickRefTarget) => void;
+  openFileAttachment: (target: OpenedFileAttachment) => void;
   copyText: (text: string, label?: string) => Promise<void>;
   setActiveChannel: (channel: string) => void;
   showToast: (message: string, tone?: ToastItem['tone']) => void;
@@ -784,6 +795,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [viewingChatTab, setViewingChatTabState] = useState(false);
   const [pendingChatJump, setPendingChatJump] = useState<PendingChatJump | null>(null);
   const [quickRef, setQuickRef] = useState<QuickRefTarget>(null);
+  const [openedFileAttachment, setOpenedFileAttachment] = useState<OpenedFileAttachment | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [hasMoreByChannel, setHasMoreByChannel] = useState<Record<string, boolean>>({});
   const [loadingOlderChannel, setLoadingOlderChannel] = useState<string | null>(null);
@@ -2368,6 +2380,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     setInspectedRunId(null);
   }, []);
 
+  const openFileAttachment = useCallback((target: OpenedFileAttachment) => {
+    setOpenedFileAttachment(target);
+  }, []);
+
+  const closeFileAttachment = useCallback(() => {
+    setOpenedFileAttachment(null);
+  }, []);
+
   const listRunsAction = useCallback(
     async (params?: {
       project?: string;
@@ -2987,6 +3007,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAgentTelemetry,
       openRunInspector,
       closeRunInspector,
+      openedFileAttachment,
+      openFileAttachment,
+      closeFileAttachment,
       listRuns: listRunsAction,
       fetchRunDetail: fetchRunDetailAction,
       cancelRun: cancelRunAction,
@@ -3109,6 +3132,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAgentTelemetry,
       openRunInspector,
       closeRunInspector,
+      openedFileAttachment,
+      openFileAttachment,
+      closeFileAttachment,
       listRunsAction,
       fetchRunDetailAction,
       cancelRunAction,
@@ -3219,6 +3245,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       caller,
       agentProfilesById,
       setQuickRef,
+      openFileAttachment,
       copyText,
       setActiveChannel,
       showToast,
@@ -3232,6 +3259,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelApprovalAction,
       copyText,
       decideApprovalAction,
+      openFileAttachment,
       resolveBridgeTarget,
       serverUrl,
       setActiveChannel,

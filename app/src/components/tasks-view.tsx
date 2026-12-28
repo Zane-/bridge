@@ -5,9 +5,14 @@ import { Pressable, ScrollView, Text, View } from 'react-native';
 import { ActiveRunPill } from '@/components/active-run-pill';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
+import {
+  BridgeFilterActiveTags,
+  BridgeFilterDropdown,
+  type BridgeFilterSection,
+} from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { BridgeTextInput } from '@/components/bridge-text-input';
-import { Icon } from '@/components/icon';
+import { Icon, type IconName } from '@/components/icon';
 import { formatRelativeTime, formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
@@ -28,19 +33,37 @@ type TaskStatusFilter =
   | 'done';
 
 type TaskSortMode = 'priority' | 'updated' | 'status';
-type TaskKindFilter = 'all' | ItemKind;
 
-const STATUS_FILTER_OPTIONS: { key: TaskStatusFilter; label: string }[] = [
-  { key: 'open', label: 'Open' },
-  { key: 'all', label: 'All' },
-  { key: 'in_progress', label: 'Active' },
-  { key: 'in_review', label: 'In Review' },
-  { key: 'changes_requested', label: 'Changes' },
-  { key: 'approved', label: 'Approved' },
-  { key: 'ready', label: 'Ready' },
-  { key: 'backlog', label: 'Backlog' },
-  { key: 'blocked', label: 'Blocked' },
-  { key: 'done', label: 'Done' },
+const STATUS_FILTER_OPTIONS: {
+  key: TaskStatusFilter;
+  label: string;
+  icon: IconName;
+  tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+}[] = [
+  { key: 'open', label: 'Open', icon: 'layers', tone: 'accent' },
+  { key: 'all', label: 'All', icon: 'board', tone: 'neutral' },
+  { key: 'in_progress', label: 'In Progress', icon: 'now', tone: 'warning' },
+  { key: 'in_review', label: 'In Review', icon: 'reviews', tone: 'warning' },
+  { key: 'changes_requested', label: 'Changes', icon: 'x-circle', tone: 'danger' },
+  { key: 'approved', label: 'Approved', icon: 'check-circle', tone: 'success' },
+  { key: 'ready', label: 'Ready', icon: 'sparkles', tone: 'accent' },
+  { key: 'backlog', label: 'Backlog', icon: 'clock', tone: 'neutral' },
+  { key: 'blocked', label: 'Blocked', icon: 'alert', tone: 'danger' },
+  { key: 'done', label: 'Done', icon: 'check', tone: 'success' },
+];
+
+const KIND_FILTER_OPTIONS: {
+  key: 'all' | ItemKind;
+  label: string;
+  icon: IconName;
+  tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+}[] = [
+  { key: 'all', label: 'All Types', icon: 'layers', tone: 'neutral' },
+  { key: 'task', label: 'Tasks', icon: 'clipboard', tone: 'neutral' },
+  { key: 'pr', label: 'PRs', icon: 'code-branch', tone: 'accent' },
+  { key: 'bug', label: 'Bugs', icon: 'bug', tone: 'danger' },
+  { key: 'design', label: 'Designs', icon: 'sparkles', tone: 'warning' },
+  { key: 'discussion', label: 'Discussions', icon: 'message', tone: 'neutral' },
 ];
 
 const STATUS_SORT_ORDER: Record<ItemStatus, number> = {
@@ -55,24 +78,18 @@ const STATUS_SORT_ORDER: Record<ItemStatus, number> = {
   closed: 8,
 };
 
-const KIND_CYCLE: TaskKindFilter[] = ['all', 'task', 'bug', 'pr', 'design', 'discussion'];
-const SORT_CYCLE: TaskSortMode[] = ['priority', 'updated', 'status'];
-
 function isDoneStatus(status: ItemStatus): boolean {
   return status === 'merged' || status === 'closed';
 }
 
-function matchesStatusFilter(status: ItemStatus, filter: TaskStatusFilter): boolean {
-  switch (filter) {
-    case 'open':
-      return !isDoneStatus(status);
-    case 'all':
-      return true;
-    case 'done':
-      return isDoneStatus(status);
-    default:
-      return status === filter;
+function matchesStatusSelection(status: ItemStatus, selected: string[]): boolean {
+  if (selected.includes('all') || selected.length === 0) return true;
+  for (const filter of selected) {
+    if (filter === 'open' && !isDoneStatus(status)) return true;
+    if (filter === 'done' && isDoneStatus(status)) return true;
+    if (status === filter) return true;
   }
+  return false;
 }
 
 function statusTone(status: ItemStatus): BadgeTone {
@@ -101,34 +118,6 @@ function priorityTone(priority: WorkItem['priority']): BadgeTone {
   return 'muted';
 }
 
-function kindLabel(filter: TaskKindFilter): string {
-  switch (filter) {
-    case 'all':
-      return 'All types';
-    case 'pr':
-      return 'PRs';
-    case 'task':
-      return 'Tasks';
-    case 'bug':
-      return 'Bugs';
-    case 'design':
-      return 'Designs';
-    case 'discussion':
-      return 'Discussions';
-  }
-}
-
-function sortLabel(mode: TaskSortMode): string {
-  switch (mode) {
-    case 'priority':
-      return 'Priority';
-    case 'updated':
-      return 'Updated';
-    case 'status':
-      return 'Status';
-  }
-}
-
 export function TasksView({
   projectItems,
   milestoneById,
@@ -149,8 +138,8 @@ export function TasksView({
   const { agents, activeRuns, openRunInspector, loading, refreshAll } = useBridgeStore();
 
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>('open');
-  const [kindFilter, setKindFilter] = useState<TaskKindFilter>('all');
+  const [statusFilters, setStatusFilters] = useState<string[]>(['open']);
+  const [kindFilters, setKindFilters] = useState<string[]>(['all']);
   const [sortMode, setSortMode] = useState<TaskSortMode>('priority');
 
   const agentById = useMemo(() => {
@@ -161,14 +150,11 @@ export function TasksView({
     return map;
   }, [agents]);
 
-  // Items matched by search query + kind filter (used to compute live status filter counts).
-  const queryMatchedItems = useMemo(() => {
+  // Items matched by search query (used for live type counts) and by search + type (status counts).
+  const searchMatchedItems = useMemo(() => {
     const q = query.trim().toLowerCase();
+    if (!q) return projectItems;
     return projectItems.filter((item) => {
-      if (kindFilter !== 'all' && item.kind !== kindFilter) {
-        return false;
-      }
-      if (!q) return true;
       const msTitle = item.milestone_id ? milestoneById.get(item.milestone_id)?.title ?? '' : '';
       const haystack = [
         item.title,
@@ -189,7 +175,29 @@ export function TasksView({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [kindFilter, milestoneById, projectItems, query]);
+  }, [milestoneById, projectItems, query]);
+
+  const countsByKind = useMemo(() => {
+    const counts: Record<'all' | ItemKind, number> = {
+      all: searchMatchedItems.length,
+      task: 0,
+      pr: 0,
+      bug: 0,
+      design: 0,
+      discussion: 0,
+    };
+    for (const item of searchMatchedItems) {
+      if (item.kind in counts) {
+        counts[item.kind] += 1;
+      }
+    }
+    return counts;
+  }, [searchMatchedItems]);
+
+  const queryMatchedItems = useMemo(() => {
+    if (kindFilters.includes('all') || kindFilters.length === 0) return searchMatchedItems;
+    return searchMatchedItems.filter((item) => kindFilters.includes(item.kind));
+  }, [kindFilters, searchMatchedItems]);
 
   const countsByFilter = useMemo(() => {
     const counts: Record<TaskStatusFilter, number> = {
@@ -219,7 +227,7 @@ export function TasksView({
 
   const visibleItems = useMemo(() => {
     const filtered = queryMatchedItems.filter((item) =>
-      matchesStatusFilter(item.status, statusFilter),
+      matchesStatusSelection(item.status, statusFilters),
     );
     return filtered.sort((a, b) => {
       if (sortMode === 'updated') {
@@ -243,19 +251,64 @@ export function TasksView({
       if (pa !== pb) return pa - pb;
       return b.updated_at.localeCompare(a.updated_at);
     });
-  }, [queryMatchedItems, sortMode, statusFilter]);
+  }, [queryMatchedItems, sortMode, statusFilters]);
 
-  const cycleKind = () => {
-    const idx = KIND_CYCLE.indexOf(kindFilter);
-    setKindFilter(KIND_CYCLE[(idx + 1) % KIND_CYCLE.length]!);
-  };
+  const filterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'status',
+        label: 'Status',
+        multi: true,
+        selected: statusFilters,
+        defaultValue: ['open'],
+        catchAllIds: ['open', 'all'],
+        onChange: setStatusFilters,
+        options: STATUS_FILTER_OPTIONS.map((opt) => ({
+          id: opt.key,
+          label: opt.label,
+          count: countsByFilter[opt.key],
+          icon: opt.icon,
+          tone: opt.tone,
+        })),
+      },
+      {
+        id: 'type',
+        label: 'Type',
+        multi: true,
+        selected: kindFilters,
+        defaultValue: ['all'],
+        catchAllIds: ['all'],
+        onChange: setKindFilters,
+        options: KIND_FILTER_OPTIONS.map((opt) => ({
+          id: opt.key,
+          label: opt.label,
+          count: countsByKind[opt.key],
+          icon: opt.icon,
+          tone: opt.tone,
+        })),
+      },
+      {
+        id: 'sort',
+        label: 'Sort',
+        multi: false,
+        selected: [sortMode],
+        defaultValue: ['priority'],
+        onChange: (next) => setSortMode((next[0] as TaskSortMode) ?? 'priority'),
+        options: [
+          { id: 'priority', label: 'Priority', icon: 'alert', tone: 'neutral' },
+          { id: 'updated', label: 'Recently Updated', icon: 'clock', tone: 'neutral' },
+          { id: 'status', label: 'Status', icon: 'sort', tone: 'neutral' },
+        ],
+      },
+    ],
+    [countsByFilter, countsByKind, kindFilters, sortMode, statusFilters],
+  );
 
-  const cycleSort = () => {
-    const idx = SORT_CYCLE.indexOf(sortMode);
-    setSortMode(SORT_CYCLE[(idx + 1) % SORT_CYCLE.length]!);
-  };
-
-  const hasActiveFilters = Boolean(query.trim()) || statusFilter !== 'open' || kindFilter !== 'all';
+  const hasActiveFilters =
+    Boolean(query.trim()) ||
+    !(statusFilters.length === 1 && statusFilters[0] === 'open') ||
+    !(kindFilters.length === 1 && kindFilters[0] === 'all') ||
+    sortMode !== 'priority';
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
@@ -352,78 +405,31 @@ export function TasksView({
           ) : null}
         </View>
 
-        {/* Scrollable State Filter Chips */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{
-            paddingHorizontal: spacing.lg,
-            paddingTop: spacing.sm,
-            paddingBottom: spacing.sm,
-            gap: spacing.xs + 2,
-          }}
-        >
-          {STATUS_FILTER_OPTIONS.map((opt) => {
-            const count = countsByFilter[opt.key];
-            const active = statusFilter === opt.key;
-            // Keep zero-count specific states hidden unless active so the strip stays crisp.
-            if (
-              !active &&
-              count === 0 &&
-              opt.key !== 'open' &&
-              opt.key !== 'all' &&
-              opt.key !== 'done'
-            ) {
-              return null;
-            }
-            return (
-              <Pressable
-                key={opt.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => setStatusFilter(opt.key)}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  minHeight: 32,
-                  paddingHorizontal: spacing.sm + 4,
-                  borderRadius: radius.full,
-                  backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                  flexShrink: 0,
-                })}
-              >
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '700' : '600',
-                    },
-                  ]}
-                >
-                  {opt.label}
-                </Text>
-                <Text
-                  style={[
-                    typography.caption,
-                    typography.tabular,
-                    {
-                      color: active ? colors.accent : colors.textMuted,
-                      fontWeight: '600',
-                    },
-                  ]}
-                >
-                  {count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </View>
+          {/* Unified Filter Dropdown + Summary Row */}
+          <View
+            style={{
+              paddingHorizontal: spacing.lg,
+              paddingTop: spacing.sm,
+              paddingBottom: spacing.sm,
+              gap: spacing.xs,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: spacing.sm,
+              }}
+            >
+              <BridgeFilterDropdown sections={filterSections} compact />
+              <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                {`${visibleItems.length} shown · ${countsByFilter.open} open · ${countsByFilter.done} done`}
+              </Text>
+            </View>
+            <BridgeFilterActiveTags sections={filterSections} />
+          </View>
+        </View>
 
       {/* Scrollable All-Tasks List */}
       <BridgeRefreshScrollView
@@ -439,76 +445,6 @@ export function TasksView({
           alignSelf: 'center',
         }}
       >
-        {/* Summary + Kind & Sort Controls */}
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: spacing.xs,
-            paddingHorizontal: 2,
-          }}
-        >
-          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-            {`${visibleItems.length} shown · ${countsByFilter.open} open · ${countsByFilter.done} done`}
-          </Text>
-
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Filter type: ${kindLabel(kindFilter)}`}
-              onPress={cycleKind}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                paddingHorizontal: spacing.sm,
-                paddingVertical: 4,
-                borderRadius: radius.full,
-                backgroundColor: kindFilter !== 'all' ? colors.accentSoft : colors.surface,
-                borderWidth: 1,
-                borderColor: kindFilter !== 'all' ? colors.accentBorder : colors.border,
-                opacity: pressed ? 0.78 : 1,
-              })}
-            >
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color: kindFilter !== 'all' ? colors.accent : colors.textSecondary,
-                    fontWeight: '600',
-                  },
-                ]}
-              >
-                {kindLabel(kindFilter)}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Sort by ${sortLabel(sortMode)}`}
-              onPress={cycleSort}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                paddingHorizontal: spacing.sm,
-                paddingVertical: 4,
-                borderRadius: radius.full,
-                backgroundColor: colors.surface,
-                borderWidth: 1,
-                borderColor: colors.border,
-                opacity: pressed ? 0.78 : 1,
-              })}
-            >
-              <Text style={[typography.caption, { color: colors.textMuted }]}>Sort:</Text>
-              <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                {sortLabel(sortMode)}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
 
         {visibleItems.length === 0 ? (
           <View
@@ -542,8 +478,9 @@ export function TasksView({
                 accessibilityRole="button"
                 onPress={() => {
                   setQuery('');
-                  setStatusFilter('all');
-                  setKindFilter('all');
+                  setStatusFilters(['all']);
+                  setKindFilters(['all']);
+                  setSortMode('priority');
                 }}
                 style={({ pressed }) => ({
                   marginTop: spacing.xs,

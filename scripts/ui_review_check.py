@@ -227,6 +227,23 @@ def check_modal_swipe_dismissal(errors: list[str]) -> None:
                 )
 
 
+def check_segmented_tab_style(errors: list[str]) -> None:
+    """Segmented tab switchers must match Chat's active tab style (colors.accentSoft + colors.accentBorder + colors.accent)."""
+    pressable_re = re.compile(r"<Pressable\b[^>]*accessibilityRole=\"tab\"[^>]*>", re.DOTALL)
+    for path in sorted(APP_SRC.rglob("*.tsx")):
+        if path.name == "_layout.web.tsx":
+            continue
+        text = path.read_text()
+        for match in pressable_re.finditer(text):
+            tag = match.group(0)
+            if re.search(r"backgroundColor\s*:\s*(?:active|selected)\s*\?\s*colors\.surface\b", tag):
+                line = text.count("\n", 0, match.start()) + 1
+                rel = path.relative_to(ROOT)
+                errors.append(
+                    f"{rel}:{line}: active tab in segmented switcher must use colors.accentSoft + colors.accentBorder (Chat standard) instead of colors.surface"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     check_modal_header_primitive(errors)
@@ -236,6 +253,7 @@ def main() -> int:
     check_text_input_vertical_centering(errors)
     check_custom_loaders_and_refresh(errors)
     check_switch_contrast(errors)
+    check_segmented_tab_style(errors)
 
     if errors:
         print("UI alignment & layout check FAILED:")
@@ -244,7 +262,7 @@ def main() -> int:
         return 1
 
     print(
-        "UI alignment & layout check passed (ModalHeader centering, modal insets, iOS sheet swipe dismissal, container badge-wrap, TextInput centering, switch contrast, and custom loader/refresh guards verified)."
+        "UI alignment & layout check passed (ModalHeader centering, modal insets, iOS sheet swipe dismissal, container badge-wrap, TextInput centering, switch contrast, segmented tab style, and custom loader/refresh guards verified)."
     )
     return 0
 

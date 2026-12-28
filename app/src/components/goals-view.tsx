@@ -11,6 +11,10 @@ import {
 } from 'react-native';
 
 import { Badge } from '@/components/badge';
+import {
+  BridgeFilterDropdown,
+  type BridgeFilterSection,
+} from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { GoalEditorModal } from '@/components/goal-editor-modal';
@@ -44,7 +48,6 @@ import type {
 } from '@/types/bridge';
 
 type EvidenceFilter = 'all' | GoalEvidenceSource;
-type StatusFilter = 'all' | 'active' | 'draft' | 'paused' | 'stalled' | 'met' | 'archived';
 
 export function GoalsView({
   projectSlug,
@@ -67,7 +70,7 @@ export function GoalsView({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<string[]>(['all']);
 
   // Dedicated detail page state: non-null hides KPI strip & list completely.
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
@@ -308,8 +311,8 @@ export function GoalsView({
   }, [fetchDetail, fetchGoals]);
 
   const filteredGoals = useMemo(() => {
-    if (statusFilter === 'all') return goals;
-    return goals.filter((g) => g.status === statusFilter);
+    if (statusFilter.includes('all') || statusFilter.length === 0) return goals;
+    return goals.filter((g) => statusFilter.includes(g.status));
   }, [goals, statusFilter]);
 
   const displayedEvidence = evidenceFilter === 'all' ? evidence : (timelineEvidence ?? []);
@@ -1434,61 +1437,40 @@ export function GoalsView({
         width: '100%',
       }}
     >
-      {/* Header action + status filter pills */}
+      {/* Single-row unified status dropdown + New Goal CTA */}
       <View
         style={{
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'space-between',
-          flexWrap: 'wrap',
           gap: spacing.sm,
           width: '100%',
         }}
       >
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, flex: 1, minWidth: 0 }}>
-          {(
+        <BridgeFilterDropdown
+          sections={
             [
-              { key: 'all', label: `All (${goals.length})` },
-              { key: 'active', label: `Active (${kpis.active})` },
-              { key: 'draft', label: `Draft (${kpis.drafts})` },
-              { key: 'paused', label: `Paused (${kpis.paused})` },
-              { key: 'stalled', label: `Stalled (${kpis.stalled})` },
-              { key: 'met', label: `Met (${kpis.met})` },
-              { key: 'archived', label: `Archived (${kpis.archived})` },
-            ] as const
-          ).map((pill) => {
-            const active = statusFilter === pill.key;
-            return (
-              <Pressable
-                key={pill.key}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => setStatusFilter(pill.key)}
-                style={({ pressed }) => ({
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: 6,
-                  borderRadius: radius.full,
-                  borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : colors.border,
-                  backgroundColor: active ? colors.accentSoft : colors.surface,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '700' : '600',
-                    },
-                  ]}
-                >
-                  {pill.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+              {
+                id: 'status',
+                label: 'Status',
+                multi: true,
+                selected: statusFilter,
+                defaultValue: ['all'],
+                catchAllIds: ['all'],
+                onChange: setStatusFilter,
+                options: [
+                  { id: 'all', label: 'All', count: goals.length, icon: 'layers', tone: 'neutral' },
+                  { id: 'active', label: 'Active', count: kpis.active, icon: 'now', tone: 'accent' },
+                  { id: 'draft', label: 'Draft', count: kpis.drafts, icon: 'edit', tone: 'neutral' },
+                  { id: 'paused', label: 'Paused', count: kpis.paused, icon: 'pause', tone: 'warning' },
+                  { id: 'stalled', label: 'Stalled', count: kpis.stalled, icon: 'alert', tone: 'danger' },
+                  { id: 'met', label: 'Met', count: kpis.met, icon: 'check-circle', tone: 'success' },
+                  { id: 'archived', label: 'Archived', count: kpis.archived, icon: 'archive', tone: 'neutral' },
+                ],
+              },
+            ] satisfies BridgeFilterSection[]
+          }
+        />
 
         {canWrite ? (
           <Pressable

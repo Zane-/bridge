@@ -3,15 +3,17 @@ import * as Notifications from 'expo-notifications';
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider, useRouter } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
+import Animated, { FadeIn } from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate } from '@/components/auth-gate';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { ComposerBubbleMenuProvider } from '@/components/composer-bubble-menu';
+import { FilesViewModal } from '@/components/files-view-modal';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { RunInspectorModal } from '@/components/run-inspector-modal';
 import { SelectTextProvider } from '@/components/select-text-modal';
@@ -24,7 +26,9 @@ import {
 import { BridgeStoreProvider, useBridgeStore } from '@/state/bridge-store';
 import { AppThemeProvider, useAppTheme } from '@/theme';
 
-const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
+const SPLASH_LOGO = require('@/assets/images/splash-icon.png');
+const SPLASH_BG = '#0b0f19';
+const LOADER_FADE_IN = FadeIn.duration(220);
 
 void SplashScreen.preventAutoHideAsync().catch(() => {});
 configureForegroundNotificationHandler();
@@ -32,7 +36,15 @@ configureForegroundNotificationHandler();
 function AppNavigator() {
   const { colors, mode } = useAppTheme();
   const router = useRouter();
-  const { authPhase, activeProjectSlug, selectProject, setActiveChannel } = useBridgeStore();
+  const {
+    authPhase,
+    activeProject,
+    activeProjectSlug,
+    selectProject,
+    setActiveChannel,
+    openedFileAttachment,
+    closeFileAttachment,
+  } = useBridgeStore();
 
   useEffect(() => {
     if (authPhase !== 'authenticated' || Platform.OS === 'web') return undefined;
@@ -71,11 +83,18 @@ function AppNavigator() {
     return () => sub.remove();
   }, [activeProjectSlug, authPhase, router, selectProject, setActiveChannel]);
 
+  const splashHiddenRef = useRef(false);
+  const hideNativeSplashOnce = useCallback(() => {
+    if (splashHiddenRef.current) return;
+    splashHiddenRef.current = true;
+    void SplashScreen.hideAsync().catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (authPhase !== 'checking') {
-      void SplashScreen.hideAsync().catch(() => {});
+      hideNativeSplashOnce();
     }
-  }, [authPhase]);
+  }, [authPhase, hideNativeSplashOnce]);
 
   const navTheme =
     mode === 'dark'
@@ -109,18 +128,28 @@ function AppNavigator() {
         <View
           style={{
             flex: 1,
-            backgroundColor: colors.canvas,
+            backgroundColor: SPLASH_BG,
             alignItems: 'center',
             justifyContent: 'center',
-            gap: 16,
           }}
         >
           <Image
-            source={BRIDGE_EMBLEM}
-            style={{ width: 56, height: 56, borderRadius: 14 }}
-            contentFit="cover"
+            source={SPLASH_LOGO}
+            style={{ width: 120, height: 120 }}
+            contentFit="contain"
+            onLoad={hideNativeSplashOnce}
           />
-          <BridgeLoader size="md" accessibilityLabel="Connecting to Bridge" />
+          <Animated.View
+            entering={LOADER_FADE_IN}
+            style={{
+              position: 'absolute',
+              top: '50%',
+              marginTop: 84,
+              alignItems: 'center',
+            }}
+          >
+            <BridgeLoader size="md" accessibilityLabel="Connecting to Bridge" />
+          </Animated.View>
         </View>
       ) : authPhase === 'unauthenticated' ? (
         <AuthGate />
@@ -150,6 +179,14 @@ function AppNavigator() {
           <QuickRefSheet />
           <RunInspectorModal />
           <WhatsNewModal />
+          <FilesViewModal
+            visible={openedFileAttachment !== null}
+            onClose={closeFileAttachment}
+            projectSlug={openedFileAttachment?.projectSlug || activeProjectSlug || 'bridge'}
+            title={activeProject?.name ? `${activeProject.name} Files` : 'Project Files'}
+            subtitle="Searchable index of mockups, plans, & artifacts"
+            initialAttachment={openedFileAttachment}
+          />
         </View>
       )}
       <ToastHost />

@@ -365,13 +365,13 @@ export function BoardScreen() {
       style={{
         flexDirection: 'row',
         alignItems: 'center',
-        backgroundColor: colors.surfaceMuted,
-        borderRadius: isDesktop ? radius.full : radius.md,
+        backgroundColor: colors.canvas,
+        borderRadius: radius.md,
         borderCurve: 'continuous',
         borderWidth: 1,
         borderColor: colors.border,
         padding: 3,
-        gap: 2,
+        gap: 3,
         flex: isDesktop ? undefined : 1,
         width: isDesktop ? undefined : '100%',
       }}
@@ -399,14 +399,15 @@ export function BoardScreen() {
             style={({ pressed }) => ({
               flex: isDesktop ? undefined : 1,
               minWidth: 0,
+              minHeight: 36,
               alignItems: 'center',
               justifyContent: 'center',
               paddingHorizontal: isDesktop ? spacing.md : 4,
-              paddingVertical: isDesktop ? 6 : 8,
-              borderRadius: isDesktop ? radius.full : radius.sm,
-              backgroundColor: active ? colors.surface : 'transparent',
-              borderWidth: active ? 1 : 0,
-              borderColor: active ? colors.border : 'transparent',
+              borderRadius: radius.sm,
+              borderCurve: 'continuous',
+              backgroundColor: active ? colors.accentSoft : 'transparent',
+              borderWidth: 1,
+              borderColor: active ? colors.accentBorder : 'transparent',
               opacity: pressed ? 0.8 : 1,
             })}
           >
@@ -418,8 +419,8 @@ export function BoardScreen() {
                 typography.caption,
                 {
                   fontSize: 12.5,
-                  color: active ? colors.text : colors.textMuted,
-                  fontWeight: active ? '700' : '600',
+                  color: active ? colors.accent : colors.textSecondary,
+                  fontWeight: active ? '700' : '500',
                 },
               ]}
             >

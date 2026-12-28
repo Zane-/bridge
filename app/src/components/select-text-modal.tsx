@@ -198,14 +198,17 @@ export function SelectTextProvider({ children }: { children: React.ReactNode }) 
 
             {payload && !payload.isCode ? (
               <View
+                accessibilityRole="tablist"
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
-                  backgroundColor: colors.surfaceMuted,
-                  borderRadius: radius.full,
+                  backgroundColor: colors.canvas,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
                   borderWidth: 1,
                   borderColor: colors.border,
-                  padding: 2,
+                  padding: 3,
+                  gap: 3,
                 }}
               >
                 {(
@@ -224,15 +227,18 @@ export function SelectTextProvider({ children }: { children: React.ReactNode }) 
                       style={{
                         paddingHorizontal: spacing.sm + 2,
                         paddingVertical: 4,
-                        borderRadius: radius.full,
-                        backgroundColor: active ? colors.surface : 'transparent',
+                        borderRadius: radius.sm,
+                        borderCurve: 'continuous',
+                        backgroundColor: active ? colors.accentSoft : 'transparent',
+                        borderWidth: 1,
+                        borderColor: active ? colors.accentBorder : 'transparent',
                       }}
                     >
                       <Text
                         style={[
                           typography.caption,
                           {
-                            color: active ? colors.text : colors.textMuted,
+                            color: active ? colors.accent : colors.textSecondary,
                             fontWeight: active ? '700' : '500',
                           },
                         ]}

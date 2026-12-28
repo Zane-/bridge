@@ -3,10 +3,10 @@ import React, { useMemo, useState } from 'react';
 import {
   Platform,
   Pressable,
-  Switch,
   Text,
   View,
 } from 'react-native';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge } from '@/components/badge';
@@ -491,10 +491,9 @@ export function VerifySuitesEditor({
                   Required for auto-merge
                 </Text>
                 <View style={{ flexShrink: 0 }}>
-                  <Switch
+                  <BridgeSwitch
                     value={required}
                     onValueChange={setRequired}
-                    trackColor={{ false: colors.border, true: colors.accent }}
                   />
                 </View>
               </View>

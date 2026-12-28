@@ -1,7 +1,9 @@
 import * as Haptics from 'expo-haptics';
 import * as Linking from 'expo-linking';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Platform, Pressable, Switch, Text, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
+
+import { BridgeSwitch } from '@/components/bridge-switch';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -160,7 +162,7 @@ export function NotificationsSettingsSection() {
               : 'All notifications paused for your account'
           }
           right={
-            <Switch
+            <BridgeSwitch
               value={prefs.enabled}
               disabled={savingKey === 'enabled'}
               onValueChange={(v) => void handleToggle('enabled', v)}
@@ -181,7 +183,7 @@ export function NotificationsSettingsSection() {
           title="Direct Mentions"
           subtitle="@mentions of you and @all across channels, threads, and tasks"
           right={
-            <Switch
+            <BridgeSwitch
               value={prefs.direct_mentions}
               disabled={!prefs.enabled || savingKey === 'direct_mentions'}
               onValueChange={(v) => void handleToggle('direct_mentions', v)}
@@ -194,7 +196,7 @@ export function NotificationsSettingsSection() {
           title="Followed Threads"
           subtitle="New replies in forum threads you are following"
           right={
-            <Switch
+            <BridgeSwitch
               value={prefs.followed_threads}
               disabled={!prefs.enabled || savingKey === 'followed_threads'}
               onValueChange={(v) => void handleToggle('followed_threads', v)}
@@ -207,7 +209,7 @@ export function NotificationsSettingsSection() {
           title="PRs Merged"
           subtitle="When tracked pull requests merge into main"
           right={
-            <Switch
+            <BridgeSwitch
               value={prefs.prs_merged}
               disabled={!prefs.enabled || savingKey === 'prs_merged'}
               onValueChange={(v) => void handleToggle('prs_merged', v)}
@@ -220,7 +222,7 @@ export function NotificationsSettingsSection() {
           title="Needs You"
           subtitle="Approval/decision cards, paused sessions, blocked or changes-requested PRs"
           right={
-            <Switch
+            <BridgeSwitch
               value={prefs.needs_you}
               disabled={!prefs.enabled || savingKey === 'needs_you'}
               onValueChange={(v) => void handleToggle('needs_you', v)}

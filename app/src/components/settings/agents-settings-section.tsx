@@ -1,6 +1,8 @@
 import * as Haptics from 'expo-haptics';
 import React, { useEffect, useState } from 'react';
-import { Platform, Pressable, Switch, Text, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
+
+import { BridgeSwitch } from '@/components/bridge-switch';
 
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
@@ -226,11 +228,10 @@ function AgentDispatchControls({
               </Text>
             </View>
             <View style={{ flexShrink: 0 }}>
-              <Switch
+              <BridgeSwitch
                 value={enabled}
                 disabled={!isAdmin || saving}
                 onValueChange={(next) => onPatch(agentId, { enabled: next })}
-                trackColor={{ false: colors.border, true: colors.accent }}
               />
             </View>
           </View>

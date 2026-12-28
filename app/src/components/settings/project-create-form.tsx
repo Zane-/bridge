@@ -3,10 +3,10 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Platform,
   Pressable,
-  Switch,
   Text,
   View,
 } from 'react-native';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge } from '@/components/badge';
@@ -325,7 +325,7 @@ export function ProjectCreateForm({
                 : 'Admin role required to provision new GitHub repositories.'}
             </Text>
           </View>
-          <Switch
+          <BridgeSwitch
             value={createGithubRepo}
             disabled={!isAdmin || submitting}
             onValueChange={(next) => {
@@ -335,7 +335,6 @@ export function ProjectCreateForm({
               setCreateGithubRepo(next);
               setError(null);
             }}
-            trackColor={{ false: colors.border, true: colors.accent }}
           />
         </View>
       </SettingsSectionCard>
@@ -472,11 +471,10 @@ export function ProjectCreateForm({
                   Adds a starter README on the default branch
                 </Text>
               </View>
-              <Switch
+              <BridgeSwitch
                 value={addReadme}
                 disabled={submitting}
                 onValueChange={setAddReadme}
-                trackColor={{ false: colors.border, true: colors.accent }}
               />
             </View>
 
@@ -496,11 +494,10 @@ export function ProjectCreateForm({
                   {`~/Projects/${resolvedSlug || '<slug>'}`}
                 </Text>
               </View>
-              <Switch
+              <BridgeSwitch
                 value={cloneLocally}
                 disabled={submitting}
                 onValueChange={setCloneLocally}
-                trackColor={{ false: colors.border, true: colors.accent }}
               />
             </View>
           </View>

@@ -3,13 +3,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Platform,
   Pressable,
-  Switch,
   Text,
   View,
 } from 'react-native';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -408,11 +408,10 @@ export function ProjectSkillsView({
             </View>
 
             {isAdminSkill && isAdmin ? (
-              <Switch
+              <BridgeSwitch
                 value={skill.enabled}
                 disabled={busy}
                 onValueChange={() => void handleToggleEnabled(skill)}
-                trackColor={{ false: colors.border, true: colors.accent }}
               />
             ) : null}
           </View>
@@ -914,11 +913,10 @@ export function ProjectSkillsView({
                 Disabled admin skills suppress matching repo skills of the same name.
               </Text>
             </View>
-            <Switch
+            <BridgeSwitch
               value={form.enabled}
               disabled={saving}
               onValueChange={(enabled) => setForm((prev) => ({ ...prev, enabled }))}
-              trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
 

@@ -69,8 +69,8 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     id: 'appearance',
     category: 'preferences',
     title: 'Appearance',
-    subtitle: 'Color palette and visual comfort',
-    icon: 'moon',
+    subtitle: 'Light, dark, or system theme',
+    icon: 'theme-system',
     iconTone: 'accent',
   },
   {

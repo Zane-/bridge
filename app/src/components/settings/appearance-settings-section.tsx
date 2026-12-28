@@ -1,101 +1,100 @@
+import * as Haptics from 'expo-haptics';
 import React from 'react';
-import { Pressable, Switch, Text, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
 
-import { Icon } from '@/components/icon';
-import { radius, spacing, typography, useAppTheme } from '@/theme';
+import { Icon, type IconName } from '@/components/icon';
+import { radius, spacing, typography, useAppTheme, type ThemePreference } from '@/theme';
 
 import { SettingsSectionCard } from './settings-primitives';
 
+const THEME_OPTIONS: { id: ThemePreference; label: string; icon: IconName }[] = [
+  { id: 'light', label: 'Light', icon: 'sun' },
+  { id: 'dark', label: 'Dark', icon: 'moon' },
+  { id: 'system', label: 'System', icon: 'theme-system' },
+];
+
+export function ThemeSegmentedControl() {
+  const { colors, preference, setPreference } = useAppTheme();
+
+  return (
+    <View
+      accessibilityRole="radiogroup"
+      accessibilityLabel="Theme"
+      style={{
+        flexDirection: 'row',
+        backgroundColor: colors.canvas,
+        borderRadius: radius.md,
+        borderCurve: 'continuous',
+        padding: 3,
+        gap: 3,
+        borderWidth: 1,
+        borderColor: colors.border,
+      }}
+    >
+      {THEME_OPTIONS.map((option) => {
+        const active = preference === option.id;
+        return (
+          <Pressable
+            key={option.id}
+            accessibilityRole="radio"
+            accessibilityState={{ selected: active }}
+            onPress={() => {
+              if (active) return;
+              if (Platform.OS !== 'web') {
+                void Haptics.selectionAsync().catch(() => {});
+              }
+              setPreference(option.id);
+            }}
+            style={({ pressed }) => ({
+              flex: 1,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              minHeight: 36,
+              paddingHorizontal: spacing.sm,
+              borderRadius: radius.sm,
+              borderCurve: 'continuous',
+              backgroundColor: active ? colors.accentSoft : 'transparent',
+              borderWidth: 1,
+              borderColor: active ? colors.accentBorder : 'transparent',
+              opacity: pressed && !active ? 0.72 : 1,
+            })}
+          >
+            <Icon
+              name={option.icon}
+              size={14}
+              color={active ? colors.accent : colors.textSecondary}
+              filled={active}
+            />
+            <Text
+              numberOfLines={1}
+              style={[
+                typography.caption,
+                {
+                  color: active ? colors.accent : colors.textSecondary,
+                  fontWeight: active ? '700' : '600',
+                },
+              ]}
+            >
+              {option.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
 export function AppearanceSettingsSection() {
-  const { colors, mode, toggleMode } = useAppTheme();
+  const { colors } = useAppTheme();
 
   return (
     <View style={{ gap: spacing.md }}>
       <SettingsSectionCard>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: spacing.md,
-          }}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md, flex: 1 }}>
-            <Icon name={mode === 'dark' ? 'moon' : 'sun'} size={18} color={colors.accent} />
-            <View style={{ flex: 1 }}>
-              <Text style={[typography.headline, { color: colors.text }]}>Dark Mode</Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {mode === 'dark' ? 'Obsidian starship palette' : 'Crisp light surface'}
-              </Text>
-            </View>
-          </View>
-          <Switch value={mode === 'dark'} onValueChange={toggleMode} />
-        </View>
-
-        <View style={{ flexDirection: 'row', gap: spacing.sm }}>
-          {(
-            [
-              {
-                id: 'dark',
-                label: 'Obsidian Dark',
-                bg: '#0b0f19',
-                card: '#131926',
-                accent: '#38bdf8',
-                text: '#f1f5f9',
-              },
-              {
-                id: 'light',
-                label: 'Crisp Light',
-                bg: '#f8fafc',
-                card: '#ffffff',
-                accent: '#0284c7',
-                text: '#0f172a',
-              },
-            ] as const
-          ).map((swatch) => {
-            const active = mode === swatch.id;
-            return (
-              <Pressable
-                key={swatch.id}
-                accessibilityRole="radio"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  if (!active) toggleMode();
-                }}
-                style={{
-                  flex: 1,
-                  padding: spacing.md,
-                  borderRadius: radius.md,
-                  borderCurve: 'continuous',
-                  backgroundColor: swatch.bg,
-                  borderWidth: 2,
-                  borderColor: active ? colors.accent : colors.border,
-                  gap: spacing.xs,
-                }}
-              >
-                <View
-                  style={{
-                    height: 22,
-                    borderRadius: radius.sm,
-                    backgroundColor: swatch.card,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    paddingHorizontal: 6,
-                    gap: 4,
-                  }}
-                >
-                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: swatch.accent }} />
-                  <View style={{ flex: 1, height: 4, borderRadius: 2, backgroundColor: swatch.text, opacity: 0.25 }} />
-                </View>
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Text style={[typography.caption, { color: swatch.text, fontWeight: '600' }]}>
-                    {swatch.label}
-                  </Text>
-                  {active ? <Icon name="check-circle" size={14} color={swatch.accent} /> : null}
-                </View>
-              </Pressable>
-            );
-          })}
+        <View style={{ gap: spacing.sm }}>
+          <Text style={[typography.headline, { color: colors.text }]}>Theme</Text>
+          <ThemeSegmentedControl />
         </View>
       </SettingsSectionCard>
     </View>

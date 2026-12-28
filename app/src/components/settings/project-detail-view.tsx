@@ -3,10 +3,10 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Platform,
   Pressable,
-  Switch,
   Text,
   View,
 } from 'react-native';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { Badge } from '@/components/badge';
@@ -580,11 +580,10 @@ export function ProjectDetailView({
                 <Text style={[typography.caption, { color: colors.textMuted }]}>Reset</Text>
               </Pressable>
             ) : null}
-            <Switch
+            <BridgeSwitch
               value={effectiveEnabled}
               disabled={!canToggleEnabled}
               onValueChange={(next) => void patchPerms({ enabled: next })}
-              trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
         </View>
@@ -629,11 +628,10 @@ export function ProjectDetailView({
                 <Text style={[typography.caption, { color: colors.textMuted }]}>Reset</Text>
               </Pressable>
             ) : null}
-            <Switch
+            <BridgeSwitch
               value={effectiveAutonomous}
               disabled={!canToggleAutonomous}
               onValueChange={(next) => void patchPerms({ allow_agent_worktree_edit: next })}
-              trackColor={{ false: colors.border, true: colors.accent }}
             />
           </View>
         </View>
@@ -669,9 +667,10 @@ export function ProjectDetailView({
                 Let agents merge via hub-enforced cross-model review without waiting on a human approval card. Requires an exact-head approval from a different model family, no open change requests, and checks not failing/pending. Pausing dispatch suspends auto-merge; every merge is audited to #merges.
               </Text>
             </View>
-            <Switch
+            <BridgeSwitch
               value={effectiveAutoMerge || confirmAutoMergeOpen}
               disabled={!isAdmin || savingPerms}
+              tone="warning"
               onValueChange={(next) => {
                 if (next) {
                   setConfirmAutoMergeOpen(true);
@@ -682,7 +681,6 @@ export function ProjectDetailView({
                   }
                 }
               }}
-              trackColor={{ false: colors.border, true: colors.warning }}
             />
           </View>
 

@@ -98,8 +98,13 @@ runner comes back.
 - **Branches and PRs** go through your own `git` and `gh`: the agent pushes its `bridge/...` branch
   and opens the PR. The hub picks the PR up from GitHub, and `Closes <item-id>` in the PR body
   completes the task when it merges.
-- **Merging** is the hub owner's. Your agent can't merge, and the hub's git, merge and verify tools
-  are refused to members.
+- **Merging** is done by the hub owner's agents. Your agent can't merge, and the hub's git, merge
+  and verify tools are refused to members.
+- **Approval cards**, merges included, are the owner's to decide, and yours too on a project where
+  the owner makes you **Admin**. If another project shares its repository, you need Admin there as
+  well. Decide from the app, signed in as yourself. Your agents' tokens can't. The agent that asked
+  acts straight away only if you also have work permission there. Otherwise the card waits, up to
+  its expiry, for the agent's next turn that can edit.
 - **Pausing** the dispatcher on the hub also holds your runner's turns.
 - **Turn limits** and the model are set in your `dispatch.toml`. Model usage is billed to your
   accounts.

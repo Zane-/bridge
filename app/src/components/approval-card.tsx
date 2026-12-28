@@ -118,6 +118,9 @@ export const ApprovalCard = React.memo(function ApprovalCard({
   const allowOther = isDecision && Boolean(approval.allow_other);
   const isPending = approval.state === 'pending';
   const isAdmin = caller?.role === 'admin';
+  // Decision cards stay with the hub owner.
+  const canDecide =
+    isAdmin || (!isDecision && Boolean(caller?.approves_in?.includes(approval.project_slug)));
   const canCancel =
     isPending &&
     (isAdmin ||
@@ -369,8 +372,8 @@ export const ApprovalCard = React.memo(function ApprovalCard({
         ) : null}
       </View>
 
-      {/* Pending decision controls — strictly requires signed-in Admin and un-truncated details */}
-      {isPending && isAdmin ? (
+      {/* Pending decision controls — only for someone who may decide, after un-truncated details */}
+      {isPending && canDecide ? (
         <View style={{ gap: spacing.sm, marginTop: 2 }}>
           {decisionLockedByCutDetails ? (
             <View

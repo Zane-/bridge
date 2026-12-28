@@ -314,6 +314,16 @@ pub async fn get_bootstrap(
         "caller": {
             "agent_id": caller.agent_id,
             "role": caller.role,
+            // Where a member's sign-in may decide approval cards, so the app offers it there.
+            "approves_in": match caller.member.as_deref() {
+                Some(member) => {
+                    state
+                        .store
+                        .list_member_approval_projects(&member.member_id)
+                        .await?
+                }
+                None => Vec::new(),
+            },
         },
     })))
 }

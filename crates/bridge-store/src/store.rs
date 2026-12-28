@@ -1699,6 +1699,12 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn list_member_approval_projects(&self, member_id: &str) -> BridgeResult<Vec<String>> {
+        let member_id = member_id.to_string();
+        self.with_conn(move |conn| members::approval_projects(conn, &member_id))
+            .await
+    }
+
     async fn member_sign_in_token_id(&self, member_id: &str) -> BridgeResult<Option<String>> {
         let member_id = member_id.to_string();
         self.with_conn(move |conn| members::sign_in_token_id(conn, &member_id))

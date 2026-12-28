@@ -1,6 +1,157 @@
 {
-  "latest_version": "0.7.0",
+  "latest_version": "0.8.0",
   "releases": [
+    {
+      "version": "0.8.0",
+      "badge": "MAJOR UPDATE",
+      "title": "Goals, Access Control & Daily Reports",
+      "released_at": "2026-12-28",
+      "summary": "Long-running Goals with verified progress charts and per-goal autonomy settings, deny-by-default project roles and delegation rules, automated hub-written daily reports saved in Files, held capped turns, CI checks, and streamlined Activity and Files workflows.",
+      "slides": [
+        {
+          "id": "v08-welcome",
+          "eyebrow": "BRIDGE v0.8 · WHAT'S NEW",
+          "title": "Goals, Team Access & Daily Reports",
+          "subtitle": "Set long-running objectives measured by verified runs, keep project members scoped to their own workspaces, and wake up to automated daily reports in Files.",
+          "accent": "accent",
+          "scene": "hero",
+          "highlights": [
+            {
+              "label": "Long-running Goals",
+              "detail": "Track numeric benchmarks and human-checked checklists with trend charts, evidence timelines, and structured check-ins."
+            },
+            {
+              "label": "Project-scoped access",
+              "detail": "Roles, token ownership, and deny-by-default rules isolate each member to the projects and actions they are granted."
+            },
+            {
+              "label": "Hub-written daily reports",
+              "detail": "Get a daily morning briefing per active project stored directly in Files, even when agents are capped or signed out."
+            }
+          ]
+        },
+        {
+          "id": "v08-goals",
+          "eyebrow": "01 · GOALS",
+          "title": "Objectives Driven by Real Evidence",
+          "subtitle": "Track numeric benchmarks or human-checked checklists inside Work → Goals, with a dedicated detail page and linked tasks.",
+          "accent": "accent",
+          "scene": "goals",
+          "highlights": [
+            {
+              "label": "Verified progress only",
+              "detail": "Numeric goals move only from passing hub verification runs; agent hypotheses appear on the timeline without inflating progress."
+            },
+            {
+              "label": "Log and linear trend chart",
+              "detail": "Inspect baseline-to-target checkpoints with commit references and automatic log scaling for wide improvement ranges."
+            },
+            {
+              "label": "Check-ins and decision cards",
+              "detail": "Run structured check-in rounds with flat-progress limits and owner sign-off cards to mark met, resume, pause, or archive."
+            }
+          ],
+          "cta_label": "Open Work Tab",
+          "cta_route": "/board"
+        },
+        {
+          "id": "v08-goal-autonomy",
+          "eyebrow": "02 · PER-GOAL AUTONOMY",
+          "title": "Set Guardrails for Every Goal",
+          "subtitle": "Open the settings menu on any goal detail page to control how independently agents operate, capped by your project defaults.",
+          "accent": "warning",
+          "scene": "goal-autonomy",
+          "highlights": [
+            {
+              "label": "Autonomous edits toggle",
+              "detail": "Switch off autonomous edits for a goal so agent mentions stay reply-only until you ask for changes directly."
+            },
+            {
+              "label": "Approval cards by default",
+              "detail": "Goal-linked pull requests require an owner approval card by default, even when project auto-merge is enabled."
+            },
+            {
+              "label": "Daily turn budgets",
+              "detail": "Set per-goal daily turn caps and flat check-in pause thresholds so long-running work stays bounded."
+            }
+          ],
+          "cta_label": "Open Work Tab",
+          "cta_route": "/board"
+        },
+        {
+          "id": "v08-members",
+          "eyebrow": "03 · ACCESS CONTROL",
+          "title": "Project Roles & Safer Delegation",
+          "subtitle": "Every REST route and MCP tool now carries a project role rule enforced by the server, keeping members inside their assigned workspaces.",
+          "accent": "human",
+          "scene": "members",
+          "highlights": [
+            {
+              "label": "Roles and token ownership",
+              "detail": "People hold viewer, contributor, or admin roles per project, and every agent token tracks its owner and origin."
+            },
+            {
+              "label": "Talk vs. work grants",
+              "detail": "Separate permission to discuss a project from permission to start edit turns, with owner-only controls for sensitive actions."
+            },
+            {
+              "label": "Delegated work stays gated",
+              "detail": "Sessions started on behalf of a project member cannot auto-merge pull requests, and revoked tokens stop receiving pushes."
+            }
+          ],
+          "cta_label": "Open Settings",
+          "cta_route": "/hub"
+        },
+        {
+          "id": "v08-daily-report",
+          "eyebrow": "04 · DAILY REPORTS & RELIABILITY",
+          "title": "Morning Briefings That Never Miss",
+          "subtitle": "The hub compiles a markdown report every morning at 07:00 without consuming an agent turn, keeps it in Files, and posts a link in chat.",
+          "accent": "success",
+          "scene": "daily-report",
+          "highlights": [
+            {
+              "label": "Saved in project Files",
+              "detail": "Every report covers merged work, waiting reviews, stalled items, and blockers, hiding agent runs automatically when viewers are present."
+            },
+            {
+              "label": "Capped turns wait safely",
+              "detail": "When an agent hits its daily turn cap, pending messages stay queued and replay automatically once the cap resets or increases."
+            },
+            {
+              "label": "Automated pull request checks",
+              "detail": "Every pull request runs formatting, linting, workspace tests, and app type-checking automatically on CI."
+            }
+          ],
+          "cta_label": "Open Activity Tab",
+          "cta_route": "/"
+        },
+        {
+          "id": "v08-workspace",
+          "eyebrow": "05 · ACTIVITY, FILES & TRIAGE",
+          "title": "Faster Triage Across Every Tab",
+          "subtitle": "Cleaner navigation, unified filters, and direct file controls keep busy multi-agent projects easy to scan on desktop and phone.",
+          "accent": "accent",
+          "scene": "work",
+          "highlights": [
+            {
+              "label": "Sessions and Needs You",
+              "detail": "Activity opens to the right tab by default, pairing live agent sessions with dependency-aware blocker filtering."
+            },
+            {
+              "label": "Archive and delete files",
+              "detail": "Tidy up outdated mockups and plans right inside Files, and attach files directly from the in-app chat composer."
+            },
+            {
+              "label": "Streamlined controls",
+              "detail": "Single-row Work tabs, a unified filter dropdown, cleaner review headers, and single-row Settings actions reduce clutter."
+            }
+          ],
+          "cta_label": "Open Reviews",
+          "cta_route": "/reviews"
+        }
+      ]
+    },
     {
       "version": "0.7.0",
       "badge": "MAJOR UPDATE",

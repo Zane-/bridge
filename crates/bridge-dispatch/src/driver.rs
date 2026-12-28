@@ -1612,14 +1612,77 @@ pub async fn execute_command_spec_with_hooks(
     };
 
     if !status.success() {
-        let excerpt: String = stderr.trim().chars().take(600).collect();
         return Err(DriverError::NonZeroExit {
             code: status.code(),
-            stderr: excerpt,
+            stderr: failure_detail(&stdout, &stderr),
         });
     }
 
     Ok(stdout)
+}
+
+/// Longest failure text kept on a run.
+const MAX_FAILURE_CHARS: usize = 600;
+
+/// Why a process failed, with secrets masked. The CLIs report refused sign-ins and rate limits on
+/// stdout, often with a silent stderr.
+fn failure_detail(stdout: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let reported = stdout_error(stdout);
+    // JSON output that names no error is the turn's transcript, so only plain text is quoted.
+    let is_plain = !stdout.lines().any(|l| l.trim_start().starts_with('{'));
+    if reported.is_none() && stderr.is_empty() && is_plain {
+        let text = bridge_core::redact_secrets(stdout.trim());
+        let skipped = text.chars().count().saturating_sub(MAX_FAILURE_CHARS);
+        return text.chars().skip(skipped).collect();
+    }
+    let detail = [reported.as_deref().unwrap_or_default(), stderr]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    bridge_core::redact_secrets(&detail)
+        .chars()
+        .take(MAX_FAILURE_CHARS)
+        .collect()
+}
+
+/// The error a CLI put in its JSON output: a Claude `result` marked `is_error`, or a top-level
+/// `error` or `errors`.
+fn stdout_error(stdout: &str) -> Option<String> {
+    let message = |json: &str| -> Option<String> {
+        let value: Value = serde_json::from_str(json.trim()).ok()?;
+        let failed = value.get("is_error").and_then(Value::as_bool) == Some(true);
+        let keys: &[&str] = if failed {
+            &["result", "error", "errors", "subtype"]
+        } else {
+            &["error", "errors"]
+        };
+        keys.iter()
+            .find_map(|key| value.get(key).and_then(error_text))
+    };
+    message(stdout).or_else(|| stdout.lines().rev().find_map(message))
+}
+
+/// Flattens an error given as text, as an object such as
+/// `{"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "…"}`, or as a list of either.
+fn error_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(errors) => errors
+            .iter()
+            .filter_map(error_text)
+            .collect::<Vec<_>>()
+            .join("; "),
+        Value::Object(fields) => ["code", "status", "type", "message"]
+            .iter()
+            .filter_map(|key| fields.get(*key).and_then(error_text))
+            .collect::<Vec<_>>()
+            .join(": "),
+        Value::Null | Value::Bool(_) => String::new(),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
@@ -1637,6 +1700,81 @@ mod mcp_config_tests {
 
         let unnamed = build_bridge_only_mcp_json_for_profile("http://127.0.0.1:7777", "t", profile);
         assert!(!unnamed.contains(DISPATCHED_RUN_HEADER), "{unnamed}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exit_error_tests {
+    use super::{CommandSpec, DriverError, execute_command_spec, failure_detail};
+
+    #[tokio::test]
+    async fn a_failed_exit_keeps_the_error_printed_on_stdout() {
+        let result = r#"{"type":"result","is_error":true,"result":"Please run /login"}"#;
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".to_string(),
+                format!("printf '%s\\n' '{result}'; echo noise >&2; exit 1"),
+            ],
+            cwd: std::env::temp_dir(),
+            stdin_prompt: String::new(),
+        };
+        let err = execute_command_spec(&spec, 30).await.err();
+        assert!(
+            matches!(&err, Some(DriverError::NonZeroExit { stderr, .. })
+                if stderr == "Please run /login\nnoise"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn errors_are_found_in_every_shape_the_clis_print() {
+        for (stdout, expected) in [
+            (
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota hit"}}"#,
+                "429: RESOURCE_EXHAUSTED: Quota hit",
+            ),
+            (
+                r#"{"type":"error","error":{"type":"authentication_error","message":"Bad key"}}"#,
+                "authentication_error: Bad key",
+            ),
+            (r#"{"is_error":true,"error":"No quota"}"#, "No quota"),
+            (
+                r#"{"is_error":true,"subtype":"error_during_execution","errors":["One","Two"]}"#,
+                "One; Two",
+            ),
+            (
+                r#"{"is_error":true,"subtype":"error_during_execution","errors":[]}"#,
+                "error_during_execution",
+            ),
+            ("Please sign in\n", "Please sign in"),
+            ("{\"type\":\"assistant\",\"text\":\"rate limit\"}\nbye", ""),
+        ] {
+            assert_eq!(failure_detail(stdout, ""), expected, "{stdout}");
+        }
+    }
+
+    #[test]
+    fn plain_stdout_is_quoted_from_its_end_and_only_without_stderr() {
+        let stdout = format!("{}\nlast words", "x ".repeat(1_000));
+        let detail = failure_detail(&stdout, "");
+        assert_eq!(detail.chars().count(), 600);
+        assert!(detail.ends_with("last words"), "{detail}");
+        assert_eq!(failure_detail(&stdout, "boom"), "boom");
+    }
+
+    #[test]
+    fn secrets_are_masked_wherever_they_were_printed() {
+        let secret = "ghp_abcdefghijklmnop1234";
+        for (stdout, stderr) in [
+            (format!(r#"{{"error":"bad {secret}"}}"#), String::new()),
+            (format!("bad {secret}"), String::new()),
+            (String::new(), format!("bad {secret}")),
+        ] {
+            let detail = failure_detail(&stdout, &stderr);
+            assert!(detail.starts_with("bad "), "{detail}");
+            assert!(!detail.contains("abcdefghijklmnop"), "{detail}");
+        }
     }
 }
 

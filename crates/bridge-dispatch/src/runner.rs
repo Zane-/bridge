@@ -69,8 +69,9 @@ struct PendingTrigger {
     message: Message,
     scope: ResolvedScope,
     human_triggered: bool,
-    /// `message` is from the member this dispatcher works for, typed in the web app.
-    from_operator: bool,
+    /// `message` was typed in the web app by a member whose work this dispatcher may take: on a
+    /// collaborator's machine that member, on the hub owner's a teammate.
+    from_member: bool,
     escalate_worktree: bool,
     allow_approval_gated_merge: bool,
     /// `Some(roster)` when this agent is the project's triage lead handling an `@all` message;
@@ -1164,16 +1165,21 @@ impl DispatcherRunner {
                 return HandleMessageOutcome::deferred();
             }
         };
-        // Members' own messages carry the `agent` role. One typed in the web app, under a handle
-        // of theirs that isn't an agent here, is the person this dispatcher works for.
-        let from_operator = msg.source == MessageSource::Web
-            && member_handles.is_some_and(|handles| {
-                handles.contains(&msg.author_id.to_ascii_lowercase())
-                    && !snap
-                        .agents
-                        .iter()
-                        .any(|a| a.config.agent_id.eq_ignore_ascii_case(&msg.author_id))
-            });
+        // Members' own messages carry the `agent` role. One typed in the web app is a person's:
+        // on a collaborator's machine, under a handle of theirs that isn't an agent here; on the
+        // owner's, under a teammate's sign-in handle.
+        let author = msg.author_id.to_ascii_lowercase();
+        let from_member = msg.source == MessageSource::Web
+            && match member_handles {
+                Some(handles) => {
+                    handles.contains(&author)
+                        && !snap
+                            .agents
+                            .iter()
+                            .any(|a| a.config.agent_id.eq_ignore_ascii_case(&author))
+                }
+                None => hub_snap.teammates.contains(&author),
+            };
         let collaborator = member_handles.is_some();
 
         let effective: Vec<_> = snap
@@ -1245,8 +1251,8 @@ impl DispatcherRunner {
                         agent,
                         msg,
                         scope,
-                        human_triggered || from_operator,
-                        from_operator,
+                        human_triggered || from_member,
+                        from_member,
                         collaborator,
                         lead_roster,
                         &policy,
@@ -1270,7 +1276,7 @@ impl DispatcherRunner {
         msg: &Message,
         scope: ResolvedScope,
         human_triggered: bool,
-        from_operator: bool,
+        from_member: bool,
         collaborator: bool,
         lead_roster: Option<Vec<String>>,
         policy: &EffectiveProjectPolicy,
@@ -1286,7 +1292,7 @@ impl DispatcherRunner {
             msg,
             &scope.scope_key,
             human_triggered,
-            from_operator,
+            from_member,
             collaborator,
             policy,
         )
@@ -1321,7 +1327,7 @@ impl DispatcherRunner {
             message: msg.clone(),
             scope,
             human_triggered,
-            from_operator,
+            from_member,
             escalate_worktree,
             allow_approval_gated_merge,
             lead_roster,
@@ -1393,7 +1399,7 @@ async fn turn_may_edit(
     msg: &Message,
     scope_key: &str,
     human_triggered: bool,
-    from_operator: bool,
+    from_member: bool,
     collaborator: bool,
     policy: &EffectiveProjectPolicy,
 ) -> bool {
@@ -1401,14 +1407,14 @@ async fn turn_may_edit(
         return false;
     }
     // Admin is the hub owner, who can only talk to a member's agents.
-    if collaborator && !from_operator && msg.author_role == Some(AgentRole::Admin) {
+    if collaborator && !from_member && msg.author_role == Some(AgentRole::Admin) {
         return false;
     }
     let configured = agent.config.permission_profile;
     let driver_max = agent.driver.capabilities().max_supported_profile;
-    let profile = if from_operator {
-        // On their own machine a member has the say an admin has over the hub's dispatcher. The
-        // hub still decides whether their work may edit.
+    let profile = if from_member {
+        // A member typing has the say an admin has: over their own dispatcher, or over the hub
+        // owner's as a teammate. The hub still decides whether their work may edit.
         resolve_turn_permission_profile(
             configured,
             driver_max,
@@ -1930,7 +1936,7 @@ async fn narrow_permissions(
             &trigger.message,
             &trigger.scope.scope_key,
             trigger.human_triggered,
-            trigger.from_operator,
+            trigger.from_member,
             trigger.collaborator,
             policy,
         )
@@ -2768,7 +2774,7 @@ mod scope_queue_tests {
                 reply_channel: "general".to_string(),
             },
             human_triggered: true,
-            from_operator: false,
+            from_member: false,
             collaborator: false,
             escalate_worktree: false,
             allow_approval_gated_merge: false,

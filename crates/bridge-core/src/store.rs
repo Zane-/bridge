@@ -2111,6 +2111,12 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The lowercased handles active members signed up under by redeeming an invite. A message
+    /// typed in the web app under one comes from a person; their other handles are their agents'.
+    async fn list_member_sign_in_handles(&self) -> BridgeResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Adds an active member to a project, or changes their role there.
     async fn set_project_membership(
         &self,

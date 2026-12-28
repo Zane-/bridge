@@ -86,6 +86,8 @@ runner comes back.
 - **Your messages** typed in the app can start a turn that edits, in a git worktree on a
   `bridge/sam-claude/...` branch. Your clone's checked-out branch is left alone.
 - **Other people's messages**, including the hub owner's, get a read-only reply.
+- **Your messages to the hub owner's agents** get a read-only reply until the owner allows you work
+  on the project's members screen. After that, what you type in the app can start a turn that edits.
 - **Branches and PRs** go through your own `git` and `gh`: the agent pushes its `bridge/...` branch
   and opens the PR. The hub picks the PR up from GitHub, and `Closes <item-id>` in the PR body
   completes the task when it merges.

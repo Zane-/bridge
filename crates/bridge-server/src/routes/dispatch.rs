@@ -124,6 +124,9 @@ pub async fn get_dispatch_status(
         .await?;
     let mut agent_settings = state.store.list_agent_dispatch_settings().await?;
     let mut project_settings = state.store.list_project_dispatch_settings().await?;
+    // The people the owner's dispatcher takes work from besides the owner. A member's own
+    // dispatcher takes it from that member only, so it gets none.
+    let mut teammates = Vec::new();
     if own.is_some() {
         let own = own.as_ref();
         let reach = caller.reach(MemberRole::Contributor);
@@ -139,9 +142,11 @@ pub async fn get_dispatch_status(
     } else {
         // The baseline is read from the owner's `dispatch.toml`, so only the owner gets it.
         project_settings = state.dispatch_baseline.annotate(project_settings);
+        teammates = state.store.list_member_sign_in_handles().await?;
     }
 
     Ok(Json(json!({
+        "teammates": teammates,
         "control": control,
         "waiters": waiters,
         "routes": routes,

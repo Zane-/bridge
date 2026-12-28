@@ -6,8 +6,8 @@ use std::time::Duration;
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
     DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, PostMessage,
-    ReadMessagesFilter, SetTyping, extract_mentions, resolve_mentions_against_agents,
-    thread_channel,
+    ReadMessagesFilter, SYSTEM_AUTHOR_ID, SetTyping, extract_mentions,
+    resolve_mentions_against_agents, thread_channel,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -73,6 +73,11 @@ pub(crate) async fn handle_post(
     let author_id = resolve_actor(args.author_id, caller, "author_id")?;
     if !author_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
         return Err(BridgeError::Forbidden);
+    }
+    if author_id.trim().eq_ignore_ascii_case(SYSTEM_AUTHOR_ID) {
+        return Err(BridgeError::InvalidInput(
+            "author 'bridge' is reserved for messages Bridge generates".to_string(),
+        ));
     }
     let author_role = Some(caller.role);
 

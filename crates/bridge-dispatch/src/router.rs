@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, ActiveWaiter, AgentRole, Message, MessageSource,
-    ModelSelection, PermissionProfile, ProjectDispatchSettings, SYSTEM_AUTHOR_ID, SessionRoute,
-    SkillMode, TurnPhase, is_expired,
+    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActiveWaiter,
+    AgentRole, Message, MessageSource, ModelSelection, PermissionProfile, ProjectDispatchSettings,
+    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX, is_expired,
 };
 use jiff::Timestamp;
 
@@ -173,6 +173,15 @@ pub fn resolve_turn_phase(
 ) -> TurnPhase {
     if let Some(explicit) = explicit_composer_phase(&trigger_message.body) {
         return explicit;
+    }
+
+    // Hub-generated work wakeups (`changes_requested`, `verification_failed`, blocker unblocked)
+    // executing in `worktree_edit` are always implementation turns even when an untrusted PR title
+    // mentions "review".
+    if is_bridge_system_work_wakeup(trigger_message)
+        && matches!(turn_profile, PermissionProfile::WorktreeEdit)
+    {
+        return TurnPhase::Implement;
     }
 
     let ch_lower = trigger_message.channel.trim().to_ascii_lowercase();
@@ -349,15 +358,68 @@ pub const fn resolve_turn_permission_profile(
     )
 }
 
-/// Returns `true` for hub-generated system messages (e.g. blocker wakeups): `System` source,
-/// authored by the reserved `bridge` handle with role `Agent`. REST rejects clients posting as
-/// `System` or `bridge`, so only the hub can produce these. They may trigger a dispatch, but
-/// `System` triggers always resolve to `ReadReviewReply`.
+/// Resolves the effective [`PermissionProfile`] for a specific triggering [`Message`] on a
+/// project.
+///
+/// Extends [`resolve_turn_permission_profile_for_project`] so hub-generated work wakeups
+/// ([`is_bridge_system_work_wakeup`]: authenticated Bridge `changes_requested` reviews,
+/// hub-executed `verification_failed` runs, and blocker-unblocked `wakeup:` notifications)
+/// escalate to [`PermissionProfile::WorktreeEdit`] when the agent, driver, and project
+/// (`allow_agent_worktree_edit = true`) all opt in. Review wakeups (`PrHeadUpdated`,
+/// `VerificationPassed`), scheduled health checks (`autopilot-health:`), GitHub-synced reviews,
+/// and all other `System` messages stay strictly [`PermissionProfile::ReadReviewReply`].
+#[must_use]
+pub fn resolve_turn_permission_profile_for_message(
+    configured: PermissionProfile,
+    driver_max: PermissionProfile,
+    human_triggered: bool,
+    msg: &Message,
+    allow_agent_worktree_edit: bool,
+) -> PermissionProfile {
+    if !matches!(configured, PermissionProfile::WorktreeEdit)
+        || !matches!(driver_max, PermissionProfile::WorktreeEdit)
+    {
+        return PermissionProfile::ReadReviewReply;
+    }
+    if allow_agent_worktree_edit && is_bridge_system_work_wakeup(msg) {
+        return PermissionProfile::WorktreeEdit;
+    }
+    resolve_turn_permission_profile_for_project(
+        configured,
+        driver_max,
+        human_triggered,
+        msg.source,
+        msg.author_role,
+        allow_agent_worktree_edit,
+    )
+}
+
+/// Returns `true` for hub-generated system messages (e.g. blocker/autopilot wakeups): `System`
+/// source, authored by the reserved `bridge` handle with role `Agent`. REST and MCP reject clients
+/// posting as `System` or `bridge`, so only the hub can produce these. They may trigger a dispatch;
+/// only hub work wakeups ([`is_bridge_system_work_wakeup`]) may escalate to `WorktreeEdit` when
+/// the project enables `allow_agent_worktree_edit`, and all other `System` messages resolve to
+/// `ReadReviewReply`.
 #[must_use]
 pub fn is_bridge_system_message(msg: &Message) -> bool {
     msg.source == MessageSource::System
         && msg.author_id.trim().eq_ignore_ascii_case(SYSTEM_AUTHOR_ID)
         && msg.author_role == Some(AgentRole::Agent)
+}
+
+/// Returns `true` strictly for hub-generated system **work** wakeups whose reserved
+/// `external_ref` prefix authorizes `worktree_edit` when the project enables
+/// `allow_agent_worktree_edit`:
+/// - `autopilot-work:...` (internal `changes_requested` or `verification_failed` autopilot wakeups)
+/// - `wakeup:...` (in-transaction blocker-unblocked task wakeups)
+#[must_use]
+pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
+    is_bridge_system_message(msg)
+        && msg.external_ref.as_deref().is_some_and(|raw| {
+            let trimmed = raw.trim_start();
+            trimmed.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX)
+        })
 }
 
 /// How an `@all` message reaches `agent` when its project has a triage lead.

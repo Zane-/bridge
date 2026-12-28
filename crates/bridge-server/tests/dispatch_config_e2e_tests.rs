@@ -6,6 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use bridge_core::AgentRole;
@@ -26,9 +27,11 @@ struct ConfigFixture {
 }
 
 async fn setup_fixture() -> Result<ConfigFixture> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let unique = format!(
-        "{}-{}",
+        "{}-{}-{}",
         std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

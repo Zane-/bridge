@@ -44,10 +44,11 @@ pub use prompt::{TurnPromptInput, build_turn_prompt};
 pub use router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown, extract_pr_numbers,
-    has_active_waiter, infer_turn_skill_mode, is_bridge_system_message, is_trusted_role,
-    is_trusted_source, message_names_agent, message_requests_read_only_mode, message_targets_agent,
-    resolve_lead_routing, resolve_scope, resolve_turn_model_selection,
-    resolve_turn_permission_profile, resolve_turn_permission_profile_for_project,
+    has_active_waiter, infer_turn_skill_mode, is_bridge_system_message,
+    is_bridge_system_work_wakeup, is_trusted_role, is_trusted_source, message_names_agent,
+    message_requests_read_only_mode, message_targets_agent, resolve_lead_routing, resolve_scope,
+    resolve_turn_model_selection, resolve_turn_permission_profile,
+    resolve_turn_permission_profile_for_message, resolve_turn_permission_profile_for_project,
     resolve_turn_phase, skill_mode_for_turn_phase,
 };
 pub use run_stream::{claude_stream_events, final_usage};

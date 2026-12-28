@@ -16,6 +16,7 @@ pub mod item_diff;
 mod member_gate;
 pub mod push;
 pub mod releases;
+pub mod reports;
 pub mod review_summary;
 pub mod routes;
 pub mod skills;

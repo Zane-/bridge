@@ -8,10 +8,20 @@ import {
   type PendingAttachment,
 } from '../app/src/lib/prefs-storage-drafts.ts';
 
-function memoryStorage(): DraftStorage & { entries: Map<string, string> } {
+type Listener = Parameters<DraftStorage['onExternalChange']>[0];
+
+function memoryStorage(): DraftStorage & { entries: Map<string, string>; fromOtherTab: Listener } {
   const entries = new Map<string, string>();
+  const listeners: Listener[] = [];
   return {
     entries,
+    keys: () => [...entries.keys()],
+    onExternalChange: (listener) => {
+      listeners.push(listener);
+    },
+    fromOtherTab: (key, value) => {
+      for (const listener of listeners) listener(key, value);
+    },
     read: (key) => entries.get(key) ?? null,
     write: (key, value) => {
       if (value === null) entries.delete(key);
@@ -100,7 +110,7 @@ test('clearing a draft removes its saved entry', () => {
 
 test('damaged saved entries give an empty or partial draft instead of throwing', () => {
   for (const raw of ['{', 'null', '[]', '3', '{"text":5,"reply":{},"mode":"x","attachments":[1]}']) {
-    const draft = createDraftStore({ read: () => raw, write: () => {} }).get('a');
+    const draft = createDraftStore({ ...memoryStorage(), read: () => raw }).get('a');
     assert.deepEqual(
       [draft.text, draft.reply, draft.mode, draft.attachments.length],
       ['', null, 'auto', 0],
@@ -132,4 +142,36 @@ test('keys separate accounts, servers and projects, but a thread is the same in 
     composerDraftKey({ ...base, channel: 'thread:1' }),
     composerDraftKey({ ...base, channel: 'thread:1', project: 'q' }),
   );
+});
+
+test('signing out clears that account only, in memory and in storage', () => {
+  const storage = memoryStorage();
+  const mine = { serverUrl: 'http://hub', account: 'me', project: 'p', channel: 'general' };
+  const myKey = composerDraftKey(mine);
+  const theirKey = composerDraftKey({ ...mine, account: 'me2' });
+  // Saved by an earlier page load, so never read into this store's memory.
+  createDraftStore(storage).update(composerDraftKey({ ...mine, channel: 'item:1' }), () => ({
+    text: 'old',
+  }));
+  const store = createDraftStore(storage);
+  store.update(myKey, () => ({ text: 'mine' }));
+  store.update(theirKey, () => ({ text: 'theirs' }));
+  store.clearAccount({ serverUrl: 'http://hub/', account: 'Me' });
+  assert.equal(store.get(myKey).text, '');
+  assert.equal(store.get(theirKey).text, 'theirs');
+  assert.equal(storage.entries.size, 1);
+  // A send that fails after sign-out must not bring the draft back.
+  store.update(myKey, () => ({ sending: false }));
+  assert.equal(storage.entries.size, 1);
+});
+
+test('a draft sent in another tab is dropped here, but an upload in this tab goes on', () => {
+  const storage = memoryStorage();
+  const store = createDraftStore(storage);
+  store.update('a', () => ({ text: 'hi', attachments: [attachment('half', true)] }));
+  const [saved] = storage.entries.keys();
+  storage.fromOtherTab(saved, null);
+  assert.equal(store.get('a').text, '');
+  assert.equal(store.get('a').attachments.length, 1);
+  storage.fromOtherTab('unrelated', 'x');
 });

@@ -29,6 +29,7 @@ import {
   syncAppIconBadge,
   type PushPermissionState,
 } from '@/lib/notifications';
+import { composerDrafts } from '@/lib/composer-drafts';
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { reconcileAuthoritativeRuns } from '@/lib/run-lifecycle';
 import { startWebSseStream } from '@/lib/sse';
@@ -1797,6 +1798,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setToken('');
       tokenRef.current = '';
     }
+    composerDrafts.clearAccount({
+      serverUrl: serverUrlRef.current,
+      account: callerRef.current?.agent_id ?? '',
+    });
     setCaller(null);
     setTypingIndicators([]);
     setPushDevices([]);

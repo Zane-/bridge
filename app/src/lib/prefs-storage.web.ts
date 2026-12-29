@@ -40,4 +40,17 @@ export const draftStorage: DraftStorage | null = {
       // Storage blocked or full: the draft still lives in memory until reload
     }
   },
+  keys: () => {
+    try {
+      return Object.keys(window.localStorage);
+    } catch {
+      return [];
+    }
+  },
+  onExternalChange: (listener) => {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('storage', (e) => {
+      if (e.key !== null) listener(e.key, e.newValue);
+    });
+  },
 };

@@ -560,6 +560,7 @@ export function BoardScreen() {
           {DESKTOP_KANBAN_COLUMNS.map((col) => {
             const colItems = activeBoardItems.filter((i) => i.status === col.status);
             const isEmpty = colItems.length === 0;
+            if (isEmpty && col.hideWhenEmpty) return null;
             return (
               <View
                 key={col.status}

@@ -10,9 +10,6 @@
 # - timeout-minutes bounds a hung test. A cold cache build fits well inside it.
 # - The browser smoke test builds the web app from source and serves that build in place
 #   of the committed app/dist, so a pull request is tested without committing a rebuild.
-# - Known flake: dispatch_config_enforces_optimistic_lock_and_hot_reloads can
-#   return 500 in a full test run (Bridge item 83156b86). It is deliberately not
-#   skipped or retried here; fix it in the test or server, or re-run the job.
 
 name: CI
 

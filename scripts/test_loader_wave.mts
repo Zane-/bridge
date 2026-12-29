@@ -73,7 +73,7 @@ test('computeLoaderGeometry fills the box without overflowing it at every preset
     const geo = computeLoaderGeometry(sz, grid);
     assert.ok(geo.gap >= 1, `gap at ${sz}`);
     assert.ok(geo.cellSize >= 2, `cell size at ${sz}`);
-    assert.ok(geo.cellRadius >= 1 && geo.cellRadius <= geo.cellSize * 0.5, `radius at ${sz}`);
+    assert.ok(geo.cellRadius >= 1 && geo.cellRadius < geo.cellSize * 0.5, `radius at ${sz}`);
     // Rounding each cell down to a whole point leaves less than one point per cell unused.
     const total = geo.cellSize * grid + geo.gap * (grid - 1);
     assert.ok(total < sz + 0.02 && total > sz - grid, `${total} drawn in ${sz}`);
@@ -87,6 +87,7 @@ test('computeLoaderGeometry uses whole points from 18px up, so cells render cris
       assert.ok(Number.isInteger(value), `${name} at ${sz} is ${value}`);
     }
   }
-  // The pull-to-refresh loader.
+  // The xs preset, which stays below that limit, and the pull-to-refresh loader.
+  assert.deepEqual(computeLoaderGeometry(14, 3), { gap: 1, cellSize: 4, cellRadius: 1 });
   assert.deepEqual(computeLoaderGeometry(22, 4), { gap: 2, cellSize: 4, cellRadius: 1 });
 });

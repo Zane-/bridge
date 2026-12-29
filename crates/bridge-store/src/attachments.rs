@@ -335,7 +335,7 @@ pub(crate) fn insert_prepared_attachment(
     Ok(prepared.meta.clone())
 }
 
-fn validate_attachment_id(id: &str) -> BridgeResult<&str> {
+pub(crate) fn validate_attachment_id(id: &str) -> BridgeResult<&str> {
     let trimmed = id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 64

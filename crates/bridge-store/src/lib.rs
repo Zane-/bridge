@@ -5,6 +5,7 @@
 mod approvals;
 mod attachments;
 mod autopilots;
+mod backup;
 mod claim_guards;
 mod delegation;
 mod dispatch;
@@ -38,4 +39,8 @@ mod verifications;
 mod wakeups;
 mod work_queue;
 
+pub use backup::{
+    BackupDbSummary, BackupTableCounts, DiskAttachmentRef, is_valid_attachment_id,
+    snapshot_database, sqlite_sidecar_path, verify_backup_database,
+};
 pub use store::{EVENT_CHANNEL_CAPACITY, SqliteStore};

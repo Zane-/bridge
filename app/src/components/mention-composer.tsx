@@ -311,6 +311,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       [updateDraft],
     );
     const draftKeyRef = useRef(draftKey);
+    const inputFocusedRef = useRef(false);
     const prevValueRef = useRef(value);
     const attachButtonRef = useRef<React.ComponentRef<typeof View>>(null);
     const formatButtonRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -391,6 +392,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         setHighlightIndex(0);
         setDismissedAt(null);
         closeMenu();
+        // The web editor remounts for the new channel, which drops focus without a blur event.
+        if (Platform.OS === 'web') inputFocusedRef.current = false;
       }
       if (value === lastEmittedMarkdownRef.current && !switched) return;
       lastEmittedMarkdownRef.current = value;
@@ -861,7 +864,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       }
     }, [checkFileSizeLimit, queueAndUpload, showToast]);
 
-    // Web Cmd+V / Ctrl+V image paste capture directly on window when input is active
+    // Web Cmd+V / Ctrl+V image paste capture on window. Screens below the current one stay mounted
+    // with their own composer, so only the focused composer may take the image.
     useEffect(() => {
       if (Platform.OS !== 'web') return undefined;
       const win = globalThis as unknown as {
@@ -869,6 +873,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         removeEventListener?: (t: string, fn: (e: ClipboardEvent) => void) => void;
       };
       const onPaste = (e: ClipboardEvent) => {
+        if (!inputFocusedRef.current) return;
         const items = e.clipboardData?.items;
         if (!items) return;
         for (let i = 0; i < items.length; i += 1) {
@@ -892,8 +897,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       win.addEventListener?.('paste', onPaste);
       return () => win.removeEventListener?.('paste', onPaste);
     }, [queueAndUpload]);
-
-    const inputFocusedRef = useRef(false);
 
     // Native iOS cursor-tap "Paste" image capture via BridgeImagePaste local Expo module
     useEffect(() => {
@@ -1819,6 +1822,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
             {Platform.OS === 'web' ? (
               <WebRichInput
+                // A fresh editor per channel, so an unfinished IME composition cannot carry over.
+                key={draftKey}
                 ref={webInputRef}
                 doc={richDoc}
                 selection={selection}

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use bridge_core::{FindingSeverity, ReviewRecord, ReviewVerdict};
+use bridge_core::{FailedCheck, FindingSeverity, ReviewRecord, ReviewVerdict};
 use serde::{Deserialize, Deserializer};
 
 /// Maximum length of the abbreviated commit SHA shown in cross-review headers.
@@ -46,6 +46,12 @@ pub struct GhStatusCheck {
     /// `CheckRun` final conclusion (`"SUCCESS"`, `"FAILURE"`, `"SKIPPED"`, etc.).
     #[serde(default)]
     pub conclusion: Option<String>,
+    /// `CheckRun` page.
+    #[serde(default, rename = "detailsUrl")]
+    pub details_url: Option<String>,
+    /// `StatusContext` page.
+    #[serde(default, rename = "targetUrl")]
+    pub target_url: Option<String>,
 }
 
 /// Pull request comment returned by `gh pr list/view --json comments`.
@@ -348,6 +354,63 @@ fn classify_check(check: &GhStatusCheck) -> CheckOutcome {
         Some("COMPLETED") => CheckOutcome::Neutral,
         _ => CheckOutcome::Pending,
     }
+}
+
+/// The failed entries of a `statusCheckRollup`, without logs, each with the ID of its GitHub
+/// Actions job in `repo` if it is one.
+///
+/// Only a check run's own link names a job; a commit status can point anywhere its poster likes.
+pub(super) fn failed_checks(
+    repo: &str,
+    checks: &[GhStatusCheck],
+) -> Vec<(FailedCheck, Option<u64>)> {
+    let text = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    checks
+        .iter()
+        .filter(|check| matches!(classify_check(check), CheckOutcome::Failed))
+        .map(|check| {
+            let job = text(&check.details_url).and_then(|url| actions_job_id(repo, &url));
+            let failed = FailedCheck {
+                name: text(&check.name)
+                    .or_else(|| text(&check.context))
+                    .unwrap_or_else(|| "unnamed check".to_string()),
+                conclusion: text(&check.conclusion)
+                    .or_else(|| text(&check.state))
+                    .unwrap_or_default(),
+                url: text(&check.details_url)
+                    .or_else(|| text(&check.target_url))
+                    .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+                ..FailedCheck::default()
+            };
+            (failed, job)
+        })
+        .collect()
+}
+
+/// The job ID in a GitHub Actions job link of `repo`, and nothing for any other link, so a
+/// check can't point log reads at another repository.
+fn actions_job_id(repo: &str, url: &str) -> Option<u64> {
+    let path = url.strip_prefix("https://github.com/")?;
+    // A query or fragment is not part of the path, whatever it looks like.
+    let mut parts = path.split(['?', '#']).next()?.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if !format!("{owner}/{name}").eq_ignore_ascii_case(repo)
+        || parts.next()? != "actions"
+        || parts.next()? != "runs"
+    {
+        return None;
+    }
+    parts.next()?.parse::<u64>().ok()?;
+    if parts.next()? != "job" {
+        return None;
+    }
+    parts.next()?.parse().ok()
 }
 
 /// Summarizes GitHub's `statusCheckRollup` entries into `"green"`, `"pending"`, or `"failed"`.

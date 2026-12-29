@@ -94,6 +94,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // May fetch with the hub's GitHub login, but only a PR head that the owner or GitHub sync put on
     // the item, since members cannot write those fields.
     (Method::GET, "/api/items/{id}/diff", Project(Item, Viewer)),
+    // CI logs can say more than the diff does, so viewers don't get them.
+    (Method::GET, "/api/items/{id}/checks", Project(Item, Contributor)),
     (Method::GET, "/api/review-queue", MemberProjects(Viewer)),
 
     // Locks, messages, channels, threads and attachments

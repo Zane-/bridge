@@ -6,11 +6,11 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
-    AcceptanceCriterion, BridgeError, ClaimItem, CreateItem, ItemFilter, ItemKind, ItemStatus,
-    MemberRole, Priority, ReleaseItem, ReviewFinding, ReviewQueueFilter, ReviewRecord,
+    AcceptanceCriterion, BridgeError, ClaimItem, CreateItem, ItemChecks, ItemFilter, ItemKind,
+    ItemStatus, MemberRole, Priority, ReleaseItem, ReviewFinding, ReviewQueueFilter, ReviewRecord,
     ReviewVerdict, SubmitReview, UpdateItem, WorkItem,
 };
-use bridge_mcp::{McpCaller, reach};
+use bridge_mcp::{McpCaller, reach, read_item_checks};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -162,6 +162,17 @@ pub async fn get_item(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("work item '{id}'")))?;
     Ok(Json(item))
+}
+
+/// `GET /api/items/{id}/checks`: the failed GitHub checks of the item's PR, read live.
+pub async fn get_item_checks(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ItemChecks>> {
+    let _caller = extract_caller(caller_ext)?;
+    let checks = read_item_checks(state.store.as_ref(), state.hooks.as_ref(), id.trim()).await?;
+    Ok(Json(checks))
 }
 
 /// `PATCH /api/items/{id}`

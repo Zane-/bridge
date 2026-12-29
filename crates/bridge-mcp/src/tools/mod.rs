@@ -2,6 +2,7 @@
 
 mod approvals;
 mod attachments;
+mod checks;
 mod forum;
 mod git_ops;
 mod goals;
@@ -24,6 +25,7 @@ use crate::member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_held_turn, author
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
+pub use checks::read_item_checks;
 pub use goals::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
@@ -32,8 +34,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (46 tools).
-pub const TOOL_NAMES: [&str; 46] = [
+/// All supported MCP tool names in deterministic order (47 tools).
+pub const TOOL_NAMES: [&str; 47] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -80,6 +82,7 @@ pub const TOOL_NAMES: [&str; 46] = [
     "bridge_goal_upsert",
     "bridge_goal_link",
     "bridge_goal_evidence_record",
+    "bridge_pr_checks",
 ];
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
@@ -327,6 +330,7 @@ async fn invoke_json_tool(
         "bridge_pr_create" => git_ops::handle_pr_create(state, caller, raw_args).await,
         "bridge_verify" => verify::handle_verify(state, caller, raw_args).await,
         "bridge_verification_list" => verify::handle_verification_list(state, raw_args).await,
+        "bridge_pr_checks" => checks::handle_pr_checks(state, raw_args).await,
         "bridge_goal_list" => goals::handle_goal_list(state, raw_args).await,
         "bridge_goal_get" => goals::handle_goal_get(state, raw_args).await,
         "bridge_goal_upsert" => goals::handle_goal_upsert(state, caller, raw_args).await,

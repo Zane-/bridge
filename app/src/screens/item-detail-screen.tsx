@@ -25,6 +25,7 @@ import { ComposerBubbleMenuProvider } from '@/components/composer-bubble-menu';
 import { CopyIconButton } from '@/components/copy-button';
 import { CreateTaskModal } from '@/components/create-task-modal';
 import { DiffViewSettingsModal } from '@/components/diff-view-settings-modal';
+import { FailedChecksCard } from '@/components/failed-checks-card';
 import { Icon, type IconName } from '@/components/icon';
 import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
@@ -2579,6 +2580,10 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             {/* ======================== CHECKS TAB ======================== */}
             {activeTab === 'checks' ? (
               <View style={{ gap: spacing.lg }}>
+                {item.pr_number != null && item.checks_status === 'failed' ? (
+                  <FailedChecksCard key={item.id} itemId={item.id} headSha={item.head_sha} />
+                ) : null}
+
                 {/* Server-computed Head-Bound Merge Gate Card (PRs) or Blocked Action Card (non-PR tasks) */}
                 {isPrItem && summary ? (
                   <View

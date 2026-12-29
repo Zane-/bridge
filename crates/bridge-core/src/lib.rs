@@ -3,6 +3,7 @@
 pub mod access;
 pub mod auth;
 pub mod autopilot;
+pub mod checks;
 pub mod config;
 pub mod diff;
 pub mod error;
@@ -39,6 +40,7 @@ pub use autopilot::{
     RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
     all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
 };
+pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use diff::{
     DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,

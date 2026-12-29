@@ -52,6 +52,7 @@ import type {
   UpdateGoalInput,
   UpdateGoalAutonomyInput,
   RecordGoalEvidenceInput,
+  ItemChecks,
   ItemDiffResponse,
   ItemKind,
   ItemStatus,
@@ -542,6 +543,9 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getItemDiff: (id: string) =>
       request<ItemDiffResponse>('GET', `/api/items/${encodeURIComponent(id)}/diff`),
+
+    getItemChecks: (id: string) =>
+      request<ItemChecks>('GET', `/api/items/${encodeURIComponent(id)}/checks`),
 
     updateItem: (
       id: string,

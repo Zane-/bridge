@@ -40,13 +40,20 @@ export const BOARD_SEGMENTS: { key: string; label: string; statuses: ItemStatus[
   { key: 'done', label: 'Done', statuses: ['merged', 'closed'] },
 ];
 
-export const DESKTOP_KANBAN_COLUMNS: { status: ItemStatus; label: string }[] = [
+export const DESKTOP_KANBAN_COLUMNS: {
+  status: ItemStatus;
+  label: string;
+  hideWhenEmpty?: boolean;
+}[] = [
+  { status: 'backlog', label: 'Backlog', hideWhenEmpty: true },
   { status: 'ready', label: 'Ready' },
   { status: 'in_progress', label: 'In Progress' },
+  { status: 'blocked', label: 'Blocked', hideWhenEmpty: true },
   { status: 'in_review', label: 'In Review' },
   { status: 'changes_requested', label: 'Changes' },
   { status: 'approved', label: 'Approved' },
   { status: 'merged', label: 'Merged' },
+  { status: 'closed', label: 'Closed', hideWhenEmpty: true },
 ];
 
 export const PRIORITY_ORDER: Record<Priority, number> = {

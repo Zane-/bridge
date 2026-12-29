@@ -25,6 +25,7 @@ import {
 import { ModalHeader } from '@/components/modal-header';
 import { RelativeTime } from '@/components/relative-time';
 import { formatSkillModeLabel } from '@/components/settings/project-skills-view';
+import { turnCostLabel } from '@/lib/cost';
 import { sanitizeHttpUrl } from '@/lib/format';
 import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
 import {
@@ -895,6 +896,12 @@ export function RunInspectorModal() {
                 ) : null}
                 {run.cache_read_tokens != null && run.cache_read_tokens > 0 ? (
                   <Badge label={`Cache ${formatTokenCount(run.cache_read_tokens)}`} tone="muted" />
+                ) : null}
+                {!active || run.cost_usd != null ? (
+                  <Badge
+                    label={turnCostLabel(run.cost_usd)}
+                    tone={run.cost_usd != null ? 'neutral' : 'muted'}
+                  />
                 ) : null}
               </View>
 

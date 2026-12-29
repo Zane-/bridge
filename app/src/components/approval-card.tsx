@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Pressable, Text,View } from 'react-native';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 
@@ -7,6 +7,13 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { RichText } from '@/components/rich-text';
+import {
+  approvalDraftKey,
+  clearApprovalDraft,
+  readApprovalDraft,
+  subscribeApprovalDrafts,
+  updateApprovalDraft,
+} from '@/lib/approval-drafts';
 import { formatRelativeTime } from '@/lib/format';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -102,21 +109,30 @@ export const ApprovalCard = React.memo(function ApprovalCard({
 }) {
   const { colors } = useAppTheme();
   const { agentProfilesById, caller, decideApproval, cancelApproval, showToast } = useBridgeMedia();
-  const [note, setNote] = useState('');
   const [busyOption, setBusyOption] = useState<string | null>(null);
-  const [detailsExpanded, setDetailsExpanded] = useState(false);
   const submittingRef = useRef(false);
 
-  // Interactive selection state for `kind === 'decision'` cards (single or multi-select + Other)
-  const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
-  const [otherSelected, setOtherSelected] = useState(false);
-  const [otherText, setOtherText] = useState('');
+  // What the viewer has filled in so far. It lives outside this component because message lists
+  // unmount cards that scroll out of view, and one request can show in several places at once.
+  const draftKey = approvalDraftKey(caller?.agent_id, approval.id);
+  const getDraft = useCallback(() => readApprovalDraft(draftKey), [draftKey]);
+  const draft = useSyncExternalStore(subscribeApprovalDrafts, getDraft, getDraft);
+  const { note, selectedLabels, otherSelected, otherText } = draft;
+  // Remembered for a remount, but kept here too so details stay open once the request closes.
+  const [detailsExpanded, setDetailsExpanded] = useState(() => draft.detailsExpanded);
+  const setNote = (value: string) => updateApprovalDraft(draftKey, () => ({ note: value }));
+  const setOtherText = (value: string) =>
+    updateApprovalDraft(draftKey, () => ({ otherText: value }));
 
   const requester = agentProfilesById.get(approval.requester_id.toLowerCase());
   const isDecision = approval.kind === 'decision';
   const isMultiSelect = isDecision && Boolean(approval.multi_select);
   const allowOther = isDecision && Boolean(approval.allow_other);
   const isPending = approval.state === 'pending';
+  // Closed here or elsewhere: nothing is left to answer.
+  useEffect(() => {
+    if (!isPending) clearApprovalDraft(draftKey);
+  }, [draftKey, isPending]);
   const isAdmin = caller?.role === 'admin';
   // Decision cards stay with the hub owner.
   const canDecide =
@@ -162,37 +178,25 @@ export const ApprovalCard = React.memo(function ApprovalCard({
 
   const handleToggleOption = (label: string) => {
     if (busyOption !== null) return;
-    if (!isMultiSelect) {
-      setSelectedLabels([label]);
-      setOtherSelected(false);
-      return;
-    }
-    setSelectedLabels((prev) => {
-      if (prev.includes(label)) {
-        return prev.filter((item) => item !== label);
+    updateApprovalDraft(draftKey, (prev) => {
+      if (!isMultiSelect) return { selectedLabels: [label], otherSelected: false };
+      if (prev.selectedLabels.includes(label)) {
+        return { selectedLabels: prev.selectedLabels.filter((item) => item !== label) };
       }
-      if (maxSelections !== null && prev.length + (otherSelected ? 1 : 0) >= maxSelections) {
-        return prev;
-      }
-      return [...prev, label];
+      const picked = prev.selectedLabels.length + (prev.otherSelected ? 1 : 0);
+      if (maxSelections !== null && picked >= maxSelections) return {};
+      return { selectedLabels: [...prev.selectedLabels, label] };
     });
   };
 
   const handleToggleOther = () => {
     if (busyOption !== null) return;
-    if (!isMultiSelect) {
-      setSelectedLabels([]);
-      setOtherSelected((prev) => !prev);
-      return;
-    }
-    if (otherSelected) {
-      setOtherSelected(false);
-      return;
-    }
-    if (maxSelections !== null && selectedLabels.length >= maxSelections) {
-      return;
-    }
-    setOtherSelected(true);
+    updateApprovalDraft(draftKey, (prev) => {
+      if (!isMultiSelect) return { selectedLabels: [], otherSelected: !prev.otherSelected };
+      if (prev.otherSelected) return { otherSelected: false };
+      if (maxSelections !== null && prev.selectedLabels.length >= maxSelections) return {};
+      return { otherSelected: true };
+    });
   };
 
   const handleDecideApproval = async (option: string) => {
@@ -201,7 +205,7 @@ export const ApprovalCard = React.memo(function ApprovalCard({
     setBusyOption(option);
     try {
       await decideApproval(approval.id, option, note.trim() || undefined);
-      setNote('');
+      clearApprovalDraft(draftKey);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
     } finally {
@@ -216,14 +220,11 @@ export const ApprovalCard = React.memo(function ApprovalCard({
     setBusyOption('__confirm__');
     try {
       await decideApproval(approval.id, {
-        selected_options: selectedLabels,
+        selected_options: [...selectedLabels],
         other_text: hasOtherValue ? trimmedOther : undefined,
         note: note.trim() || undefined,
       });
-      setNote('');
-      setSelectedLabels([]);
-      setOtherSelected(false);
-      setOtherText('');
+      clearApprovalDraft(draftKey);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
     } finally {
@@ -319,7 +320,11 @@ export const ApprovalCard = React.memo(function ApprovalCard({
           {detailsNeedExpansion ? (
             <Pressable
               accessibilityRole="button"
-              onPress={() => setDetailsExpanded((prev) => !prev)}
+              onPress={() => {
+                const next = !detailsExpanded;
+                setDetailsExpanded(next);
+                if (isPending) updateApprovalDraft(draftKey, () => ({ detailsExpanded: next }));
+              }}
               style={{
                 alignSelf: 'flex-start',
                 paddingHorizontal: spacing.sm,

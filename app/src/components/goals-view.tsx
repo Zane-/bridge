@@ -287,6 +287,12 @@ export function GoalsView({
     void fetchDetail(selectedGoalId);
   }, [selectedGoalId, fetchDetail]);
 
+  // Someone else may pause while the question is open; asking again later must start fresh.
+  const selectedStatus = selectedGoal?.status;
+  useEffect(() => {
+    if (selectedStatus && selectedStatus !== 'active') setConfirmPauseId(null);
+  }, [selectedStatus]);
+
   const handleSelectEvidenceFilter = useCallback(
     (next: EvidenceFilter) => {
       setEvidenceFilter(next);

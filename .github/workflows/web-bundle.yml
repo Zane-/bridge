@@ -102,8 +102,12 @@ jobs:
       # The same check the installer makes, so a bundle it would refuse is never uploaded.
       - name: Check the signature
         run: |
-          gh attestation verify "$BUNDLE" --repo "$GH_REPO" --source-ref refs/heads/main \
-            --signer-workflow "$GH_REPO/.github/workflows/web-bundle.yml"
+          for wait in 10 30 60 0; do
+            gh attestation verify "$BUNDLE" --repo "$GH_REPO" --source-ref refs/heads/main \
+              --signer-workflow "$GH_REPO/.github/workflows/web-bundle.yml" && exit 0
+            sleep "$wait"
+          done
+          exit 1
 
       - name: Upload
         run: |

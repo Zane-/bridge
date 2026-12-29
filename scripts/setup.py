@@ -16,6 +16,7 @@ Sets up Bridge from start to finish:
 from __future__ import annotations
 
 import argparse
+import filecmp
 import getpass
 import json
 import os
@@ -831,7 +832,8 @@ def run_wizard(args: argparse.Namespace) -> int:
         built = repo_root / "target" / "release" / "bridge"
         if not dry_run:
             bin_dir.mkdir(parents=True, exist_ok=True)
-            if bridge_dest.is_file():
+            # Installing the same build twice must not replace the older one worth going back to.
+            if bridge_dest.is_file() and not filecmp.cmp(bridge_dest, built, shallow=False):
                 previous = bridge_dest.with_name(f"{bridge_dest.name}.previous")
                 shutil.copy2(bridge_dest, previous)
                 ui.note(f"Kept the old binary at {previous}")

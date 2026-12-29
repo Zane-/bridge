@@ -51,7 +51,7 @@ python3 scripts/web_bundle.py
 cargo build --release -p bridge-server
 ```
 
-`app/dist` is not in git. `scripts/web_bundle.py` downloads the copy CI built from your checkout's `app` folder, or builds it with Node when you changed the app or no copy exists. Debug builds, tests and clippy need neither: without `app/dist` they embed the page in `crates/bridge-server/web-placeholder`. A release build stops instead.
+`app/dist` is not in git. `scripts/web_bundle.py` downloads the copy CI built from your checkout's `app` folder, or builds it with Node when you changed the app or no copy exists. Debug builds, tests and clippy need neither: without `app/dist` they embed the page in `crates/bridge-server/web-placeholder`. A release build stops instead, and also when `app/dist` was made for another version. Run the script again after each pull.
 
 ---
 

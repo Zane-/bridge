@@ -282,11 +282,53 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
     })
 }
 
+fn summarize_agy_subagent_tool(tool_name: &str, args: &Value) -> Option<(String, String)> {
+    match tool_name {
+        "invoke_subagent" => {
+            let kind = agy_arg_str(args, "TypeName");
+            let role = agy_arg_str(args, "Role");
+            let summary = match (kind, role) {
+                (Some(k), Some(r)) => format!("Agent ({k}): {r}"),
+                (None, Some(r)) => format!("Agent: {r}"),
+                (Some(k), None) => format!("Agent ({k})"),
+                (None, None) => "Agent".to_string(),
+            };
+            Some(("Agent".to_string(), summary))
+        }
+        "define_subagent" => {
+            let summary = agy_arg_str(args, "Name").map_or_else(
+                || "Define subagent".to_string(),
+                |n| format!("Define subagent {n}"),
+            );
+            Some(("Agent".to_string(), summary))
+        }
+        "send_message" => {
+            let summary = agy_arg_str(args, "Recipient").map_or_else(
+                || "SendMessage".to_string(),
+                |r| {
+                    let short: String = r.chars().take(8).collect();
+                    format!("SendMessage → {short}")
+                },
+            );
+            Some(("SendMessage".to_string(), summary))
+        }
+        "manage_subagents" => {
+            let summary = agy_arg_str(args, "Action")
+                .map_or_else(|| "Subagents".to_string(), |a| format!("Subagents: {a}"));
+            Some(("Agent".to_string(), summary))
+        }
+        _ => None,
+    }
+}
+
 fn summarize_agy_tool(
     tool_name: &str,
     args: &Value,
     cwd: Option<&Path>,
 ) -> (String, String, Vec<String>) {
+    if let Some((label, summary)) = summarize_agy_subagent_tool(tool_name, args) {
+        return (label, clip(&summary, SUMMARY_CHARS), Vec::new());
+    }
     match tool_name {
         "read_file" | "edit_file" | "write_file" => {
             let label = match tool_name {
@@ -1074,5 +1116,36 @@ mod tests {
                 files: vec!["mine.rs".into()],
             }
         );
+    }
+
+    #[test]
+    fn summarizes_agy_subagent_calls_without_leaking_prompts() {
+        let mut parser = AgyTranscriptParser::new(None);
+        let line = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+            {"name":"invoke_subagent","args":{"TypeName":"\"research\"","Role":"\"Architecture Researcher\"","Prompt":"\"SECRET SUBAGENT PROMPT\""}},
+            {"name":"send_message","args":{"Recipient":"\"a3bf3e9f-d1c6-4530\"","Message":"\"SECRET MESSAGE\""}}
+        ]}"#
+            .replace('\n', "");
+        let events = parser.parse_line(&line);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            RunEventData::ToolCall {
+                call_id: "agy-s2-t0".into(),
+                tool: "Agent".into(),
+                summary: "Agent (research): Architecture Researcher".into(),
+                files: vec![],
+            }
+        );
+        assert_eq!(
+            events[1],
+            RunEventData::ToolCall {
+                call_id: "agy-s2-t1".into(),
+                tool: "SendMessage".into(),
+                summary: "SendMessage → a3bf3e9f".into(),
+                files: vec![],
+            }
+        );
+        assert!(!format!("{events:?}").contains("SECRET"));
     }
 }

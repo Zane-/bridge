@@ -42,8 +42,10 @@ use crate::worktree::{
     existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
 
+mod completion;
 mod retry;
 
+use completion::report_completion;
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, wait_to_retry};
 
 /// Runtime options controlling [`DispatcherRunner`].
@@ -2484,9 +2486,7 @@ async fn execute_single_trigger(
         }
     };
 
-    if let Err(err) = agent.client.complete_dispatch_run(&completion).await {
-        warn!(agent = %agent_id, error = %err, "failed to report dispatch run completion to Hub");
-    }
+    report_completion(&agent.client, &completion, hold.draining.clone()).await;
     TriggerOutcome::Done
 }
 

@@ -35,6 +35,9 @@ const CRASH: &str = "echo 'API Error: 529 overloaded' >&2; exit 1";
 const NOT_SIGNED_IN: &str = "echo 'Not logged in. Please run /login' >&2; exit 1";
 /// Prints a line, as a session that has started does, then hangs.
 const HANG: &str = r#"echo '{"type":"system","subtype":"init"}'; exec sleep 60"#;
+/// Waits for the test to give the word, then finishes.
+const SUCCEED_WHEN_TOLD: &str = r#"while [ ! -e finish ]; do sleep 0.02; done
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"'"$sid"'"}'"#;
 /// Waits for the test to post as the agent, then crashes.
 const CRASH_AFTER_POST: &str =
     "while [ ! -e posted ]; do sleep 0.02; done; echo 'API Error: 529 overloaded' >&2; exit 1";
@@ -434,6 +437,50 @@ async fn a_retry_waits_out_a_pause_and_a_hub_outage() -> Result<()> {
     live.stop().await?;
     assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_during_a_hub_outage_is_reported_once_the_hub_is_back() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED_WHEN_TOLD, SUCCEED]).await?;
+    rig.ask().await?;
+    let mut config = rig.config();
+    let link = Link::open(rig.server.addr).await?;
+    config.hub_url = link.url.clone();
+    let live = Rig::start(rig.runner(config)?);
+    rig.called(1).await?;
+    link.cut(true);
+    std::fs::write(rig.dir.join("finish"), "")?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(rig.route().await?.state, SessionState::Working);
+
+    link.cut(false);
+    let runs = rig.ended(1).await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    let route = rig.route().await?;
+    assert_eq!(route.state, SessionState::Idle);
+    assert_eq!(route.turn_count, 1);
+
+    // The route takes the next message.
+    rig.ask().await?;
+    rig.ended(2).await?;
+    live.stop().await?;
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dispatcher_shuts_down_even_if_the_hub_is_gone() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED_WHEN_TOLD]).await?;
+    rig.ask().await?;
+    let mut config = rig.config();
+    let link = Link::open(rig.server.addr).await?;
+    config.hub_url = link.url.clone();
+    let live = Rig::start(rig.runner(config)?);
+    rig.called(1).await?;
+    link.cut(true);
+    std::fs::write(rig.dir.join("finish"), "")?;
+    tokio::time::timeout(Duration::from_secs(40), live.stop()).await??;
     Ok(())
 }
 

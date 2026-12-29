@@ -1459,6 +1459,16 @@ pub(crate) fn complete_dispatch_run(
         return Err(BridgeError::Forbidden);
     }
 
+    // A repeat of a report whose answer got lost. Applying it again would count the turn twice.
+    if existing_run.state.is_terminal() && existing_run.state == input.run_state {
+        let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
+            BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
+        })?;
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit repeated complete_dispatch_run tx", &err))?;
+        return Ok((existing_run, route, Vec::new()));
+    }
+
     let clean = |v: &Option<String>| {
         v.as_deref()
             .map(str::trim)

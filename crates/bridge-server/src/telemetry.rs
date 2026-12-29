@@ -1056,6 +1056,7 @@ mod tests {
             head_sha: sha.to_string(),
             summary: String::new(),
             findings: Vec::new(),
+            finding_updates: Vec::new(),
             github_comment_url: None,
             from_github_sync: false,
             created_at: ts.clone(),

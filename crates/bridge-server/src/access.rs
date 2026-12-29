@@ -91,6 +91,11 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/items/{id}/reviews", Project(Item, Viewer)),
     // Members may not set `post_to_github`: it uses the hub's GitHub login.
     (Method::POST, "/api/items/{id}/reviews", Project(Item, Contributor)),
+    (
+        Method::PATCH,
+        "/api/items/{id}/reviews/{review_id}/findings/{index}",
+        Project(Item, Contributor),
+    ),
     // May fetch with the hub's GitHub login, but only a PR head that the owner or GitHub sync put on
     // the item, since members cannot write those fields.
     (Method::GET, "/api/items/{id}/diff", Project(Item, Viewer)),

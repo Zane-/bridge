@@ -9,6 +9,7 @@ mod dispatch;
 mod dispatch_config;
 mod events;
 mod files;
+mod findings;
 mod goals;
 mod handoff;
 mod item_diff;
@@ -96,6 +97,10 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/api/items/{id}/reviews",
             get(items::list_reviews).post(items::submit_review),
+        )
+        .route(
+            "/api/items/{id}/reviews/{review_id}/findings/{index}",
+            patch(findings::update_finding),
         )
         .route("/api/items/{id}/diff", get(item_diff::get_item_diff))
         .route("/api/items/{id}/checks", get(items::get_item_checks))

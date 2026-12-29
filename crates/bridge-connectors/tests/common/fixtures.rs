@@ -101,6 +101,7 @@ pub fn sample_review(verdict: ReviewVerdict, findings: Vec<ReviewFinding>) -> Re
         verdict,
         summary: "Verified locking semantics and error handling.".to_string(),
         findings,
+        finding_updates: Vec::new(),
         github_comment_url: None,
         from_github_sync: false,
         created_at: now_rfc3339(),

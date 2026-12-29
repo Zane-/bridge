@@ -1,5 +1,6 @@
 //! Strict JSON Schema definitions for all 23 Bridge MCP tools.
 
+use bridge_core::MAX_FINDING_NOTE_CHARS;
 use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
@@ -43,6 +44,25 @@ fn priority_schema() -> Value {
         "type": "string",
         "enum": ["P0", "P1", "P2", "P3"]
     })
+}
+
+fn finding_update_tool() -> ToolDefinition {
+    tool(
+        "bridge_finding_update",
+        "Mark one review finding fixed, dismissed or open again. Read an item's reviews and their findings with bridge_item_get. This never changes a review's verdict or the merge gate.",
+        json!({
+            "type": "object",
+            "properties": {
+                "item_id": { "type": "string", "description": "Reviewed work item ID." },
+                "review_id": { "type": "string", "description": "ID of the review that reported the finding." },
+                "finding_index": { "type": "integer", "minimum": 0, "description": "Zero-based position of the finding in the review's findings array." },
+                "state": { "type": "string", "enum": ["open", "fixed", "dismissed"], "description": "New state. Findings start open." },
+                "note": { "type": "string", "maxLength": MAX_FINDING_NOTE_CHARS, "description": "What fixed it, e.g. the commit SHA, or why it was dismissed. Required when dismissing." }
+            },
+            "required": ["item_id", "review_id", "finding_index", "state"],
+            "additionalProperties": false
+        }),
+    )
 }
 
 fn review_verdict_schema() -> Value {
@@ -341,6 +361,7 @@ fn review_and_lock_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
+        finding_update_tool(),
         tool(
             "bridge_review_queue",
             "Fetch work items awaiting peer or cross-model review.",
@@ -848,10 +869,10 @@ fn checks_tool_definition() -> ToolDefinition {
     )
 }
 
-/// Returns the complete deterministic list of all 47 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 48 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(47);
+    let mut defs = Vec::with_capacity(48);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

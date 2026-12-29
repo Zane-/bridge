@@ -39,6 +39,53 @@ test('sign in, chat, send, open the board, open an item', async ({ page, hub }) 
   await expect(page.getByText(hub.itemBody)).toBeVisible();
 });
 
+test('review findings are marked fixed or dismissed and leave the merge card', async ({
+  page,
+  hub,
+}) => {
+  await signIn(page, hub);
+  const post = async (route: string, data: unknown) => {
+    const res = await page.request.post(`${hub.url}${route}`, { data });
+    expect(res.ok(), `${route} returned ${res.status()}`).toBe(true);
+    return res.json();
+  };
+  const head_sha = 'a'.repeat(40);
+  const pr = await post('/api/items', {
+    project_slug: 'smoke',
+    title: 'Pull request with findings',
+    kind: 'pr',
+    status: 'in_review',
+    pr_number: 8,
+    head_sha,
+  });
+  const finding = (summary: string) => ({ severity: 'high', file_line: 'src/a.ts:1', summary });
+  await post(`/api/items/${pr.id}/reviews`, {
+    head_sha,
+    verdict: 'changes_requested',
+    summary: 'Two things to look at',
+    findings: [finding('Leaks a handle'), finding('Odd name')],
+  });
+
+  await page.goto(`${hub.url}/reviews`);
+  await expect(page.getByText('2 open findings')).toBeVisible();
+
+  await page.goto(`${hub.url}/item/${pr.id}`);
+  await page.getByRole('button', { name: '2 open findings' }).click();
+  await page.getByRole('button', { name: 'Mark fixed: Leaks a handle' }).click();
+  await expect(page.getByText(/^Fixed by /)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Dismiss: Odd name' }).click();
+  await expect(page.getByRole('button', { name: 'Dismiss finding' })).toBeDisabled();
+  await page.getByLabel('Why dismiss this finding?').fill('Matches the other files');
+  await page.getByRole('button', { name: 'Dismiss finding' }).click();
+  await expect(page.getByText(/^Dismissed by .*Matches the other files$/)).toBeVisible();
+
+  // Saved on the hub, not only on screen.
+  await page.reload();
+  await expect(page.getByText('Changes requested').first()).toBeVisible();
+  await expect(page.getByText(/open findings?$/)).toHaveCount(0);
+});
+
 /** Every route, opened by its own address, and something only that screen shows. */
 const SCREENS: {
   name: string;

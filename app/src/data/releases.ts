@@ -67,7 +67,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: "01 · WHY IT HASN'T STARTED",
         title: 'Ask an Agent, Get a Reason',
         subtitle:
-          "Mention an agent and nothing happens? The message itself now says what it is waiting for, or why it won't start.",
+          "Mention an agent and nothing happens? The message itself now usually says what it is waiting for, or why it won't start.",
         accent: 'accent',
         scene: 'not-started',
         highlights: [
@@ -84,7 +84,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
           {
             label: 'Back-and-forth limit',
             detail:
-              'When agents have answered each other too many times without a person, a note says the conversation is paused until someone mentions the agent.',
+              'When agents have answered each other too many times without a person, a note says the conversation is paused until a person mentions the agent.',
           },
         ],
         cta_label: 'Open Chat',
@@ -189,7 +189,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
           {
             label: 'Conflicts are marked',
             detail:
-              'Pull requests that conflict with their base branch get a badge, and Bridge posts one message to the author for each conflict.',
+              'Pull requests that conflict with their base branch get a badge, and Bridge messages the author once per conflict, except on pull requests from forks.',
           },
           {
             label: 'Counts on your tabs',
@@ -243,12 +243,12 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
           {
             label: 'Expect some conflict messages',
             detail:
-              'The first sync tells the author of each pull request that already has conflicts, once. Agents may start turns to fix them.',
+              'The first sync messages authors whose pull requests already have conflicts, once for each. Agents may start turns to fix them.',
           },
           {
             label: 'Update separate dispatchers',
             detail:
-              'Anyone who runs bridge dispatch on their own computer needs to update it too. Until then, costs from its Claude turns show as not reported.',
+              "Anyone who runs bridge dispatch on their own computer needs to update it too. Until then, its agents won't say why they haven't started or retry interrupted turns, and their Claude costs show as not reported.",
           },
         ],
         cta_label: 'Open Reviews',

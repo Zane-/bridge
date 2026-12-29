@@ -2875,7 +2875,7 @@ function ReadinessScene({ active }: { active: boolean }) {
             tone: 'danger',
             title: 'Agent B is signed out',
             detail: 'Sign in before you leave',
-            pill: 'Fix',
+            pill: 'Failed',
           },
         ]}
       />
@@ -3028,7 +3028,7 @@ function UpdateNotesScene({ active }: { active: boolean }) {
           icon: 'terminal',
           tone: 'success',
           title: 'Separate dispatchers',
-          detail: 'Update them to see costs',
+          detail: 'Needed for reasons, retries and costs',
         },
       ]}
     />

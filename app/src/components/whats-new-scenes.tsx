@@ -2632,6 +2632,409 @@ function TaskSyncScene({ active }: { active: boolean }) {
   );
 }
 
+type SceneTone = 'accent' | 'success' | 'warning' | 'danger';
+
+function useSceneTone(tone: SceneTone) {
+  const { colors } = useAppTheme();
+  switch (tone) {
+    case 'success':
+      return { fg: colors.success, soft: colors.successSoft, border: colors.successBorder };
+    case 'warning':
+      return { fg: colors.warning, soft: colors.warningSoft, border: colors.warningBorder };
+    case 'danger':
+      return { fg: colors.danger, soft: colors.dangerSoft, border: colors.dangerBorder };
+    case 'accent':
+    default:
+      return { fg: colors.accent, soft: colors.accentSoft, border: colors.accentBorder };
+  }
+}
+
+/** A card with an icon, two lines of text and an optional status pill. */
+function SceneRow({
+  active,
+  index,
+  icon,
+  tone,
+  title,
+  detail,
+  pill,
+}: {
+  active: boolean;
+  index: number;
+  icon: IconName;
+  tone: SceneTone;
+  title: string;
+  detail: string;
+  pill?: string;
+}) {
+  const { colors } = useAppTheme();
+  const { fg, soft, border } = useSceneTone(tone);
+  const entrance = useStaggerEntrance(active, 60 + index * 90, 10);
+
+  return (
+    <Animated.View
+      style={[
+        {
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: spacing.sm,
+          paddingHorizontal: spacing.md,
+          paddingVertical: 9,
+          borderRadius: radius.md,
+          backgroundColor: colors.surface,
+          borderWidth: 1,
+          borderColor: colors.border,
+        },
+        entrance,
+      ]}
+    >
+      <View
+        style={{
+          width: 28,
+          height: 28,
+          borderRadius: 10,
+          backgroundColor: soft,
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+      >
+        <Icon name={icon} size={14} color={fg} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+          {title}
+        </Text>
+        <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 10.5 }]}>
+          {detail}
+        </Text>
+      </View>
+      {pill ? (
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: radius.full,
+            backgroundColor: soft,
+            borderWidth: 1,
+            borderColor: border,
+            flexShrink: 0,
+          }}
+        >
+          <Text style={[typography.caption, { color: fg, fontSize: 10.5, fontWeight: '700' }]}>
+            {pill}
+          </Text>
+        </View>
+      ) : null}
+    </Animated.View>
+  );
+}
+
+type SceneRowData = Omit<React.ComponentProps<typeof SceneRow>, 'active' | 'index'>;
+
+function SceneRows({ active, rows }: { active: boolean; rows: SceneRowData[] }) {
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 8 }}>
+      {rows.map((row, index) => (
+        <SceneRow key={row.title} active={active} index={index} {...row} />
+      ))}
+    </View>
+  );
+}
+
+function NotStartedScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const bubble = useStaggerEntrance(active, 60, 10);
+  const waiting = useStaggerEntrance(active, 190, 8);
+  const blocked = useStaggerEntrance(active, 280, 8);
+
+  const notes = [
+    {
+      icon: 'clock' as IconName,
+      color: colors.textSecondary,
+      text: 'Agent A is waiting: another agent is editing the same work.',
+      style: waiting,
+    },
+    {
+      icon: 'alert' as IconName,
+      color: colors.warning,
+      text: "Agent B didn't start: not allowed to work on this project.",
+      style: blocked,
+    },
+  ];
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 8 }}>
+      <Animated.View
+        style={[
+          {
+            padding: spacing.md,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+            gap: 3,
+          },
+          bubble,
+        ]}
+      >
+        <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>You</Text>
+        <Text style={[typography.caption, { color: colors.text }]}>
+          <Text style={{ color: colors.accent, fontWeight: '700' }}>@Agent A @Agent B</Text>
+          {' can you fix the checkout form?'}
+        </Text>
+      </Animated.View>
+      {notes.map((note) => (
+        <Animated.View
+          key={note.text}
+          style={[
+            { flexDirection: 'row', alignItems: 'flex-start', gap: 6, paddingHorizontal: spacing.xs },
+            note.style,
+          ]}
+        >
+          <View style={{ marginTop: 2 }}>
+            <Icon name={note.icon} size={13} color={note.color} />
+          </View>
+          <Text style={[typography.caption, { color: note.color, flex: 1, minWidth: 0 }]}>
+            {note.text}
+          </Text>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function RecoveryScene({ active }: { active: boolean }) {
+  return (
+    <SceneRows
+      active={active}
+      rows={[
+        {
+          icon: 'refresh',
+          tone: 'accent',
+          title: 'Turn timed out',
+          detail: 'Trying again in 30 seconds',
+          pill: 'Retrying',
+        },
+        {
+          icon: 'clock',
+          tone: 'warning',
+          title: 'Usage limit reached',
+          detail: 'Runs once more after the reset',
+          pill: 'Waiting',
+        },
+        {
+          icon: 'check',
+          tone: 'success',
+          title: 'Cut off by a restart',
+          detail: 'Ran again when the hub came back',
+          pill: 'Done',
+        },
+      ]}
+    />
+  );
+}
+
+function ReadinessScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const command = useStaggerEntrance(active, 40, 8);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 8 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            paddingHorizontal: spacing.md,
+            paddingVertical: 8,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.border,
+          },
+          command,
+        ]}
+      >
+        <Icon name="terminal" size={14} color={colors.accent} />
+        <Text style={[typography.mono, { color: colors.text, fontSize: 12 }]}>bridge doctor</Text>
+      </Animated.View>
+      <SceneRows
+        active={active}
+        rows={[
+          {
+            icon: 'check',
+            tone: 'success',
+            title: 'Dispatcher',
+            detail: 'Running and picking up messages',
+            pill: 'OK',
+          },
+          {
+            icon: 'lock',
+            tone: 'danger',
+            title: 'Agent B is signed out',
+            detail: 'Sign in before you leave',
+            pill: 'Fix',
+          },
+        ]}
+      />
+    </View>
+  );
+}
+
+function AgentCostsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const card = useStaggerEntrance(active, 60, 10);
+
+  const reasons: { label: string; turns: number; cost: string; color: string }[] = [
+    { label: 'People', turns: 12, cost: '$3.10', color: colors.accent },
+    { label: 'Other agents', turns: 8, cost: '$1.90', color: colors.success },
+    { label: 'PR updates', turns: 4, cost: '$0.70', color: colors.warning },
+  ];
+
+  return (
+    <Animated.View
+      style={[
+        {
+          width: '100%',
+          maxWidth: 340,
+          padding: spacing.md,
+          borderRadius: radius.md,
+          backgroundColor: colors.surface,
+          borderWidth: 1,
+          borderColor: colors.accentBorder,
+          gap: spacing.sm,
+        },
+        card,
+      ]}
+    >
+      <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: spacing.sm }}>
+        <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+          Agent A · 24 turns
+        </Text>
+        <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontWeight: '700' }]}>
+          $5.70 est.
+        </Text>
+      </View>
+      {reasons.map((reason) => (
+        <View key={reason.label} style={{ gap: 4 }}>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: spacing.sm }}>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>{reason.label}</Text>
+            <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+              {`${reason.turns} turns · ${reason.cost}`}
+            </Text>
+          </View>
+          <View
+            style={{
+              height: 5,
+              borderRadius: radius.full,
+              backgroundColor: colors.surfaceRaised,
+              overflow: 'hidden',
+            }}
+          >
+            <View
+              style={{
+                width: `${(reason.turns / 12) * 100}%`,
+                height: '100%',
+                borderRadius: radius.full,
+                backgroundColor: reason.color,
+              }}
+            />
+          </View>
+        </View>
+      ))}
+    </Animated.View>
+  );
+}
+
+function ReviewFindingsScene({ active }: { active: boolean }) {
+  return (
+    <SceneRows
+      active={active}
+      rows={[
+        {
+          icon: 'alert',
+          tone: 'warning',
+          title: 'Empty cart is not handled',
+          detail: 'Found by Agent B',
+          pill: 'Open',
+        },
+        {
+          icon: 'check',
+          tone: 'success',
+          title: 'Missing test for refunds',
+          detail: 'Marked by Agent A',
+          pill: 'Fixed',
+        },
+        {
+          icon: 'code-branch',
+          tone: 'danger',
+          title: 'PR #42 · Checkout form',
+          detail: 'Agent A was told once',
+          pill: 'Conflicts',
+        },
+      ]}
+    />
+  );
+}
+
+function PostSafetyScene({ active }: { active: boolean }) {
+  return (
+    <SceneRows
+      active={active}
+      rows={[
+        {
+          icon: 'shield',
+          tone: 'success',
+          title: 'API key: ***',
+          detail: 'Masked before the post was saved',
+        },
+        {
+          icon: 'message',
+          tone: 'accent',
+          title: 'Agent A: Tests are running',
+          detail: 'Quiet post · no one was started',
+        },
+        {
+          icon: 'edit',
+          tone: 'warning',
+          title: 'Draft in #design',
+          detail: 'Still there when you come back',
+        },
+      ]}
+    />
+  );
+}
+
+function UpdateNotesScene({ active }: { active: boolean }) {
+  return (
+    <SceneRows
+      active={active}
+      rows={[
+        {
+          icon: 'reviews',
+          tone: 'warning',
+          title: 'Earlier approvals',
+          detail: 'Review again in Bridge',
+        },
+        {
+          icon: 'code-branch',
+          tone: 'accent',
+          title: 'Existing conflicts',
+          detail: 'One message to each author',
+        },
+        {
+          icon: 'terminal',
+          tone: 'success',
+          title: 'Separate dispatchers',
+          detail: 'Update them to see costs',
+        },
+      ]}
+    />
+  );
+}
+
 export function ReleaseSlideScene({
   scene,
   accent,
@@ -2713,6 +3116,20 @@ export function ReleaseSlideScene({
         <GuardrailsScene active={active} />
       ) : scene === 'task-sync' ? (
         <TaskSyncScene active={active} />
+      ) : scene === 'not-started' ? (
+        <NotStartedScene active={active} />
+      ) : scene === 'recovery' ? (
+        <RecoveryScene active={active} />
+      ) : scene === 'readiness' ? (
+        <ReadinessScene active={active} />
+      ) : scene === 'agent-costs' ? (
+        <AgentCostsScene active={active} />
+      ) : scene === 'review-findings' ? (
+        <ReviewFindingsScene active={active} />
+      ) : scene === 'post-safety' ? (
+        <PostSafetyScene active={active} />
+      ) : scene === 'update-notes' ? (
+        <UpdateNotesScene active={active} />
       ) : (
         <GenericScene active={active} accent={accent} label={eyebrow} />
       )}

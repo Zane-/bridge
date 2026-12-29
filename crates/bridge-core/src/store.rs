@@ -1398,6 +1398,14 @@ pub trait BridgeStore: Send + Sync {
         external_ref: &str,
     ) -> BridgeResult<bool>;
 
+    /// Returns the message holding `external_ref`, whatever its source or channel.
+    async fn message_by_external_ref(&self, external_ref: &str) -> BridgeResult<Option<Message>> {
+        let _ = external_ref;
+        Err(crate::BridgeError::Storage(
+            "message_by_external_ref is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Updates a message's pinned state by `seq` and broadcasts [`HubEvent::MessageUpdated`].
     async fn set_message_pinned(&self, seq: i64, pinned: bool) -> BridgeResult<Message> {
         let _ = (seq, pinned);

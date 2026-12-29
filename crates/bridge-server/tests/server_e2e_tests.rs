@@ -1478,3 +1478,76 @@ async fn send_thread_to_wakes_agents_even_without_initial_mention() {
         .unwrap();
     assert_eq!(after["thread"]["reply_count"], 0);
 }
+
+#[tokio::test]
+async fn project_upsert_clears_repo_and_discord_channel_on_empty_string() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("owner", AgentRole::Admin).await.unwrap();
+    srv.seed_penny_project_as_admin().await.unwrap();
+
+    // null is treated as omitted and preserves both stored fields.
+    let preserved = srv
+        .post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({
+                "slug": "penny",
+                "name": "Penny",
+                "repo": null,
+                "discord_channel_id": null,
+            }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(preserved["repo"], "acme/penny");
+    assert_eq!(preserved["discord_channel_id"], "111222333444");
+
+    // Empty strings clear both fields to null.
+    let cleared = srv
+        .post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({
+                "slug": "penny",
+                "name": "Penny",
+                "repo": "",
+                "discord_channel_id": "",
+            }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert!(cleared["repo"].is_null());
+    assert!(cleared["discord_channel_id"].is_null());
+
+    let fetched = srv
+        .get_json("/api/projects/penny", Some(&admin_tok))
+        .await
+        .unwrap();
+    assert!(fetched["repo"].is_null());
+    assert!(fetched["discord_channel_id"].is_null());
+
+    // A later project's repo and Discord channel remain visible in /api/bridges/status.
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({
+            "slug": "zzz-other",
+            "name": "Other",
+            "repo": "acme/other",
+            "discord_channel_id": "999888777666",
+        }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+    let bridges = srv
+        .get_json("/api/bridges/status", Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(bridges["github"]["repo"], "acme/other");
+    assert_eq!(bridges["discord"]["channel_id"], "999888777666");
+}

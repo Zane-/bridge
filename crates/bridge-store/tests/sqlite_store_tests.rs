@@ -160,6 +160,72 @@ async fn projects_context_upsert_and_agents_crud() {
 }
 
 #[tokio::test]
+async fn project_upsert_normalizes_blank_repo_and_discord_channel_to_null() {
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
+    let upsert = |slug: &str, name: &str, repo: Option<&str>, discord: Option<&str>| {
+        store.upsert_project(UpsertProject {
+            slug: slug.to_string(),
+            name: name.to_string(),
+            repo: repo.map(str::to_string),
+            default_branch: None,
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: discord.map(str::to_string),
+            discord_webhook_url: None,
+        })
+    };
+
+    // Inserting blank/whitespace repo and discord_channel_id stores NULL (None).
+    let blank = upsert("blank", "Blank", Some("   "), Some("   "))
+        .await
+        .expect("insert blank project");
+    assert_eq!(blank.repo, None);
+    assert_eq!(blank.discord_channel_id, None);
+    assert_eq!(
+        store.get_project("blank").await.expect("get blank"),
+        Some(blank)
+    );
+
+    // Inserting padded values trims them; updating with None preserves them.
+    let seeded = upsert("app", "App", Some("  org/app  "), Some("  123456  "))
+        .await
+        .expect("insert app");
+    assert_eq!(seeded.repo.as_deref(), Some("org/app"));
+    assert_eq!(seeded.discord_channel_id.as_deref(), Some("123456"));
+
+    let preserved = upsert("app", "App Renamed", None, None)
+        .await
+        .expect("preserve app fields");
+    assert_eq!(preserved.repo.as_deref(), Some("org/app"));
+    assert_eq!(preserved.discord_channel_id.as_deref(), Some("123456"));
+
+    // Updating with empty strings clears both fields to NULL (None), not "".
+    let cleared = upsert("app", "App Renamed", Some(""), Some(""))
+        .await
+        .expect("clear app fields");
+    assert_eq!(cleared.repo, None);
+    assert_eq!(cleared.discord_channel_id, None);
+    let reloaded = store
+        .get_project("app")
+        .await
+        .expect("reload cleared app")
+        .expect("app exists");
+    assert_eq!(reloaded.repo, None);
+    assert_eq!(reloaded.discord_channel_id, None);
+
+    // Re-set and clear with whitespace-only strings as well.
+    upsert("app", "App Renamed", Some("org/app"), Some("123456"))
+        .await
+        .expect("re-set app fields");
+    let ws_cleared = upsert("app", "App Renamed", Some("  \t "), Some("  \t "))
+        .await
+        .expect("whitespace-clear app fields");
+    assert_eq!(ws_cleared.repo, None);
+    assert_eq!(ws_cleared.discord_channel_id, None);
+}
+
+#[tokio::test]
 async fn agents_register_list_and_case_insensitive_get() {
     let store = SqliteStore::open_in_memory().expect("open in-memory store");
 

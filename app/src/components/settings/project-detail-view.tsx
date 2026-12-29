@@ -284,7 +284,7 @@ export function ProjectDetailView({
         name: name.trim(),
         goal: goal.trim(),
         conventions: conventions.trim(),
-        discord_channel_id: discordChannelId.trim() || null,
+        discord_channel_id: discordChannelId.trim(),
       };
       if (isAdmin) {
         if (repoDirty) {

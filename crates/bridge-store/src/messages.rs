@@ -149,8 +149,12 @@ fn fetch_message_by_external_ref(
     Ok(msg)
 }
 
-fn merge_mentions(body: &str, explicit: &[String]) -> Vec<String> {
-    let mut handles: BTreeSet<String> = extract_mentions(body).into_iter().collect();
+/// Handles mentioned in any of `texts` (each parsed on its own) plus the `explicit` ones.
+fn merge_mentions(texts: &[&str], explicit: &[String]) -> Vec<String> {
+    let mut handles: BTreeSet<String> = texts
+        .iter()
+        .flat_map(|text| extract_mentions(text))
+        .collect();
     for mention in explicit {
         let normalized = mention.trim().trim_start_matches('@').to_ascii_lowercase();
         if !normalized.is_empty() {
@@ -198,7 +202,20 @@ pub(crate) fn insert_session_message_in_tx(
     input: PostMessage,
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
-    insert_in_tx(tx, input, session_run_id, None)
+    let raw_mentions = merge_mentions(&[&input.body], &input.mentions);
+    insert_in_tx(tx, input, &raw_mentions, session_run_id, None)
+}
+
+/// [`insert_message_in_tx`] for a body that quotes text its author did not write. Mentions come
+/// from `input.mentions` and `authored_texts` only, never from the body, so quoted text can't
+/// start agents with the author's authority.
+pub(crate) fn insert_quoting_message_in_tx(
+    tx: &Connection,
+    input: PostMessage,
+    authored_texts: &[&str],
+) -> BridgeResult<PostedMessageOutcome> {
+    let raw_mentions = merge_mentions(authored_texts, &input.mentions);
+    insert_in_tx(tx, input, &raw_mentions, None, None)
 }
 
 /// [`insert_message_in_tx`] for a hub message that an action by `actor` caused.
@@ -207,13 +224,15 @@ pub(crate) fn insert_caused_message_in_tx(
     input: PostMessage,
     actor: Option<&Origin>,
 ) -> BridgeResult<PostedMessageOutcome> {
-    insert_in_tx(tx, input, None, actor)
+    let raw_mentions = merge_mentions(&[&input.body], &input.mentions);
+    insert_in_tx(tx, input, &raw_mentions, None, actor)
 }
 
 #[allow(clippy::too_many_lines)]
 fn insert_in_tx(
     tx: &Connection,
     input: PostMessage,
+    raw_mentions: &[String],
     session_run_id: Option<&str>,
     actor: Option<&Origin>,
 ) -> BridgeResult<PostedMessageOutcome> {
@@ -227,10 +246,8 @@ fn insert_in_tx(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let raw_mentions = merge_mentions(&input.body, &input.mentions);
-
     let agents = crate::projects::list_agents(tx)?;
-    let mentions = resolve_mentions_against_agents(&raw_mentions, &agents);
+    let mentions = resolve_mentions_against_agents(raw_mentions, &agents);
     let mentions_json = encode_json("messages.mentions", &mentions)?;
 
     if let Some(ref ext_ref) = external_ref

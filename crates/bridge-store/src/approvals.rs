@@ -12,7 +12,9 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64};
-use crate::messages::{PostedMessageOutcome, insert_message_in_tx, insert_session_message_in_tx};
+use crate::messages::{
+    PostedMessageOutcome, insert_quoting_message_in_tx, insert_session_message_in_tx,
+};
 
 const APPROVAL_COLUMNS: &str = "
     id, project_slug, channel, message_seq, requester_id, action_kind, title, target,
@@ -1173,7 +1175,13 @@ pub(crate) fn decide_approval(
         .ok_or_else(|| BridgeError::Storage("decided approval disappeared".to_string()))?;
 
     let audit_body = format_decision_audit_message(&result, &decided_by);
-    let audit_outcome = insert_message_in_tx(
+    // The body quotes the card's title, target and options, which the requester wrote. Only what
+    // the decider typed may mention anyone, because this message carries the decider's authority.
+    let typed: Vec<&str> = [&result.decision_text, &result.decision_note]
+        .into_iter()
+        .filter_map(|text| text.as_deref())
+        .collect();
+    let audit_outcome = insert_quoting_message_in_tx(
         &tx,
         PostMessage {
             project_slug: result.project_slug.clone(),
@@ -1186,6 +1194,7 @@ pub(crate) fn decide_approval(
             source: input.source,
             external_ref: None,
         },
+        &typed,
     )?;
 
     tx.commit()
@@ -1778,5 +1787,79 @@ mod tests {
         assert!(audit.message.body.contains("[Approval Decided]"));
         let consumed = consume_approval(&mut conn, &card.id, "opus-mac").unwrap();
         assert!(consumed.used_at.is_some());
+    }
+
+    #[test]
+    fn decision_answer_mentions_only_the_requester_not_names_in_card_text() {
+        let mut conn = db();
+        let mut input = decision_input(vec![opt("Yes @neon-mac"), opt("No")]);
+        input.title = "Ship it @helium-mac".to_string();
+        let (card, _) = create_approval(&mut conn, &input).unwrap();
+        let (_, audit) = decide(&mut conn, &card.id, &["Yes @neon-mac"], None).unwrap();
+        // The answer still quotes the card in full.
+        assert!(audit.message.body.contains("Ship it @helium-mac"));
+        assert!(audit.message.body.contains("Yes @neon-mac"));
+        assert_eq!(audit.message.mentions, vec!["opus-mac"]);
+
+        let stored: String = conn
+            .query_row(
+                "SELECT mentions_json FROM messages WHERE seq = ?1",
+                params![audit.message.seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, r#"["opus-mac"]"#);
+    }
+
+    #[test]
+    fn approval_answer_mentions_only_the_requester_not_names_in_card_text() {
+        let mut conn = db();
+        let mut gate = decision_input(Vec::new());
+        gate.kind = ApprovalKind::Approval;
+        gate.title = "Deploy @helium-mac".to_string();
+        gate.action_kind = "deploy @argon-mac".to_string();
+        gate.target = "hub @all".to_string();
+        gate.options = [("Ship @neon-mac", true), ("Stop", false)]
+            .into_iter()
+            .map(|(label, approves)| {
+                ApprovalOptionInput::Structured(ApprovalOptionSpec {
+                    label: label.to_string(),
+                    approves: Some(approves),
+                    description: None,
+                    recommended: false,
+                })
+            })
+            .collect();
+        let (card, _) = create_approval(&mut conn, &gate).unwrap();
+        let (_, audit) = decide(&mut conn, &card.id, &["Ship @neon-mac"], None).unwrap();
+        assert!(audit.message.body.contains("hub @all"));
+        assert_eq!(audit.message.mentions, vec!["opus-mac"]);
+    }
+
+    #[test]
+    fn names_the_decider_typed_are_mentioned() {
+        let mut conn = db();
+        let mut input = decision_input(vec![opt("Yes"), opt("No")]);
+        input.title = "Ship it @helium-mac".to_string();
+        input.allow_other = true;
+        let (card, _) = create_approval(&mut conn, &input).unwrap();
+        let (_, audit) = decide_approval(
+            &mut conn,
+            &DecideApproval {
+                approval_id: card.id,
+                decision: String::new(),
+                selected_options: Vec::new(),
+                other_text: Some("ask @neon-mac first".to_string()),
+                note: Some("cc @argon-mac".to_string()),
+                decided_by: "zane".to_string(),
+                decided_by_role: Some(AgentRole::Admin),
+                source: MessageSource::Web,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            audit.message.mentions,
+            vec!["argon-mac", "neon-mac", "opus-mac"]
+        );
     }
 }

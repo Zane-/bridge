@@ -40,11 +40,16 @@ export interface DraftStorage {
   read: (key: string) => string | null;
   /** `null` removes the entry. */
   write: (key: string, value: string | null) => void;
+  keys: () => string[];
+  /** Reports entries another tab wrote or removed. */
+  onExternalChange: (listener: (key: string, value: string | null) => void) => void;
 }
 
 export interface DraftStore {
   get: (key: string) => ComposerDraft;
   update: (key: string, change: (draft: ComposerDraft) => Partial<ComposerDraft>) => void;
+  /** Drops every draft of one account, e.g. when it signs out of a shared browser. */
+  clearAccount: (scope: { serverUrl: string; account: string }) => void;
   subscribe: (listener: () => void) => () => void;
 }
 
@@ -58,6 +63,10 @@ const EMPTY_DRAFT: ComposerDraft = {
   sending: false,
 };
 
+function accountKeyParts(scope: { serverUrl: string; account: string }): [string, string] {
+  return [scope.serverUrl.trim().replace(/\/+$/, ''), scope.account.trim().toLowerCase()];
+}
+
 /**
  * Identifies one composer. Named channels exist in every project, so they include the project;
  * thread and item ids are already unique. The account keeps drafts apart on a shared browser.
@@ -70,8 +79,7 @@ export function composerDraftKey(scope: {
 }): string {
   const perProject = !/^(thread|item):/.test(scope.channel);
   return JSON.stringify([
-    scope.serverUrl.trim().replace(/\/+$/, ''),
-    scope.account.trim().toLowerCase(),
+    ...accountKeyParts(scope),
     perProject ? scope.project : '',
     scope.channel,
   ]);
@@ -153,15 +161,45 @@ export function createDraftStore(storage: DraftStorage | null): DraftStore {
     return draft;
   };
 
+  const notify = () => {
+    for (const listener of [...listeners]) listener();
+  };
+
+  // Follow the other tabs. Otherwise a tab still holding a draft that was sent or cleared
+  // elsewhere would save it again on its next edit.
+  storage?.onExternalChange((storageKey, value) => {
+    if (!storageKey.startsWith(STORAGE_PREFIX)) return;
+    const key = storageKey.slice(STORAGE_PREFIX.length);
+    const prev = drafts.get(key);
+    if (!prev) return; // Not read yet: the first `get` finds the new value
+    const saved = parseDraft(value);
+    drafts.set(key, {
+      ...saved,
+      attachments: [...saved.attachments, ...prev.attachments.filter((a) => a.uploading)],
+      sending: prev.sending,
+    });
+    notify();
+  });
+
   return {
     get,
+    clearAccount: (scope) => {
+      const ofAccount = `${JSON.stringify(accountKeyParts(scope)).slice(0, -1)},`;
+      for (const key of [...drafts.keys()]) {
+        if (key.startsWith(ofAccount)) drafts.delete(key);
+      }
+      for (const key of storage?.keys() ?? []) {
+        if (key.startsWith(STORAGE_PREFIX + ofAccount)) storage?.write(key, null);
+      }
+      notify();
+    },
     update: (key, change) => {
       const prev = get(key);
       const next = { ...prev, ...change(prev) };
       drafts.set(key, next);
       const saved = serializeDraft(next);
       if (saved !== serializeDraft(prev)) storage?.write(STORAGE_PREFIX + key, saved);
-      for (const listener of [...listeners]) listener();
+      notify();
     },
     subscribe: (listener) => {
       listeners.add(listener);

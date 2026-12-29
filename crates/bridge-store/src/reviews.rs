@@ -181,9 +181,11 @@ pub(crate) fn list_all_reviews(conn: &Connection) -> BridgeResult<Vec<ReviewReco
 /// Eligible items are:
 /// - any work item in `InReview` or `ChangesRequested`,
 /// - open PRs (`kind = 'pr'`) in `InProgress` (including GitHub draft PRs), and
-/// - open PRs in `Approved` whose `head_sha` advanced past their prior approval.
+/// - open PRs, or other items tracking a PR, in `Approved` whose `head_sha` advanced past their
+///   prior approval, or whose approval was not submitted in Bridge (synced from GitHub, or stored
+///   before that was recorded).
 ///
-/// Excludes items already approved at their current `head_sha` and orders
+/// Excludes items already approved in Bridge at their current `head_sha` and orders
 /// `InReview`/`ChangesRequested` ahead of `InProgress` draft PRs.
 pub(crate) fn review_queue(
     conn: &Connection,
@@ -200,14 +202,14 @@ pub(crate) fn review_queue(
                w.status IN ('in_review', 'changes_requested')
                OR (w.kind = 'pr' AND w.status = 'in_progress')
                OR (
-                   w.kind = 'pr'
+                   (w.kind = 'pr' OR w.pr_number IS NOT NULL)
                    AND w.status = 'approved'
                    AND w.head_sha IS NOT NULL
                    AND EXISTS (
                        SELECT 1 FROM reviews r
                        WHERE r.item_id = w.id
                          AND r.verdict = 'approved'
-                         AND r.head_sha != w.head_sha
+                         AND (r.head_sha != w.head_sha OR r.from_github_sync IS NOT 0)
                    )
                )
            )
@@ -216,6 +218,7 @@ pub(crate) fn review_queue(
                    SELECT 1 FROM reviews r
                    WHERE r.item_id = w.id
                      AND r.verdict = 'approved'
+                     AND r.from_github_sync = 0
                      AND r.head_sha = w.head_sha
                )
            )"
@@ -240,6 +243,7 @@ pub(crate) fn review_queue(
                       SELECT 1 FROM reviews r
                       WHERE r.item_id = w.id
                         AND LOWER(r.reviewer_id) = LOWER(?)
+                        AND (r.verdict = 'changes_requested' OR r.from_github_sync = 0)
                         AND r.head_sha = w.head_sha
                   )
               )",

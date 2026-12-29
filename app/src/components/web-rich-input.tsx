@@ -31,6 +31,13 @@ export interface WebRichInputProps {
   onBlur?: () => void;
 }
 
+/** Phones and tablets, whose on-screen keyboards have no Shift+Return for a newline. */
+export function isTouchWeb(): boolean {
+  return (
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches)
+  );
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -258,6 +265,10 @@ export const WebRichInput = forwardRef<WebRichInputHandle, WebRichInputProps>(
     const editorRef = useRef<HTMLDivElement | null>(null);
     const lastHtmlRef = useRef<string>('');
     const isComposingRef = useRef(false);
+    const latestRef = useRef({ doc, selection, onKeyPress, onPlainTextChange });
+    useLayoutEffect(() => {
+      latestRef.current = { doc, selection, onKeyPress, onPlainTextChange };
+    });
 
     useImperativeHandle(
       ref,
@@ -315,6 +326,31 @@ export const WebRichInput = forwardRef<WebRichInputHandle, WebRichInputProps>(
       }
     }, [onSelectionChange]);
 
+    /** Offers a key to the composer. An Enter it does not consume becomes a plain newline. */
+    const pressKey = useCallback((key: string, shiftKey: boolean, preventDefault: () => void) => {
+      const el = editorRef.current;
+      if (!el) return;
+      const latest = latestRef.current;
+      let prevented = false;
+      latest.onKeyPress({
+        nativeEvent: { key, shiftKey },
+        preventDefault: () => {
+          prevented = true;
+          preventDefault();
+        },
+      });
+      // Shift+Enter, or Return on touch, inserts a clean plain newline inside our RichDoc model.
+      if (prevented || key !== 'Enter') return;
+      preventDefault();
+      const { text } = latest.doc;
+      const sel = getDomSelectionOffsets(el) ?? latest.selection;
+      const pos = sel.start + 1;
+      latest.onPlainTextChange(`${text.slice(0, sel.start)}\n${text.slice(sel.end)}`, {
+        start: pos,
+        end: pos,
+      });
+    }, []);
+
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLDivElement>) => {
         if ((e.metaKey || e.ctrlKey) && !e.altKey) {
@@ -336,32 +372,25 @@ export const WebRichInput = forwardRef<WebRichInputHandle, WebRichInputProps>(
           }
         }
 
-        // While an IME is composing, Enter confirms the word: it must not send or break the line.
-        if (e.key === 'Enter' && isComposingRef.current) return;
-
-        let prevented = false;
-        onKeyPress({
-          nativeEvent: { key: e.key, shiftKey: e.shiftKey },
-          preventDefault: () => {
-            prevented = true;
-            e.preventDefault();
-          },
-        });
-        if (prevented) return;
-
-        // Enter the composer did not consume (Shift+Enter, or Return on touch) inserts a clean
-        // plain newline inside our RichDoc model.
         if (e.key === 'Enter') {
-          e.preventDefault();
-          const el = editorRef.current;
-          if (!el) return;
-          const sel = getDomSelectionOffsets(el) ?? selection;
-          const next = `${doc.text.slice(0, sel.start)}\n${doc.text.slice(sel.end)}`;
-          const pos = sel.start + 1;
-          onPlainTextChange(next, { start: pos, end: pos });
+          // 229 marks a key the IME used itself, here to confirm the word.
+          if (e.keyCode === 229) return;
+          if (isComposingRef.current) {
+            e.preventDefault();
+            // Touch keyboards keep the current word composing while you type, so their Return is a
+            // real one: take the word in, then act once the composer has rendered with it.
+            if (isTouchWeb()) {
+              const { shiftKey } = e;
+              isComposingRef.current = false;
+              handleInput();
+              setTimeout(() => pressKey('Enter', shiftKey, () => {}), 0);
+            }
+            return;
+          }
         }
+        pressKey(e.key, e.shiftKey, () => e.preventDefault());
       },
-      [doc.text, onKeyPress, onPlainTextChange, onShortcutFormat, selection],
+      [handleInput, onShortcutFormat, pressKey],
     );
 
     const handlePaste = useCallback(

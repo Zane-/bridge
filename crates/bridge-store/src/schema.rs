@@ -240,6 +240,12 @@ CREATE TABLE IF NOT EXISTS delegated_branches (
     PRIMARY KEY (project_slug, branch)
 );
 
+CREATE TABLE IF NOT EXISTS delegated_scopes (
+    project_slug TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    PRIMARY KEY (project_slug, scope_key)
+);
+
 CREATE TABLE IF NOT EXISTS delegated_reviews (
     item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
     head_sha TEXT NOT NULL,

@@ -1068,6 +1068,7 @@ export type TurnReason =
   | 'agent'
   | 'pr_updated'
   | 'changes_requested'
+  | 'conflicts'
   | 'verification_failed'
   | 'verification_passed'
   | 'unblocked'

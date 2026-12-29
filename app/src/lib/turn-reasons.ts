@@ -6,6 +6,7 @@ const LABELS: Record<TurnReason, string> = {
   agent: 'Other agents',
   pr_updated: 'PR updates',
   changes_requested: 'Changes requested',
+  conflicts: 'PR conflicts',
   verification_failed: 'Failed verification',
   verification_passed: 'Passed verification',
   unblocked: 'Unblocked tasks',

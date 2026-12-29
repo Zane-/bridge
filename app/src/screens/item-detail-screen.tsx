@@ -127,6 +127,9 @@ function severityTone(sev: FindingSeverity): BadgeTone {
   return 'muted';
 }
 
+/** The API client returns null for a response that was cut off part way. */
+const INCOMPLETE_RESPONSE = 'The hub sent an incomplete response.';
+
 function LoadErrorNotice({
   title,
   message,
@@ -388,16 +391,19 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     if (itemRes.status === 'rejected') {
       setLoadFailure(classifyItemLoadError(itemRes.reason));
     } else if (!itemRes.value) {
-      // The API client returns null for a response cut off part way.
-      setLoadFailure({ kind: 'error', message: 'The hub sent an incomplete response.' });
+      setLoadFailure({ kind: 'error', message: INCOMPLETE_RESPONSE });
     } else {
       setFetchedItem(itemRes.value);
       setLoadFailure(null);
     }
-    if (reviewsRes.status === 'fulfilled') setFetchedReviews(reviewsRes.value);
-    if (msgsRes.status === 'fulfilled') setFetchedMessages(msgsRes.value);
-    const threadFailure = [reviewsRes, msgsRes].find((res) => res.status === 'rejected');
-    setThreadLoadError(threadFailure ? describeLoadError(threadFailure.reason) : null);
+    let threadError: string | null = null;
+    if (reviewsRes.status === 'rejected') threadError = describeLoadError(reviewsRes.reason);
+    else if (reviewsRes.value) setFetchedReviews(reviewsRes.value);
+    else threadError = INCOMPLETE_RESPONSE;
+    if (msgsRes.status === 'rejected') threadError ??= describeLoadError(msgsRes.reason);
+    else if (msgsRes.value) setFetchedMessages(msgsRes.value);
+    else threadError ??= INCOMPLETE_RESPONSE;
+    setThreadLoadError(threadError);
     setLoading(false);
   }, [api, itemId]);
 

@@ -1,6 +1,7 @@
 //! Core domain types shared across Bridge crates.
 
 mod enums;
+mod findings;
 mod models;
 
 pub use enums::{
@@ -8,6 +9,7 @@ pub use enums::{
     DISPATCHED_SESSION_HEADER, DispatchRunState, FindingSeverity, ItemKind, ItemStatus, MemberRole,
     MessageSource, PermissionProfile, PrMergeMethod, Priority, ReviewVerdict, SessionState,
 };
+pub use findings::{FindingState, FindingUpdate, MAX_FINDING_NOTE_CHARS};
 pub use models::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, ApprovalOption,
     ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest, AttachmentMeta, ChatSearchHit,

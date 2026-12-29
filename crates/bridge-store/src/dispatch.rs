@@ -1455,6 +1455,8 @@ fn overtaken(conn: &Connection, route_id: &str, run_id: &str) -> BridgeResult<bo
     Ok(latest != run_id)
 }
 
+/// Records where a claimed run will work, which the dispatcher knows once it has prepared the
+/// worktree. Refused once the run has started: whether its work may auto-merge depends on this.
 pub(crate) fn update_dispatch_run_workspace(
     conn: &mut Connection,
     input: &UpdateDispatchRunWorkspace,
@@ -1477,6 +1479,13 @@ pub(crate) fn update_dispatch_run_workspace(
         && !existing_run.agent_id.eq_ignore_ascii_case(expected)
     {
         return Err(BridgeError::Forbidden);
+    }
+
+    if existing_run.state != DispatchRunState::Claimed {
+        return Err(BridgeError::Conflict(format!(
+            "dispatch run '{run_id}' is {}; its workspace is fixed once it starts",
+            existing_run.state
+        )));
     }
 
     if input.permission_profile == PermissionProfile::WorktreeEdit
@@ -1525,6 +1534,12 @@ pub(crate) fn update_dispatch_run_workspace(
         params![input.permission_profile.as_str(), worktree_branch, run_id],
     )
     .map_err(|err| map_sqlite_err("update dispatch_run workspace", &err))?;
+    crate::delegation::note_run_branches(
+        &tx,
+        &existing_run,
+        input.permission_profile,
+        worktree_branch.as_deref(),
+    )?;
 
     tx.execute(
         "UPDATE session_routes
@@ -1558,6 +1573,13 @@ pub(crate) fn complete_dispatch_run(
     input: &CompleteDispatchRun,
 ) -> BridgeResult<(DispatchRun, SessionRoute, Vec<RunEvent>)> {
     let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
+    // Anything else would reopen the run.
+    if !input.run_state.is_terminal() {
+        return Err(BridgeError::InvalidInput(format!(
+            "a run can't complete as '{}'",
+            input.run_state
+        )));
+    }
     let now = now_rfc3339();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1614,6 +1636,14 @@ pub(crate) fn complete_dispatch_run(
         ],
     )
     .map_err(|err| map_sqlite_err("update dispatch_run completion", &err))?;
+    if final_branch.is_some() {
+        crate::delegation::note_run_branches(
+            &tx,
+            &existing_run,
+            existing_run.permission_profile,
+            final_branch.as_deref(),
+        )?;
+    }
     let events = crate::runs::record_completion_events(
         &tx,
         &run_id,

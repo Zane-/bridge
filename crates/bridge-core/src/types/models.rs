@@ -9,6 +9,7 @@ use super::enums::{
     AgentRole, ApprovalKind, ApprovalState, DispatchRunState, FindingSeverity, ItemKind,
     ItemStatus, MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
 };
+use super::findings::FindingUpdate;
 use crate::auth::redact_webhook_url;
 use crate::model_catalog::AgentPhaseModelOverrides;
 
@@ -512,6 +513,9 @@ pub struct ReviewRecord {
     /// Individual structured findings.
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
+    /// Progress on `findings`, at most one per finding. A finding without one is open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_updates: Vec<FindingUpdate>,
     /// Optional URL of a mirrored GitHub review/comment.
     #[serde(default)]
     pub github_comment_url: Option<String>,

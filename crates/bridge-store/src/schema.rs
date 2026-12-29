@@ -100,6 +100,16 @@ CREATE INDEX IF NOT EXISTS idx_reviews_item_created
 CREATE INDEX IF NOT EXISTS idx_reviews_item_sha_verdict
     ON reviews (item_id, head_sha, verdict);
 
+CREATE TABLE IF NOT EXISTS review_finding_updates (
+    review_id TEXT NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+    finding_index INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    note TEXT,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (review_id, finding_index)
+);
+
 CREATE TABLE IF NOT EXISTS resource_locks (
     project_slug TEXT NOT NULL,
     resource TEXT NOT NULL,

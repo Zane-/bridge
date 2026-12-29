@@ -119,6 +119,10 @@ pub struct ReviewSummary {
     /// Most recent eligible cross-model reviewed SHA (helps surface head-drift when `!= head_sha`).
     #[serde(default)]
     pub last_reviewed_sha: Option<String>,
+    /// Findings nobody has marked fixed or dismissed, across every review of the item. A new head
+    /// does not close them. Shown for information: it never holds the merge gate.
+    #[serde(default)]
+    pub open_findings: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,6 +682,7 @@ pub fn compute_review_summary_with_dependency_state(
         gate_blockers,
         next_actor,
         last_reviewed_sha,
+        open_findings: reviews.iter().map(ReviewRecord::open_findings).sum(),
     }
 }
 
@@ -739,6 +744,7 @@ mod tests {
             verdict,
             summary: "Summary".to_string(),
             findings: vec![],
+            finding_updates: Vec::new(),
             github_comment_url: None,
             from_github_sync: false,
             created_at: created_at.to_string(),
@@ -1128,6 +1134,46 @@ mod tests {
         );
         assert_eq!(drifted.next_actor.as_deref(), Some("Neon"));
         assert!(drifted.gate_blockers.iter().any(|b| b.contains("99998888")));
+    }
+
+    #[test]
+    fn open_findings_count_across_heads_and_never_hold_the_gate() {
+        use bridge_core::{FindingSeverity, FindingState, FindingUpdate, ReviewFinding};
+
+        let finding = ReviewFinding {
+            severity: FindingSeverity::Low,
+            file_line: "a.rs:1".to_string(),
+            summary: "Nit".to_string(),
+            trace: None,
+            fix: None,
+        };
+        let pr = sample_pr("opus-mac", "claude-opus-5-6", ItemStatus::Approved);
+        let review = |id: &str, sha: &str, verdict, at: &str| ReviewRecord {
+            findings: vec![finding.clone(), finding.clone()],
+            ..sample_review(id, "neon-mac", "gemini-3-pro", sha, verdict, at)
+        };
+        let mut old = review(
+            "r1",
+            "0000000000000000",
+            ReviewVerdict::ChangesRequested,
+            "2026-12-25T20:30:00Z",
+        );
+        old.finding_updates.push(FindingUpdate {
+            index: 0,
+            state: FindingState::Fixed,
+            note: None,
+            updated_by: "opus-mac".to_string(),
+            updated_at: "2026-12-25T20:40:00Z".to_string(),
+        });
+        let current = review(
+            "r2",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-25T21:00:00Z",
+        );
+        let summary = compute_review_summary(&pr, &[old, current]);
+        assert_eq!(summary.open_findings, 3);
+        assert!(summary.merge_gate_passed);
     }
 
     #[test]

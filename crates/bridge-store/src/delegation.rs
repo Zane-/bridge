@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    ActingSession, BridgeError, BridgeResult, DelegationGrant, HUB_OWNER_GRANTEE, MemberWorkGrant,
-    Origin, now_rfc3339,
+    ActingSession, BridgeError, BridgeResult, DelegationGrant, DispatchRun, HUB_OWNER_GRANTEE,
+    MemberWorkGrant, Origin, PermissionProfile, now_rfc3339,
 };
 use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 
@@ -141,11 +141,34 @@ pub(crate) fn note_branch(
     session: &ActingSession,
 ) -> BridgeResult<()> {
     if for_others(conn, session)? {
-        conn.execute(
-            "INSERT OR IGNORE INTO delegated_branches (project_slug, branch) VALUES (?1, ?2)",
-            params![project_slug, branch],
-        )
-        .map_err(|err| map_sqlite_err("record delegated branch", &err))?;
+        insert_branch(conn, project_slug, branch)?;
+    }
+    Ok(())
+}
+
+fn insert_branch(conn: &Connection, project_slug: &str, branch: &str) -> BridgeResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO delegated_branches (project_slug, branch) VALUES (?1, ?2)",
+        params![project_slug, branch],
+    )
+    .map_err(|err| map_sqlite_err("record delegated branch", &err))?;
+    Ok(())
+}
+
+/// Remembers the branches of an edit run that a member started, when a report replaces the one on
+/// its record. `run` is the record before the report, `profile` and `branch` what it now says.
+pub(crate) fn note_run_branches(
+    conn: &Connection,
+    run: &DispatchRun,
+    profile: PermissionProfile,
+    branch: Option<&str>,
+) -> BridgeResult<()> {
+    let edits = [run.permission_profile, profile].contains(&PermissionProfile::WorktreeEdit);
+    let for_member = (run.origin.as_ref()).is_some_and(|origin| !origin.member_ids.is_empty());
+    if edits && for_member {
+        for branch in run.worktree_branch.as_deref().into_iter().chain(branch) {
+            insert_branch(conn, &run.project_slug, branch)?;
+        }
     }
     Ok(())
 }
@@ -194,7 +217,8 @@ pub(crate) fn disqualified_approvers(
 /// Whether any of a PR's work was done for someone other than the hub owner.
 ///
 /// That is: a member's handle authored it, a session acting for others handled its branch, or an
-/// edit run a member started worked on that branch, the PR, one of its tasks or a task's parent.
+/// edit run a member started worked on that branch (now or before its record changed), the PR, one
+/// of its tasks or a task's parent.
 /// `head_branch` is
 /// the PR's live branch, so renaming the branch on a work item hides nothing. Without it the PR
 /// can't be checked, so it counts.

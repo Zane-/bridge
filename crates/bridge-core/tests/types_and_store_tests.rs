@@ -171,6 +171,7 @@ fn sample_review() -> ReviewRecord {
             trace: Some("call path".to_string()),
             fix: Some("minimal patch".to_string()),
         }],
+        finding_updates: Vec::new(),
         github_comment_url: Some(
             "https://github.com/org/bridge/pull/42#issuecomment-1".to_string(),
         ),

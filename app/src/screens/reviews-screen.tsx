@@ -32,6 +32,7 @@ import {
   NEEDS_OWNER_LABEL,
   reviewHeadSha,
 } from '@/lib/needs-you';
+import { openFindingsLabel } from '@/lib/review-findings';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -647,6 +648,9 @@ export function ReviewsScreen() {
                         icon="alert"
                         mono
                       />
+                    ) : null}
+                    {(summary.open_findings ?? 0) > 0 ? (
+                      <Badge label={openFindingsLabel(summary.open_findings ?? 0)} tone="warning" />
                     ) : null}
                     {summary.next_actor ? (
                       <Badge

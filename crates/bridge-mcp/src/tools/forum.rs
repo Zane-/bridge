@@ -83,7 +83,7 @@ pub(crate) fn forum_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "bridge_thread_update".to_string(),
-            description: "Update a forum thread's pin/lock state, tags, title, body, or category.".to_string(),
+            description: "Update a forum thread's pin/lock state, tags, title, body, or category. Only the author or an admin may change the title or body.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -312,10 +312,22 @@ struct ThreadUpdateArgs {
     archived: Option<bool>,
 }
 
-pub(crate) async fn handle_thread_update(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_thread_update(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ThreadUpdateArgs = parse_args(raw)?;
     let thread_id = require_non_empty("thread_id", &args.thread_id)?;
     let category = args.category.map(|c| c.trim().to_ascii_lowercase());
+
+    // The opening post is shown and quoted as the author's own words.
+    if args.title.is_some() || args.body.is_some() {
+        let existing = state.store.get_thread(&thread_id).await?;
+        if !caller.role.is_admin() && !existing.author_id.eq_ignore_ascii_case(&caller.agent_id) {
+            return Err(BridgeError::Forbidden);
+        }
+    }
 
     let updated = state
         .store

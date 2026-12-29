@@ -114,6 +114,7 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_release",
     "mcp__bridge__bridge_review_queue",
     "mcp__bridge__bridge_review_submit",
+    "mcp__bridge__bridge_finding_update",
     "mcp__bridge__bridge_lock_acquire",
     "mcp__bridge__bridge_lock_release",
     "mcp__bridge__bridge_attachment_upload",

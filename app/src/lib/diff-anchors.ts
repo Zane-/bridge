@@ -3,6 +3,7 @@ import type {
   DiffHunk,
   DiffLine,
   FindingSeverity,
+  FindingState,
   ReviewFinding,
   ReviewRecord,
   ReviewVerdict,
@@ -184,6 +185,7 @@ export interface AnchoredFinding {
   createdAt: string;
   isOldHead: boolean;
   finding: ReviewFinding;
+  state: FindingState;
   matchedPath: string | null;
   anchorLine: number | null;
 }
@@ -402,6 +404,7 @@ export function indexReviewFindingsOnDiff(
 
     for (let fIdx = 0; fIdx < review.findings.length; fIdx += 1) {
       const finding = review.findings[fIdx];
+      const state = review.finding_updates?.find((u) => u.index === fIdx)?.state ?? 'open';
       if (isOldHead) {
         oldHeadCount += 1;
         if (!includeOldHead) continue;
@@ -431,6 +434,7 @@ export function indexReviewFindingsOnDiff(
           createdAt: review.created_at,
           isOldHead,
           finding,
+          state,
           matchedPath: targetFile.path,
           anchorLine: lineMatch ? lineMatch.anchorLine : ref.startLine,
         };
@@ -473,6 +477,7 @@ export function indexReviewFindingsOnDiff(
           createdAt: review.created_at,
           isOldHead,
           finding,
+          state,
           matchedPath: null,
           anchorLine: null,
         });

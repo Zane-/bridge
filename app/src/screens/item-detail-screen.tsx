@@ -44,6 +44,7 @@ import {
   type DraftFindingItem,
   PrReviewComposer,
 } from '@/components/pr-review-composer';
+import { ReviewFindingCard } from '@/components/review-finding-card';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
 import {
@@ -84,6 +85,7 @@ import {
   type ItemLoadFailure,
 } from '@/lib/item-detail-load';
 import { readPref, writePref } from '@/lib/prefs-storage';
+import { countOpenFindings, newerReview, openFindingsLabel } from '@/lib/review-findings';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -91,7 +93,6 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import type {
   AcceptanceCriterion,
   ApprovalRequest,
-  FindingSeverity,
   ItemStatus,
   Message,
   Priority,
@@ -120,12 +121,6 @@ const ITEM_DETAIL_TABS: { key: ItemDetailTab; label: string }[] = [
   { key: 'discussion', label: 'Discussion' },
   { key: 'checks', label: 'Checks' },
 ];
-
-function severityTone(sev: FindingSeverity): BadgeTone {
-  if (sev === 'critical' || sev === 'high') return 'danger';
-  if (sev === 'medium') return 'warning';
-  return 'muted';
-}
 
 /** The API client returns null for a response that was cut off part way. */
 const INCOMPLETE_RESPONSE = 'The hub sent an incomplete response.';
@@ -505,9 +500,13 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     const cached = reviewsByItem[itemId] ?? [];
     const byId = new Map<string, ReviewRecord>();
     for (const r of fetchedReviews) byId.set(r.id, r);
-    for (const r of cached) byId.set(r.id, r);
+    for (const r of cached) byId.set(r.id, newerReview(byId.get(r.id), r));
     return Array.from(byId.values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
   }, [fetchedReviews, reviewsByItem, itemId]);
+
+  const handleFindingUpdated = useCallback((review: ReviewRecord) => {
+    setFetchedReviews((prev) => [review, ...prev.filter((r) => r.id !== review.id)]);
+  }, []);
 
   const agentMapById = useMemo(() => {
     const map = new Map<string, (typeof agents)[number]>();
@@ -555,6 +554,12 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   }, [itemApprovalIndex, itemMessages, loadApprovalById]);
 
   const summary = item ? reviewSummaries[item.id] : undefined;
+  // A hub from before findings were tracked leaves the count out and can't save a change.
+  const tracksFindings = !summary || summary.open_findings !== undefined;
+  const openFindings = useMemo(
+    () => (tracksFindings ? countOpenFindings(reviews) : 0),
+    [reviews, tracksFindings],
+  );
   const isPrItem = Boolean(
     item && (item.kind === 'pr' || item.pr_number != null || Boolean(item.head_sha)),
   );
@@ -2059,6 +2064,29 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                           <Icon name="chevron-right" size={12} color={colors.accent} />
                         </Pressable>
                       ) : null}
+                      {openFindings > 0 ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => handleSelectTab('discussion')}
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.warningSoft,
+                            borderWidth: 1,
+                            borderColor: colors.warningBorder,
+                            opacity: pressed ? 0.78 : 1,
+                          })}
+                        >
+                          <Text style={[typography.caption, { color: colors.warning, fontWeight: '600' }]}>
+                            {openFindingsLabel(openFindings)}
+                          </Text>
+                          <Icon name="chevron-right" size={12} color={colors.warning} />
+                        </Pressable>
+                      ) : null}
                       <Pressable
                         accessibilityRole="button"
                         onPress={() => handleSelectTab('checks')}
@@ -2512,33 +2540,14 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
 
                             {rev.findings.length > 0 ? (
                               <View style={{ gap: spacing.xs, marginTop: spacing.xs }}>
-                                {rev.findings.map((f, idx) => (
-                                  <View
+                                {rev.findings.map((_, idx) => (
+                                  <ReviewFindingCard
                                     key={`${rev.id}-f-${idx}`}
-                                    style={{
-                                      backgroundColor: colors.codeBg,
-                                      borderRadius: radius.sm,
-                                      borderWidth: 1,
-                                      borderColor: colors.borderSubtle,
-                                      padding: spacing.sm,
-                                      gap: 4,
-                                    }}
-                                  >
-                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
-                                      <Badge label={f.severity} tone={severityTone(f.severity)} />
-                                      <Text selectable style={[typography.mono, { color: colors.accent, fontSize: 12 }]}>
-                                        {f.file_line}
-                                      </Text>
-                                    </View>
-                                    <Text selectable style={[typography.subhead, { color: colors.text }]}>
-                                      {f.summary}
-                                    </Text>
-                                    {f.fix ? (
-                                      <Text selectable style={[typography.caption, { color: colors.textSecondary }]}>
-                                        {`Fix: ${f.fix}`}
-                                      </Text>
-                                    ) : null}
-                                  </View>
+                                    review={rev}
+                                    index={idx}
+                                    canUpdate={Boolean(tracksFindings && caller && caller.role !== 'read_only')}
+                                    onUpdated={handleFindingUpdated}
+                                  />
                                 ))}
                               </View>
                             ) : null}
@@ -2774,6 +2783,9 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       </Text>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
+                        {openFindings > 0 ? (
+                          <Badge label={openFindingsLabel(openFindings)} tone="warning" />
+                        ) : null}
                         {summary.next_actor ? (
                           <Badge
                             label={summary.merge_gate_passed ? 'Gate passed' : `Next: ${summary.next_actor}`}

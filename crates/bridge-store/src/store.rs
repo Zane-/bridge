@@ -24,7 +24,7 @@ use bridge_core::{
     ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
     SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar,
     SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
     UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
     WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339,
     now_utc, rfc3339_after_secs_from,
@@ -36,10 +36,10 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::{
-    approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, goal_checkins,
-    goals, invites, items, locks, members, messages, milestones, notifications, origin, profiles,
-    projects, releases, reviews, runs, schema, search, skills, task_sync, threads, tokens,
-    verifications, work_queue,
+    approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, findings,
+    goal_checkins, goals, invites, items, locks, members, messages, milestones, notifications,
+    origin, profiles, projects, releases, reviews, runs, schema, search, skills, task_sync,
+    threads, tokens, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -693,6 +693,16 @@ impl BridgeStore for SqliteStore {
 
     async fn list_all_reviews(&self) -> BridgeResult<Vec<ReviewRecord>> {
         self.with_conn(|conn| reviews::list_all_reviews(conn)).await
+    }
+
+    async fn update_finding(&self, input: UpdateFinding) -> BridgeResult<ReviewRecord> {
+        let (review, changed_item) = self
+            .with_conn(move |conn| findings::update_finding(conn, &input))
+            .await?;
+        if let Some(item) = changed_item {
+            self.emit(HubEvent::ItemUpdated(item));
+        }
+        Ok(review)
     }
 
     async fn review_queue(&self, filter: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>> {

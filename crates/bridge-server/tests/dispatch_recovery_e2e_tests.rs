@@ -317,6 +317,17 @@ async fn a_crashed_turn_is_retried_as_the_same_run_until_it_succeeds() -> Result
     assert_ne!(calls[1].1, calls[2].1);
     assert!(!rig.prompt(1).contains("[RETRY]"));
     assert_eq!(rig.prompt(3).matches("[RETRY]").count(), 1);
+    let (events, _) = rig
+        .server
+        .store
+        .list_run_events(&runs[0].id, 0, 100)
+        .await?;
+    let events = serde_json::to_string(&events)?;
+    assert!(
+        events.contains("Attempt 1 of 3 failed, trying again in 0s"),
+        "{events}"
+    );
+    assert!(events.contains("Starting attempt 3 of 3."), "{events}");
     let route = rig.route().await?;
     assert_eq!(route.state, SessionState::Idle);
     assert_eq!(route.session_id, calls[2].1);

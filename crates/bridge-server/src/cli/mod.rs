@@ -1,6 +1,7 @@
 //! Clap CLI definitions and subcommand dispatch for the `bridge` binary.
 
 mod commands;
+mod doctor;
 pub(crate) mod serve;
 
 use std::path::{Path, PathBuf};
@@ -155,7 +156,8 @@ pub enum Commands {
     SyncGithub(SyncGitHubArgs),
     /// Print copy-pasteable MCP and remote tunnel configuration snippets.
     ConfigSnippet(ConfigSnippetArgs),
-    /// Run diagnostics against SQLite storage, tokens, projects, `gh`, and bridge env vars.
+    /// Check that agents will run unattended: hub, dispatcher, config, folders, sign-ins and push.
+    /// Exits non-zero, with a reason for each failure.
     Doctor(DoctorArgs),
     /// Run the Auto-Routing Session Dispatcher daemon (ships disabled until opted in).
     Dispatch(DispatchArgs),
@@ -374,6 +376,15 @@ pub struct DoctorArgs {
     /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
     #[arg(long)]
     pub db: Option<PathBuf>,
+    /// Dispatcher config to check (default `~/.local/share/bridge/dispatch.toml`).
+    #[arg(long)]
+    pub dispatch_config: Option<PathBuf>,
+    /// Hub base URL (default: the config's `hub_url`, then env `BRIDGE_HUB_URL`).
+    #[arg(long)]
+    pub hub: Option<String>,
+    /// You run `bridge dispatch` yourself, so the hub's built-in dispatcher may be off.
+    #[arg(long)]
+    pub external_dispatcher: bool,
     /// Discord bot token environment variable name to check for presence (falls back to `DISCORD_BOT_TOKEN`).
     #[arg(long, default_value = CLI_DEFAULT_DISCORD_TOKEN_ENV)]
     pub discord_token_env: String,
@@ -428,7 +439,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             commands::run_config_snippet(&args);
             Ok(())
         }
-        Commands::Doctor(args) => commands::run_doctor(args).await,
+        Commands::Doctor(args) => doctor::run_doctor(args).await,
         Commands::Dispatch(args) => commands::run_dispatch(args).await,
     }
 }

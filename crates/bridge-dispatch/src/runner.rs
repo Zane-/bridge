@@ -2340,6 +2340,7 @@ async fn execute_single_trigger(
     };
     let first_prompt = turn_req.prompt.clone();
     let mut delays = hold.retry_delays.iter();
+    let attempts = hold.retry_delays.len() + 1;
     let mut attempt = 1;
     let mut changed_session = false;
     let (driver_res, streamed_lines) = loop {
@@ -2364,10 +2365,11 @@ async fn execute_single_trigger(
         let note = [RunEventInput {
             ts: None,
             data: RunEventData::Error {
+                // Only the first line of an error is kept.
                 message: format!(
-                    "{err}. Trying again in {}s (attempt {attempt} of {}).",
-                    delay.as_secs(),
-                    hold.retry_delays.len() + 1
+                    "Attempt {} of {attempts} failed, trying again in {}s: {err}",
+                    attempt - 1,
+                    delay.as_secs()
                 ),
             },
         }];
@@ -2398,6 +2400,16 @@ async fn execute_single_trigger(
         }
         let ended = if timed_out { "timed out" } else { "failed" };
         turn_req.prompt = retry_prompt(&first_prompt, ended);
+        // Also tells whoever watches for overdue turns that this one has a fresh time limit.
+        let again = [RunEventInput {
+            ts: None,
+            data: RunEventData::Text {
+                text: format!("Starting attempt {attempt} of {attempts}."),
+            },
+        }];
+        if let Err(err) = agent.client.append_run_events(&run.id, &again).await {
+            debug!(run_id = %run.id, error = %err, "failed to record attempt event");
+        }
     };
 
     // 9. Complete the dispatch run and update server-owned session state atomically.

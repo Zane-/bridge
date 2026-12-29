@@ -901,7 +901,14 @@ impl AgentDriver for ClaudeDriver {
             .session_id
             .or_else(|| (!req.session_id.trim().is_empty()).then(|| req.session_id.clone()));
         let usage = parsed.usage.and_then(|usage| {
-            let scope = claude_cost_scope(&raw, req.resume_existing);
+            // `--fork-session` copies the old session's total into a session the hub never saw.
+            let forked =
+                req.resume_existing && confirmed_sid.as_deref() != Some(req.session_id.trim());
+            let scope = if forked {
+                ClaudeCostScope::Unknown
+            } else {
+                claude_cost_scope(&raw, req.resume_existing)
+            };
             scope_claude_cost(usage, scope, confirmed_sid.as_deref())
         });
         Ok(DriverTurnOutput {
@@ -926,7 +933,7 @@ enum ClaudeCostScope {
     FirstOfSession,
     /// Every turn of the session so far.
     Session,
-    /// A resumed turn from a CLI that did not say which version it is.
+    /// A resumed turn from a CLI that did not say which version it is, or a forked session.
     Unknown,
 }
 
@@ -969,6 +976,7 @@ fn scope_claude_cost(
         ClaudeCostScope::Turn | ClaudeCostScope::FirstOfSession
     ) {
         usage.cost_usd = reported;
+        usage.cost_is_per_turn = reported.is_some();
     }
     if matches!(
         scope,
@@ -1402,6 +1410,7 @@ impl AgentDriver for MockDriver {
                 output_tokens: Some(30),
                 cache_read_tokens: None,
                 cost_usd: Some(UsdCost::from_usd(0.001)),
+                cost_is_per_turn: true,
                 session_cost: None,
             }),
         })
@@ -1470,6 +1479,7 @@ pub fn usage_from_result(val: &Value) -> Option<RunUsage> {
         output_tokens: tokens("output_tokens"),
         cache_read_tokens: tokens("cache_read_input_tokens"),
         cost_usd: cost,
+        cost_is_per_turn: false,
         session_cost: None,
     };
     (out != RunUsage::default()).then_some(out)
@@ -2096,6 +2106,17 @@ mod claude_cost_tests {
 
     /// Runs one turn against a fake `claude` that prints `init`, `filler` bytes and a result.
     async fn turn(version: Option<&str>, resumed: bool, cost: &str, filler: usize) -> RunUsage {
+        turn_in("s1", version, resumed, cost, filler).await
+    }
+
+    /// [`turn`] on session `sid`; the fake CLI always reports session `s1`.
+    async fn turn_in(
+        sid: &str,
+        version: Option<&str>,
+        resumed: bool,
+        cost: &str,
+        filler: usize,
+    ) -> RunUsage {
         let dir = std::env::temp_dir().join(format!("bridge-cost-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let init = version.map_or_else(String::new, |v| {
@@ -2121,7 +2142,7 @@ mod claude_cost_tests {
             allow_approval_gated_merge: false,
             hub_url: "http://127.0.0.1:9".to_string(),
             bridge_token: "t".to_string(),
-            session_id: "s1".to_string(),
+            session_id: sid.to_string(),
             resume_existing: resumed,
             prompt: "hi".to_string(),
             timeout_secs: 60,
@@ -2157,9 +2178,16 @@ mod claude_cost_tests {
         ] {
             let usage = turn(version, resumed, "0.25", 0).await;
             assert_eq!(usage.cost_usd, own, "{version:?} resumed={resumed}");
+            assert_eq!(usage.cost_is_per_turn, own.is_some());
             assert_eq!(usage.session_cost, session, "{version:?} resumed={resumed}");
             assert_eq!(usage.input_tokens, Some(7));
         }
+    }
+
+    #[tokio::test]
+    async fn a_forked_session_reports_no_cost() {
+        let usage = turn_in("original", Some("2.1.358"), true, "0.25", 0).await;
+        assert_eq!((usage.cost_usd, usage.session_cost), (None, None));
     }
 
     #[tokio::test]

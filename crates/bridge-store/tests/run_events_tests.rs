@@ -69,6 +69,24 @@ async fn run_events_stop_at_the_cap_with_one_truncation_marker() {
         RunEventData::State { reason: Some(r), .. } if r == EVENTS_TRUNCATED_REASON
     ));
 
+    // Usage still reaches the run once its log is full.
+    let usage = RunEventInput {
+        ts: None,
+        data: RunEventData::Usage(RunUsage {
+            input_tokens: Some(12),
+            cost_usd: Some(UsdCost::from_usd(5.0)),
+            cost_is_per_turn: true,
+            ..RunUsage::default()
+        }),
+    };
+    let (run, stored) = store
+        .append_run_events(&run.id, vec![usage], None)
+        .await
+        .unwrap();
+    assert_eq!(stored, []);
+    assert_eq!(run.input_tokens, Some(12));
+    assert_eq!(run.cost_usd, Some(UsdCost::from_usd(5.0)));
+
     // Oversized batches are refused outright.
     let mut too_big = batch();
     too_big.push(too_big[0].clone());
@@ -212,6 +230,46 @@ async fn costs_stored_before_turns_were_split_are_not_reported() {
     )
     .await;
     assert_eq!(next.cost_usd, None);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_claude_cost_from_an_older_dispatcher_is_not_taken_as_per_turn() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    for (seq, usd) in [(1, 0.10), (2, 0.20), (3, 0.30)] {
+        let usage: RunUsage =
+            serde_json::from_value(serde_json::json!({ "input_tokens": 9, "cost_usd": usd }))
+                .unwrap();
+        let run = finish_turn(&store, seq, DispatchRunState::Succeeded, Some(usage)).await;
+        assert_eq!((run.cost_usd, run.input_tokens), (None, Some(9)));
+    }
+    let stats = store
+        .agent_run_stats("opus-mac", "2020-01-01T00:00:00Z", 7)
+        .await
+        .unwrap();
+    assert_eq!((stats.runs, stats.cost_reported_runs), (3, 0));
+}
+
+#[tokio::test]
+async fn a_previous_run_that_ended_after_this_one_began_is_no_baseline() {
+    let dir = std::env::temp_dir().join(format!("bridge-cost-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bridge.db");
+    let store = SqliteStore::open(&path).expect("open store");
+    let done = DispatchRunState::Succeeded;
+    let first = finish_turn(&store, 1, done, Some(session_total("a", 1.30))).await;
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE dispatch_runs SET finished_at = '2999-01-01T00:00:00Z' WHERE id = ?1",
+            [&first.id],
+        )
+        .unwrap();
+    let overlapped = finish_turn(&store, 2, done, Some(session_total("a", 1.50))).await;
+    assert_eq!(overlapped.cost_usd, None);
+    let next = finish_turn(&store, 3, done, Some(session_total("a", 1.75))).await;
+    assert_eq!(cents(&next), Some(25));
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }

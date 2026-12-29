@@ -91,6 +91,10 @@ pub struct RunUsage {
     /// This run's own cost in US dollars (an API-equivalent estimate, not a bill).
     #[serde(default)]
     pub cost_usd: Option<UsdCost>,
+    /// Set by drivers that made sure `cost_usd` covers this run only. The hub ignores a Claude
+    /// cost without it, because older dispatchers send the session's total there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_is_per_turn: bool,
     /// Session running total, when that is what the CLI reports. Never stored on events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_cost: Option<SessionCost>,
@@ -245,6 +249,7 @@ impl RunEventData {
                 output_tokens: usage.output_tokens.map(|n| n.max(0)),
                 cache_read_tokens: usage.cache_read_tokens.map(|n| n.max(0)),
                 cost_usd: usage.cost_usd.map(|c| UsdCost(c.0.max(0))),
+                cost_is_per_turn: usage.cost_is_per_turn,
                 session_cost: usage.session_cost.map(|s| SessionCost {
                     session_id: bound(&s.session_id, MAX_ID_CHARS),
                     total_usd: UsdCost(s.total_usd.0.max(0)),
@@ -334,6 +339,9 @@ pub struct AgentActivity {
     pub failed: u64,
     /// Total reported cost.
     pub cost_usd: UsdCost,
+    /// How many turns `cost_usd` covers; the others did not report a cost.
+    #[serde(default)]
+    pub cost_reported_turns: u64,
     /// Error of the latest failed turn that recorded one.
     pub last_error: Option<String>,
 }
@@ -679,6 +687,7 @@ mod tests {
                 output_tokens: Some(5),
                 cache_read_tokens: None,
                 cost_usd: Some(UsdCost::from_usd(0.0421)),
+                cost_is_per_turn: true,
                 session_cost: None,
             }),
         };

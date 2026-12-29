@@ -185,6 +185,23 @@ pub(crate) fn sign_in_handles(conn: &Connection) -> BridgeResult<Vec<String>> {
         .map_err(|err| map_sqlite_err("list sign-in handles", &err))
 }
 
+/// Lowercase handles that anyone has signed in with as a member, removed members included. For
+/// describing past activity only: it says nothing about who has access now.
+pub(crate) fn sign_in_handles_ever(conn: &Connection) -> BridgeResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT LOWER(t.agent_id) FROM project_invites i
+             JOIN api_tokens t ON t.id = (
+                 SELECT first.id FROM api_tokens first WHERE first.member_id = i.redeemed_member_id
+                 ORDER BY first.rowid LIMIT 1
+             )",
+        )
+        .map_err(|err| map_sqlite_err("prepare sign_in_handles_ever", &err))?;
+    stmt.query_map([], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list past sign-in handles", &err))
+}
+
 /// The sign-in handles of the people `owner_id` lets hand work to their agents, on any project.
 /// A grant that a Viewer demotion has suspended doesn't count.
 pub(crate) fn work_grantee_handles(conn: &Connection, owner_id: &str) -> BridgeResult<Vec<String>> {

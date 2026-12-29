@@ -5,6 +5,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::skill::{MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_PROJECT, SkillMode};
+use crate::turn_reason::TurnReasonStats;
 use crate::types::DispatchRunState;
 
 /// Hard cap on stored events per run. Past this a single `events_truncated` marker is kept.
@@ -379,6 +380,10 @@ pub struct AgentRunStats {
     pub output_tokens: i64,
     /// Median duration of finished runs in milliseconds.
     pub p50_duration_ms: Option<i64>,
+    /// `runs` and their cost split by what started them, most turns first. A turn that answers
+    /// several messages counts once, under the newest.
+    #[serde(default)]
+    pub by_reason: Vec<TurnReasonStats>,
 }
 
 /// Ratio in `0.0..=1.0`, stored as parts-per-million so the stats struct stays `Eq`.

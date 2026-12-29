@@ -2041,7 +2041,9 @@ fn build_pr_update_patch(
     if sha_changed {
         patch.head_sha = new_sha.map(str::to_string);
     }
-    if checks_status.is_some() && existing.checks_status != checks_status {
+    // On a new head, send the verdict even when it matches the old one: the store would otherwise
+    // mark the item pending.
+    if checks_status.is_some() && (sha_changed || existing.checks_status != checks_status) {
         patch.checks_status = checks_status;
     }
     if existing.is_draft != pr.is_draft {

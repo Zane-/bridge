@@ -12,9 +12,9 @@ use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
     DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
     MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, PermissionProfile, Project, RunEventData,
-    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator,
-    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
-    select_skills_for_mode,
+    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
+    THREAD_OP_EXTERNAL_REF_PREFIX, TypingIndicator, UpdateDispatchRunWorkspace,
+    WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc, select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -48,7 +48,7 @@ mod shutdown;
 
 use completion::{Start, record_start, report_completion};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
-use shutdown::{DEFAULT_DRAIN_GRACE, stop_signal};
+use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
 pub(crate) use shutdown::{Stop, reached};
 
 /// Runtime options controlling [`DispatcherRunner`].
@@ -951,9 +951,13 @@ impl DispatcherRunner {
         if let Some(seq) = explicit_since {
             return Ok(seq);
         }
-        if let Ok(hub_snap) = self.hub.get_dispatch_status(None).await
-            && let Some(saved) = hub_snap.control.cursor_seq
-        {
+        // Without an answer there may be one, and starting from the head would skip messages.
+        let hub_snap = keep_asking("read the dispatch cursor", || {
+            self.hub.get_dispatch_status(None)
+        })
+        .await
+        .context("the hub did not say where to start")?;
+        if let Some(saved) = hub_snap.control.cursor_seq {
             return Ok(saved);
         }
         // First-ever run on a DB with no saved cursor: start from current head so historical chat
@@ -2867,6 +2871,15 @@ pub enum AgentMessageProgress {
     Replied,
 }
 
+/// Whether a message under an agent's name was not written by it: the hub adds a thread's opening
+/// post for its author when somebody sends the thread to an agent.
+fn is_automatic(message: &Message) -> bool {
+    message
+        .external_ref
+        .as_deref()
+        .is_some_and(|r| r.starts_with(THREAD_OP_EXTERNAL_REF_PREFIX))
+}
+
 /// Classifies whether `agent_id` has acknowledged or replied to `trigger_seq` in `msgs`.
 #[must_use]
 pub fn classify_agent_message_progress(
@@ -2874,10 +2887,9 @@ pub fn classify_agent_message_progress(
     trigger_seq: i64,
     agent_id: &str,
 ) -> AgentMessageProgress {
-    if msgs
-        .iter()
-        .any(|m| m.seq > trigger_seq && m.author_id.eq_ignore_ascii_case(agent_id))
-    {
+    if msgs.iter().any(|m| {
+        m.seq > trigger_seq && m.author_id.eq_ignore_ascii_case(agent_id) && !is_automatic(m)
+    }) {
         return AgentMessageProgress::Replied;
     }
     if msgs

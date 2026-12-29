@@ -1423,7 +1423,13 @@ fn typing_heartbeat_progress_and_custom_status_preservation() {
         vec![],
     );
     assert_eq!(
-        classify_agent_message_progress(&[trigger, reply], 415, "opus-mac"),
+        classify_agent_message_progress(&[trigger.clone(), reply.clone()], 415, "opus-mac"),
+        AgentMessageProgress::Replied
+    );
+    let mut added_by_the_hub = reply;
+    added_by_the_hub.external_ref = Some("thread_op:t1".to_string());
+    assert_ne!(
+        classify_agent_message_progress(&[trigger, added_by_the_hub], 415, "opus-mac"),
         AgentMessageProgress::Replied
     );
 

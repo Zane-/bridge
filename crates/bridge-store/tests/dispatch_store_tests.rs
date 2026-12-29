@@ -599,7 +599,7 @@ async fn a_cut_off_turn_that_posted_is_not_claimed_again() {
         .expect("claim");
     store.post_message(post("reviews")).await.expect("post");
     let mut sent_to = post("general");
-    sent_to.external_ref = Some("sendto:1:x:y".to_string());
+    sent_to.external_ref = Some("thread_op:t1".to_string());
     store.post_message(sent_to).await.expect("post");
     store
         .retire_stale_dispatch_runs(None, None)

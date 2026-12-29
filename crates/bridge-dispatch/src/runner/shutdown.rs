@@ -19,13 +19,13 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(9);
 /// How long the last cursor update may take.
 const CURSOR_GRACE: Duration = Duration::from_secs(2);
 
-/// How often a start asks the hub about the turns the last stop cut off. Without the answers their
-/// messages would be taken for handled.
+/// How often a start asks the hub where the last dispatcher stopped and which turns it cut off.
+/// Without the answers their messages would be taken for handled.
 const STARTUP_TRIES: u32 = 3;
 const STARTUP_DELAY: Duration = Duration::from_secs(1);
 
 /// Asks the hub a few times before it goes on without an answer.
-async fn keep_asking<T, F: Future<Output = anyhow::Result<T>>>(
+pub(super) async fn keep_asking<T, F: Future<Output = anyhow::Result<T>>>(
     what: &str,
     ask: impl Fn() -> F,
 ) -> Option<T> {

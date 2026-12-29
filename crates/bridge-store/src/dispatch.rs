@@ -1247,10 +1247,10 @@ fn may_requeue(
             "SELECT EXISTS(
                  SELECT 1 FROM messages m
                  WHERE m.seq > ?2 AND LOWER(m.author_id) = LOWER(?1) AND m.created_at >= ?3
-                   -- The hub writes a send-to's opening post under the thread author's name.
-                   AND COALESCE(m.external_ref, '') NOT LIKE 'sendto:%'
                    -- The dispatcher's own note that the agent stopped answering other agents.
                    AND COALESCE(m.external_ref, '') NOT LIKE 'bounce-cap:%'
+                   -- The hub writes a send-to's opening post under the thread author's name.
+                   AND COALESCE(m.external_ref, '') NOT LIKE 'thread!_op:%' ESCAPE '!'
                    AND NOT EXISTS(
                        SELECT 1 FROM dispatch_runs own, dispatch_runs d
                        WHERE own.id = ?4 AND d.id != ?4 AND LOWER(d.agent_id) = LOWER(?1)

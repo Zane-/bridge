@@ -81,6 +81,7 @@ export function GoalsView({
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter>('all');
   const [mutating, setMutating] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmPauseId, setConfirmPauseId] = useState<string | null>(null);
   // Screen offset of the settings dropdown; null while it is closed.
   const [settingsTop, setSettingsTop] = useState<number | null>(null);
   const gearRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -266,6 +267,7 @@ export function GoalsView({
     evidenceReqRef.current += 1;
     setRefreshing(false);
     setSettingsTop(null);
+    setConfirmPauseId(null);
     if (!selectedGoalId) {
       setSelectedGoal(null);
       selectedGoalRef.current = null;
@@ -284,6 +286,12 @@ export function GoalsView({
     setConfirmDelete(false);
     void fetchDetail(selectedGoalId);
   }, [selectedGoalId, fetchDetail]);
+
+  // Someone else may pause while the question is open; asking again later must start fresh.
+  const selectedStatus = selectedGoal?.status;
+  useEffect(() => {
+    if (selectedStatus && selectedStatus !== 'active') setConfirmPauseId(null);
+  }, [selectedStatus]);
 
   const handleSelectEvidenceFilter = useCallback(
     (next: EvidenceFilter) => {
@@ -438,6 +446,7 @@ export function GoalsView({
         setSelectedGoal(updated);
         selectedGoalRef.current = updated;
       }
+      setConfirmPauseId(null);
       showToast(`Goal marked ${goalStatusLabel(nextStatus)}`, 'success');
     } catch (err) {
       if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
@@ -623,6 +632,7 @@ export function GoalsView({
       null;
 
     const canPause = canWrite && goal?.status === 'active';
+    const confirmingPause = canPause && confirmPauseId === goal?.id;
     const canActivate = isAdmin && goal && (goal.status === 'draft' || goal.status === 'paused' || goal.status === 'stalled');
     const canMarkMet = isAdmin && goal && (goal.status === 'active' || goal.status === 'paused' || goal.status === 'stalled');
     const canArchive = isAdmin && goal && goal.status !== 'archived';
@@ -817,12 +827,80 @@ export function GoalsView({
                 </Text>
               </View>
 
+              {confirmingPause ? (
+                <View
+                  style={{
+                    padding: spacing.md,
+                    gap: spacing.sm,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.warningBorder,
+                    backgroundColor: colors.warningSoft,
+                  }}
+                >
+                  <Text style={[typography.headline, { color: colors.text }]}>
+                    Pause this goal?
+                  </Text>
+                  <Text style={[typography.subhead, { color: colors.textSecondary }]}>
+                    {`No new check-ins start until it is resumed.${isAdmin ? '' : ' Only an admin can resume it.'}`}
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      justifyContent: 'flex-end',
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={mutating}
+                      onPress={() => setConfirmPauseId(null)}
+                      style={({ pressed }) => ({
+                        minHeight: MIN_TOUCH_TARGET,
+                        justifyContent: 'center',
+                        paddingHorizontal: spacing.lg,
+                        borderRadius: radius.md,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                        opacity: mutating ? 0.5 : 1,
+                      })}
+                    >
+                      <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                        Keep active
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={mutating}
+                      onPress={() => void handleStatusChange(goal, 'paused')}
+                      style={({ pressed }) => ({
+                        minHeight: MIN_TOUCH_TARGET,
+                        justifyContent: 'center',
+                        paddingHorizontal: spacing.lg,
+                        borderRadius: radius.md,
+                        backgroundColor: colors.accent,
+                        opacity: mutating ? 0.5 : pressed ? 0.85 : 1,
+                      })}
+                    >
+                      <Text
+                        style={[typography.subhead, { color: colors.onAccent, fontWeight: '600' }]}
+                      >
+                        Pause goal
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
+
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                {canPause ? (
+                {canPause && !confirmingPause ? (
                   <Pressable
                     accessibilityRole="button"
                     disabled={mutating}
-                    onPress={() => void handleStatusChange(goal, 'paused')}
+                    onPress={() => setConfirmPauseId(goal.id)}
                     style={({ pressed }) => ({
                       minHeight: 36,
                       paddingHorizontal: spacing.md,
@@ -1305,7 +1383,7 @@ export function GoalsView({
                               opacity: mutating ? 0.5 : pressed ? 0.78 : 1,
                             })}
                           >
-                            <Text style={[typography.caption, { color: '#fff', fontWeight: '700' }]}>
+                            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
                               Confirm Delete
                             </Text>
                           </Pressable>

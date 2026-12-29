@@ -3456,13 +3456,13 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                           {deletingItem ? (
                             <BridgeLoader
                               size="xs"
-                              color="#ffffff"
+                              color={colors.onAccent}
                               accessibilityLabel="Deleting task"
                             />
                           ) : (
-                            <Icon name="trash" size={13} color="#ffffff" />
+                            <Icon name="trash" size={13} color={colors.onAccent} />
                           )}
-                          <Text style={[typography.caption, { color: '#ffffff', fontWeight: '700' }]}>
+                          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
                             {deletingItem ? 'Deleting…' : 'Delete'}
                           </Text>
                         </Pressable>

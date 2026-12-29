@@ -425,8 +425,10 @@ export type MarkdownBlock =
   | { kind: 'list'; items: InlineRun[][] }
   | { kind: 'quote'; runs: InlineRun[] };
 
+// The path, query and fragment of an app link must not overlap: when each could also match the
+// next one's characters, an unclosed link took cubic time and froze the app.
 const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*)|\[[^\]\n]+\]\((?:\/api\/attachments\/[A-Za-z0-9-]{8,64}|bridge:\/\/[^)\s]+|\/(?:item|task|items|tasks|thread|threads|pr|prs|pull|message|msg|messages|channel|channels|chat|now|reviews|board|hub)(?:\/[^)\s]*)?(?:\?[^)\s]*)?(?:#[^)\s]*)?|https?:\/\/[^)\s]+)\)|(?:https?|bridge):\/\/[^\s<>"'`]+|\bPR\s*#[1-9][0-9]{0,6}\b|(?<![a-zA-Z0-9_/:])(?:item|task|thread):[a-zA-Z0-9][a-zA-Z0-9_-]{5,63}(?:(?:#|\?seq=)[1-9][0-9]{0,8})?\b|(?<![a-zA-Z0-9_/:])(?:msg|message):[1-9][0-9]{0,8}\b|(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}|(?<![a-zA-Z0-9_])#[1-9][0-9]{1,6}\b|(?<![a-zA-Z0-9_/:])#[a-z][a-z0-9_-]{1,31}\b|\b[0-9a-f]{7,40}\b)/g;
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*)|\[[^\]\n]+\]\((?:\/api\/attachments\/[A-Za-z0-9-]{8,64}|bridge:\/\/[^)\s]+|\/(?:item|task|items|tasks|thread|threads|pr|prs|pull|message|msg|messages|channel|channels|chat|now|reviews|board|hub)(?:\/[^)\s?#]*)?(?:\?[^)\s#]*)?(?:#[^)\s]*)?|https?:\/\/[^)\s]+)\)|(?:https?|bridge):\/\/[^\s<>"'`]+|\bPR\s*#[1-9][0-9]{0,6}\b|(?<![a-zA-Z0-9_/:])(?:item|task|thread):[a-zA-Z0-9][a-zA-Z0-9_-]{5,63}(?:(?:#|\?seq=)[1-9][0-9]{0,8})?\b|(?<![a-zA-Z0-9_/:])(?:msg|message):[1-9][0-9]{0,8}\b|(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}|(?<![a-zA-Z0-9_])#[1-9][0-9]{1,6}\b|(?<![a-zA-Z0-9_/:])#[a-z][a-z0-9_-]{1,31}\b|\b[0-9a-f]{7,40}\b)/g;
 
 function looksLikeCommitSha(token: string): boolean {
   if (token.length < 7 || token.length > 40) return false;

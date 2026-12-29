@@ -2088,11 +2088,11 @@ export function ChatScreen() {
                       })}
                     >
                       {desktopThreadBusy ? (
-                        <BridgeLoader size="xs" color="#ffffff" accessibilityLabel="Deleting" />
+                        <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Deleting" />
                       ) : (
-                        <Icon name="trash" size={13} color="#ffffff" />
+                        <Icon name="trash" size={13} color={colors.onAccent} />
                       )}
-                      <Text style={[typography.caption, { color: '#ffffff', fontWeight: '700' }]}>
+                      <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
                         {desktopThreadBusy ? 'Deleting…' : 'Delete'}
                       </Text>
                     </Pressable>

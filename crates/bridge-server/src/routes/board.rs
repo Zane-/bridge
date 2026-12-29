@@ -748,27 +748,16 @@ pub async fn send_thread_to(
     }
 
     let op_ref = thread_op_external_ref(&thread.id);
-    let existing = state
-        .store
-        .read_messages(ReadMessagesFilter {
-            project_slug: Some(thread.project_slug.clone()),
-            channel: Some(thread_channel(&thread.id)),
-            limit: Some(THREAD_REPLIES_LIMIT),
-            ..Default::default()
-        })
-        .await?
-        .into_iter()
-        .find(|m| is_opening_post(m, &thread));
-
-    let op_seq = if let Some(op) = existing {
-        op.seq
+    let existing = state.store.message_by_external_ref(&op_ref).await?;
+    let opening = if let Some(message) = existing {
+        message
     } else {
         let op_body = if thread.body.trim().is_empty() {
             format!("**{}**", thread.title.trim())
         } else {
             format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
         };
-        let created_op = state
+        state
             .store
             .post_message(PostMessage {
                 project_slug: thread.project_slug.clone(),
@@ -783,18 +772,16 @@ pub async fn send_thread_to(
                 source: MessageSource::Web,
                 external_ref: Some(op_ref),
             })
-            .await?;
-        // The store returns whichever message already holds the reference.
-        if !is_opening_post(&created_op, &thread) {
-            return Err(ApiError(BridgeError::Conflict(format!(
-                "message #{} holds the opening-post reference of thread '{}'",
-                created_op.seq, thread.id
-            ))));
-        }
-        created_op.seq
+            .await?
     };
+    if !is_opening_post(&opening, &thread) {
+        return Err(ApiError(BridgeError::Conflict(format!(
+            "message #{} holds the opening-post reference of thread '{}'",
+            opening.seq, thread.id
+        ))));
+    }
 
-    send_message_to_seq(&state, &caller, op_seq, body.targets).await
+    send_message_to_seq(&state, &caller, opening.seq, body.targets).await
 }
 
 /// `DELETE /api/threads/{id}` — permanently removes a forum thread (admin or original author).

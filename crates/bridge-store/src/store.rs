@@ -782,6 +782,12 @@ impl BridgeStore for SqliteStore {
         .await
     }
 
+    async fn message_by_external_ref(&self, external_ref: &str) -> BridgeResult<Option<Message>> {
+        let external_ref = external_ref.to_string();
+        self.with_conn(move |conn| messages::fetch_message_by_external_ref(conn, &external_ref))
+            .await
+    }
+
     async fn set_message_pinned(&self, seq: i64, pinned: bool) -> BridgeResult<Message> {
         let msg = self
             .with_conn(move |conn| messages::set_message_pinned(conn, seq, pinned))

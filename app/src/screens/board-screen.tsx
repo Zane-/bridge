@@ -174,7 +174,10 @@ export function BoardScreen() {
       (r) => !liveAgentIds.has(r.agent_id.toLowerCase()),
     );
     const canDispatchRun =
-      canWrite && item.status !== 'merged' && item.status !== 'closed';
+      canWrite &&
+      !item.external_readonly &&
+      item.status !== 'merged' &&
+      item.status !== 'closed';
     const itemMilestone = item.milestone_id ? milestoneById.get(item.milestone_id) : undefined;
 
     return (

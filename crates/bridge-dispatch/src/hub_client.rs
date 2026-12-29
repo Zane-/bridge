@@ -6,9 +6,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
-    DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, ProjectDispatchSettings,
-    ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute, SessionState,
-    TypingIndicator, UpdateDispatchRunWorkspace,
+    DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, Project,
+    ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute,
+    SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -489,6 +489,40 @@ impl HubClient {
             .await
             .context("decode GET /api/runs/{id}")?;
         Ok(parsed.run)
+    }
+
+    /// Lists an agent's most recent runs in `state`, newest first.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn list_runs(
+        &self,
+        agent_id: &str,
+        state: DispatchRunState,
+    ) -> Result<Vec<DispatchRun>> {
+        #[derive(Deserialize)]
+        struct RunList {
+            runs: Vec<DispatchRun>,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/runs", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[
+                ("agent_id", agent_id),
+                ("state", state.as_str()),
+                ("limit", "200"),
+            ])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/runs")?;
+        let parsed: RunList = ensure_ok(resp, "GET /api/runs")
+            .await?
+            .json()
+            .await
+            .context("decode GET /api/runs")?;
+        Ok(parsed.runs)
     }
 
     /// Updates a route's server-owned state (e.g. `needs_input` when bounce cap triggers).

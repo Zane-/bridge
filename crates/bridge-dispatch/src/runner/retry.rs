@@ -7,7 +7,10 @@ use anyhow::Result;
 use bridge_core::{DispatchRun, RunEventData, RunEventInput};
 use tracing::{info, warn};
 
-use super::{AgentRuntimeHandle, CapHold, DynamicPermit, PendingTrigger, effective_agent_config};
+use super::{
+    AgentRuntimeHandle, CapHold, DynamicPermit, PendingTrigger, effective_agent_config,
+    is_automatic,
+};
 use crate::driver::DriverError;
 use crate::hub_client::{HubClient, is_refusal};
 
@@ -68,10 +71,19 @@ pub(super) fn is_retryable(err: &DriverError) -> bool {
     }
 }
 
+/// Whether the CLI had no session to resume. A turn cut off as it started leaves the route with one
+/// that was never created.
+pub(super) fn session_missing(err: &DriverError) -> bool {
+    matches!(err, DriverError::NonZeroExit { stderr, .. }
+        if stderr.to_ascii_lowercase().contains("no conversation found"))
+}
+
 pub(super) enum RetryWait {
     /// Run the turn again, in this concurrency slot.
     Go(DynamicPermit),
     GiveUp,
+    /// The dispatcher is shutting down.
+    Draining,
     Cancelled,
     /// Something else ended the run, such as another dispatcher starting up.
     RunEnded,
@@ -90,6 +102,7 @@ pub(super) async fn wait_to_retry(
     agent: &AgentRuntimeHandle,
     trigger: &PendingTrigger,
     run: &DispatchRun,
+    worker_id: &str,
     delay: Duration,
     hold: &CapHold,
 ) -> RetryWait {
@@ -111,22 +124,24 @@ pub(super) async fn wait_to_retry(
         }
         let left = due.saturating_duration_since(tokio::time::Instant::now());
         let mut pause = left.min(RETRY_POLL);
-        match check(agent, trigger, run, left.is_zero()).await {
+        let checked = tokio::select! {
+            biased;
+            _ = draining.wait_for(|draining| *draining) => return RetryWait::Draining,
+            checked = check(agent, trigger, run, worker_id, left.is_zero()) => checked,
+        };
+        match checked {
             Ok(Check::Wait) => {}
             Ok(Check::Hold) => {
                 slot = None;
                 pause = RETRY_POLL;
             }
             Ok(Check::Ready(max_concurrent)) => {
-                if *draining.borrow() {
-                    return RetryWait::GiveUp;
-                }
                 if let Some(slot) = slot.take() {
                     return RetryWait::Go(slot);
                 }
                 tokio::select! {
                     biased;
-                    _ = draining.wait_for(|draining| *draining) => return RetryWait::GiveUp,
+                    _ = draining.wait_for(|draining| *draining) => return RetryWait::Draining,
                     // Much may have changed by the time a slot is free, so look again.
                     permit = agent.concurrency.acquire(max_concurrent) => slot = Some(permit),
                     () = tokio::time::sleep(RETRY_POLL) => {}
@@ -145,7 +160,7 @@ pub(super) async fn wait_to_retry(
         }
         tokio::select! {
             biased;
-            _ = draining.wait_for(|draining| *draining) => return RetryWait::GiveUp,
+            _ = draining.wait_for(|draining| *draining) => return RetryWait::Draining,
             () = tokio::time::sleep(pause) => {}
         }
     }
@@ -165,10 +180,11 @@ async fn check(
     agent: &AgentRuntimeHandle,
     trigger: &PendingTrigger,
     run: &DispatchRun,
+    worker_id: &str,
     due: bool,
 ) -> Result<Check> {
     let current = agent.client.get_run(&run.id).await?;
-    if current.state.is_terminal() {
+    if current.state.is_terminal() || current.worker_id != worker_id {
         info!(run_id = %run.id, state = %current.state, "failed turn's run was ended elsewhere; not retrying it");
         return Ok(Check::Stop(RetryWait::RunEnded));
     }
@@ -205,7 +221,10 @@ async fn posted_since(hub: &HubClient, agent_id: &str, run: &DispatchRun) -> Res
     let mut since = run.trigger_seq;
     loop {
         let page = hub.read_messages(None, None, Some(since), PAGE).await?;
-        if page.iter().any(|m| ours(&m.author_id, &m.created_at)) {
+        if page
+            .iter()
+            .any(|m| ours(&m.author_id, &m.created_at) && !is_automatic(m))
+        {
             return Ok(true);
         }
         match page.last() {

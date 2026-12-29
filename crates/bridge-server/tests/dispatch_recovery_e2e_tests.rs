@@ -21,6 +21,7 @@ use bridge_dispatch::{
     ProjectDispatchConfig, RunOptions,
 };
 use bridge_server::AuthConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -33,6 +34,7 @@ const AGENT: &str = "opus-mac";
 const SUCCEED: &str = r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"'"$sid"'"}'"#;
 const CRASH: &str = "echo 'API Error: 529 overloaded' >&2; exit 1";
 const NOT_SIGNED_IN: &str = "echo 'Not logged in. Please run /login' >&2; exit 1";
+const NO_SUCH_SESSION: &str = "echo \"No conversation found with session ID: $sid\" >&2; exit 1";
 /// Prints a line, as a session that has started does, then hangs.
 const HANG: &str = r#"echo '{"type":"system","subtype":"init"}'; exec sleep 60"#;
 /// Waits for the test to give the word, then finishes.
@@ -68,6 +70,8 @@ impl Rig {
     /// `script` is what the CLI does on its first call, its second and so on.
     async fn new(script: &[&str]) -> Result<Self> {
         let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+        // A dispatcher's first start saves where it began.
+        server.store.set_dispatch_cursor(0).await?;
         let (_, admin_token) = server.mint_token("zane", AgentRole::Admin).await?;
         let (_, agent_token) = server.mint_token(AGENT, AgentRole::Agent).await?;
         // The hub's ephemeral port sets apart rigs in one process.
@@ -158,14 +162,20 @@ mv "args-$n.tmp" "args-$n"
             false,
         )?
         .with_worktree_root(self.dir.join("worktrees"))
-        .with_retry_delays(&[Duration::from_millis(50), Duration::from_millis(100)]))
+        .with_retry_delays(&[Duration::from_millis(50), Duration::from_millis(100)])
+        .with_drain_grace(Duration::from_millis(500)))
     }
 
     /// Runs a dispatcher that picks up every message from the first.
     fn start(runner: DispatcherRunner) -> Live {
+        Self::start_from(runner, Some(0))
+    }
+
+    /// Starts where the hub says the last dispatcher left off, unless `since_seq` says otherwise.
+    fn start_from(runner: DispatcherRunner, since_seq: Option<i64>) -> Live {
         let (stop, stop_rx) = watch::channel(false);
         let options = RunOptions {
-            since_seq: Some(0),
+            since_seq,
             ..RunOptions::default()
         };
         let handle = tokio::spawn(async move { runner.run_until_shutdown(options, stop_rx).await });
@@ -258,10 +268,15 @@ mv "args-$n.tmp" "args-$n"
     }
 }
 
+/// Drops every request that adds events to a run, such as the one that marks it running.
+const NO_EVENTS: (&str, &str) = ("/events ", "");
+
 /// A TCP link to the hub that can be cut.
 struct Link {
     url: String,
     cut: watch::Sender<bool>,
+    /// Requests whose first line contains the first string get the second as their whole answer.
+    blocked: watch::Sender<Option<(&'static str, &'static str)>>,
 }
 
 impl Link {
@@ -269,24 +284,45 @@ impl Link {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let (cut, cut_rx) = watch::channel(false);
+        let (blocked, blocked_rx) = watch::channel(None::<(&'static str, &'static str)>);
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
                 let mut cut = cut_rx.clone();
+                let blocked = blocked_rx.clone();
                 if *cut.borrow() {
                     continue;
                 }
                 tokio::spawn(async move {
                     let mut upstream = TcpStream::connect(hub).await?;
-                    tokio::select! {
-                        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
-                            res.map(|_| ())
+                    let (mut from_client, mut to_client) = client.split();
+                    let (mut from_hub, mut to_hub) = upstream.split();
+                    let requests = async {
+                        let mut buf = vec![0; 64 * 1024];
+                        loop {
+                            let n = from_client.read(&mut buf).await?;
+                            let line = buf[..n].split(|b| *b == b'\r').next().unwrap();
+                            let line = String::from_utf8_lossy(line);
+                            if n == 0 {
+                                return std::io::Result::Ok("");
+                            }
+                            if let Some((request, answer)) = *blocked.borrow()
+                                && line.contains(request)
+                            {
+                                return Ok(answer);
+                            }
+                            to_hub.write_all(&buf[..n]).await?;
                         }
-                        _ = cut.wait_for(|cut| *cut) => Ok(()),
-                    }
+                    };
+                    let answer = tokio::select! {
+                        res = requests => res,
+                        res = tokio::io::copy(&mut from_hub, &mut to_client) => res.map(|_| ""),
+                        _ = cut.wait_for(|cut| *cut) => Ok(""),
+                    }?;
+                    client.write_all(answer.as_bytes()).await
                 });
             }
         });
-        Ok(Self { url, cut })
+        Ok(Self { url, cut, blocked })
     }
 
     fn cut(&self, cut: bool) {
@@ -425,6 +461,48 @@ async fn a_turn_that_opened_a_thread_before_it_failed_is_not_retried() -> Result
 }
 
 #[tokio::test]
+async fn an_opening_post_the_hub_adds_is_not_taken_for_the_agents_reply() -> Result<()> {
+    let rig = Rig::new(&[CRASH_AFTER_POST, SUCCEED]).await?;
+    rig.server
+        .mint_token("sonnet-mac", AgentRole::Agent)
+        .await?;
+    let thread = rig
+        .server
+        .store
+        .create_thread(CreateThread {
+            project_slug: "penny".to_string(),
+            title: "Findings".to_string(),
+            body: "Here they are.".to_string(),
+            category: None,
+            author_id: AGENT.to_string(),
+            author_model: None,
+            tags: vec![],
+            pinned: false,
+        })
+        .await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    reqwest::Client::new()
+        .post(format!(
+            "{}/api/threads/{}/send-to",
+            rig.server.base_url, thread.id
+        ))
+        .bearer_auth(&rig.admin_token)
+        .json(&serde_json::json!({ "targets": ["sonnet-mac"] }))
+        .send()
+        .await?
+        .error_for_status()?;
+    std::fs::write(rig.dir.join("posted"), "")?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_retry_waits_out_a_pause_and_a_hub_outage() -> Result<()> {
     let rig = Rig::new(&[CRASH, SUCCEED]).await?;
     rig.ask().await?;
@@ -533,9 +611,10 @@ async fn a_waiting_retry_gives_its_slot_to_other_work_and_does_not_hold_up_a_sto
 
     let mut states: Vec<_> = rig.runs().await?.into_iter().map(|r| r.state).collect();
     states.sort_by_key(|s| s.as_str());
+    // The next start may run the waiting one again.
     assert_eq!(
         states,
-        [DispatchRunState::Failed, DispatchRunState::Succeeded]
+        [DispatchRunState::Retired, DispatchRunState::Succeeded]
     );
     Ok(())
 }
@@ -557,5 +636,260 @@ async fn a_turn_cancelled_while_it_waits_to_be_retried_stays_cancelled() -> Resu
     assert_eq!(runs[0].state, DispatchRunState::Cancelled);
     assert_eq!(rig.calls().len(), 1);
     assert_eq!(rig.route().await?.session_id, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_a_stop_is_run_again_once_by_the_next_dispatcher() -> Result<()> {
+    let rig = Rig::new(&[HANG, HANG, SUCCEED]).await?;
+    let asked = rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    // Agents acknowledge a message as they start on it.
+    rig.server.store.ack_messages(AGENT, &[asked.seq]).await?;
+    // Long enough for the CLI's first line to be read.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(18), live.stop()).await??;
+    let runs = rig.runs().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Retired);
+    assert_eq!(rig.route().await?.state, SessionState::Idle);
+
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    rig.called(2).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls = rig.calls();
+    assert_eq!(calls[1], ("--resume".to_string(), calls[0].1.clone()));
+    assert!(rig.prompt(2).contains("was cut off by a restart"));
+    live.stop().await?;
+
+    // Cut off a second time, it stays down, and the next message still runs.
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.calls().len(), 2);
+    rig.ask().await?;
+    let runs = rig.ended(2).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(runs[1].state, DispatchRunState::Retired);
+    assert_eq!(rig.calls().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_may_finish_while_the_dispatcher_drains_but_no_other_starts() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED_WHEN_TOLD, SUCCEED]).await?;
+    rig.ask().await?;
+    let runner = rig
+        .runner(rig.config())?
+        .with_drain_grace(Duration::from_secs(20));
+    let live = Rig::start(runner);
+    rig.called(1).await?;
+    rig.ask().await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    live.stop.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(rig.dir.join("finish"), "")?;
+    live.stop().await?;
+    let runs = rig.runs().await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    let runs = rig.ended(2).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_left_running_by_a_crash_is_run_again_in_a_new_session() -> Result<()> {
+    let rig = Rig::new(&[HANG, NO_SUCH_SESSION, SUCCEED]).await?;
+    rig.ask().await?;
+    let mut config = rig.config();
+    // The same name both times, as a dispatcher set up with one has.
+    config.worker_id = Some("mac".to_string());
+    let live = Rig::start(rig.runner(config.clone())?);
+    rig.called(1).await?;
+    live.handle.abort();
+    assert!(live.handle.await.is_err());
+    assert!(!rig.runs().await?[0].state.is_terminal());
+
+    let live = Rig::start_from(rig.runner(config)?, Some(0));
+    let runs = rig.ended(1).await?;
+    // It was retired for a moment first.
+    let runs = if runs[0].state == DispatchRunState::Retired {
+        rig.called(3).await?;
+        rig.ended(1).await?
+    } else {
+        runs
+    };
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    let calls = rig.calls();
+    assert_eq!(calls[1], ("--resume".to_string(), calls[0].1.clone()));
+    assert_eq!(calls[2].0, "--session-id");
+    assert_eq!(rig.route().await?.session_id, calls[2].1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_off_turn_that_posted_is_not_run_again() -> Result<()> {
+    let rig = Rig::new(&[HANG, SUCCEED]).await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    rig.post("general", AGENT, AgentRole::Agent, "Here is my answer.")
+        .await?;
+    live.stop().await?;
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    live.stop().await?;
+    assert_eq!(rig.runs().await?[0].state, DispatchRunState::Retired);
+    assert_eq!(rig.calls().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_another_dispatcher_took_over_stops_without_touching_its_run() -> Result<()> {
+    let rig = Rig::new(&[HANG, SUCCEED_WHEN_TOLD]).await?;
+    rig.ask().await?;
+    let first = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    let second = Rig::start_from(rig.runner(rig.config())?, Some(0));
+    rig.called(2).await?;
+    // Long enough for the first to notice and stop its CLI.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    first.stop().await?;
+    assert_eq!(rig.runs().await?[0].state, DispatchRunState::Running);
+    std::fs::write(rig.dir.join("finish"), "")?;
+    let runs = rig.ended(1).await?;
+    second.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_starts_only_once_the_hub_has_recorded_its_run_as_running() -> Result<()> {
+    for retired_meanwhile in [false, true] {
+        let rig = Rig::new(&[SUCCEED]).await?;
+        rig.ask().await?;
+        let mut config = rig.config();
+        let link = Link::open(rig.server.addr).await?;
+        config.hub_url = link.url.clone();
+        link.blocked.send_replace(Some(NO_EVENTS));
+        let live = Rig::start(rig.runner(config)?);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(rig.runs().await?[0].state, DispatchRunState::Claimed);
+        assert_eq!(rig.calls().len(), 0);
+
+        if retired_meanwhile {
+            rig.server
+                .store
+                .retire_stale_dispatch_runs(None, None)
+                .await?;
+        }
+        link.blocked.send_replace(None);
+        let (state, calls) = if retired_meanwhile {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            (DispatchRunState::Retired, 0)
+        } else {
+            (DispatchRunState::Succeeded, 1)
+        };
+        let runs = rig.ended(1).await?;
+        live.stop().await?;
+        assert_eq!(runs[0].state, state);
+        assert_eq!(rig.calls().len(), calls);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_recorded_as_running_is_requeued_by_a_stop() -> Result<()> {
+    // Whether or not the hub answers again once the stop has begun.
+    for back_in_time in [false, true] {
+        let rig = Rig::new(&[SUCCEED]).await?;
+        rig.ask().await?;
+        let mut config = rig.config();
+        let link = Link::open(rig.server.addr).await?;
+        config.hub_url = link.url.clone();
+        link.blocked.send_replace(Some(NO_EVENTS));
+        let runner = rig
+            .runner(config.clone())?
+            .with_drain_grace(Duration::from_secs(8));
+        let live = Rig::start(runner);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        live.stop.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if back_in_time {
+            link.blocked.send_replace(None);
+        }
+        live.stop().await?;
+        assert_eq!(rig.runs().await?[0].state, DispatchRunState::Retired);
+        assert_eq!(rig.route().await?.session_id, "");
+        assert_eq!(rig.calls().len(), 0);
+
+        link.blocked.send_replace(None);
+        let live = Rig::start_from(rig.runner(config)?, None);
+        rig.called(1).await?;
+        let runs = rig.ended(1).await?;
+        live.stop().await?;
+        assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+        assert_eq!(rig.calls()[0].0, "--session-id");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_does_not_start_on_a_run_the_hub_refuses_or_an_operator_cancelled() -> Result<()> {
+    const REFUSED: (&str, &str) = (
+        "/events ",
+        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    );
+    for (block, state) in [
+        (REFUSED, DispatchRunState::Failed),
+        (NO_EVENTS, DispatchRunState::Cancelled),
+    ] {
+        let rig = Rig::new(&[SUCCEED]).await?;
+        rig.ask().await?;
+        let mut config = rig.config();
+        let link = Link::open(rig.server.addr).await?;
+        config.hub_url = link.url.clone();
+        link.blocked.send_replace(Some(block));
+        let live = Rig::start(rig.runner(config)?);
+        if state == DispatchRunState::Cancelled {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let run = rig.runs().await?.remove(0);
+            rig.server.store.request_run_cancel(&run.id, "zane").await?;
+        }
+        let runs = rig.ended(1).await?;
+        live.stop().await?;
+        assert_eq!(runs[0].state, state);
+        assert_eq!(rig.calls().len(), 0);
+        assert_ne!(rig.route().await?.state, SessionState::Working);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hub_that_is_still_starting_does_not_lose_a_cut_off_turn() -> Result<()> {
+    let rig = Rig::new(&[HANG, SUCCEED]).await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    live.stop().await?;
+
+    let mut config = rig.config();
+    let link = Link::open(rig.server.addr).await?;
+    config.hub_url = link.url.clone();
+    link.blocked.send_replace(Some(("GET /api/dispatch", "")));
+    let live = Rig::start_from(rig.runner(config)?, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    link.blocked.send_replace(None);
+    rig.called(2).await?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     Ok(())
 }

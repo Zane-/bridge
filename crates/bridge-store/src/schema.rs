@@ -1123,6 +1123,10 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
             "last_event_at",
             "ALTER TABLE dispatch_runs ADD COLUMN last_event_at TEXT",
         ),
+        (
+            "requeue_count",
+            "ALTER TABLE dispatch_runs ADD COLUMN requeue_count INTEGER NOT NULL DEFAULT 0",
+        ),
         // `cost_micros` holds what the CLI reported, which on resumed turns was the whole
         // session's spend, so it is kept but no longer read.
         (

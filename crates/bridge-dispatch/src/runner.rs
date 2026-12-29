@@ -12,9 +12,9 @@ use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
     DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
     MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, PermissionProfile, Project, RunEventData,
-    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator,
-    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
-    select_skills_for_mode,
+    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
+    THREAD_OP_EXTERNAL_REF_PREFIX, TypingIndicator, UpdateDispatchRunWorkspace,
+    WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc, select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -36,7 +36,7 @@ use crate::router::{
     resolve_turn_permission_profile, resolve_turn_permission_profile_for_message,
     resolve_turn_phase, skill_mode_for_turn_phase,
 };
-use crate::run_live::LiveRun;
+use crate::run_live::{CancelCause, LiveRun};
 use crate::worktree::{
     default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
     existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
@@ -44,9 +44,12 @@ use crate::worktree::{
 
 mod completion;
 mod retry;
+mod shutdown;
 
-use completion::report_completion;
-use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, wait_to_retry};
+use completion::{Start, record_start, report_completion};
+use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
+use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
+pub(crate) use shutdown::{Stop, reached};
 
 /// Runtime options controlling [`DispatcherRunner`].
 #[derive(Debug, Clone, Default)]
@@ -93,6 +96,8 @@ struct PendingTrigger {
     replayed: bool,
     /// This dispatcher runs on a member's machine, not beside the hub.
     collaborator: bool,
+    /// A restart cut off this message's turn, so an acknowledgement may be that turn's own.
+    interrupted: bool,
 }
 
 impl PendingTrigger {
@@ -472,6 +477,12 @@ pub struct DispatcherRunner {
     dry_run: bool,
     /// `true` once shutdown begins, so turns held on the daily cap stop waiting and requeue.
     draining: watch::Sender<bool>,
+    /// How far a shutdown has come. A `--once` pass drains without stopping.
+    stopping: watch::Sender<Stop>,
+    /// How long a shutdown lets running turns finish before it cuts them off.
+    drain_grace: Duration,
+    /// Agent and message of the turns an earlier dispatcher was stopped in the middle of.
+    interrupted: std::sync::Mutex<BTreeSet<(String, i64)>>,
     capped_retry: Duration,
     /// The wait before each further attempt at a failed or timed-out turn.
     retry_delays: Arc<[Duration]>,
@@ -492,6 +503,9 @@ const WORKTREE_PRUNE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 /// Minimum idle age an ephemeral worktree must have before automatic pruning removes it.
 const WORKTREE_PRUNE_MIN_IDLE_AGE: Duration = Duration::from_hours(6);
 
+/// The error on a run that a stopping dispatcher cut off.
+const CUT_OFF: &str = "cut off by a dispatcher restart";
+
 /// How often a turn held on the daily cap checks whether it may run.
 const DEFAULT_CAPPED_RETRY: Duration = Duration::from_secs(30);
 
@@ -501,6 +515,7 @@ struct CapHold {
     /// The wait before each further attempt at a turn that failed.
     retry_delays: Arc<[Duration]>,
     draining: watch::Receiver<bool>,
+    stopping: watch::Receiver<Stop>,
     live: Arc<RwLock<Arc<RunnerConfigSnapshot>>>,
     hub: HubClient,
     /// Set once the task holds a turn. From then on it retries in place and follows
@@ -509,6 +524,10 @@ struct CapHold {
 }
 
 impl CapHold {
+    fn stopping(&self) -> bool {
+        *self.stopping.borrow() != Stop::No
+    }
+
     /// Waits for the next check. `false` means the dispatcher is shutting down.
     async fn wait(&mut self) -> bool {
         tokio::select! {
@@ -590,6 +609,9 @@ impl DispatcherRunner {
             worktree_root: default_worktree_root(),
             dry_run,
             draining: watch::Sender::new(false),
+            stopping: watch::Sender::new(Stop::No),
+            drain_grace: DEFAULT_DRAIN_GRACE,
+            interrupted: std::sync::Mutex::new(BTreeSet::new()),
             capped_retry: DEFAULT_CAPPED_RETRY,
             retry_delays: Arc::new(DEFAULT_RETRY_DELAYS),
             replay_through: AtomicI64::new(0),
@@ -632,6 +654,14 @@ impl DispatcherRunner {
     #[must_use]
     pub fn with_retry_delays(mut self, delays: &[Duration]) -> Self {
         self.retry_delays = delays.into();
+        self
+    }
+
+    /// Overrides how long a shutdown lets running turns finish before it cuts them off (primarily
+    /// for tests).
+    #[must_use]
+    pub const fn with_drain_grace(mut self, grace: Duration) -> Self {
+        self.drain_grace = grace;
         self
     }
 
@@ -686,6 +716,9 @@ impl DispatcherRunner {
             worktree_root: default_worktree_root(),
             dry_run,
             draining: watch::Sender::new(false),
+            stopping: watch::Sender::new(Stop::No),
+            drain_grace: DEFAULT_DRAIN_GRACE,
+            interrupted: std::sync::Mutex::new(BTreeSet::new()),
             capped_retry: DEFAULT_CAPPED_RETRY,
             retry_delays: Arc::new(DEFAULT_RETRY_DELAYS),
             replay_through: AtomicI64::new(0),
@@ -693,7 +726,7 @@ impl DispatcherRunner {
         })
     }
 
-    /// Runs the dispatcher daemon until `Ctrl-C` (or one pass when `opts.once` is set).
+    /// Runs the dispatcher daemon until `Ctrl-C` or `SIGTERM` (or one pass when `opts.once` is set).
     ///
     /// # Errors
     /// Returns an error if startup recovery or Hub connectivity fails fatally.
@@ -703,7 +736,7 @@ impl DispatcherRunner {
             None
         } else {
             Some(tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                stop_signal().await;
                 let _ = shutdown_tx.send(true);
             }))
         };
@@ -730,10 +763,13 @@ impl DispatcherRunner {
             );
         }
 
-        self.retire_stale_at_startup().await;
         self.draining.send_replace(false);
+        self.stopping.send_replace(Stop::No);
 
+        // Read before turns are ended: a dispatcher still running them holds the cursor behind
+        // their messages only until it notices.
         let mut cursor = CursorState::new(self.resolve_start_cursor(opts.since_seq).await?);
+        self.recover_at_startup().await;
         self.replay_through
             .store(self.fetch_latest_seq().await?, Ordering::Relaxed);
         let (requeue_tx, mut requeue_rx) = mpsc::unbounded_channel::<i64>();
@@ -751,7 +787,7 @@ impl DispatcherRunner {
             let (stats, _) = self
                 .poll_since(&mut cursor, &mut tasks, &requeue_tx)
                 .await?;
-            self.finish_shutdown(&mut tasks, &mut requeue_rx, &mut cursor)
+            self.finish_pass(&mut tasks, &mut requeue_rx, &mut cursor)
                 .await;
             return Ok(stats);
         }
@@ -820,50 +856,6 @@ impl DispatcherRunner {
         self.finish_shutdown(&mut tasks, &mut requeue_rx, &mut cursor)
             .await;
         Ok(totals)
-    }
-
-    async fn finish_shutdown(
-        &self,
-        tasks: &mut JoinSet<()>,
-        requeue_rx: &mut mpsc::UnboundedReceiver<i64>,
-        cursor: &mut CursorState,
-    ) {
-        self.draining.send_replace(true);
-        drain_tasks(tasks).await;
-        while let Ok(seq) = requeue_rx.try_recv() {
-            self.rewind_cursor_for_seq(seq, cursor).await;
-        }
-        self.sync_persisted_cursor(cursor).await;
-    }
-
-    async fn retire_stale_at_startup(&self) {
-        if self.dry_run {
-            return;
-        }
-        let warn_failed = |err: anyhow::Error| {
-            warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
-            0
-        };
-        let mut retired = self
-            .hub
-            .retire_stale_runs(Some(&self.worker_id), None)
-            .await
-            .unwrap_or_else(warn_failed);
-        // A member's token only retires its own agent's turns, so each agent asks for itself.
-        for agent in &self.current_snapshot().agents {
-            retired += agent
-                .client
-                .retire_stale_runs(Some(&self.worker_id), Some(&agent.config.agent_id))
-                .await
-                .unwrap_or_else(warn_failed);
-        }
-        if retired > 0 {
-            info!(
-                worker_id = %self.worker_id,
-                retired,
-                "retired stale in-flight dispatch runs"
-            );
-        }
     }
 
     async fn sweep_merged_worktrees(&self) {
@@ -959,9 +951,13 @@ impl DispatcherRunner {
         if let Some(seq) = explicit_since {
             return Ok(seq);
         }
-        if let Ok(hub_snap) = self.hub.get_dispatch_status(None).await
-            && let Some(saved) = hub_snap.control.cursor_seq
-        {
+        // Without an answer there may be one, and starting from the head would skip messages.
+        let hub_snap = keep_asking("read the dispatch cursor", || {
+            self.hub.get_dispatch_status(None)
+        })
+        .await
+        .context("the hub did not say where to start")?;
+        if let Some(saved) = hub_snap.control.cursor_seq {
             return Ok(saved);
         }
         // First-ever run on a DB with no saved cursor: start from current head so historical chat
@@ -1244,6 +1240,7 @@ impl DispatcherRunner {
                     // Redelivered after a restart: an acknowledged message was already seen, and
                     // must not lend its priority to newer messages queued with it.
                     if msg.seq <= self.replay_through.load(Ordering::Relaxed)
+                        && !self.was_interrupted(&effective_cfg.agent_id, msg.seq)
                         && acked_by(msg, &effective_cfg.agent_id)
                     {
                         stats.skipped += 1;
@@ -1355,6 +1352,7 @@ impl DispatcherRunner {
             coalesced_seqs: Vec::new(),
             replayed: msg.seq <= self.replay_through.load(Ordering::Relaxed),
             collaborator,
+            interrupted: self.was_interrupted(&agent.config.agent_id, msg.seq),
         };
 
         let spawn_trigger = {
@@ -1392,6 +1390,7 @@ impl DispatcherRunner {
             retry: self.capped_retry,
             retry_delays: Arc::clone(&self.retry_delays),
             draining: self.draining.subscribe(),
+            stopping: self.stopping.subscribe(),
             live: Arc::clone(&self.snapshot),
             hub: self.hub.clone(),
             held: false,
@@ -1500,6 +1499,8 @@ enum TriggerOutcome {
     /// The hub won't start the turn yet: a goal is out of turns, or another turn is editing the
     /// same PR or item. It is retried in place.
     Held,
+    /// The dispatcher is stopping and cut the turn off. The next start may run it again.
+    Interrupted,
 }
 
 enum PermitWaitResult {
@@ -1630,9 +1631,17 @@ async fn run_scope_loop(
         };
 
         let mut guard = scopes.lock().await;
-        if outcome == TriggerOutcome::Requeue {
-            // Redeliver the whole batch, so no message drops out of a later claim.
-            let mut min_seq = trigger.first_seq();
+        if matches!(
+            outcome,
+            TriggerOutcome::Requeue | TriggerOutcome::Interrupted
+        ) {
+            // Redeliver the whole batch, so no message drops out of a later claim. The run of a
+            // turn that was cut off already holds its batch.
+            let mut min_seq = if outcome == TriggerOutcome::Interrupted {
+                trigger.message.seq
+            } else {
+                trigger.first_seq()
+            };
             if let Some(state) = guard.get_mut(&scope_map_key) {
                 if let Some(pending) = state.pending.take() {
                     min_seq = min_seq.min(pending.first_seq());
@@ -1980,9 +1989,17 @@ async fn execute_single_trigger(
         snapshot,
         mut permit,
         effective,
-    } = match admit_turn(agent, trigger, cwd, hold).await {
-        Ok(admitted) => admitted,
-        Err(outcome) => return outcome,
+    } = {
+        let mut stopping = hold.stopping.clone();
+        let admitted = tokio::select! {
+            biased;
+            () = reached(&mut stopping, Stop::NoNewTurns) => Err(TriggerOutcome::Requeue),
+            admitted = admit_turn(agent, trigger, cwd, hold) => admitted,
+        };
+        match admitted {
+            Ok(admitted) => admitted,
+            Err(outcome) => return outcome,
+        }
     };
     let (agent, trigger, cwd) = (&agent, &trigger, cwd.as_path());
     let agent_id = &agent.config.agent_id;
@@ -2220,8 +2237,57 @@ async fn execute_single_trigger(
             reason: run_reason,
         },
     }];
-    if let Err(err) = agent.client.append_run_events(&run.id, &running).await {
-        debug!(run_id = %run.id, error = %err, "failed to mark run running");
+    // The agent starts only once the hub knows that it is running.
+    let not_started = |run_state, session_state, error: String| CompleteDispatchRun {
+        run_id: run.id.clone(),
+        run_state,
+        session_state,
+        session_id: None,
+        // A session that was only assigned has nothing to resume.
+        clear_session_id: needs_fresh_session,
+        last_dispatched_seq: None,
+        human_triggered: trigger.human_triggered,
+        summary: None,
+        error: Some(error),
+        expected_agent_id: None,
+        worktree_branch: worktree_branch.clone(),
+        usage: None,
+    };
+    match record_start(&agent.client, &run.id, worker_id, &running, hold).await {
+        Start::Recorded => {}
+        Start::RunEnded => {
+            info!(run_id = %run.id, "run was ended before its agent started; not starting it");
+            return TriggerOutcome::Done;
+        }
+        Start::Cancelled => {
+            info!(run_id = %run.id, "run was cancelled before its agent started; not starting it");
+            let cancelled = not_started(
+                DispatchRunState::Cancelled,
+                SessionState::Idle,
+                "cancelled by operator".to_string(),
+            );
+            report_completion(&agent.client, &cancelled, worker_id, hold).await;
+            return TriggerOutcome::Done;
+        }
+        Start::Refused(err) => {
+            warn!(run_id = %run.id, error = %err, "hub refused to mark run running; not starting its agent");
+            let failed = not_started(
+                DispatchRunState::Failed,
+                SessionState::Failed,
+                format!("the hub did not let the run start: {err}"),
+            );
+            report_completion(&agent.client, &failed, worker_id, hold).await;
+            return TriggerOutcome::Done;
+        }
+        Start::OutOfTime => {
+            let cut_off = not_started(
+                DispatchRunState::Retired,
+                SessionState::Idle,
+                CUT_OFF.to_string(),
+            );
+            report_completion(&agent.client, &cut_off, worker_id, hold).await;
+            return TriggerOutcome::Interrupted;
+        }
     }
 
     // 6. Gather bounded context, select trusted project skills for this turn's phase, and build
@@ -2339,16 +2405,50 @@ async fn execute_single_trigger(
         hooks: TurnHooks::default(),
     };
     let first_prompt = turn_req.prompt.clone();
+    // The hub claims a message a second time only if a restart cut its turn off.
+    if trigger.interrupted {
+        turn_req.prompt = retry_prompt(&first_prompt, "was cut off by a restart");
+    }
     let mut delays = hold.retry_delays.iter();
     let attempts = hold.retry_delays.len() + 1;
     let mut attempt = 1;
     let mut changed_session = false;
+    let mut interrupted = false;
+    let mut lost_session = false;
     let (driver_res, streamed_lines) = loop {
-        let (result, streamed_lines) = run_attempt(agent, trigger, turn_req.clone(), permit).await;
-        let err = match result {
-            Err(err) if is_retryable(&err) => err,
-            result => break (result, streamed_lines),
+        // A stop may have begun since the turn was admitted.
+        if hold.stopping() {
+            interrupted = true;
+            break (Err(DriverError::Cancelled), 0);
+        }
+        let Attempt {
+            result,
+            streamed_lines,
+            cancelled_by,
+        } = run_attempt(
+            agent,
+            trigger,
+            turn_req.clone(),
+            permit,
+            worker_id,
+            &hold.stopping,
+        )
+        .await;
+        let err = match (result, cancelled_by) {
+            // Whoever took the run over owns its record and the route now.
+            (Err(_), Some(CancelCause::TakenOver)) => return TriggerOutcome::Done,
+            (Err(DriverError::Cancelled), Some(CancelCause::Shutdown)) => {
+                interrupted = true;
+                break (Err(DriverError::Cancelled), streamed_lines);
+            }
+            (Err(err), _) if is_retryable(&err) => err,
+            (result, _) => break (result, streamed_lines),
         };
+        lost_session = session_missing(&err);
+        if hold.stopping() {
+            interrupted = true;
+            break (Err(err), streamed_lines);
+        }
         let Some(&delay) = delays.next() else {
             break (Err(err), streamed_lines);
         };
@@ -2377,11 +2477,15 @@ async fn execute_single_trigger(
             debug!(run_id = %run.id, error = %err, "failed to record retry event");
         }
         let timed_out = matches!(err, DriverError::TimedOut { .. });
-        match wait_to_retry(agent, trigger, &run, delay, hold).await {
+        match wait_to_retry(agent, trigger, &run, worker_id, delay, hold).await {
             RetryWait::Go(slot) => permit = slot,
             // Whoever ended the run owns its record and the route now.
             RetryWait::RunEnded => return TriggerOutcome::Done,
             RetryWait::GiveUp => break (Err(err), streamed_lines),
+            RetryWait::Draining => {
+                interrupted = hold.stopping();
+                break (Err(err), streamed_lines);
+            }
             // Only a session the clock cut off is known to be usable.
             RetryWait::Cancelled => {
                 let kept = if timed_out { streamed_lines } else { 0 };
@@ -2390,10 +2494,12 @@ async fn execute_single_trigger(
         }
         // A turn cut off by the clock carries on in the session it started. After any other
         // failure that session may not exist, so a cold start is made cold again.
-        turn_req.resume_existing = resume_existing
-            || (timed_out && streamed_lines > 0 && !turn_req.session_id.trim().is_empty());
+        turn_req.resume_existing = !lost_session
+            && (turn_req.resume_existing
+                || (timed_out && streamed_lines > 0 && !turn_req.session_id.trim().is_empty()));
         if !turn_req.resume_existing {
             changed_session = true;
+            lost_session = false;
             if caps.supports_preassigned_session_id {
                 turn_req.session_id = Uuid::new_v4().to_string();
             }
@@ -2414,6 +2520,24 @@ async fn execute_single_trigger(
 
     // 9. Complete the dispatch run and update server-owned session state atomically.
     let completion = match driver_res {
+        Err(err) if interrupted => {
+            info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, error = %err, "routed turn cut off by shutdown");
+            let session_started = !lost_session && (turn_req.resume_existing || streamed_lines > 0);
+            CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::Retired,
+                session_state: SessionState::Idle,
+                session_id: session_started.then_some(turn_req.session_id),
+                clear_session_id: !session_started,
+                last_dispatched_seq: None,
+                human_triggered: trigger.human_triggered,
+                summary: None,
+                error: Some(CUT_OFF.to_string()),
+                expected_agent_id: None,
+                worktree_branch: worktree_branch.clone(),
+                usage: None,
+            }
+        }
         Ok(mut output) => {
             // The last attempt's own figures leave out the earlier ones, unless it reports the
             // total of a session they all shared. No cost is better than one that is too low.
@@ -2473,7 +2597,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::TimedOut,
                 session_state: SessionState::Failed,
                 session_id: None,
-                clear_session_id: !resume_existing,
+                clear_session_id: !resume_existing || changed_session || lost_session,
                 last_dispatched_seq: None,
                 human_triggered: trigger.human_triggered,
                 summary: None,
@@ -2490,7 +2614,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::Failed,
                 session_state: SessionState::Failed,
                 session_id: None,
-                clear_session_id: !resume_existing,
+                clear_session_id: !resume_existing || changed_session || lost_session,
                 last_dispatched_seq: None,
                 human_triggered: trigger.human_triggered,
                 summary: None,
@@ -2502,19 +2626,34 @@ async fn execute_single_trigger(
         }
     };
 
-    report_completion(&agent.client, &completion, hold.draining.clone()).await;
-    TriggerOutcome::Done
+    report_completion(&agent.client, &completion, worker_id, hold).await;
+    if interrupted {
+        TriggerOutcome::Interrupted
+    } else {
+        TriggerOutcome::Done
+    }
 }
 
-/// Runs the driver once, streaming its events and honoring cancels. Also returns how many lines
-/// it printed. `permit` is given back when the attempt ends, so a turn waiting to be retried keeps
-/// its scope but not a slot other scopes could use.
+/// How one run of the driver went.
+struct Attempt {
+    result: std::result::Result<DriverTurnOutput, DriverError>,
+    /// How many lines it printed.
+    streamed_lines: usize,
+    /// Why it was told to stop, if it was.
+    cancelled_by: Option<CancelCause>,
+}
+
+/// Runs the driver once, streaming its events and honoring cancels. `permit` is given back when
+/// the attempt ends, so a turn waiting to be retried keeps its scope but not a slot other scopes
+/// could use.
 async fn run_attempt(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
     mut request: DriverTurnRequest,
     _permit: DynamicPermit,
-) -> (std::result::Result<DriverTurnOutput, DriverError>, usize) {
+    worker_id: &str,
+    stopping: &watch::Receiver<Stop>,
+) -> Attempt {
     let typing_task = tokio::spawn(keep_typing(
         Arc::clone(agent),
         trigger.clone(),
@@ -2527,10 +2666,12 @@ async fn run_attempt(
         request.cwd.clone(),
         caps.streams_events,
         caps.supports_cancel,
+        worker_id,
+        stopping.clone(),
     );
     request.hooks = hooks;
     let result = agent.driver.run_turn(request).await;
-    let streamed_lines = live.finish().await;
+    let (streamed_lines, cancelled_by) = live.finish().await;
 
     typing_task.abort();
     agent
@@ -2542,7 +2683,11 @@ async fn run_attempt(
             None,
         )
         .await;
-    (result, streamed_lines)
+    Attempt {
+        result,
+        streamed_lines,
+        cancelled_by,
+    }
 }
 
 /// Keeps an honest typing heartbeat running for the entire attempt:
@@ -2726,6 +2871,15 @@ pub enum AgentMessageProgress {
     Replied,
 }
 
+/// Whether a message under an agent's name was not written by it: the hub adds a thread's opening
+/// post for its author when somebody sends the thread to an agent.
+fn is_automatic(message: &Message) -> bool {
+    message
+        .external_ref
+        .as_deref()
+        .is_some_and(|r| r.starts_with(THREAD_OP_EXTERNAL_REF_PREFIX))
+}
+
 /// Classifies whether `agent_id` has acknowledged or replied to `trigger_seq` in `msgs`.
 #[must_use]
 pub fn classify_agent_message_progress(
@@ -2733,10 +2887,9 @@ pub fn classify_agent_message_progress(
     trigger_seq: i64,
     agent_id: &str,
 ) -> AgentMessageProgress {
-    if msgs
-        .iter()
-        .any(|m| m.seq > trigger_seq && m.author_id.eq_ignore_ascii_case(agent_id))
-    {
+    if msgs.iter().any(|m| {
+        m.seq > trigger_seq && m.author_id.eq_ignore_ascii_case(agent_id) && !is_automatic(m)
+    }) {
         return AgentMessageProgress::Replied;
     }
     if msgs
@@ -2844,7 +2997,9 @@ async fn drop_listeners_that_missed(
         })
     };
     if waiters.iter().all(saw_it_posted)
-        || check_agent_message_progress(agent, trigger, true).await == AgentMessageProgress::Acked
+        || (!trigger.interrupted
+            && check_agent_message_progress(agent, trigger, true).await
+                == AgentMessageProgress::Acked)
     {
         return;
     }
@@ -2856,6 +3011,10 @@ async fn message_already_handled_by_agent(
     trigger: &PendingTrigger,
     ack_only: bool,
 ) -> bool {
+    // The turn that was cut off may have done both itself. The hub decides if it can run again.
+    if trigger.interrupted {
+        return false;
+    }
     let progress = check_agent_message_progress(agent, trigger, ack_only).await;
     if progress != AgentMessageProgress::Unhandled {
         info!(
@@ -2905,6 +3064,7 @@ mod scope_queue_tests {
             human_triggered: true,
             from_member: false,
             collaborator: false,
+            interrupted: false,
             escalate_worktree: false,
             allow_approval_gated_merge: false,
             lead_roster: None,

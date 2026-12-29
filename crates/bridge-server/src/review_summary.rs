@@ -206,6 +206,14 @@ fn compute_checks_mark(checks_status: Option<&str>) -> ReviewMark {
     }
 }
 
+/// Whether auto-merge ignores this verdict on the current head, because it was synced from GitHub
+/// or predates Bridge recording where reviews came from. Change requests always count.
+fn is_ignored_at_head(review: &ReviewRecord, head_sha: Option<&str>) -> bool {
+    review.from_github_sync
+        && review.verdict != ReviewVerdict::ChangesRequested
+        && head_sha.is_some_and(|sha| sha.eq_ignore_ascii_case(review.head_sha.trim()))
+}
+
 fn latest_review_for_slot<'a>(
     reviews: &'a [ReviewRecord],
     slot: ReviewerSlot,
@@ -214,6 +222,7 @@ fn latest_review_for_slot<'a>(
     let slot_reviews: Vec<(usize, &ReviewRecord)> = reviews
         .iter()
         .enumerate()
+        .filter(|(_, r)| !is_ignored_at_head(r, current_sha))
         .filter(|(_, r)| classify_slot(r.reviewer_model.as_deref(), &r.reviewer_id) == slot)
         .collect();
 
@@ -310,9 +319,15 @@ fn expected_reviewer_name(author_slot: ReviewerSlot, neon_mark: &ReviewMark) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadReviewState {
     Approved,
-    ChangesRequested { findings_count: usize },
+    ChangesRequested {
+        findings_count: usize,
+    },
     StaleHead,
-    Pending,
+    /// No counted verdict at the head. `unverified_approval` is set when it has a cross-model
+    /// approval that auto-merge rejects.
+    Pending {
+        unverified_approval: bool,
+    },
 }
 
 #[allow(clippy::struct_excessive_bools)] // Independent facts about the PR
@@ -349,7 +364,7 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
         HeadReviewState::ChangesRequested { .. } => {
             ("Changes requested".to_string(), ReviewBucket::NeedsAuthor)
         }
-        HeadReviewState::Pending if ctx.status == ItemStatus::ChangesRequested => {
+        HeadReviewState::Pending { .. } if ctx.status == ItemStatus::ChangesRequested => {
             ("Changes requested".to_string(), ReviewBucket::NeedsAuthor)
         }
         // Resolving them makes a new head, so a review of this one would be wasted.
@@ -377,7 +392,7 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
                 ("Ready to merge".to_string(), ReviewBucket::Ready)
             }
         }
-        HeadReviewState::Pending => {
+        HeadReviewState::Pending { .. } => {
             if ctx.checks_state == MarkState::Failed {
                 ("Checks failed".to_string(), ReviewBucket::NeedsAuthor)
             } else if ctx.status == ItemStatus::InProgress && ctx.checks_state == MarkState::Running
@@ -390,6 +405,16 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
                 )
             }
         }
+    }
+}
+
+fn pending_blocker(ctx: &GateContext<'_>, unverified_approval: bool) -> String {
+    let reviewer = ctx.expected_reviewer;
+    if unverified_approval {
+        let head = ctx.head_sha.map_or("head", short_sha_prefix);
+        format!("Approval on {head} was not submitted in Bridge; awaiting approval from {reviewer}")
+    } else {
+        format!("Awaiting cross-model approval from {reviewer}")
     }
 }
 
@@ -440,17 +465,16 @@ fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<Str
                 };
                 blockers.push(format!("Changes requested{sha_suffix}{findings_suffix}"));
             }
-            HeadReviewState::Pending if ctx.status == ItemStatus::ChangesRequested => {
+            HeadReviewState::Pending { .. } if ctx.status == ItemStatus::ChangesRequested => {
                 let sha_suffix = ctx
                     .head_sha
                     .map_or(String::new(), |s| format!(" on {}", short_sha_prefix(s)));
                 blockers.push(format!("Changes requested{sha_suffix}"));
             }
-            HeadReviewState::Pending => {
-                blockers.push(format!(
-                    "Awaiting cross-model approval from {}",
-                    ctx.expected_reviewer
-                ));
+            HeadReviewState::Pending {
+                unverified_approval,
+            } => {
+                blockers.push(pending_blocker(ctx, unverified_approval));
             }
             HeadReviewState::Approved => {}
         }
@@ -507,6 +531,7 @@ fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<Str
 fn evaluate_head_reviews(
     eligible_reviews: &[(usize, &ReviewRecord)],
     head_sha: Option<&str>,
+    unverified_approval: bool,
 ) -> (HeadReviewState, Option<String>) {
     // When `head_sha` is missing/empty, exact-head matching is impossible.
     let mut latest_current_by_reviewer: BTreeMap<String, (usize, &ReviewRecord)> = BTreeMap::new();
@@ -552,7 +577,9 @@ fn evaluate_head_reviews(
     } else if has_current_approval {
         HeadReviewState::Approved
     } else {
-        HeadReviewState::Pending
+        HeadReviewState::Pending {
+            unverified_approval,
+        }
     };
     let last_reviewed_sha = eligible_reviews
         .iter()
@@ -615,13 +642,18 @@ pub fn compute_review_summary_with_dependency_state(
     );
     let checks_mark = compute_checks_mark(item.checks_status.as_deref());
 
-    // Only opposite-family / non-self reviews count toward cross-model review status.
-    let eligible_reviews: Vec<(usize, &ReviewRecord)> = reviews
+    // Only opposite-family / non-self reviews count toward cross-model review status, and of
+    // those synced to the current head only change requests.
+    let (ignored_reviews, eligible_reviews): (Vec<_>, Vec<_>) = reviews
         .iter()
         .enumerate()
         .filter(|(_, r)| is_cross_model_eligible(author_slot, &item.author_id, r))
-        .collect();
-    let (head_review, last_reviewed_sha) = evaluate_head_reviews(&eligible_reviews, head_sha);
+        .partition(|(_, r)| is_ignored_at_head(r, head_sha));
+    let unverified_approval = ignored_reviews
+        .iter()
+        .any(|(_, r)| r.verdict == ReviewVerdict::Approved);
+    let (head_review, last_reviewed_sha) =
+        evaluate_head_reviews(&eligible_reviews, head_sha, unverified_approval);
 
     let is_pr = item.kind == bridge_core::ItemKind::Pr;
     let is_draft = is_pr && (item.is_draft || item.status == ItemStatus::InProgress);
@@ -763,6 +795,65 @@ mod tests {
         assert_eq!(running.review_status, "Checks running");
         assert_eq!(running.review_bucket, ReviewBucket::Running);
         assert_eq!(running.review_marks.checks.label, "Running");
+    }
+
+    #[test]
+    fn approvals_not_submitted_in_bridge_never_make_a_pr_ready() {
+        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
+        let bridge = |verdict| {
+            sample_review(
+                "r1",
+                "neon-mac",
+                "gemini-3-pro",
+                "1234567890abcdef",
+                verdict,
+                "2026-12-25T21:10:00Z",
+            )
+        };
+        let synced = |verdict| ReviewRecord {
+            id: "r2".to_string(),
+            from_github_sync: true,
+            created_at: "2026-12-25T21:20:00Z".to_string(),
+            ..bridge(verdict)
+        };
+
+        let only_synced = compute_review_summary(&pr, &[synced(ReviewVerdict::Approved)]);
+        assert_eq!(only_synced.review_status, "Waiting for Neon");
+        assert_eq!(only_synced.review_bucket, ReviewBucket::NeedsReviewer);
+        assert!(!only_synced.merge_gate_passed);
+        assert_eq!(only_synced.next_actor.as_deref(), Some("Neon"));
+        assert_eq!(only_synced.review_marks.neon.state, MarkState::Waiting);
+        assert_eq!(
+            only_synced.gate_blockers,
+            ["Approval on 12345678 was not submitted in Bridge; awaiting approval from Neon"]
+        );
+
+        // It does not hide an approval submitted in Bridge.
+        let both = [
+            bridge(ReviewVerdict::Approved),
+            synced(ReviewVerdict::Approved),
+        ];
+        let ready = compute_review_summary(&pr, &both);
+        assert_eq!(ready.review_status, "Ready to merge");
+        assert_eq!(ready.review_marks.neon.state, MarkState::Approved);
+
+        // Nor does a synced comment.
+        let commented = [
+            bridge(ReviewVerdict::Approved),
+            synced(ReviewVerdict::Commented),
+        ];
+        let ready = compute_review_summary(&pr, &commented);
+        assert_eq!(ready.review_status, "Ready to merge");
+        assert_eq!(ready.review_marks.neon.state, MarkState::Approved);
+
+        // A synced change request still blocks.
+        let blocked = [
+            bridge(ReviewVerdict::Approved),
+            synced(ReviewVerdict::ChangesRequested),
+        ];
+        let summary = compute_review_summary(&pr, &blocked);
+        assert_eq!(summary.review_status, "Changes requested");
+        assert!(!summary.merge_gate_passed);
     }
 
     #[test]

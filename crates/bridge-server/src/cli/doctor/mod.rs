@@ -6,10 +6,13 @@
 
 mod agent_cli;
 mod hub;
+mod push;
+#[cfg(test)]
+mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -113,12 +116,12 @@ async fn diagnose(args: &DoctorArgs, now: Timestamp) -> Report {
         (explicit, _) => resolve_hub_url(explicit),
     };
 
-    let (agent_settings, project_settings) = match store.as_ref() {
-        Some(store) => live_settings(&mut report, store).await,
-        None => (Vec::new(), Vec::new()),
+    let saved = match store.as_ref() {
+        Some(store) => saved_settings(&mut report, store).await,
+        None => Saved::default(),
     };
     let agents = config.as_ref().map_or_else(Vec::new, |config| {
-        check_routing(&mut report, config, &agent_settings, &project_settings)
+        check_routing(&mut report, config, &saved)
     });
     let sign_ins = match config.as_ref() {
         Some(config) => check_tokens(&mut report, store.as_ref(), config, &agents).await,
@@ -136,8 +139,9 @@ async fn diagnose(args: &DoctorArgs, now: Timestamp) -> Report {
     };
     hub::check(&mut report, store.as_ref(), &target).await;
 
-    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
-    agent_cli::check(&mut report, store.as_ref(), &agents, data_dir).await;
+    // A dispatcher you start yourself has your terminal's PATH, not the launcher's.
+    let launcher_dir = db_path.parent().filter(|_| !args.external_dispatcher);
+    agent_cli::check(&mut report, store.as_ref(), &agents, launcher_dir).await;
     check_connectors(&mut report, args).await;
     report
 }
@@ -234,22 +238,33 @@ fn load_config(report: &mut Report, path: &Path) -> Option<DispatchConfig> {
     }
 }
 
-/// The agent and project settings saved in the app, which override `dispatch.toml`.
-async fn live_settings(
-    report: &mut Report,
-    store: &SqliteStore,
-) -> (Vec<AgentDispatchSettings>, Vec<ProjectDispatchSettings>) {
+/// What the database adds to `dispatch.toml`.
+#[derive(Default)]
+struct Saved {
+    /// Set in the app, and override the file.
+    agents: Vec<AgentDispatchSettings>,
+    projects: Vec<ProjectDispatchSettings>,
+    /// Every project on the hub, or `None` when they could not be read.
+    slugs: Option<BTreeSet<String>>,
+}
+
+async fn saved_settings(report: &mut Report, store: &SqliteStore) -> Saved {
     match (
         store.list_agent_dispatch_settings().await,
         store.list_project_dispatch_settings().await,
+        store.list_projects().await,
     ) {
-        (Ok(agents), Ok(projects)) => (agents, projects),
-        (Err(err), _) | (_, Err(err)) => {
+        (Ok(agents), Ok(projects), Ok(on_hub)) => Saved {
+            agents,
+            projects,
+            slugs: Some(on_hub.into_iter().map(|p| p.slug).collect()),
+        },
+        (Err(err), ..) | (_, Err(err), _) | (.., Err(err)) => {
             report.fail(
                 "database",
                 format!("cannot read the dispatch settings: {err}"),
             );
-            (Vec::new(), Vec::new())
+            Saved::default()
         }
     }
 }
@@ -258,18 +273,17 @@ async fn live_settings(
 fn check_routing(
     report: &mut Report,
     config: &DispatchConfig,
-    agent_settings: &[AgentDispatchSettings],
-    project_settings: &[ProjectDispatchSettings],
+    saved: &Saved,
 ) -> Vec<AgentDispatchConfig> {
     let agents: Vec<AgentDispatchConfig> = config
         .agents
         .iter()
-        .map(|agent| effective_agent_config(agent, agent_settings))
+        .map(|agent| effective_agent_config(agent, &saved.agents))
         .filter(|agent| agent.enabled)
         .collect();
     let mut routed = BTreeMap::new();
     for (slug, project) in &config.projects {
-        let policy = EffectiveProjectPolicy::resolve(project, slug, project_settings);
+        let policy = EffectiveProjectPolicy::resolve(project, slug, &saved.projects);
         if !policy.enabled {
             continue;
         }
@@ -290,7 +304,16 @@ fn check_routing(
                 .any(|a| a.permission_profile == PermissionProfile::WorktreeEdit);
         let cwd = DispatchConfig::expand_tilde(&project.cwd);
         let folder = cwd.display();
-        if !cwd.is_dir() {
+        // The dispatcher matches a message's project to this name exactly.
+        if saved.slugs.as_ref().is_some_and(|s| !s.contains(slug)) {
+            report.fail(
+                "project",
+                format!(
+                    "{slug}: the hub has no project with exactly this name, so its messages start \
+                     no agent"
+                ),
+            );
+        } else if !cwd.is_dir() {
             report.fail("project", format!("{slug}: its folder {folder} is missing"));
         } else if edits && !cwd.ancestors().any(|dir| dir.join(".git").exists()) {
             report.fail(
@@ -317,8 +340,8 @@ fn check_routing(
     routed.into_values().collect()
 }
 
-/// Checks the token files the dispatcher reads. The first one returned is its own; the rest are
-/// the agents'.
+/// Checks the token files the dispatcher reads. When all are good, the first one returned is its
+/// own and the rest are the agents'.
 async fn check_tokens(
     report: &mut Report,
     store: Option<&SqliteStore>,
@@ -335,7 +358,7 @@ async fn check_tokens(
         sign_ins.extend(check_token(report, store, "the dispatcher", token).await);
     }
     // The dispatcher refuses to start if any agent's file is unreadable, even a disabled one's.
-    for agent in &config.agents {
+    for (index, agent) in config.agents.iter().enumerate() {
         let id = agent.agent_id.as_str();
         let token = match agent.token_file.as_deref() {
             Some(path) => read_token(report, id, path),
@@ -352,11 +375,14 @@ async fn check_tokens(
             None => None,
         };
         let is_routed = routed.iter().any(|r| r.agent_id.eq_ignore_ascii_case(id));
-        let (Some(token), true) = (token, is_routed) else {
+        // With no token of its own, the dispatcher signs in as the first agent, even a disabled one.
+        let is_dispatchers = index == 0 && fallback.is_none();
+        let Some(token) = token.filter(|_| is_routed || is_dispatchers) else {
             continue;
         };
         if let Some(sign_in) = check_token(report, store, id, &token).await {
             if let Some(record) = sign_in.record.as_ref()
+                && is_routed
                 && !record.agent_id.eq_ignore_ascii_case(id)
             {
                 report.warn(

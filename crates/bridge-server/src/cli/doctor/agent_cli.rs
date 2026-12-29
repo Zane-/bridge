@@ -38,9 +38,9 @@ pub(super) async fn check(
     report: &mut Report,
     store: Option<&SqliteStore>,
     agents: &[AgentDispatchConfig],
-    data_dir: &Path,
+    launcher_dir: Option<&Path>,
 ) {
-    let path = search_path(data_dir);
+    let path = search_path(launcher_dir);
     let mut tools: BTreeMap<(&str, PathBuf), Vec<&AgentDispatchConfig>> = BTreeMap::new();
     for agent in agents {
         if agent.runtime == DriverRuntime::Mock {
@@ -86,16 +86,14 @@ fn describe(
     let tool = binary.display();
     match (state, last) {
         (State::Broken(why), _) => report.fail(AREA, format!("{agent}: {why}")),
-        (State::Answers, Some((Failure::SignIn, at))) => report.fail(
+        // Outranks what the tool says: `claude auth status` only looks for a stored login, and
+        // still says yes once that login is refused.
+        (_, Some((Failure::SignIn, at))) => report.fail(
             AREA,
             format!(
-                "{agent}: its last turn ({at}) could not sign in. Sign in to {tool} again; this \
-                 clears after its next good turn"
+                "{agent}: its last turn ({at}) could not sign in. Sign in to {tool} again, then \
+                 message the agent once to clear this"
             ),
-        ),
-        (State::SignedIn, Some((Failure::SignIn, at))) => report.warn(
-            AREA,
-            format!("{agent}: {tool} is signed in now, but its last turn ({at}) could not sign in"),
         ),
         (_, Some((Failure::RateLimit, at))) => report.warn(
             AREA,
@@ -111,10 +109,10 @@ fn describe(
     }
 }
 
-/// The `PATH` the hub searches for agent tools.
-fn search_path(data_dir: &Path) -> String {
-    std::fs::read_to_string(data_dir.join(LAUNCHER))
-        .ok()
+/// The `PATH` agent tools are searched on: the launcher's in `launcher_dir`, else this terminal's.
+fn search_path(launcher_dir: Option<&Path>) -> String {
+    launcher_dir
+        .and_then(|dir| std::fs::read_to_string(dir.join(LAUNCHER)).ok())
         .and_then(|script| launcher_path(&script))
         .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())
 }

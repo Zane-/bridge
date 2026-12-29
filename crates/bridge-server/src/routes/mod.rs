@@ -31,7 +31,7 @@ mod workspace;
 pub(crate) use attachments::MAX_ATTACHMENT_UPLOAD_BODY_BYTES;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Extension};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use bridge_core::BridgeError;
 use bridge_mcp::McpCaller;
 pub(crate) use me::MAX_PROFILE_AVATAR_BODY_BYTES;
@@ -86,7 +86,9 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/items/{id}",
-            get(items::get_item).patch(items::update_item),
+            get(items::get_item)
+                .patch(items::update_item)
+                .delete(items::delete_item),
         )
         .route("/api/items/{id}/claim", post(items::claim_item))
         .route("/api/items/{id}/release", post(items::release_item))
@@ -236,6 +238,10 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
             get(work_queue::get_queue)
                 .put(work_queue::start_shift)
                 .delete(work_queue::stop_shift),
+        )
+        .route(
+            "/api/dispatch/queue/agents/{id}",
+            put(work_queue::set_agent_opt_in),
         )
         .route("/api/dispatch/goal-autonomy", get(dispatch::goal_autonomy))
         .route("/api/dispatch/routes", get(dispatch::list_routes))

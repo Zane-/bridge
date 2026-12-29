@@ -138,6 +138,7 @@ function isItemInReviewView(
   includeDrafts: boolean,
 ): boolean {
   if (
+    item.archived_at ||
     item.status === 'merged' ||
     item.status === 'closed' ||
     item.status === 'backlog' ||

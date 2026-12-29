@@ -158,6 +158,6 @@ pub use verify::{
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
 pub use work_queue::{
-    CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueHandout,
-    WorkQueueShift,
+    CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift,
 };

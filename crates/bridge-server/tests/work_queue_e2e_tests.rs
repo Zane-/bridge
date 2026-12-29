@@ -703,3 +703,132 @@ async fn only_the_owner_can_start_a_shift_and_only_with_a_dispatcher() -> Result
     assert!(status["blocked"].is_string());
     Ok(())
 }
+
+async fn join_member_with_agent(
+    server: &TestServer,
+    handle: &str,
+    agent_id: &str,
+) -> Result<(String, String)> {
+    let invite = server
+        .store
+        .create_invite(bridge_core::CreateInvite {
+            project_slug: "penny".to_string(),
+            role: bridge_core::MemberRole::Contributor,
+            created_by: "zane".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let redeemed = server
+        .store
+        .redeem_invite(bridge_core::RedeemInvite {
+            code: invite.code,
+            handle: handle.to_string(),
+            display_name: Some(handle.to_string()),
+        })
+        .await?;
+    let agent = server
+        .store
+        .create_member_token(
+            &redeemed.member.id,
+            bridge_core::CreateToken {
+                name: agent_id.to_string(),
+                agent_id: agent_id.to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+    Ok((redeemed.token.plaintext, agent.plaintext))
+}
+
+#[tokio::test]
+async fn hub_with_members_uses_human_counterpart_opt_in_and_honors_archived_items() -> Result<()> {
+    let server = on_shift().await?;
+    let (_, owner_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, owner_agent_tok) = server.mint_token("ada", AgentRole::Agent).await?;
+    let (sam_sign_in_tok, sam_agent_tok) =
+        join_member_with_agent(&server, "sam", "sam-bot").await?;
+
+    let ready_task = task(&server, "opt-in work", Priority::P1).await?;
+    let archived_task = task(&server, "archived work", Priority::P0).await?;
+    server
+        .store
+        .update_item(
+            &archived_task.id,
+            bridge_core::UpdateItem {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // Before anyone opts in, nothing goes out on a hub with members.
+    assert_eq!(pass(&server, &config(true, 0)).await?, 0);
+
+    let put_opt = |token: &str, agent: &str, opted_in: bool| {
+        reqwest::Client::new()
+            .put(server.url(&format!("/api/dispatch/queue/agents/{agent}")))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "opted_in": opted_in }))
+            .send()
+    };
+
+    // Strict human-counterpart boundaries:
+    // 1. Hub agent token cannot opt itself in.
+    assert_eq!(
+        put_opt(&owner_agent_tok, "ada", true).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    // 2. Member's agent token cannot opt itself in.
+    assert_eq!(
+        put_opt(&sam_agent_tok, "sam-bot", true).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    // 3. Hub owner cannot opt in member's agent.
+    assert_eq!(
+        put_opt(&owner_tok, "sam-bot", true).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    // 4. Member cannot opt in hub owner's agent.
+    assert_eq!(
+        put_opt(&sam_sign_in_tok, "ada", true).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. Member's human sign-in token CAN opt in their own agent, and hub owner CAN opt in ada.
+    assert_eq!(
+        put_opt(&sam_sign_in_tok, "sam-bot", true).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_opt(&owner_tok, "ada", true).await?.status(),
+        StatusCode::OK
+    );
+
+    // Only opted-in ada receives the non-archived ready task (bo stays untouched, archived skipped).
+    assert_eq!(pass(&server, &config(true, 0)).await?, 1);
+    let out = handouts(&server).await?;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].agent_id, "ada");
+    assert_eq!(out[0].item_id, ready_task.id);
+    assert_eq!(
+        server.store.message_origin(out[0].message_seq).await?,
+        Some(bridge_core::Origin::owner())
+    );
+
+    // DELETE /api/items/{id} is owner-only and permanently deletes the item.
+    let del_as_member = reqwest::Client::new()
+        .delete(server.url(&format!("/api/items/{}", archived_task.id)))
+        .bearer_auth(&sam_sign_in_tok)
+        .send()
+        .await?;
+    assert_eq!(del_as_member.status(), StatusCode::FORBIDDEN);
+    let del_as_owner = reqwest::Client::new()
+        .delete(server.url(&format!("/api/items/{}", archived_task.id)))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await?;
+    assert_eq!(del_as_owner.status(), StatusCode::NO_CONTENT);
+    assert!(server.store.get_item(&archived_task.id).await?.is_none());
+    Ok(())
+}

@@ -123,8 +123,8 @@ pub(crate) fn append_events_tx(
 
     if !stored.is_empty() {
         conn.execute(
-            "UPDATE dispatch_runs SET event_count = ?1 WHERE id = ?2",
-            params![next_seq, run_id],
+            "UPDATE dispatch_runs SET event_count = ?1, last_event_at = ?2 WHERE id = ?3",
+            params![next_seq, now, run_id],
         )
         .map_err(|err| map_sqlite_err("update dispatch_run event_count", &err))?;
     }

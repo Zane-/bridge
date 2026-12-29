@@ -38,7 +38,11 @@ fn exists(conn: &Connection, sql: &str, args: impl Params) -> BridgeResult<bool>
 }
 
 /// Whether the member's role on the project lets them do work there.
-fn can_contribute(conn: &Connection, member_id: &str, project_slug: &str) -> BridgeResult<bool> {
+pub(crate) fn can_contribute(
+    conn: &Connection,
+    member_id: &str,
+    project_slug: &str,
+) -> BridgeResult<bool> {
     exists(
         conn,
         "SELECT 1 FROM project_memberships

@@ -20,13 +20,14 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
+import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { formatDurationRemaining, formatExactTimestamp } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { WorkQueueStatus } from '@/types/bridge';
+import type { WorkQueueAgentEntry, WorkQueueStatus } from '@/types/bridge';
 
 const SHIFT_HOURS_OPTIONS = [1, 2, 4, 8, 12, 24] as const;
 
@@ -85,11 +86,20 @@ export function WorkQueueDropdown({
   const router = useRouter();
   const { width: winW, height: winH } = useWindowDimensions();
   const reducedMotion = useReducedMotion();
-  const { caller, agents, items, getWorkQueue, setWorkQueueShift, showToast } = useBridgeStore();
+  const {
+    caller,
+    agents,
+    items,
+    getWorkQueue,
+    setWorkQueueShift,
+    setWorkQueueAgentOptIn,
+    showToast,
+  } = useBridgeStore();
 
-  const isAdmin = caller?.role === 'admin';
+  const canSeeQueue = Boolean(caller && caller.role !== 'read_only');
   const [status, setStatus] = useState<WorkQueueStatus | null>(null);
   const [saving, setSaving] = useState(false);
+  const [togglingAgentId, setTogglingAgentId] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [selectedHours, setSelectedHours] = useState<number>(4);
   const [durationOpen, setDurationOpen] = useState(false);
@@ -101,19 +111,19 @@ export function WorkQueueDropdown({
   const durationProgress = useSharedValue(0);
 
   const refresh = useCallback(() => {
-    if (!isAdmin) return;
-    // Hubs without the work queue endpoint simply keep the button hidden.
+    if (!canSeeQueue) return;
+    // Hubs without the work queue endpoint or viewer-only roles simply keep the button hidden.
     getWorkQueue()
       .then(setStatus)
       .catch(() => {});
-  }, [getWorkQueue, isAdmin]);
+  }, [canSeeQueue, getWorkQueue]);
 
   useEffect(() => {
-    if (!isAdmin) return undefined;
+    if (!canSeeQueue) return undefined;
     refresh();
     const timer = setInterval(refresh, REFRESH_MS);
     return () => clearInterval(timer);
-  }, [isAdmin, refresh]);
+  }, [canSeeQueue, refresh]);
 
   const animateOpen = useCallback(() => {
     if (reducedMotion) {
@@ -225,6 +235,41 @@ export function WorkQueueDropdown({
     }
   };
 
+  const handleToggleAgentOptIn = async (entry: WorkQueueAgentEntry) => {
+    if (!entry.can_toggle || togglingAgentId || saving) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    const nextOptedIn = !entry.opted_in;
+    setTogglingAgentId(entry.agent_id);
+    try {
+      const updated = await setWorkQueueAgentOptIn(entry.agent_id, nextOptedIn);
+      setStatus(updated);
+      const label = entry.display_name || entry.agent_id;
+      showToast(
+        nextOptedIn
+          ? `${label} opted into the work queue`
+          : `${label} removed from the work queue`,
+        'success',
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Failed to update agent queue opt-in',
+        'danger',
+      );
+    } finally {
+      setTogglingAgentId(null);
+    }
+  };
+
+  const agentProfileById = useMemo(() => {
+    const map = new Map<string, (typeof agents)[number]>();
+    for (const a of agents) {
+      map.set(a.agent_id.toLowerCase(), a);
+    }
+    return map;
+  }, [agents]);
+
   const agentNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const a of agents) {
@@ -246,7 +291,7 @@ export function WorkQueueDropdown({
   const openUpward = spaceBelow < 260 && spaceAbove > spaceBelow;
   const maxListHeight = Math.max(
     180,
-    Math.min(400, (openUpward ? spaceAbove : spaceBelow) - 24),
+    Math.min(470, (openUpward ? spaceAbove : spaceBelow) - 24),
   );
 
   const durationSpaceBelow = durationAnchor
@@ -273,9 +318,14 @@ export function WorkQueueDropdown({
     };
   });
 
-  if (!isAdmin || !status) return null;
+  if (!canSeeQueue || !status) return null;
 
   const { shift, blocked, handouts } = status;
+  const canManageShift = status.can_manage_shift !== false;
+  const queueAgents = status.agents ?? [];
+  const optedInCount = queueAgents.filter((a) => a.opted_in).length;
+  const hasAgentsSection = queueAgents.length > 0;
+  const canStartShift = Boolean(shift || !hasAgentsSection || optedInCount > 0);
   const activeHandouts = shift
     ? handouts.filter((h) => h.shift_id === shift.id)
     : [];
@@ -286,7 +336,7 @@ export function WorkQueueDropdown({
   const isRunning = Boolean(shift && !blocked);
   const isBlocked = Boolean(blocked);
 
-  const menuWidth = Math.min(308, Math.max(248, winW - 24));
+  const menuWidth = Math.min(324, Math.max(260, winW - 24));
   const rawLeft = anchor ? anchor.x : 12;
   const menuLeft = Math.max(12, Math.min(rawLeft, winW - menuWidth - 12));
 
@@ -464,12 +514,195 @@ export function WorkQueueDropdown({
                       {blocked ??
                         (shift
                           ? `Handing out ready tasks until ${formatExactTimestamp(shift.stop_at)} (${remaining}). ${handedCount} handed out${typeof readyCount === 'number' ? ` · ${readyCount} ready` : ''}.`
-                          : `Auto-hands ready tasks to agents by priority until a stop time.${typeof readyCount === 'number' ? ` ${readyCount} ready in this project.` : ''}`)}
+                          : canManageShift
+                            ? `Auto-hands ready tasks to selected agents by priority until a stop time.${typeof readyCount === 'number' ? ` ${readyCount} ready in this project.` : ''}`
+                            : 'Queue is idle. Opt your agents in below so they can pick up ready tasks when the hub owner starts a shift.')}
                     </Text>
                   </View>
 
+                  {/* Select Agents (Human-Counterpart Opt-In) */}
+                  {!blocked && hasAgentsSection ? (
+                    <View
+                      style={{
+                        gap: 4,
+                        paddingTop: spacing.xs + 2,
+                        paddingHorizontal: spacing.sm,
+                        paddingBottom: 2,
+                        borderTopWidth: 1,
+                        borderTopColor: colors.borderSubtle,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: spacing.xs,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: colors.textMuted,
+                              fontWeight: '700',
+                              fontSize: 11,
+                              textTransform: 'uppercase',
+                              letterSpacing: 0.6,
+                            },
+                          ]}
+                        >
+                          Select Agents
+                        </Text>
+                        <Text
+                          style={[
+                            typography.caption,
+                            typography.tabular,
+                            {
+                              color: optedInCount > 0 ? colors.accent : colors.textMuted,
+                              fontWeight: '600',
+                              fontSize: 11,
+                            },
+                          ]}
+                        >
+                          {`${optedInCount}/${queueAgents.length} selected`}
+                        </Text>
+                      </View>
+
+                      {status.has_members ? (
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: colors.textMuted, fontSize: 11, lineHeight: 15 },
+                          ]}
+                        >
+                          Only each agent&apos;s human counterpart can opt them in.
+                        </Text>
+                      ) : null}
+
+                      <View style={{ gap: 2, marginTop: 2 }}>
+                        {queueAgents.map((entry) => {
+                          const profile = agentProfileById.get(entry.agent_id.toLowerCase());
+                          const label =
+                            entry.display_name || profile?.display_name || entry.agent_id;
+                          const isBusy = togglingAgentId === entry.agent_id;
+                          const ownerPart = entry.can_toggle
+                            ? 'Yours'
+                            : entry.owner_name
+                              ? `${entry.owner_name}'s agent`
+                              : 'Hub owner';
+                          const statusNote =
+                            !entry.eligible && entry.eligibility_note
+                              ? entry.eligibility_note
+                              : null;
+
+                          return (
+                            <Pressable
+                              key={entry.agent_id}
+                              accessibilityRole="checkbox"
+                              accessibilityLabel={`${label}, ${entry.opted_in ? 'selected' : 'not selected'}${entry.can_toggle ? '' : `, managed by ${ownerPart}`}`}
+                              accessibilityState={{
+                                checked: entry.opted_in,
+                                disabled: !entry.can_toggle || isBusy || saving,
+                              }}
+                              disabled={!entry.can_toggle || isBusy || saving}
+                              onPress={() => void handleToggleAgentOptIn(entry)}
+                              style={({ pressed }) => ({
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: spacing.xs + 2,
+                                paddingHorizontal: 6,
+                                paddingVertical: 6,
+                                borderRadius: radius.sm,
+                                borderCurve: 'continuous',
+                                backgroundColor:
+                                  entry.can_toggle && pressed
+                                    ? colors.surfaceRaised
+                                    : entry.opted_in
+                                      ? colors.accentSoft
+                                      : 'transparent',
+                                opacity: entry.can_toggle ? 1 : 0.72,
+                              })}
+                            >
+                              <View
+                                style={{
+                                  width: 18,
+                                  height: 18,
+                                  borderRadius: 5,
+                                  borderCurve: 'continuous',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  backgroundColor: entry.opted_in
+                                    ? colors.accent
+                                    : colors.canvas,
+                                  borderWidth: entry.opted_in ? 0 : 1.5,
+                                  borderColor: entry.can_toggle
+                                    ? colors.border
+                                    : colors.borderSubtle,
+                                }}
+                              >
+                                {isBusy ? (
+                                  <BridgeLoader
+                                    size={10}
+                                    color={entry.opted_in ? colors.onAccent : colors.accent}
+                                    accessibilityLabel={`Updating ${label}`}
+                                  />
+                                ) : entry.opted_in ? (
+                                  <Icon name="check" size={11} color={colors.onAccent} />
+                                ) : null}
+                              </View>
+
+                              <Avatar
+                                name={label}
+                                agentId={entry.agent_id}
+                                avatarUrl={profile?.avatar_url}
+                                size={22}
+                              />
+
+                              <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    typography.caption,
+                                    {
+                                      color: colors.text,
+                                      fontWeight: entry.opted_in ? '700' : '600',
+                                      fontSize: 12.5,
+                                    },
+                                  ]}
+                                >
+                                  {label}
+                                </Text>
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    typography.caption,
+                                    {
+                                      color:
+                                        entry.opted_in && statusNote
+                                          ? colors.warning
+                                          : colors.textMuted,
+                                      fontSize: 11,
+                                    },
+                                  ]}
+                                >
+                                  {statusNote ? `${ownerPart} · ${statusNote}` : ownerPart}
+                                </Text>
+                              </View>
+
+                              {!entry.can_toggle ? (
+                                <Icon name="lock" size={12} color={colors.textMuted} />
+                              ) : null}
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ) : null}
+
                   {/* Single-Line Duration Picker Row */}
-                  {!blocked ? (
+                  {!blocked && canManageShift ? (
                     <View
                       style={{
                         gap: spacing.xs,
@@ -559,7 +792,7 @@ export function WorkQueueDropdown({
                               ? `Set stop time to ${formatHoursLabel(selectedHours)} from now`
                               : `Start work queue for ${formatHoursLabel(selectedHours)}`
                           }
-                          disabled={saving}
+                          disabled={saving || !canStartShift}
                           onPress={() => void applyShift(selectedHours)}
                           style={({ pressed }) => ({
                             minHeight: 30,
@@ -569,7 +802,7 @@ export function WorkQueueDropdown({
                             backgroundColor: colors.accent,
                             alignItems: 'center',
                             justifyContent: 'center',
-                            opacity: saving || pressed ? 0.78 : 1,
+                            opacity: saving || !canStartShift ? 0.45 : pressed ? 0.78 : 1,
                           })}
                         >
                           <Text
@@ -587,10 +820,17 @@ export function WorkQueueDropdown({
                         style={[
                           typography.caption,
                           typography.tabular,
-                          { color: colors.textMuted, fontSize: 11.5, paddingLeft: 20 },
+                          {
+                            color:
+                              !canStartShift && !shift ? colors.warning : colors.textMuted,
+                            fontSize: 11.5,
+                            paddingLeft: 20,
+                          },
                         ]}
                       >
-                        {`Stops around ${formatTargetClock(selectedHours)}`}
+                        {!canStartShift && !shift
+                          ? 'Select at least one agent above to start.'
+                          : `Stops around ${formatTargetClock(selectedHours)}`}
                       </Text>
                     </View>
                   ) : null}
@@ -672,7 +912,7 @@ export function WorkQueueDropdown({
                   ) : null}
 
                   {/* Stop Now Action */}
-                  {shift ? (
+                  {shift && canManageShift ? (
                     <View
                       style={{
                         paddingTop: spacing.xs + 2,

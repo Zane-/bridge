@@ -503,7 +503,6 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     for (const r of cached) byId.set(r.id, newerReview(byId.get(r.id), r));
     return Array.from(byId.values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
   }, [fetchedReviews, reviewsByItem, itemId]);
-  const openFindings = useMemo(() => countOpenFindings(reviews), [reviews]);
 
   const handleFindingUpdated = useCallback((review: ReviewRecord) => {
     setFetchedReviews((prev) => [review, ...prev.filter((r) => r.id !== review.id)]);
@@ -555,6 +554,12 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   }, [itemApprovalIndex, itemMessages, loadApprovalById]);
 
   const summary = item ? reviewSummaries[item.id] : undefined;
+  // A hub from before findings were tracked leaves the count out and can't save a change.
+  const tracksFindings = !summary || summary.open_findings !== undefined;
+  const openFindings = useMemo(
+    () => (tracksFindings ? countOpenFindings(reviews) : 0),
+    [reviews, tracksFindings],
+  );
   const isPrItem = Boolean(
     item && (item.kind === 'pr' || item.pr_number != null || Boolean(item.head_sha)),
   );
@@ -2540,7 +2545,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                                     key={`${rev.id}-f-${idx}`}
                                     review={rev}
                                     index={idx}
-                                    canUpdate={Boolean(caller && caller.role !== 'read_only')}
+                                    canUpdate={Boolean(tracksFindings && caller && caller.role !== 'read_only')}
                                     onUpdated={handleFindingUpdated}
                                   />
                                 ))}

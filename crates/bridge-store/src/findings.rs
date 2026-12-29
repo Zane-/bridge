@@ -6,7 +6,7 @@ use bridge_core::{
     BridgeError, BridgeResult, FindingState, FindingUpdate, MAX_FINDING_NOTE_CHARS, ReviewRecord,
     UpdateFinding, WorkItem, now_rfc3339,
 };
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 
 use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
 use crate::items::fetch_item_by_id;
@@ -19,17 +19,24 @@ pub(crate) fn attach_updates(
     reviews: &mut [ReviewRecord],
     item_id: Option<&str>,
 ) -> BridgeResult<()> {
+    // The item filter is left out rather than made optional in SQL, which would skip the index.
+    let filter = if item_id.is_some() {
+        "WHERE r.item_id = ?1"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT u.review_id, u.finding_index, u.state, u.note, u.updated_by, u.updated_at
+         FROM review_finding_updates u
+         JOIN reviews r ON r.id = u.review_id
+         {filter}
+         ORDER BY u.review_id, u.finding_index"
+    );
     let mut stmt = conn
-        .prepare(
-            "SELECT u.review_id, u.finding_index, u.state, u.note, u.updated_by, u.updated_at
-             FROM review_finding_updates u
-             JOIN reviews r ON r.id = u.review_id
-             WHERE ?1 IS NULL OR r.item_id = ?1
-             ORDER BY u.review_id, u.finding_index",
-        )
+        .prepare(&sql)
         .map_err(|err| map_sqlite_err("prepare finding updates", &err))?;
     let rows = stmt
-        .query_map(params![item_id], |row| {
+        .query_map(params_from_iter(item_id), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, u32>(1)?,

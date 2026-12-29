@@ -100,7 +100,10 @@ export function ReviewFindingCard({
         note,
       });
       // The API client returns null for a response that was cut off part way.
-      if (!saved) throw new Error('The hub sent an incomplete response.');
+      if (!saved) {
+        showToast('The hub sent an incomplete response. Refresh to see if the change was saved.', 'danger');
+        return;
+      }
       setReason(null);
       onUpdated(saved);
     } catch (err) {

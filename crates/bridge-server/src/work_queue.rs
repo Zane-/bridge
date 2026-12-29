@@ -5,13 +5,14 @@
 //! an agent can start now: it stays within the agent's concurrency and daily turn cap, and skips
 //! agents whose recent turns failed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bridge_core::{
     BridgeResult, BridgeStore, CloseHandout, DispatchRun, DispatchRunFilter, DispatchRunState,
-    HandOutTask, HandoutState, ItemFilter, ItemStatus, PermissionProfile, ReadMessagesFilter,
-    WorkQueueHandout, WorkQueueShift, format_timestamp, start_of_utc_day,
+    HandOutTask, HandoutState, ItemFilter, ItemStatus, MemberRole, PermissionProfile,
+    ReadMessagesFilter, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, format_timestamp,
+    start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use jiff::{Timestamp, ToSpan};
@@ -38,17 +39,9 @@ const RECENT_RUNS: usize = 200;
 /// # Errors
 /// Returns an error when the store cannot be read.
 pub(crate) async fn blocked_reason(
-    store: &dyn BridgeStore,
+    _store: &dyn BridgeStore,
     config: Option<&DispatchConfig>,
 ) -> BridgeResult<Option<&'static str>> {
-    // Work items don't record who asked for them, so with members on the hub the queue can't
-    // tell a member's request from the owner's, and a member's needs a work grant.
-    if store.hub_has_members().await? {
-        return Ok(Some(
-            "The work queue is not available on a hub with members yet: tasks don't record who \
-             asked for them.",
-        ));
-    }
     Ok(match config {
         None => Some("The hub is not running its own dispatcher."),
         Some(config) if !config.enabled => Some("The dispatcher is turned off in dispatch.toml."),
@@ -253,10 +246,36 @@ struct Worker {
     free: u64,
     /// Tasks it has been handed this shift.
     handed: usize,
-    config: bridge_dispatch::AgentDispatchConfig,
+    /// `Some` for hub-local agents (`dispatch.toml`), `None` for remote member agents.
+    config: Option<bridge_dispatch::AgentDispatchConfig>,
+    /// Projects a remote member agent's owner can contribute to (`None` for hub-local agents).
+    member_projects: Option<BTreeSet<String>>,
 }
 
-/// The agents that may edit, are well, and are under their limits.
+impl Worker {
+    fn allows_project(&self, project_slug: &str) -> bool {
+        if let Some(ref cfg) = self.config {
+            return cfg.allows_project(project_slug);
+        }
+        self.member_projects
+            .as_ref()
+            .is_some_and(|set| set.contains(&project_slug.to_ascii_lowercase()))
+    }
+}
+
+fn is_opted_in_from_snapshot(
+    agent_id: &str,
+    owner: Option<&str>,
+    opt_ins: &BTreeMap<String, WorkQueueAgentOptIn>,
+    has_members: bool,
+) -> bool {
+    match opt_ins.get(&agent_id.to_ascii_lowercase()) {
+        Some(rec) => rec.opted_in && rec.opted_in_member_id.as_deref() == owner,
+        None => !has_members,
+    }
+}
+
+/// The agents that are opted in, may edit, are well, and are under their limits.
 async fn available_workers(
     store: &dyn BridgeStore,
     config: &DispatchConfig,
@@ -265,49 +284,187 @@ async fn available_workers(
     now: Timestamp,
 ) -> BridgeResult<Vec<Worker>> {
     let overrides = store.list_agent_dispatch_settings().await?;
+    let has_members = store.hub_has_members().await?;
+    let opt_in_map: BTreeMap<String, WorkQueueAgentOptIn> = store
+        .list_work_queue_agent_opt_ins()
+        .await?
+        .into_iter()
+        .map(|rec| (rec.agent_id.to_ascii_lowercase(), rec))
+        .collect();
+    let tokens = store.list_tokens().await?;
+    let mut owner_by_agent: BTreeMap<String, String> = BTreeMap::new();
+    for tok in &tokens {
+        if let Some(ref member_id) = tok.member_id {
+            owner_by_agent
+                .entry(tok.agent_id.to_ascii_lowercase())
+                .or_insert_with(|| member_id.clone());
+        }
+    }
+
     let day_start = start_of_utc_day(now);
     let mut workers = Vec::new();
+    let mut seen_agents = BTreeSet::new();
+
     for base in &config.agents {
         let agent = effective_agent_config(base, &overrides);
         if !agent.enabled || agent.permission_profile != PermissionProfile::WorktreeEdit {
             continue;
         }
         let agent_id = agent.agent_id.trim().to_string();
-        let runs = store
-            .list_dispatch_runs(None, Some(&agent_id), RECENT_RUNS)
-            .await?;
-        if is_unwell(&runs, shift, now) {
+        let key = agent_id.to_ascii_lowercase();
+        seen_agents.insert(key.clone());
+        let owner = owner_by_agent.get(&key).map(String::as_str);
+        if !is_opted_in_from_snapshot(&agent_id, owner, &opt_in_map, has_members) {
             continue;
         }
-        let waiting = handouts
-            .iter()
-            .filter(|h| h.state == HandoutState::Open && h.agent_id.eq_ignore_ascii_case(&agent_id))
-            .filter(|h| turn_for(&runs, h).is_none())
-            .count();
-        let running = runs.iter().filter(|r| !r.state.is_terminal()).count();
-        // Unlimited concurrency still gets one task at a time, so the queue can't flood it.
-        let slots = agent.max_concurrent.max(1);
-        let mut free = slots.saturating_sub(running + waiting) as u64;
-        if agent.daily_turn_cap > 0 {
-            let used = store
-                .count_daily_dispatch_runs(&agent_id, &day_start)
-                .await?;
-            free = free.min(agent.daily_turn_cap.saturating_sub(used + waiting as u64));
+        if let Some(worker) = build_worker_slot(
+            store,
+            &agent_id,
+            agent.max_concurrent.max(1),
+            agent.daily_turn_cap,
+            shift,
+            handouts,
+            &day_start,
+            now,
+            Some(agent),
+            None,
+        )
+        .await?
+        {
+            workers.push(worker);
         }
-        if free == 0 {
-            continue;
-        }
-        workers.push(Worker {
-            handed: handouts
-                .iter()
-                .filter(|h| h.shift_id == shift.id && h.agent_id.eq_ignore_ascii_case(&agent_id))
-                .count(),
-            agent_id,
-            free,
-            config: agent,
-        });
+    }
+
+    // Also include opted-in, online remote member agents.
+    if has_members {
+        append_opted_in_member_workers(
+            store,
+            &opt_in_map,
+            &tokens,
+            &seen_agents,
+            shift,
+            handouts,
+            &day_start,
+            now,
+            &mut workers,
+        )
+        .await?;
     }
     Ok(workers)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_worker_slot(
+    store: &dyn BridgeStore,
+    agent_id: &str,
+    slots: usize,
+    daily_turn_cap: u64,
+    shift: &WorkQueueShift,
+    handouts: &[WorkQueueHandout],
+    day_start: &str,
+    now: Timestamp,
+    config: Option<bridge_dispatch::AgentDispatchConfig>,
+    member_projects: Option<BTreeSet<String>>,
+) -> BridgeResult<Option<Worker>> {
+    let runs = store
+        .list_dispatch_runs(None, Some(agent_id), RECENT_RUNS)
+        .await?;
+    if is_unwell(&runs, shift, now) {
+        return Ok(None);
+    }
+    let waiting = handouts
+        .iter()
+        .filter(|h| h.state == HandoutState::Open && h.agent_id.eq_ignore_ascii_case(agent_id))
+        .filter(|h| turn_for(&runs, h).is_none())
+        .count();
+    let running = runs.iter().filter(|r| !r.state.is_terminal()).count();
+    let mut free = slots.saturating_sub(running + waiting) as u64;
+    if daily_turn_cap > 0 {
+        let used = store.count_daily_dispatch_runs(agent_id, day_start).await?;
+        free = free.min(daily_turn_cap.saturating_sub(used + waiting as u64));
+    }
+    if free == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Worker {
+        handed: handouts
+            .iter()
+            .filter(|h| h.shift_id == shift.id && h.agent_id.eq_ignore_ascii_case(agent_id))
+            .count(),
+        agent_id: agent_id.to_string(),
+        free,
+        config,
+        member_projects,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_opted_in_member_workers(
+    store: &dyn BridgeStore,
+    opt_in_map: &BTreeMap<String, WorkQueueAgentOptIn>,
+    tokens: &[bridge_core::TokenRecord],
+    seen_agents: &BTreeSet<String>,
+    shift: &WorkQueueShift,
+    handouts: &[WorkQueueHandout],
+    day_start: &str,
+    now: Timestamp,
+    workers: &mut Vec<Worker>,
+) -> BridgeResult<()> {
+    let online_agents: BTreeSet<String> = store
+        .list_agents()
+        .await?
+        .into_iter()
+        .filter(|a| a.online)
+        .map(|a| a.agent_id.to_ascii_lowercase())
+        .collect();
+    let memberships = store.list_project_memberships(None, None).await?;
+    let mut contributor_projects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for m in memberships {
+        if m.role != MemberRole::Viewer {
+            contributor_projects
+                .entry(m.member_id)
+                .or_default()
+                .insert(m.project_slug.to_ascii_lowercase());
+        }
+    }
+    let mut added = BTreeSet::new();
+    for tok in tokens {
+        if tok.revoked_at.is_some() {
+            continue;
+        }
+        let Some(ref member_id) = tok.member_id else {
+            continue;
+        };
+        let key = tok.agent_id.to_ascii_lowercase();
+        if seen_agents.contains(&key) || !added.insert(key.clone()) {
+            continue;
+        }
+        if !online_agents.contains(&key)
+            || !is_opted_in_from_snapshot(&tok.agent_id, Some(member_id), opt_in_map, true)
+        {
+            continue;
+        }
+        let Some(projects) = contributor_projects.get(member_id).cloned() else {
+            continue;
+        };
+        if let Some(worker) = build_worker_slot(
+            store,
+            &tok.agent_id,
+            1,
+            0,
+            shift,
+            handouts,
+            day_start,
+            now,
+            None,
+            Some(projects),
+        )
+        .await?
+        {
+            workers.push(worker);
+        }
+    }
+    Ok(())
 }
 
 async fn hand_out(
@@ -372,7 +529,7 @@ async fn hand_out(
             .iter_mut()
             .filter(|w| {
                 w.free > 0
-                    && w.config.allows_project(&item.project_slug)
+                    && w.allows_project(&item.project_slug)
                     && policy.allows_agent(&w.agent_id)
             })
             .min_by_key(|w| (w.handed, w.agent_id.clone()))

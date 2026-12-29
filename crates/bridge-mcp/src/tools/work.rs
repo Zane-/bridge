@@ -478,6 +478,7 @@ pub(crate) async fn handle_item_update(
                 acceptance_criteria: args.acceptance_criteria,
                 milestone_id: args.milestone_id,
                 clear_milestone: args.clear_milestone,
+                archived: None,
                 author_id: None,
                 author_model: bridge_core::AuthorModelPatch::Unchanged,
                 from_github_sync: false,

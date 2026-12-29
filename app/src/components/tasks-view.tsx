@@ -27,7 +27,8 @@ type TaskStatusFilter =
   | 'ready'
   | 'backlog'
   | 'blocked'
-  | 'done';
+  | 'done'
+  | 'archived';
 
 type TaskSortMode = 'priority' | 'updated' | 'status';
 
@@ -47,6 +48,7 @@ const STATUS_FILTER_OPTIONS: {
   { key: 'backlog', label: 'Backlog', icon: 'clock', tone: 'neutral' },
   { key: 'blocked', label: 'Blocked', icon: 'alert', tone: 'danger' },
   { key: 'done', label: 'Done', icon: 'check', tone: 'success' },
+  { key: 'archived', label: 'Archived', icon: 'archive', tone: 'warning' },
 ];
 
 const KIND_FILTER_OPTIONS: {
@@ -79,12 +81,15 @@ function isDoneStatus(status: ItemStatus): boolean {
   return status === 'merged' || status === 'closed';
 }
 
-function matchesStatusSelection(status: ItemStatus, selected: string[]): boolean {
+function matchesStatusSelection(item: WorkItem, selected: string[]): boolean {
+  if (item.archived_at) {
+    return selected.includes('archived');
+  }
   if (selected.includes('all') || selected.length === 0) return true;
   for (const filter of selected) {
-    if (filter === 'open' && !isDoneStatus(status)) return true;
-    if (filter === 'done' && isDoneStatus(status)) return true;
-    if (status === filter) return true;
+    if (filter === 'open' && !isDoneStatus(item.status)) return true;
+    if (filter === 'done' && isDoneStatus(item.status)) return true;
+    if (item.status === filter) return true;
   }
   return false;
 }
@@ -175,21 +180,25 @@ export function TasksView({
   }, [milestoneById, projectItems, query]);
 
   const countsByKind = useMemo(() => {
+    const viewingArchived = statusFilters.includes('archived');
+    const source = viewingArchived
+      ? searchMatchedItems
+      : searchMatchedItems.filter((item) => !item.archived_at);
     const counts: Record<'all' | ItemKind, number> = {
-      all: searchMatchedItems.length,
+      all: source.length,
       task: 0,
       pr: 0,
       bug: 0,
       design: 0,
       discussion: 0,
     };
-    for (const item of searchMatchedItems) {
+    for (const item of source) {
       if (item.kind in counts) {
         counts[item.kind] += 1;
       }
     }
     return counts;
-  }, [searchMatchedItems]);
+  }, [searchMatchedItems, statusFilters]);
 
   const queryMatchedItems = useMemo(() => {
     if (kindFilters.includes('all') || kindFilters.length === 0) return searchMatchedItems;
@@ -199,7 +208,7 @@ export function TasksView({
   const countsByFilter = useMemo(() => {
     const counts: Record<TaskStatusFilter, number> = {
       open: 0,
-      all: queryMatchedItems.length,
+      all: 0,
       in_progress: 0,
       in_review: 0,
       changes_requested: 0,
@@ -208,8 +217,14 @@ export function TasksView({
       backlog: 0,
       blocked: 0,
       done: 0,
+      archived: 0,
     };
     for (const item of queryMatchedItems) {
+      if (item.archived_at) {
+        counts.archived += 1;
+        continue;
+      }
+      counts.all += 1;
       if (isDoneStatus(item.status)) {
         counts.done += 1;
       } else {
@@ -224,7 +239,7 @@ export function TasksView({
 
   const visibleItems = useMemo(() => {
     const filtered = queryMatchedItems.filter((item) =>
-      matchesStatusSelection(item.status, statusFilters),
+      matchesStatusSelection(item, statusFilters),
     );
     return filtered.sort((a, b) => {
       if (sortMode === 'updated') {
@@ -317,7 +332,7 @@ export function TasksView({
         clearLabel="Clear task search"
         filterSections={filterSections}
         secondaryControl={<WorkQueueDropdown readyCount={countsByFilter.ready} />}
-        summary={`${visibleItems.length} shown · ${countsByFilter.open} open · ${countsByFilter.done} done`}
+        summary={`${visibleItems.length} shown · ${countsByFilter.open} open · ${countsByFilter.done} done${countsByFilter.archived > 0 ? ` · ${countsByFilter.archived} archived` : ''}`}
         rightAction={
           canWrite ? (
             <Pressable
@@ -439,7 +454,7 @@ export function TasksView({
                   borderColor: liveRuns.length > 0 ? colors.accentBorder : colors.border,
                   padding: spacing.md,
                   gap: spacing.xs + 2,
-                  opacity: pressed ? 0.84 : done ? 0.82 : 1,
+                  opacity: pressed ? 0.84 : done || item.archived_at ? 0.8 : 1,
                 })}
               >
                 {/* Top Badges Row */}
@@ -457,6 +472,9 @@ export function TasksView({
                     tone={statusTone(item.status)}
                     icon={item.status === 'merged' || item.status === 'approved' ? 'check' : undefined}
                   />
+                  {item.archived_at ? (
+                    <Badge label="Archived" tone="warning" icon="archive" />
+                  ) : null}
                   {item.pr_number ? (
                     <Badge
                       label={`#${item.pr_number}`}
@@ -543,7 +561,7 @@ export function TasksView({
                   </View>
 
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs + 2 }}>
-                    {canWrite && !done && !item.external_readonly ? (
+                    {canWrite && !done && !item.archived_at && !item.external_readonly ? (
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel={`Run ${item.title}`}

@@ -387,6 +387,7 @@ impl WaitMatcher {
                     .as_ref()
                     .is_none_or(|p| *p == run.project_slug)),
             HubEvent::MessageUpdated(_)
+            | HubEvent::ItemDeleted { .. }
             | HubEvent::ThreadDeleted { .. }
             | HubEvent::LockChanged { .. }
             | HubEvent::AgentUpdated(_)

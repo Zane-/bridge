@@ -101,7 +101,7 @@ export function itemNeedsOperator(
   summary: ReviewSummary | undefined,
   statusById: ReadonlyMap<string, ItemStatus>,
 ): boolean {
-  if (isItemResolved(item.status)) return false;
+  if (item.archived_at || isItemResolved(item.status)) return false;
   if (item.status === 'blocked') {
     return countOpenDependencyBlockers(item, statusById) === 0;
   }

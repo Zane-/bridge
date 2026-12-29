@@ -26,8 +26,8 @@ use bridge_core::{
     SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
     TypingIndicator, UpdateDispatchRunWorkspace, UpdateItem, UpdateMilestone,
     UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
-    WorkItem, WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339, now_utc,
-    rfc3339_after_secs_from,
+    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -371,6 +371,21 @@ impl BridgeStore for SqliteStore {
         self.emit_wakeups(outcome.wakeups);
         self.emit_milestone_rollups(milestones_to_emit).await;
         Ok(outcome.item)
+    }
+
+    async fn delete_item(&self, item_id: &str) -> BridgeResult<()> {
+        let item_id = item_id.to_string();
+        let deleted = self
+            .with_conn(move |conn| items::delete_item(conn, &item_id))
+            .await?;
+        self.emit(HubEvent::ItemDeleted {
+            project_slug: deleted.project_slug,
+            item_id: deleted.id,
+        });
+        if deleted.milestone_id.is_some() {
+            self.emit_milestone_rollups([deleted.milestone_id]).await;
+        }
+        Ok(())
     }
 
     async fn list_milestones(&self, project_slug: &str) -> BridgeResult<Vec<Milestone>> {
@@ -1041,6 +1056,33 @@ impl BridgeStore for SqliteStore {
             self.emit_milestone_rollups([milestone]).await;
         }
         Ok(())
+    }
+
+    async fn list_work_queue_agent_opt_ins(&self) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+        self.with_conn(|conn| work_queue::list_agent_opt_ins(conn))
+            .await
+    }
+
+    async fn set_work_queue_agent_opt_in(
+        &self,
+        agent_id: &str,
+        opted_in: bool,
+        actor_id: &str,
+        actor_member_id: Option<&str>,
+    ) -> BridgeResult<WorkQueueAgentOptIn> {
+        let agent_id = agent_id.to_string();
+        let actor_id = actor_id.to_string();
+        let actor_member_id = actor_member_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            work_queue::set_agent_opt_in(
+                conn,
+                &agent_id,
+                opted_in,
+                &actor_id,
+                actor_member_id.as_deref(),
+            )
+        })
+        .await
     }
 
     async fn get_dispatch_control(&self) -> BridgeResult<DispatchControl> {

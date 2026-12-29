@@ -209,7 +209,7 @@ fn is_item_ready_for_agent_review(
     {
         return false;
     }
-    if item.is_draft || summary.is_draft {
+    if item.archived_at.is_some() || item.is_draft || summary.is_draft {
         return false;
     }
     // Only count items explicitly ready for review (or approved items whose head moved stale).
@@ -339,6 +339,10 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
     for run in &running_runs {
         observe_opt(&mut latest_work_signal, "dispatch_run", &run.started_at);
         observe_opt(&mut latest_any_event, "dispatch_run", &run.started_at);
+        if let Some(ev_at) = run.last_event_at.as_deref() {
+            observe_opt(&mut latest_work_signal, "run_event", ev_at);
+            observe_opt(&mut latest_any_event, "run_event", ev_at);
+        }
     }
     for run in inputs.runs {
         if run.agent_id.eq_ignore_ascii_case(aid)
@@ -695,6 +699,7 @@ mod tests {
             cost_usd: None,
             duration_ms: None,
             event_count: 0,
+            last_event_at: None,
             cancel_requested_at: None,
             cancel_requested_by: None,
         };
@@ -851,6 +856,7 @@ mod tests {
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
+            archived_at: None,
             created_at: format_timestamp(old_claim),
             updated_at: format_timestamp(recent_sync),
         };
@@ -919,6 +925,7 @@ mod tests {
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
+            archived_at: None,
             created_at: ts.to_string(),
             updated_at: ts.to_string(),
         }
@@ -1097,5 +1104,66 @@ mod tests {
         assert_eq!(neon_count, 2);
         assert_eq!(opus_count, 0);
         assert_eq!(count_for(&[neon], None)[0].review_queue_count, 3);
+    }
+
+    #[test]
+    fn running_turn_with_fresh_run_events_stays_working_past_five_minutes() {
+        let now = parse_timestamp("2026-12-29T03:17:00Z").unwrap();
+        let started = now - SignedDuration::from_secs(14 * 60);
+        let fresh_event = now - SignedDuration::from_secs(55);
+        let agent = sample_agent("opus-mac", "Opus", started);
+        let run = DispatchRun {
+            id: "run-active".to_string(),
+            route_id: "route-1".to_string(),
+            agent_id: "opus-mac".to_string(),
+            project_slug: "bridge".to_string(),
+            scope_key: "thread:abc".to_string(),
+            trigger_seq: 42,
+            trigger_source: MessageSource::Web,
+            trigger_author_id: "admin".to_string(),
+            trigger_author_role: Some(AgentRole::Admin),
+            origin: None,
+            state: DispatchRunState::Running,
+            worker_id: "worker-1".to_string(),
+            summary: None,
+            error: None,
+            started_at: format_timestamp(started),
+            finished_at: None,
+            reply_channel: "thread:abc".to_string(),
+            worktree_branch: None,
+            permission_profile: bridge_core::PermissionProfile::WorktreeEdit,
+            runtime: "claude".to_string(),
+            streams_events: true,
+            reply_message_seq: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cost_usd: None,
+            duration_ms: None,
+            event_count: 60,
+            last_event_at: Some(format_timestamp(fresh_event)),
+            cancel_requested_at: None,
+            cancel_requested_by: None,
+        };
+        let summaries = BTreeMap::new();
+        let results = compute_agent_telemetry(&TelemetryInputs {
+            now,
+            agents: &[agent],
+            messages: &[],
+            items: &[],
+            review_summaries: &summaries,
+            reviews: &[],
+            locks: &[],
+            typing: &[],
+            routes: &[],
+            runs: &[run],
+            project_slug: None,
+            waiters: &[],
+        });
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].state, DerivedAgentState::Working);
+        assert!(!results[0].stale);
+        assert_eq!(results[0].last_event_kind, "run_event");
+        assert_eq!(results[0].last_event_age_secs, Some(55));
     }
 }

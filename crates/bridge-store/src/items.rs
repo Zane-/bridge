@@ -37,7 +37,7 @@ pub(crate) const ITEM_COLUMNS: &str = "
     author_id, author_model, assignee_id, lease_expires_at, lease_note,
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-    created_at, updated_at, claimed_at, is_draft, milestone_id
+    created_at, updated_at, claimed_at, is_draft, milestone_id, archived_at
 ";
 
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
@@ -129,6 +129,9 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
         milestone_id: row
             .get(26)
             .map_err(|err| map_sqlite_err("read work_items.milestone_id", &err))?,
+        archived_at: row
+            .get(27)
+            .map_err(|err| map_sqlite_err("read work_items.archived_at", &err))?,
         created_at: row
             .get(22)
             .map_err(|err| map_sqlite_err("read work_items.created_at", &err))?,
@@ -465,6 +468,7 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         acceptance_criteria,
         external_readonly: input.external_readonly,
         milestone_id,
+        archived_at: None,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -542,7 +546,38 @@ fn apply_update_fields(
     } else if let Some(raw_milestone) = patch.milestone_id {
         item.milestone_id = validate_milestone_id(tx, &item.project_slug, Some(&raw_milestone))?;
     }
+    if let Some(archived) = patch.archived {
+        item.archived_at = if archived {
+            Some(item.archived_at.clone().unwrap_or_else(now_rfc3339))
+        } else {
+            None
+        };
+    }
     Ok(())
+}
+
+const fn is_archive_only_patch(patch: &UpdateItem) -> bool {
+    patch.archived.is_some()
+        && patch.title.is_none()
+        && patch.kind.is_none()
+        && patch.status.is_none()
+        && patch.priority.is_none()
+        && patch.description.is_none()
+        && patch.external_id.is_none()
+        && patch.pr_number.is_none()
+        && patch.pr_url.is_none()
+        && patch.branch.is_none()
+        && patch.head_sha.is_none()
+        && patch.checks_status.is_none()
+        && patch.is_draft.is_none()
+        && patch.parent_id.is_none()
+        && !patch.clear_parent
+        && patch.blocked_by.is_none()
+        && patch.acceptance_criteria.is_none()
+        && patch.milestone_id.is_none()
+        && !patch.clear_milestone
+        && patch.author_id.is_none()
+        && matches!(patch.author_model, bridge_core::AuthorModelPatch::Unchanged)
 }
 
 fn fetch_children_by_parent(tx: &Connection, parent_id: &str) -> BridgeResult<Vec<WorkItem>> {
@@ -723,7 +758,7 @@ pub(crate) fn update_item(
     let mut item = fetch_item_by_id(&tx, id)?
         .ok_or_else(|| BridgeError::NotFound(format!("work item '{id}'")))?;
 
-    if item.external_readonly && !patch.from_github_sync {
+    if item.external_readonly && !patch.from_github_sync && !is_archive_only_patch(&patch) {
         return Err(BridgeError::Conflict(format!(
             "work item '{id}' is external_readonly (mirrored from git) and cannot be edited in Bridge"
         )));
@@ -754,7 +789,7 @@ pub(crate) fn update_item(
              external_id = ?6, pr_number = ?7, pr_url = ?8, branch = ?9,
              head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
              blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16,
-             milestone_id = ?18, author_model = ?19, author_id = ?20
+             milestone_id = ?18, author_model = ?19, author_id = ?20, archived_at = ?21
          WHERE id = ?17",
         params![
             item.title,
@@ -777,6 +812,7 @@ pub(crate) fn update_item(
             item.milestone_id,
             item.author_model,
             item.author_id,
+            item.archived_at,
         ],
     );
 
@@ -810,6 +846,46 @@ pub(crate) fn update_item(
 /// Fetches a work item by ID.
 pub(crate) fn get_item(conn: &Connection, item_id: &str) -> BridgeResult<Option<WorkItem>> {
     fetch_item_by_id(conn, item_id.trim())
+}
+
+/// Permanently deletes a work item, unlinks its subtasks/goal links, and removes its discussion
+/// messages (`item:<id>`).
+pub(crate) fn delete_item(conn: &mut Connection, item_id: &str) -> BridgeResult<WorkItem> {
+    let id = require_non_empty("item_id", item_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin delete_item tx", &err))?;
+
+    let item = fetch_item_by_id(&tx, id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("work item '{id}'")))?;
+    let channel = format!("item:{}", item.id);
+
+    tx.execute(
+        "UPDATE work_items SET parent_id = NULL WHERE parent_id = ?1",
+        params![item.id],
+    )
+    .map_err(|err| map_sqlite_err("unlink subtasks before delete_item", &err))?;
+    tx.execute(
+        "DELETE FROM goal_links WHERE target_kind = 'item' AND target_id = ?1",
+        params![item.id],
+    )
+    .map_err(|err| map_sqlite_err("delete item goal links", &err))?;
+    tx.execute(
+        "DELETE FROM work_queue_handouts WHERE item_id = ?1",
+        params![item.id],
+    )
+    .map_err(|err| map_sqlite_err("delete item work queue handouts", &err))?;
+    tx.execute(
+        "DELETE FROM messages WHERE project_slug = ?1 AND channel = ?2",
+        params![item.project_slug, channel],
+    )
+    .map_err(|err| map_sqlite_err("delete item discussion messages", &err))?;
+    tx.execute("DELETE FROM work_items WHERE id = ?1", params![item.id])
+        .map_err(|err| map_sqlite_err("delete work item", &err))?;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit delete_item tx", &err))?;
+    Ok(item)
 }
 
 /// Finds a work item by `(project_slug, pr_number)`.

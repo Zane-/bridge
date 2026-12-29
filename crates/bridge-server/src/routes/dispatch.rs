@@ -585,6 +585,9 @@ pub struct NotStartedRequest {
     pub reason: Option<NotStartedReason>,
 }
 
+/// Far more messages than one turn is ever for.
+const MAX_NOT_STARTED_SEQS: usize = 1_000;
+
 /// `POST /api/dispatch/not-started`: a dispatcher says why it has not started an agent on some
 /// messages, or that nothing keeps it from them any more.
 pub async fn report_not_started(
@@ -596,6 +599,11 @@ pub async fn report_not_started(
     require_write(&caller)?;
     if !body.agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
         return Err(ApiError(BridgeError::Forbidden));
+    }
+    if body.seqs.len() > MAX_NOT_STARTED_SEQS {
+        return Err(ApiError(BridgeError::InvalidInput(format!(
+            "seqs may name at most {MAX_NOT_STARTED_SEQS} messages"
+        ))));
     }
     state
         .store

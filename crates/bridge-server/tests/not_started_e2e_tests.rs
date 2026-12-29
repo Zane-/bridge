@@ -272,6 +272,88 @@ async fn messages_sent_during_a_pause_say_so_until_it_is_lifted() -> Result<()> 
 }
 
 #[tokio::test]
+async fn an_agent_switched_off_during_a_pause_no_longer_waits_on_an_at_all() -> Result<()> {
+    let rig = Rig::new().await?;
+    rig.server.store.set_dispatch_paused(true, "zane").await?;
+    let _stop = rig.start()?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let all = rig.ask("general", "@all hello").await?;
+    rig.says(all, &[(OTHER, "paused"), (AGENT, "paused")])
+        .await?;
+    rig.server
+        .patch_status(
+            "/api/dispatch/agents/opus-mac",
+            Some(&rig.admin),
+            json!({ "enabled": false }),
+        )
+        .await?;
+    rig.server.store.set_dispatch_paused(false, "zane").await?;
+    rig.says(all, &[]).await?;
+    assert_eq!(rig.driver.recorded_calls().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_capped_message_keeps_its_reason_while_another_turn_runs() -> Result<()> {
+    let mut rig = Rig::new().await?;
+    rig.config.agents[0].daily_turn_cap = 1;
+    rig.config.agents[0].max_concurrent = 2;
+    rig.driver.set_delay(Some(Duration::from_secs(2)));
+    let _stop = rig.start()?;
+    rig.ask("general", "@opus-mac one").await?;
+    rig.called(1).await?;
+    let held = rig.ask("ideas", "@opus-mac two").await?;
+    rig.says(held, &[(AGENT, "daily_cap")]).await?;
+    // Now the running turn takes the only slot.
+    rig.server
+        .patch_status(
+            "/api/dispatch/agents/opus-mac",
+            Some(&rig.admin),
+            json!({ "max_concurrent": 1 }),
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.says(held, &[(AGENT, "daily_cap")]).await?;
+    assert_eq!(
+        rig.server
+            .store
+            .list_dispatch_runs(None, None, 5)
+            .await?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn acknowledging_a_message_sent_on_updates_the_original_in_open_apps() -> Result<()> {
+    let rig = Rig::new().await?;
+    let _stop = rig.start()?;
+    let _listener = rig.server.store.register_waiter(AGENT, Some("penny"), None);
+    let original = rig.ask("general", "no agent named").await?;
+    let sent = rig
+        .server
+        .post_expect_json(
+            &format!("/api/messages/{original}/send-to"),
+            Some(&rig.admin),
+            json!({ "targets": [AGENT] }),
+            StatusCode::OK,
+        )
+        .await?;
+    rig.says(original, &[(AGENT, "listening")]).await?;
+    let mut events = rig.server.store.subscribe();
+    let copy = sent["wakeup_seq"].as_i64().unwrap();
+    rig.server.store.ack_messages(AGENT, &[copy]).await?;
+    let mut cleared = false;
+    while let Ok(event) = events.try_recv() {
+        cleared |= matches!(event, HubEvent::MessageUpdated(m)
+            if m.seq == original && m.not_started.is_empty());
+    }
+    assert!(cleared);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_message_that_cannot_start_an_agent_says_why_if_it_names_it() -> Result<()> {
     let mut rig = Rig::new().await?;
     rig.config.agents[1].enabled = false;

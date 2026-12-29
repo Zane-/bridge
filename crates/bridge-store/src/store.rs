@@ -811,10 +811,19 @@ impl BridgeStore for SqliteStore {
     async fn ack_messages(&self, reader_id: &str, seqs: &[i64]) -> BridgeResult<Vec<Message>> {
         let reader = reader_id.to_string();
         let seqs_owned = seqs.to_vec();
-        let updated = self
-            .with_conn(move |conn| messages::ack_messages(conn, &reader, &seqs_owned))
+        let (updated, shown_elsewhere) = self
+            .with_conn(move |conn| {
+                let updated = messages::ack_messages(conn, &reader, &seqs_owned)?;
+                let acked: Vec<i64> = updated.iter().map(|m| m.seq).collect();
+                let elsewhere = not_started::shown_elsewhere(conn, reader.trim(), &acked)
+                    .unwrap_or_else(|err| {
+                        warn!(error = %err, "failed to find messages sent on to an agent");
+                        Vec::new()
+                    });
+                Ok((updated, elsewhere))
+            })
             .await?;
-        for msg in &updated {
+        for msg in updated.iter().chain(&shown_elsewhere) {
             self.emit(HubEvent::MessageUpdated(msg.clone()));
         }
         Ok(updated)

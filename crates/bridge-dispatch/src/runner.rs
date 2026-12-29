@@ -48,7 +48,7 @@ mod retry;
 mod shutdown;
 
 use completion::{Start, record_start, report_completion};
-use notes::{note, note_if_named, note_trigger};
+use notes::{note, note_dropped, note_trigger};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
 pub(crate) use shutdown::{Stop, reached};
@@ -1221,10 +1221,10 @@ impl DispatcherRunner {
         for agent in &snap.agents {
             let cfg = effective_agent_config(&agent.config, &hub_snap.agent_settings);
             if !cfg.enabled && !self.dry_run {
-                note_if_named(agent, msg, NotStartedReason::AgentOff).await;
+                note_dropped(agent, msg, NotStartedReason::AgentOff).await;
             } else if !policy.allows_agent(&cfg.agent_id) {
                 if !self.dry_run {
-                    note_if_named(agent, msg, NotStartedReason::NotAllowed).await;
+                    note_dropped(agent, msg, NotStartedReason::NotAllowed).await;
                 }
             } else {
                 effective.push((agent, cfg));
@@ -1257,7 +1257,7 @@ impl DispatcherRunner {
                         SkipReason::SelfAuthored | SkipReason::NotAddressed => continue,
                     };
                     if !self.dry_run {
-                        note_if_named(agent, msg, why).await;
+                        note_dropped(agent, msg, why).await;
                     }
                 }
                 TriggerDecision::Dispatch {
@@ -1282,6 +1282,10 @@ impl DispatcherRunner {
                                 "skipping @all message: project lead triages it"
                             );
                             stats.skipped += 1;
+                            // It may have been waiting since before there was a lead.
+                            if !self.dry_run {
+                                note(agent, &msg.project_slug, &[msg.seq], None).await;
+                            }
                             continue;
                         }
                         LeadRouting::LeadTriage => Some(
@@ -1326,7 +1330,7 @@ impl DispatcherRunner {
     async fn note_project_off(&self, snap: &RunnerConfigSnapshot, msg: &Message) {
         if !self.dry_run {
             for agent in &snap.agents {
-                note_if_named(agent, msg, NotStartedReason::ProjectOff).await;
+                note_dropped(agent, msg, NotStartedReason::ProjectOff).await;
             }
         }
     }
@@ -1939,7 +1943,7 @@ async fn admit_turn(
             (Arc::clone(agent), cwd.to_path_buf(), None)
         };
         let late = hold.held || trigger.replayed;
-        match acquire_permit_after_waiters(&agent, trigger, late).await {
+        match acquire_permit_after_waiters(&agent, trigger, late, hold.held).await {
             PermitWaitResult::Ready(snapshot, permit) => {
                 let effective = effective_agent_config(&agent.config, &snapshot.agent_settings);
                 if !effective.enabled || !effective.allows_project(project_slug) {
@@ -2883,6 +2887,7 @@ async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
     late: bool,
+    held: bool,
 ) -> PermitWaitResult {
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
@@ -2931,7 +2936,8 @@ async fn acquire_permit_after_waiters(
         }
 
         let live_cfg = effective_agent_config(&agent.config, &snapshot.agent_settings);
-        if agent.concurrency.is_full(live_cfg.max_concurrent) {
+        // A held turn has a better reason already, which a free slot would not change.
+        if !held && agent.concurrency.is_full(live_cfg.max_concurrent) {
             note_trigger(agent, trigger, Some(NotStartedReason::AtCapacity)).await;
         }
         let permit = agent.concurrency.acquire(live_cfg.max_concurrent).await;

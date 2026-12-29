@@ -4,7 +4,7 @@ use bridge_core::{Message, NotStartedReason};
 use tracing::debug;
 
 use super::{AgentRuntimeHandle, PendingTrigger};
-use crate::router::message_names_agent;
+use crate::router::{message_names_agent, message_targets_agent};
 
 /// Records why `trigger` has not started, or with `None` that the agent has it already. The hub
 /// clears the reason itself when the turn is claimed.
@@ -19,21 +19,28 @@ pub(super) async fn note_trigger(
 }
 
 /// Records why `msg` does not start `agent`, if someone named it. `@all` explains nothing about
-/// one agent in particular.
-pub(super) async fn note_if_named(
+/// one agent in particular, but the message may have been waiting to start it until now.
+pub(super) async fn note_dropped(
     agent: &AgentRuntimeHandle,
     msg: &Message,
     reason: NotStartedReason,
 ) {
     let author = msg.author_id.trim();
-    if message_names_agent(msg, &agent.config)
+    if message_targets_agent(msg, &agent.config)
         && !author.eq_ignore_ascii_case(agent.config.agent_id.trim())
     {
-        note(agent, &msg.project_slug, &[msg.seq], Some(reason)).await;
+        let named = message_names_agent(msg, &agent.config);
+        note(
+            agent,
+            &msg.project_slug,
+            &[msg.seq],
+            named.then_some(reason),
+        )
+        .await;
     }
 }
 
-/// Best effort: a turn never waits on its explanation, and an older hub doesn't take one.
+/// Best effort: no turn depends on its explanation, and an older hub doesn't take one.
 pub(super) async fn note(
     agent: &AgentRuntimeHandle,
     project_slug: &str,

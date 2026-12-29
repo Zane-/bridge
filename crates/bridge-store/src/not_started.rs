@@ -102,6 +102,30 @@ fn delete(conn: &Connection, agent_id: &str, seq: i64) -> BridgeResult<usize> {
     .map_err(|err| map_sqlite_err("clear not started", &err))
 }
 
+/// Messages that show why `agent_id` had not started on another one, sent on to it, among `acked`.
+/// They stop showing it once it acknowledges that one.
+pub(crate) fn shown_elsewhere(
+    conn: &Connection,
+    agent_id: &str,
+    acked: &[i64],
+) -> BridgeResult<Vec<Message>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT shown_on FROM messages_not_started
+             WHERE message_seq = ?1 AND agent_id = LOWER(?2) AND shown_on != message_seq",
+        )
+        .map_err(|err| map_sqlite_err("prepare find sent-on messages", &err))?;
+    let mut found = BTreeSet::new();
+    for seq in acked {
+        let shown_on: Option<i64> = stmt
+            .query_row(params![seq, agent_id], |row| row.get(0))
+            .optional()
+            .map_err(|err| map_sqlite_err("find sent-on message", &err))?;
+        found.extend(shown_on);
+    }
+    fetch_messages(conn, &found.into_iter().collect::<Vec<_>>())
+}
+
 /// Populates `not_started` on every message in `messages`. An agent that has acknowledged a
 /// message has it, so nothing needs explaining.
 pub(crate) fn attach(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()> {

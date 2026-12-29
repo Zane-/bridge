@@ -168,10 +168,12 @@ fn same_handle(a: &str, b: &str) -> bool {
 /// auto-merge policy, returning the qualifying cross-model approval.
 ///
 /// Rules: the item is not draft/blocked/closed/merged and (when recorded) sits at `head_sha`;
-/// **any** `changes_requested` review at exact `head_sha` blocks card-less auto-merge (even if a parallel session sharing the same `reviewer_id` later posted `approved`
-/// on that unchanged SHA — push a new commit or use an explicit human approval card); and at least
-/// one `approved` at exact `head_sha`, submitted in Bridge and not synced from GitHub, must come from a reviewer who is neither the author nor the
-/// caller, on a known model whose family (vendor) differs from the author's.
+/// **any** `changes_requested` review at exact `head_sha` blocks card-less auto-merge (even if a
+/// parallel session sharing the same `reviewer_id` later posted `approved` on that unchanged SHA —
+/// push a new commit or use an explicit human approval card); and at least one `approved` at exact
+/// `head_sha`, submitted in Bridge and not synced from GitHub, must come from a reviewer who is
+/// neither the author nor the caller, on a known model whose family (vendor) differs from the
+/// author's.
 pub(crate) fn check_auto_merge_policy(
     item: &WorkItem,
     reviews: &[ReviewRecord],
@@ -255,7 +257,7 @@ pub(crate) fn check_auto_merge_policy(
         .map(|r| (*r).clone())
         .ok_or_else(|| {
             BridgeError::Conflict(format!(
-                "auto-merge: PR #{pr} has no cross-model approval at {head_sha} from an agent other than the author and caller"
+                "auto-merge: PR #{pr} has no cross-model approval at {head_sha} from an agent other than the author and caller (approvals synced from GitHub, or recorded before Bridge stored where reviews came from, don't count; submit one with bridge_review_submit)"
             ))
         })
 }

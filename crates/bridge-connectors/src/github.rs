@@ -1837,7 +1837,7 @@ fn collect_cross_review_candidates(pr: &GhPullRequest) -> Vec<ReviewCandidate> {
     let mut order = 0usize;
 
     for comment in &pr.comments {
-        if is_trusted_association(comment.author_association.as_deref())
+        if may_post_verdict(pr, &comment.body, comment.author_association.as_deref())
             && let Some(candidate) = build_review_candidate(
                 pr,
                 &comment.body,
@@ -1853,7 +1853,7 @@ fn collect_cross_review_candidates(pr: &GhPullRequest) -> Vec<ReviewCandidate> {
     }
 
     for review in &pr.reviews {
-        if is_trusted_association(review.author_association.as_deref())
+        if may_post_verdict(pr, &review.body, review.author_association.as_deref())
             && let Some(candidate) = build_review_candidate(
                 pr,
                 &review.body,
@@ -1879,6 +1879,19 @@ fn collect_cross_review_candidates(pr: &GhPullRequest) -> Vec<ReviewCandidate> {
     });
 
     candidates
+}
+
+/// Whether the author of `body` may post verdicts, logging any verdict this turns away.
+fn may_post_verdict(pr: &GhPullRequest, body: &str, association: Option<&str>) -> bool {
+    let trusted = is_trusted_association(association);
+    if !trusted && parse_cross_review_comment(body).is_some() {
+        warn!(
+            pr_number = pr.number,
+            association = association.unwrap_or("unknown"),
+            "ignoring a GitHub CROSS-REVIEW verdict from outside the repository"
+        );
+    }
+    trusted
 }
 
 fn build_review_candidate(

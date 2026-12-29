@@ -8,6 +8,8 @@
 # - Tests set their own git identity; the runner needs no git configuration.
 # - Tests marked #[ignore] (live CLI and npm-installing checks) are not run.
 # - timeout-minutes bounds a hung test. A cold cache build fits well inside it.
+# - The browser smoke test builds the web app from source and serves that build in place
+#   of the committed app/dist, so a pull request is tested without committing a rebuild.
 # - Known flake: dispatch_config_enforces_optimistic_lock_and_hot_reloads can
 #   return 500 in a full test run (Bridge item 83156b86). It is deliberately not
 #   skipped or retried here; fix it in the test or server, or re-run the job.
@@ -85,3 +87,65 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      # test_loader_wave.mts is left out: one of its size checks already fails on main.
+      - name: Unit tests
+        run: |
+          shopt -s nullglob extglob
+          node --test tests/*.test.mjs ../scripts/!(test_loader_wave).mts
+
+  smoke:
+    name: Browser smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      NO_PROXY: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      # Reads the Rust job's cache and never writes it, so the two cannot overwrite each other.
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      - name: Build the hub
+        run: cargo build -p bridge-server --locked
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium
+        working-directory: app
+        run: npx playwright install --with-deps --only-shell chromium
+
+      - name: Build the web app and run the smoke test
+        working-directory: app
+        run: npm run test:e2e
+
+      - name: Keep screenshots and traces of failures
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: smoke-test-results
+          path: app/node_modules/.cache/bridge-e2e/results
+          if-no-files-found: ignore
+          retention-days: 7

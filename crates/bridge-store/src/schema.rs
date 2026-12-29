@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     findings_json TEXT NOT NULL DEFAULT '[]',
     github_comment_url TEXT,
     created_at TEXT NOT NULL,
+    from_github_sync INTEGER,
     FOREIGN KEY (item_id) REFERENCES work_items(id) ON DELETE CASCADE
 );
 
@@ -748,6 +749,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_agent_profile_columns(conn)?;
     ensure_message_role_columns(conn)?;
     ensure_approval_columns(conn)?;
+    ensure_review_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_goal_merge_holds(conn)?;
     ensure_goal_autonomy_columns(conn)?;
@@ -1033,6 +1035,7 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
 }
 
 /// Ensures `dispatch_runs` gains the run-events lifecycle, usage, and cancel columns.
+#[allow(clippy::too_many_lines)] // one entry per column
 fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "dispatch_runs")?;
     let migrations = [
@@ -1103,6 +1106,20 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
         (
             "last_event_at",
             "ALTER TABLE dispatch_runs ADD COLUMN last_event_at TEXT",
+        ),
+        // `cost_micros` holds what the CLI reported, which on resumed turns was the whole
+        // session's spend, so it is kept but no longer read.
+        (
+            "turn_cost_micros",
+            "ALTER TABLE dispatch_runs ADD COLUMN turn_cost_micros INTEGER",
+        ),
+        (
+            "cost_session_id",
+            "ALTER TABLE dispatch_runs ADD COLUMN cost_session_id TEXT",
+        ),
+        (
+            "session_cost_micros",
+            "ALTER TABLE dispatch_runs ADD COLUMN session_cost_micros INTEGER",
         ),
     ];
     for (column, ddl) in migrations {
@@ -1265,6 +1282,20 @@ fn ensure_approval_columns(conn: &Connection) -> BridgeResult<()> {
             conn.execute(ddl, [])
                 .map_err(|err| map_sqlite_err(&format!("migrate approvals.{column}"), &err))?;
         }
+    }
+    Ok(())
+}
+
+/// Ensures existing `reviews` tables record whether a review came from GitHub sync. It is nullable
+/// on purpose: NULL means nobody recorded it, and readers must then treat the review as synced.
+fn ensure_review_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "reviews")?;
+    if !columns.contains("from_github_sync") {
+        conn.execute(
+            "ALTER TABLE reviews ADD COLUMN from_github_sync INTEGER",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate reviews.from_github_sync", &err))?;
     }
     Ok(())
 }

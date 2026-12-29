@@ -176,11 +176,13 @@ pub fn pr_view_with_comments_json() -> String {
         "comments": [
             {
                 "author": { "login": "bot" },
+                "authorAssociation": "COLLABORATOR",
                 "body": "CROSS-REVIEW: CHANGES REQUESTED (reviewer: opus, head: 1111222)\n\nStale SHA review.",
                 "url": "https://github.com/org/penny/pull/42#issuecomment-1"
             },
             {
                 "author": { "login": "bot" },
+                "authorAssociation": "COLLABORATOR",
                 "body": "CROSS-REVIEW: APPROVED (reviewer: opus, head: 9999888)\n\nClean fix on current head.",
                 "url": "https://github.com/org/penny/pull/42#issuecomment-2"
             },

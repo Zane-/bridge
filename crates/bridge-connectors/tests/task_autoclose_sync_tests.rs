@@ -224,6 +224,7 @@ async fn importing_github_reviews_leaves_a_mirrored_task_where_its_pr_put_it() {
     let review = |verdict: &str, head: &str| {
         serde_json::json!([{
             "author": { "login": "reviewer" },
+            "authorAssociation": "OWNER",
             "body": format!("CROSS-REVIEW: {verdict} (reviewer: codex, head: {head})\n\nNotes."),
             "createdAt": "2026-12-28T11:00:00Z"
         }])

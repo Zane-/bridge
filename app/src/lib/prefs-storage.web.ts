@@ -1,3 +1,5 @@
+import type { DraftStorage } from '@/lib/prefs-storage-drafts';
+
 export async function readPref(key: string): Promise<string | null> {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -18,3 +20,24 @@ export async function writePref(key: string, value: string): Promise<void> {
     // Restricted storage environment
   }
 }
+
+export const draftStorage: DraftStorage | null = {
+  read: (key) => {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return null; // Restricted storage environment
+    }
+  },
+  write: (key, value) => {
+    try {
+      if (value === null) {
+        window.localStorage.removeItem(key);
+      } else {
+        window.localStorage.setItem(key, value);
+      }
+    } catch {
+      // Storage blocked or full: the draft still lives in memory until reload
+    }
+  },
+};

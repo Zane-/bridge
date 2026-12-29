@@ -2,14 +2,14 @@
 #
 # Assumptions:
 # - The Rust toolchain comes from rust-toolchain.toml, so CI and local builds match.
-# - The Rust job needs no Node: app/dist is committed and embedded at compile time.
+# - The Rust job needs no Node: without app/dist, debug builds embed a placeholder page.
 # - Tests talk to servers on 127.0.0.1. NO_PROXY keeps a runner-level HTTP proxy
 #   from intercepting those requests.
 # - Tests set their own git identity; the runner needs no git configuration.
 # - Tests marked #[ignore] (live CLI and npm-installing checks) are not run.
 # - timeout-minutes bounds a hung test. A cold cache build fits well inside it.
 # - The browser smoke test builds the web app from source and serves that build in place
-#   of the committed app/dist, so a pull request is tested without committing a rebuild.
+#   of the page embedded in the hub.
 
 name: CI
 
@@ -87,6 +87,7 @@ jobs:
 
       - name: Unit tests
         run: |
+          python3 -m unittest discover -s ../scripts -p 'test_*.py'
           shopt -s nullglob
           node --test tests/*.test.mjs ../scripts/test_*.mts
 

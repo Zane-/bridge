@@ -35,7 +35,7 @@ export const test = base.extend<{ crashes: string[] }, { hub: Hub }>({
   ],
 
   /**
-   * The hub embeds the committed app/dist, which pull requests leave alone, so testing that copy
+   * The hub may embed only a placeholder page or an older app/dist, so testing that copy
    * would test old code. Serve the fresh build at the hub's own address instead; API calls and
    * the event stream still go to the hub.
    */

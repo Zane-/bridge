@@ -16,6 +16,7 @@ Sets up Bridge from start to finish:
 from __future__ import annotations
 
 import argparse
+import filecmp
 import getpass
 import json
 import os
@@ -748,7 +749,7 @@ def run_wizard(args: argparse.Namespace) -> int:
         ("Rust / Cargo", bool(cargo_bin), cargo_bin or "needed to compile from source"),
         ("Git", bool(git_bin), git_bin or "needed for worktrees & repo detection"),
         ("GitHub CLI (gh)", bool(gh_bin and gh_authed), "authenticated" if gh_authed else ("installed — not signed in" if gh_bin else "optional — enables PR sync & merges")),
-        ("Node.js / npm", bool(node_bin and npm_bin), "ready for Web/iOS builds" if (node_bin and npm_bin) else "optional — only needed to rebuild UI or run iOS app"),
+        ("Node.js / npm", bool(node_bin and npm_bin), "ready for Web/iOS builds" if (node_bin and npm_bin) else "optional — only needed to change the app or run it on iOS"),
         ("Tailscale", bool(ts_bin), "ready for private iPhone HTTPS" if ts_bin else "optional — recommended for iPhone access"),
     ]:
         if found:
@@ -807,16 +808,17 @@ def run_wizard(args: argparse.Namespace) -> int:
             return 1
         if build_mode == "build_all":
             if not npm_bin:
-                ui.warn("npm not found — skipping Web UI rebuild and using pre-exported app/dist.")
-            else:
-                app_dir = repo_root / "app"
-                if not (app_dir / "node_modules").exists():
-                    res = ui.run_step("Installing Web/iOS app dependencies (npm install)", [npm_bin, "install"], cwd=app_dir, dry_run=dry_run)
-                    if res.returncode != 0:
-                        return 1
-                res = ui.run_step("Exporting embedded Web app", [npm_bin, "run", "export:web"], cwd=app_dir, dry_run=dry_run)
-                if res.returncode != 0:
-                    return 1
+                ui.warn("npm not found — downloading the web app built by CI instead.")
+                build_mode = "build"
+
+        web_cmd = [sys.executable, str(repo_root / "scripts" / "web_bundle.py")]
+        if build_mode == "build_all":
+            web_cmd.append("--build")
+        res = ui.run_step("Preparing the web app", web_cmd, cwd=repo_root, dry_run=dry_run)
+        if res.returncode != 0:
+            return 1
+        for line in res.stdout.splitlines():
+            ui.note(line)
 
         res = ui.run_step(
             "Compiling Bridge release binary (cargo build --release)",
@@ -830,6 +832,11 @@ def run_wizard(args: argparse.Namespace) -> int:
         built = repo_root / "target" / "release" / "bridge"
         if not dry_run:
             bin_dir.mkdir(parents=True, exist_ok=True)
+            # Installing the same build twice must not replace the older one worth going back to.
+            if bridge_dest.is_file() and not filecmp.cmp(bridge_dest, built, shallow=False):
+                previous = bridge_dest.with_name(f"{bridge_dest.name}.previous")
+                shutil.copy2(bridge_dest, previous)
+                ui.note(f"Kept the old binary at {previous}")
             staged = bridge_dest.with_name(f"{bridge_dest.name}.new.{os.getpid()}")
             shutil.copy2(built, staged)
             os.chmod(staged, 0o755)

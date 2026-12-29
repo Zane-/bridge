@@ -36,6 +36,10 @@ else
   fi
   if [[ -d "$DEFAULT_CLONE_DIR/.git" ]]; then
     say "Updating existing Bridge checkout at $DEFAULT_CLONE_DIR..."
+    # app/dist used to be tracked. A local rebuild of it holds only build output, but would block the pull.
+    if git -C "$DEFAULT_CLONE_DIR" ls-files --error-unmatch app/dist/index.html >/dev/null 2>&1; then
+      git -C "$DEFAULT_CLONE_DIR" checkout -q HEAD -- app/dist || true
+    fi
     if ! git -C "$DEFAULT_CLONE_DIR" pull --ff-only origin main; then
       err "Could not update $DEFAULT_CLONE_DIR, so setup will use the older copy already there."
       err "Fix the git error above (or move that folder aside) and re-run to install the latest version."

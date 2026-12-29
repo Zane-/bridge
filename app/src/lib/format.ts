@@ -101,7 +101,7 @@ export function countOpenDependencyBlockers(
 /**
  * Returns `true` only when a work item genuinely needs operator attention.
  * Tasks with `status === 'blocked'` that are waiting on an open upstream `blocked_by` task
- * belong to a normal dependency chain and MUST NOT be flagged as "Needs You" / "Needs Zane".
+ * belong to a normal dependency chain and MUST NOT be flagged as "Needs You" / "Needs owner".
  */
 export function itemNeedsOperator(
   item: WorkItem,

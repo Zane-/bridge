@@ -2237,7 +2237,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     void enableDevicePushNotifications(false);
   }, [authPhase, enableDevicePushNotifications]);
 
-  // Keep iOS Home Screen icon badge synced with pending approvals / decisions needing Zane.
+  // Keep iOS Home Screen icon badge synced with pending approvals / decisions needing the owner.
   useEffect(() => {
     if (authPhase !== 'authenticated' || Platform.OS === 'web') return;
     void syncAppIconBadge(pendingApprovalsTotal);

@@ -361,7 +361,7 @@ export function ProjectCreateForm({
               <BridgeTextInput
                 value={ghOwner}
                 onChangeText={setGhOwner}
-                placeholder="Zane-"
+                placeholder="acme"
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}

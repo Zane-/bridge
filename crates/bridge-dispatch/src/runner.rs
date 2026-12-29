@@ -45,11 +45,13 @@ use crate::worktree::{
 mod completion;
 mod retry;
 mod shutdown;
+mod usage_limit;
 
 use completion::{Start, record_start, report_completion};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
 pub(crate) use shutdown::{Stop, reached};
+use usage_limit::UsageLimits;
 
 /// Runtime options controlling [`DispatcherRunner`].
 #[derive(Debug, Clone, Default)]
@@ -96,8 +98,15 @@ struct PendingTrigger {
     replayed: bool,
     /// This dispatcher runs on a member's machine, not beside the hub.
     collaborator: bool,
-    /// A restart cut off this message's turn, so an acknowledgement may be that turn's own.
-    interrupted: bool,
+    /// This message's turn was cut off, so an acknowledgement may be that turn's own.
+    interrupted: Option<CutOff>,
+}
+
+/// What cut a turn off before it finished. The hub lets its message run once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutOff {
+    Restart,
+    UsageLimit,
 }
 
 impl PendingTrigger {
@@ -481,8 +490,10 @@ pub struct DispatcherRunner {
     stopping: watch::Sender<Stop>,
     /// How long a shutdown lets running turns finish before it cuts them off.
     drain_grace: Duration,
-    /// Agent and message of the turns an earlier dispatcher was stopped in the middle of.
-    interrupted: std::sync::Mutex<BTreeSet<(String, i64)>>,
+    /// Agent and message of the turns that were cut off under an earlier dispatcher.
+    interrupted: std::sync::Mutex<BTreeMap<(String, i64), CutOff>>,
+    /// The usage limits that agents are waiting out.
+    usage_limits: UsageLimits,
     capped_retry: Duration,
     /// The wait before each further attempt at a failed or timed-out turn.
     retry_delays: Arc<[Duration]>,
@@ -518,6 +529,7 @@ struct CapHold {
     stopping: watch::Receiver<Stop>,
     live: Arc<RwLock<Arc<RunnerConfigSnapshot>>>,
     hub: HubClient,
+    usage_limits: UsageLimits,
     /// Set once the task holds a turn. From then on it retries in place and follows
     /// `dispatch.toml` reloads: requeueing would rewind the shared cursor across the whole hold.
     held: bool,
@@ -613,7 +625,8 @@ impl DispatcherRunner {
             draining: watch::Sender::new(false),
             stopping: watch::Sender::new(Stop::No),
             drain_grace: DEFAULT_DRAIN_GRACE,
-            interrupted: std::sync::Mutex::new(BTreeSet::new()),
+            interrupted: std::sync::Mutex::new(BTreeMap::new()),
+            usage_limits: UsageLimits::default(),
             capped_retry: DEFAULT_CAPPED_RETRY,
             retry_delays: Arc::new(DEFAULT_RETRY_DELAYS),
             replay_through: AtomicI64::new(0),
@@ -722,7 +735,8 @@ impl DispatcherRunner {
             draining: watch::Sender::new(false),
             stopping: watch::Sender::new(Stop::No),
             drain_grace: DEFAULT_DRAIN_GRACE,
-            interrupted: std::sync::Mutex::new(BTreeSet::new()),
+            interrupted: std::sync::Mutex::new(BTreeMap::new()),
+            usage_limits: UsageLimits::default(),
             capped_retry: DEFAULT_CAPPED_RETRY,
             retry_delays: Arc::new(DEFAULT_RETRY_DELAYS),
             replay_through: AtomicI64::new(0),
@@ -1244,7 +1258,9 @@ impl DispatcherRunner {
                     // Redelivered after a restart: an acknowledged message was already seen, and
                     // must not lend its priority to newer messages queued with it.
                     if msg.seq <= self.replay_through.load(Ordering::Relaxed)
-                        && !self.was_interrupted(&effective_cfg.agent_id, msg.seq)
+                        && self
+                            .was_interrupted(&effective_cfg.agent_id, msg.seq)
+                            .is_none()
                         && acked_by(msg, &effective_cfg.agent_id)
                     {
                         stats.skipped += 1;
@@ -1397,6 +1413,7 @@ impl DispatcherRunner {
             stopping: self.stopping.subscribe(),
             live: Arc::clone(&self.snapshot),
             hub: self.hub.clone(),
+            usage_limits: self.usage_limits.clone(),
             held: false,
         };
         tasks.spawn(async move {
@@ -1505,6 +1522,8 @@ enum TriggerOutcome {
     Held,
     /// The dispatcher is stopping and cut the turn off. The next start may run it again.
     Interrupted,
+    /// A usage limit refused the turn. It may run again once the limit resets.
+    Limited,
 }
 
 enum PermitWaitResult {
@@ -1614,7 +1633,11 @@ async fn run_scope_loop(
                 )
                 .await;
             }
-            if outcome == TriggerOutcome::Held {
+            if outcome == TriggerOutcome::Limited {
+                trigger.interrupted = Some(CutOff::UsageLimit);
+                hold.held = true;
+            }
+            if matches!(outcome, TriggerOutcome::Held | TriggerOutcome::Limited) {
                 if !hold.wait().await {
                     break TriggerOutcome::Requeue;
                 }
@@ -1641,7 +1664,9 @@ async fn run_scope_loop(
         ) {
             // Redeliver the whole batch, so no message drops out of a later claim. The run of a
             // turn that was cut off already holds its batch.
-            let mut min_seq = if outcome == TriggerOutcome::Interrupted {
+            let mut min_seq = if outcome == TriggerOutcome::Interrupted
+                || trigger.interrupted == Some(CutOff::UsageLimit)
+            {
                 trigger.message.seq
             } else {
                 trigger.first_seq()
@@ -1894,6 +1919,12 @@ async fn admit_turn(
                     );
                     return Err(TriggerOutcome::Done);
                 }
+                let limit = hold.usage_limits.holding(
+                    agent_id,
+                    project_slug,
+                    &trigger.scope.scope_key,
+                    &snapshot.control,
+                );
                 let mut over_cap = None;
                 if effective.daily_turn_cap > 0 {
                     let day_start = utc_day_start_rfc3339();
@@ -1906,7 +1937,18 @@ async fn admit_turn(
                         }
                     }
                 }
-                if let Some(used) = over_cap {
+                if let Some(limit) = limit {
+                    if !warned {
+                        warn!(
+                            agent = %agent_id,
+                            seq = trigger.message.seq,
+                            %limit,
+                            "holding dispatch until the usage limit resets"
+                        );
+                        warned = true;
+                    }
+                    hold.held = true;
+                } else if let Some(used) = over_cap {
                     if !warned {
                         warn!(
                             agent = %agent_id,
@@ -2458,9 +2500,15 @@ async fn execute_single_trigger(
         shared_cargo_target_dir,
         hooks: TurnHooks::default(),
     };
-    // The hub claims a message a second time only if a restart cut its turn off.
-    if trigger.interrupted {
-        turn_req.prompt = retry_prompt(&first_prompt, "was cut off by a restart");
+    // The hub claims a message a second time only if its turn was cut off.
+    match trigger.interrupted {
+        Some(CutOff::Restart) => {
+            turn_req.prompt = retry_prompt(&first_prompt, "was cut off by a restart");
+        }
+        Some(CutOff::UsageLimit) => {
+            turn_req.prompt = retry_prompt(&first_prompt, "was stopped by a usage limit");
+        }
+        None => {}
     }
     let mut delays = hold.retry_delays.iter();
     let attempts = hold.retry_delays.len() + 1;
@@ -2581,8 +2629,39 @@ async fn execute_single_trigger(
         }
     };
 
+    if let Err(DriverError::UsageLimited(limit)) = &driver_res {
+        hold.usage_limits.refused(
+            agent_id,
+            project_slug,
+            &scope.scope_key,
+            limit.clone(),
+            now_utc(),
+        );
+    }
+    let limited = matches!(driver_res, Err(DriverError::UsageLimited(_)));
+
     // 9. Complete the dispatch run and update server-owned session state atomically.
     let completion = match driver_res {
+        // The hub makes this a failure if the message may not run again.
+        Err(DriverError::UsageLimited(limit)) => {
+            info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, %limit, "routed turn stopped by a usage limit");
+            let session_started = !lost_session && (turn_req.resume_existing || streamed_lines > 0);
+            CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::Retired,
+                session_state: SessionState::Idle,
+                session_id: session_started.then_some(turn_req.session_id),
+                clear_session_id: !session_started,
+                last_dispatched_seq: None,
+                human_triggered: trigger.human_triggered,
+                summary: None,
+                error: Some(limit.to_string()),
+                expected_agent_id: None,
+                expected_worker_id: Some(worker_id.to_string()),
+                worktree_branch: worktree_branch.clone(),
+                usage: None,
+            }
+        }
         Err(err) if interrupted => {
             info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, error = %err, "routed turn cut off by shutdown");
             let session_started = !lost_session && (turn_req.resume_existing || streamed_lines > 0);
@@ -2694,8 +2773,10 @@ async fn execute_single_trigger(
         }
     };
 
-    report_completion(&agent.client, &completion, worker_id, hold).await;
-    if interrupted {
+    let recorded = report_completion(&agent.client, &completion, worker_id, hold).await;
+    if limited && recorded.is_none_or(|state| state == DispatchRunState::Retired) {
+        TriggerOutcome::Limited
+    } else if interrupted {
         TriggerOutcome::Interrupted
     } else {
         TriggerOutcome::Done
@@ -3105,7 +3186,7 @@ async fn drop_listeners_that_missed(
         })
     };
     if waiters.iter().all(saw_it_posted)
-        || (!trigger.interrupted
+        || (trigger.interrupted.is_none()
             && check_agent_message_progress(agent, trigger, true).await
                 == AgentMessageProgress::Acked)
     {
@@ -3120,7 +3201,7 @@ async fn message_already_handled_by_agent(
     ack_only: bool,
 ) -> bool {
     // The turn that was cut off may have done both itself. The hub decides if it can run again.
-    if trigger.interrupted {
+    if trigger.interrupted.is_some() {
         return false;
     }
     let progress = check_agent_message_progress(agent, trigger, ack_only).await;
@@ -3172,7 +3253,7 @@ mod scope_queue_tests {
             human_triggered: true,
             from_member: false,
             collaborator: false,
-            interrupted: false,
+            interrupted: None,
             escalate_worktree: false,
             allow_approval_gated_merge: false,
             lead_roster: None,

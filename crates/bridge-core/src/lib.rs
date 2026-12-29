@@ -23,6 +23,7 @@ pub mod task_sync;
 pub mod time;
 pub mod turn_reason;
 pub mod types;
+pub mod usage_limit;
 pub mod verify;
 pub mod work_queue;
 
@@ -154,6 +155,7 @@ pub use types::{
     SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment, StoredUserAvatar,
     ThreadFollow, TokenRecord, TypingIndicator, UserProfile, WorkItem,
 };
+pub use usage_limit::UsageLimit;
 pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,
     UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,

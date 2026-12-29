@@ -15,7 +15,7 @@ use anyhow::{Result, bail};
 use bridge_core::{
     AgentRole, ClaimDispatch, CompleteDispatchRun, CreateThread, DispatchRouteFilter, DispatchRun,
     DispatchRunState, Message, MessageSource, PermissionProfile, PostMessage, RunEventData,
-    RunEventInput, SessionRoute, SessionState, UpdateDispatchRunWorkspace,
+    RunEventInput, SessionRoute, SessionState, UpdateDispatchRunWorkspace, UsageLimit,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, DispatchConfig, DispatchStats, DispatcherRunner, DriverRuntime, HubClient,
@@ -1207,5 +1207,162 @@ async fn a_report_that_names_no_dispatcher_is_still_taken() -> Result<()> {
     assert!(status.is_success(), "{status}");
     assert_eq!(rig.runs().await?[0].state, DispatchRunState::Succeeded);
     live.handle.abort();
+    Ok(())
+}
+
+/// Refuses the turn over the five-hour limit, as Claude Code 2.1.358 does, which resets in
+/// `$reset` seconds.
+fn refused(reset: u32) -> String {
+    let limited = format!(
+        r#"at=$(($(date +%s) + {reset}))
+echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":'$at',"rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false}}}}'
+"#
+    );
+    limited
+        + r#"echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"You have hit your 5-hour limit"}'; exit 1"#
+}
+
+impl Rig {
+    /// A dispatcher that looks at held turns often.
+    fn start_checking(&self, since_seq: Option<i64>) -> Result<Live> {
+        let runner = self
+            .runner(self.config())?
+            .with_capped_retry(Duration::from_millis(100));
+        Ok(Self::start_from(runner, since_seq))
+    }
+}
+
+#[tokio::test]
+async fn a_usage_limit_holds_the_agents_turns_and_runs_each_once_after_the_reset() -> Result<()> {
+    let rig = Rig::new(&[&refused(3), SUCCEED, SUCCEED]).await?;
+    rig.post("general", "zane", AgentRole::Admin, "The build is red.")
+        .await?;
+    rig.ask().await?;
+    let live = rig.start_checking(Some(0))?;
+    let runs = rig.ended(1).await?;
+    assert_eq!(runs[0].state, DispatchRunState::Retired);
+    assert!(UsageLimit::of_run(&runs[0]).is_some());
+    assert_eq!(rig.route().await?.state, SessionState::Idle);
+
+    // Another conversation waits too, without its agent being started.
+    rig.post("ideas", "zane", AgentRole::Admin, "@opus-mac hi")
+        .await?;
+    // What the agent says from an interactive session is not this turn's.
+    rig.post("elsewhere", AGENT, AgentRole::Agent, "Unrelated.")
+        .await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.calls().len(), 1);
+
+    rig.called(3).await?;
+    let runs = rig.ended(2).await?;
+    live.stop().await?;
+    assert!(runs.iter().all(|r| r.state == DispatchRunState::Succeeded));
+    let again = "was stopped by a usage limit";
+    // The resumed session never got as far as reading what it was sent.
+    let retry = (2..=3).find(|n| rig.prompt(*n).contains(again)).unwrap();
+    assert_eq!(rig.calls()[retry - 1].0, "--resume");
+    for sent in ["The build is red.", "@opus-mac go"] {
+        assert!(rig.prompt(retry).contains(sent), "{sent}");
+    }
+    assert_eq!(
+        (2..=3).filter(|n| rig.prompt(*n).contains(again)).count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_refused_again_after_the_reset_fails() -> Result<()> {
+    let rig = Rig::new(&[&refused(2), &refused(60)]).await?;
+    rig.ask().await?;
+    let live = rig.start_checking(Some(0))?;
+    rig.called(2).await?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Failed);
+    assert!(UsageLimit::of_run(&runs[0]).is_some());
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restart_does_not_use_up_the_retry_after_a_usage_limit() -> Result<()> {
+    let rig = Rig::new(&[&refused(6), SUCCEED]).await?;
+    rig.ask().await?;
+    let live = rig.start_checking(Some(0))?;
+    rig.ended(1).await?;
+    live.stop().await?;
+
+    let live = rig.start_checking(None)?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(rig.calls().len(), 1);
+    rig.called(2).await?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert!(rig.prompt(2).contains("was stopped by a usage limit"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_that_posted_before_a_usage_limit_is_not_run_again() -> Result<()> {
+    let refused = format!("while [ ! -e posted ]; do sleep 0.02; done\n{}", refused(1));
+    let rig = Rig::new(&[&refused, SUCCEED]).await?;
+    rig.ask().await?;
+    let live = rig.start_checking(Some(0))?;
+    rig.called(1).await?;
+    rig.post("general", AGENT, AgentRole::Agent, "Here is my answer.")
+        .await?;
+    std::fs::write(rig.dir.join("posted"), "")?;
+    let runs = rig.ended(1).await?;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Failed);
+    assert_eq!(rig.calls().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_post_from_another_turn_does_not_stop_the_retry_after_a_usage_limit() -> Result<()> {
+    let refuse_when_told = format!("while [ ! -e posted ]; do sleep 0.02; done\n{}", refused(1));
+    let busy = "while [ ! -e refused ]; do sleep 0.02; done";
+    let other = format!("{busy}\n{SUCCEED}");
+    let rig = Rig::new(&[&refuse_when_told, &other, SUCCEED]).await?;
+    let mut config = rig.config();
+    config.agents[0].max_concurrent = 2;
+    rig.ask().await?;
+    let runner = rig
+        .runner(config)?
+        .with_capped_retry(Duration::from_millis(100));
+    let live = Rig::start(runner);
+    rig.called(1).await?;
+    rig.post("ideas", "zane", AgentRole::Admin, "@opus-mac hi")
+        .await?;
+    rig.called(2).await?;
+    rig.post("ideas", AGENT, AgentRole::Agent, "An idea.")
+        .await?;
+    std::fs::write(rig.dir.join("posted"), "")?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    std::fs::write(rig.dir.join("refused"), "")?;
+    rig.called(3).await?;
+    let runs = rig.ended(2).await?;
+    live.stop().await?;
+    assert!(runs.iter().all(|r| r.state == DispatchRunState::Succeeded));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resuming_the_dispatcher_ends_a_usage_limit_hold_early() -> Result<()> {
+    let rig = Rig::new(&[&refused(3600), SUCCEED]).await?;
+    rig.ask().await?;
+    let live = rig.start_checking(Some(0))?;
+    rig.ended(1).await?;
+    for paused in [true, false] {
+        rig.server.store.set_dispatch_paused(paused, "zane").await?;
+    }
+    rig.called(2).await?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     Ok(())
 }

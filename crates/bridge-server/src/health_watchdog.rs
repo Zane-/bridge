@@ -14,7 +14,7 @@ use bridge_core::{
     DispatchRouteFilter, DispatchRun, DispatchRunFilter, DispatchRunState,
     HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, ItemStatus, MemberRole, Message, MessageSource,
     PermissionProfile, PostMessage, ReadMessagesFilter, ReviewRecord, ReviewVerdict,
-    SYSTEM_AUTHOR_ID, SessionRoute, SessionState, format_timestamp, parse_timestamp,
+    SYSTEM_AUTHOR_ID, SessionRoute, SessionState, UsageLimit, format_timestamp, parse_timestamp,
 };
 use bridge_dispatch::resolve_scope;
 use jiff::{Timestamp, ToSpan};
@@ -83,6 +83,7 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
     "usage limit",
     "session limit",
     "weekly limit",
+    "hour limit",
     "hit your limit",
     "quota exceeded",
     "quota limit",
@@ -108,7 +109,8 @@ fn plain_words(text: &str) -> String {
 }
 
 pub(crate) fn classify_failure(error: &str) -> Option<Failure> {
-    let error = plain_words(error);
+    // A full disk is no fault of the provider's.
+    let error = plain_words(error).replace("disk quota exceeded", "");
     // These quote the refused command, which may itself mention logging in.
     if error.contains("denied actions") {
         return None;
@@ -564,7 +566,7 @@ fn waits_for_a_turn(
     })
 }
 
-/// Whether a running dispatcher could be holding `message` back over a daily limit.
+/// Whether a running dispatcher could be holding `message` back over a daily or a usage limit.
 async fn may_be_held(
     store: &dyn BridgeStore,
     settings: &[AgentDispatchSettings],
@@ -573,6 +575,10 @@ async fn may_be_held(
     member_agents: &BTreeSet<String>,
     now: Timestamp,
 ) -> BridgeResult<bool> {
+    let control = store.get_dispatch_control().await?;
+    if waits_for_a_reset(runs, &control, message, member_agents, now) {
+        return Ok(true);
+    }
     let now = format_timestamp(now);
     let today = day(&now);
     // Members' limits count whoever the work started from, and only turns on the owner's agents.
@@ -642,6 +648,30 @@ async fn may_be_held(
         }
     }
     Ok(false)
+}
+
+/// Whether a usage limit that refused one of the owner's agents may still hold `message` back, or
+/// did until so recently that the dispatcher is catching up.
+fn waits_for_a_reset(
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
+    control: &DispatchControl,
+    message: &Message,
+    member_agents: &BTreeSet<String>,
+    now: Timestamp,
+) -> bool {
+    let held_until = now
+        .checked_sub(UNREAD_MINUTES.minutes())
+        .unwrap_or(Timestamp::MIN);
+    let scope = resolve_scope(&message.channel, &message.body).scope_key;
+    runs.iter()
+        .filter(|(agent, _)| !member_agents.contains(*agent))
+        .flat_map(|(_, runs)| UsageLimit::standing(runs, control))
+        .any(|(run, limit)| {
+            limit.resets_at > held_until
+                // Whom a message wakes is more than its mentions say, so any agent's limit counts.
+                && (limit.stops_every_turn()
+                    || (run.project_slug == message.project_slug && run.scope_key == scope))
+        })
 }
 
 /// Lowercase handles that belong to members rather than the hub owner.
@@ -914,6 +944,11 @@ mod tests {
                 Some(Failure::RateLimit),
             ),
             ("rate-limit reached", Some(Failure::RateLimit)),
+            (
+                "You've hit your 5-hour limit · resets 8:57am (UTC)",
+                Some(Failure::RateLimit),
+            ),
+            ("Disk quota exceeded (os error 122)", None),
             ("oauth2: \"invalid_grant\"", Some(Failure::SignIn)),
             ("authentication_failed", Some(Failure::SignIn)),
             ("Please re-authenticate", Some(Failure::SignIn)),

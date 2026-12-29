@@ -14,6 +14,14 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { type DropdownOption, SearchableDropdown } from '@/components/searchable-dropdown';
 import { formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
+import {
+  clearTaskDraft,
+  EMPTY_TASK_DRAFT,
+  openTaskDraft,
+  saveTaskDraft,
+  type TaskDraft,
+  taskDraftKey,
+} from '@/lib/task-draft';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ItemKind, Priority, WorkItem } from '@/types/bridge';
@@ -35,29 +43,37 @@ export function CreateTaskModal({
   onCreated?: (item: WorkItem) => void;
 }) {
   const { colors } = useAppTheme();
-  const { items, milestones, activeProjectSlug, createItem, showToast } = useBridgeStore();
+  const { items, milestones, caller, activeProjectSlug, createItem, showToast } = useBridgeStore();
 
-  const [title, setTitle] = useState('');
-  const [kind, setKind] = useState<ItemKind>('task');
-  const [priority, setPriority] = useState<Priority>('P2');
-  const [parentId, setParentId] = useState<string | null>(initialParentId ?? null);
-  const [milestoneId, setMilestoneId] = useState<string | null>(initialMilestoneId ?? null);
-  const [description, setDescription] = useState('');
-  const [acLines, setAcLines] = useState('');
+  // Fixed while the form is open, so a project switch behind it cannot swap the text out.
+  const [draftKey, setDraftKey] = useState('');
+  const [draft, setDraft] = useState<TaskDraft>(EMPTY_TASK_DRAFT);
+  const { title, kind, priority, parentId, milestoneId, description, acLines } = draft;
   const [openDropdown, setOpenDropdown] = useState<'milestone' | 'parent' | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const updateDraft = (patch: Partial<TaskDraft>) => {
+    const next = { ...draft, ...patch };
+    setDraft(next);
+    saveTaskDraft(draftKey, next);
+  };
+
   useEffect(() => {
-    if (visible) {
-      setTitle('');
-      setKind('task');
-      setPriority('P2');
-      setParentId(initialParentId ?? null);
-      setMilestoneId(initialMilestoneId ?? null);
-      setDescription('');
-      setAcLines('');
-      setOpenDropdown(null);
-    }
+    if (!visible) return;
+    const key = taskDraftKey(caller?.agent_id, activeProjectSlug, initialParentId);
+    setDraftKey(key);
+    setDraft(
+      openTaskDraft(key, {
+        parentId: initialParentId,
+        milestoneId: initialMilestoneId,
+        parentExists: (id) => items.some((i) => i.id === id),
+        milestoneExists: (id) =>
+          milestones.some((m) => m.id === id && m.status !== 'archived'),
+      }),
+    );
+    setOpenDropdown(null);
+    // Only opening loads the draft. Live hub updates must not reset a form in use.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, initialParentId, initialMilestoneId]);
 
   const eligibleMilestones = useMemo(
@@ -155,6 +171,7 @@ export function CreateTaskModal({
         milestone_id: milestoneId ?? undefined,
         acceptance_criteria,
       });
+      clearTaskDraft(draftKey);
       onClose();
       onCreated?.(created);
     } catch (err) {
@@ -232,7 +249,7 @@ export function CreateTaskModal({
               </Text>
               <BridgeTextInput
                 value={title}
-                onChangeText={setTitle}
+                onChangeText={(title) => updateDraft({ title })}
                 placeholder="e.g. Implement sandboxed HTML mockup viewer"
                 placeholderTextColor={colors.textMuted}
                 autoFocus
@@ -261,7 +278,7 @@ export function CreateTaskModal({
                     return (
                       <Pressable
                         key={k}
-                        onPress={() => setKind(k)}
+                        onPress={() => updateDraft({ kind: k })}
                         style={{
                           paddingHorizontal: spacing.sm,
                           paddingVertical: 6,
@@ -298,7 +315,7 @@ export function CreateTaskModal({
                     return (
                       <Pressable
                         key={p}
-                        onPress={() => setPriority(p)}
+                        onPress={() => updateDraft({ priority: p })}
                         style={{
                           paddingHorizontal: spacing.sm,
                           paddingVertical: 6,
@@ -336,7 +353,7 @@ export function CreateTaskModal({
                 <SearchableDropdown
                   options={milestoneOptions}
                   value={milestoneId}
-                  onChange={setMilestoneId}
+                  onChange={(milestoneId) => updateDraft({ milestoneId })}
                   placeholder="Unscheduled"
                   searchPlaceholder="Search milestones…"
                   accessibilityLabel="Select milestone"
@@ -357,7 +374,7 @@ export function CreateTaskModal({
                 <SearchableDropdown
                   options={parentOptions}
                   value={parentId}
-                  onChange={setParentId}
+                  onChange={(parentId) => updateDraft({ parentId })}
                   placeholder="None (top-level)"
                   searchPlaceholder="Search parent tasks…"
                   accessibilityLabel="Select parent task"
@@ -376,7 +393,7 @@ export function CreateTaskModal({
               </Text>
               <BridgeTextInput
                 value={description}
-                onChangeText={setDescription}
+                onChangeText={(description) => updateDraft({ description })}
                 placeholder="Scope, goals, links, or constraints…"
                 placeholderTextColor={colors.textMuted}
                 multiline
@@ -403,7 +420,7 @@ export function CreateTaskModal({
               </Text>
               <BridgeTextInput
                 value={acLines}
-                onChangeText={setAcLines}
+                onChangeText={(acLines) => updateDraft({ acLines })}
                 placeholder={'Unit tests pass with zero clippy warnings\nWeb & iOS UI renders cleanly'}
                 placeholderTextColor={colors.textMuted}
                 multiline

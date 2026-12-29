@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     findings_json TEXT NOT NULL DEFAULT '[]',
     github_comment_url TEXT,
     created_at TEXT NOT NULL,
+    from_github_sync INTEGER,
     FOREIGN KEY (item_id) REFERENCES work_items(id) ON DELETE CASCADE
 );
 
@@ -748,6 +749,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_agent_profile_columns(conn)?;
     ensure_message_role_columns(conn)?;
     ensure_approval_columns(conn)?;
+    ensure_review_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_goal_merge_holds(conn)?;
     ensure_goal_autonomy_columns(conn)?;
@@ -1265,6 +1267,20 @@ fn ensure_approval_columns(conn: &Connection) -> BridgeResult<()> {
             conn.execute(ddl, [])
                 .map_err(|err| map_sqlite_err(&format!("migrate approvals.{column}"), &err))?;
         }
+    }
+    Ok(())
+}
+
+/// Ensures existing `reviews` tables record whether a review came from GitHub sync. It is nullable
+/// on purpose: NULL means nobody recorded it, and readers must then treat the review as synced.
+fn ensure_review_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "reviews")?;
+    if !columns.contains("from_github_sync") {
+        conn.execute(
+            "ALTER TABLE reviews ADD COLUMN from_github_sync INTEGER",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate reviews.from_github_sync", &err))?;
     }
     Ok(())
 }

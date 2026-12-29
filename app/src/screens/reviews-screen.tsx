@@ -21,16 +21,22 @@ import {
   BUCKET_ORDER,
   buildItemStatusMap,
   classifyModel,
-  countOpenDependencyBlockers,
   PRIORITY_ORDER,
   sanitizeHttpUrl,
   shortSha,
 } from '@/lib/format';
+import {
+  fallbackReviewSummary,
+  isDraftReviewItem,
+  isItemInReviewView,
+  NEEDS_OWNER_LABEL,
+  reviewHeadSha,
+} from '@/lib/needs-you';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { ReviewBucket, ReviewSummary, WorkItem } from '@/types/bridge';
+import type { ReviewBucket } from '@/types/bridge';
 
 function bucketColor(bucket: ReviewBucket, colors: ReturnType<typeof useAppTheme>['colors']): string {
   switch (bucket) {
@@ -73,91 +79,6 @@ function bucketIcon(bucket: ReviewBucket): IconName {
     case 'ready':
       return 'check-circle';
   }
-}
-
-function fallbackSummary(
-  item: WorkItem,
-  statusById: ReadonlyMap<string, WorkItem['status']>,
-): ReviewSummary {
-  const isDraft = item.kind === 'pr' && item.status === 'in_progress';
-  const hasOpenDep =
-    item.status === 'blocked' && countOpenDependencyBlockers(item, statusById) > 0;
-  const status =
-    item.status === 'blocked'
-      ? hasOpenDep
-        ? 'Waiting on dependencies'
-        : 'Needs Zane'
-      : item.status === 'changes_requested'
-        ? 'Changes requested'
-        : isDraft
-          ? 'Draft PR'
-          : 'Waiting for reviewer';
-  const bucket: ReviewBucket =
-    item.status === 'blocked'
-      ? hasOpenDep
-        ? 'running'
-        : 'needs_zane'
-      : item.status === 'changes_requested'
-        ? 'needs_author'
-        : isDraft
-          ? 'running'
-          : 'needs_reviewer';
-  return {
-    review_status: status,
-    review_bucket: bucket,
-    review_marks: {
-      neon: { state: 'waiting', label: 'Waiting', stale: false },
-      tuppence: { state: 'waiting', label: 'Waiting', stale: false },
-      checks: { state: 'none', label: 'No checks', stale: false },
-    },
-    head_sha: item.head_sha ?? null,
-    is_draft: isDraft,
-    merge_gate_passed: false,
-    gate_blockers: ['Waiting for server review gate summary'],
-    next_actor: null,
-    last_reviewed_sha: null,
-  };
-}
-
-function isDraftReviewItem(item: WorkItem, summary: ReviewSummary): boolean {
-  return Boolean(
-    item.is_draft ||
-      summary.is_draft ||
-      (item.kind === 'pr' && item.status === 'in_progress'),
-  );
-}
-
-/**
- * Reviews only surfaces items that are actively in review — never unstarted backlog/ready
- * or non-PR in-progress tasks (which belong on the Work tab). Draft/WIP PRs are hidden from
- * the default "Ready" view and shown only when the user opts into "+ Drafts".
- */
-function isItemInReviewView(
-  item: WorkItem,
-  summary: ReviewSummary,
-  includeDrafts: boolean,
-): boolean {
-  if (
-    item.archived_at ||
-    item.status === 'merged' ||
-    item.status === 'closed' ||
-    item.status === 'backlog' ||
-    item.status === 'ready'
-  ) {
-    return false;
-  }
-  const draft = isDraftReviewItem(item, summary);
-  if (draft) {
-    return includeDrafts;
-  }
-  if (
-    item.status === 'in_review' ||
-    item.status === 'changes_requested' ||
-    item.status === 'approved'
-  ) {
-    return true;
-  }
-  return item.status === 'blocked' && (item.kind === 'pr' || item.pr_number != null);
 }
 
 function isSyncStale(iso?: string | null): boolean {
@@ -203,7 +124,7 @@ export function ReviewsScreen() {
     for (const item of items) {
       if (activeProjectSlug && item.project_slug !== activeProjectSlug) continue;
       if (item.status === 'merged' || item.status === 'closed') continue;
-      const summary = reviewSummaries[item.id] ?? fallbackSummary(item, itemStatusById);
+      const summary = reviewSummaries[item.id] ?? fallbackReviewSummary(item, itemStatusById);
       if (isDraftReviewItem(item, summary)) {
         count += 1;
       }
@@ -216,12 +137,12 @@ export function ReviewsScreen() {
     return items
       .filter((item) => {
         if (activeProjectSlug && item.project_slug !== activeProjectSlug) return false;
-        const summary = reviewSummaries[item.id] ?? fallbackSummary(item, itemStatusById);
+        const summary = reviewSummaries[item.id] ?? fallbackReviewSummary(item, itemStatusById);
         return isItemInReviewView(item, summary, includeDrafts);
       })
       .map((item) => ({
         item,
-        summary: reviewSummaries[item.id] ?? fallbackSummary(item, itemStatusById),
+        summary: reviewSummaries[item.id] ?? fallbackReviewSummary(item, itemStatusById),
       }))
       .sort((a, b) => {
         const ba = BUCKET_ORDER[a.summary.review_bucket] ?? 9;
@@ -339,7 +260,7 @@ export function ReviewsScreen() {
             ? [
                 {
                   id: 'needs_zane',
-                  label: 'Needs Zane',
+                  label: NEEDS_OWNER_LABEL,
                   count: bucketCounts.needs_zane,
                   icon: 'alert' as const,
                   tone: 'danger' as const,
@@ -571,7 +492,8 @@ export function ReviewsScreen() {
         >
           {entries.map(({ item, summary }, idx) => {
             const outcomeColor = bucketColor(summary.review_bucket, colors);
-            const sha8 = shortSha(summary.head_sha ?? item.head_sha, 8);
+            const headSha = reviewHeadSha(item, summary);
+            const sha8 = shortSha(headSha, 8);
             const reviewedSha8 = shortSha(summary.last_reviewed_sha, 8);
             const hasHeadDrift = Boolean(sha8 && reviewedSha8 && sha8.toLowerCase() !== reviewedSha8.toLowerCase());
             const prUrl = sanitizeHttpUrl(item.pr_url);
@@ -631,7 +553,7 @@ export function ReviewsScreen() {
                         accessibilityLabel={`Copy head SHA ${sha8}`}
                         onPress={(e) => {
                           e.stopPropagation();
-                          void copyText(item.head_sha!, `Copied ${sha8}`);
+                          void copyText(headSha, `Copied ${sha8}`);
                         }}
                         style={({ pressed: shaPressed }) => ({
                           flexDirection: 'row',

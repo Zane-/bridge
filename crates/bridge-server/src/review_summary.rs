@@ -113,7 +113,7 @@ pub struct ReviewSummary {
     /// Explicit plain-English blockers keeping the merge gate closed on `head_sha`.
     #[serde(default)]
     pub gate_blockers: Vec<String>,
-    /// Next responsible actor (`"Neon"`, `"Tuppence"`, `"Author"`, `"Zane"`, `"CI"`, or `"Merge ready"`).
+    /// Next responsible actor (`"Neon"`, `"Tuppence"`, `"Author"`, `"Owner"`, `"CI"`, or `"Merge ready"`).
     #[serde(default)]
     pub next_actor: Option<String>,
     /// Most recent eligible cross-model reviewed SHA (helps surface head-drift when `!= head_sha`).
@@ -338,7 +338,7 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
         if ctx.has_open_dependency {
             return ("Waiting on dependencies".to_string(), ReviewBucket::Running);
         }
-        return ("Needs Zane".to_string(), ReviewBucket::NeedsZane);
+        return ("Needs owner".to_string(), ReviewBucket::NeedsZane);
     }
     if ctx.head_sha.is_none() {
         return ("No head SHA".to_string(), ReviewBucket::NeedsReviewer);
@@ -473,7 +473,7 @@ fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<Str
         if ctx.has_open_dependency {
             Some("Upstream".to_string())
         } else {
-            Some("Zane".to_string())
+            Some("Owner".to_string())
         }
     } else if is_changes
         || ctx.checks_state == MarkState::Failed
@@ -560,7 +560,7 @@ fn evaluate_head_reviews(
 
 /// Returns `true` when `item` lists at least one `blocked_by` upstream item whose status is still
 /// open (neither `Merged` nor `Closed`). Dependency-blocked tasks are part of a normal task chain
-/// and should NOT be escalated as `Needs Zane` / `Needs You`.
+/// and should NOT be escalated as `Needs owner` / `Needs You`.
 #[must_use]
 pub fn has_open_dependency_blocker(
     item: &WorkItem,
@@ -580,7 +580,7 @@ pub fn compute_review_summary(item: &WorkItem, reviews: &[ReviewRecord]) -> Revi
 }
 
 /// Computes the exact-`head_sha` review summary while distinguishing tasks waiting on open
-/// upstream `blocked_by` dependencies from items genuinely blocked on operator input (`Needs Zane`).
+/// upstream `blocked_by` dependencies from items genuinely blocked on operator input (`Needs owner`).
 #[must_use]
 pub fn compute_review_summary_with_dependency_state(
     item: &WorkItem,
@@ -878,7 +878,7 @@ mod tests {
 
         let blocked = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Blocked);
         let blocked_summary = compute_review_summary(&blocked, &[]);
-        assert_eq!(blocked_summary.review_status, "Needs Zane");
+        assert_eq!(blocked_summary.review_status, "Needs owner");
         assert_eq!(blocked_summary.review_bucket, ReviewBucket::NeedsZane);
         assert!(blocked_summary.review_bucket.rank() < summary.review_bucket.rank());
     }
@@ -1069,8 +1069,8 @@ mod tests {
         assert!(!has_open_dependency_blocker(&downstream, &merged_map));
 
         let op_summary = compute_review_summary_with_dependency_state(&downstream, &[], false);
-        assert_eq!(op_summary.review_status, "Needs Zane");
+        assert_eq!(op_summary.review_status, "Needs owner");
         assert_eq!(op_summary.review_bucket, ReviewBucket::NeedsZane);
-        assert_eq!(op_summary.next_actor.as_deref(), Some("Zane"));
+        assert_eq!(op_summary.next_actor.as_deref(), Some("Owner"));
     }
 }

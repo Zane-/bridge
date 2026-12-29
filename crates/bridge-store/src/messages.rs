@@ -23,14 +23,7 @@ const THREAD_CHANNEL_PREFIX: &str = "thread:";
 
 const MESSAGE_COLUMNS: &str = "
     seq, project_slug, channel, author_id, author_display,
-    COALESCE(
-        author_role,
-        (SELECT role FROM api_tokens
-         WHERE revoked_at IS NULL AND LOWER(agent_id) = LOWER(messages.author_id)
-         ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'agent' THEN 1 ELSE 2 END ASC
-         LIMIT 1)
-    ) AS resolved_author_role,
-    body, mentions_json, source, external_ref, created_at, pinned
+    author_role, body, mentions_json, source, external_ref, created_at, pinned
 ";
 
 /// Result of [`post_message`], including whether a new row was inserted and any updated thread.
@@ -138,26 +131,6 @@ fn attach_reads(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()>
         }
     }
     Ok(())
-}
-
-fn lookup_verified_token_role(
-    conn: &Connection,
-    author_id: &str,
-) -> BridgeResult<Option<AgentRole>> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT role FROM api_tokens
-             WHERE revoked_at IS NULL AND LOWER(agent_id) = LOWER(?1)
-             ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'agent' THEN 1 ELSE 2 END ASC
-             LIMIT 1",
-            params![author_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|err| map_sqlite_err("lookup verified author_role", &err))?;
-    raw.as_deref()
-        .map(|s| parse_stored_enum::<AgentRole>("api_tokens.role", s))
-        .transpose()
 }
 
 fn fetch_message_by_external_ref(
@@ -277,10 +250,6 @@ fn insert_in_tx(
     }
 
     let thread_id = validate_thread_reply_target(tx, &project_slug, &channel)?;
-    let author_role = match input.author_role {
-        Some(role) => Some(role),
-        None => lookup_verified_token_role(tx, &author_id)?,
-    };
 
     let origin = if input.source == MessageSource::System {
         let base =
@@ -302,7 +271,7 @@ fn insert_in_tx(
             channel,
             author_id,
             input.author_display,
-            author_role.map(AgentRole::as_str),
+            input.author_role.map(AgentRole::as_str),
             input.body,
             mentions_json,
             input.source.as_str(),
@@ -346,7 +315,7 @@ fn insert_in_tx(
         channel,
         author_id,
         author_display: input.author_display,
-        author_role,
+        author_role: input.author_role,
         body: input.body,
         mentions,
         source: input.source,

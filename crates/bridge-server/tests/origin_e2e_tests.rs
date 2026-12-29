@@ -7,9 +7,11 @@ mod common;
 use anyhow::{Context, Result, ensure};
 use bridge_connectors::CommandOutput;
 use bridge_core::{
-    AgentRole, CreateToken, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
-    DISPATCHED_SESSION_HEADER, MessageSource, Origin, PostMessage,
+    AgentRole, CreateThread, CreateToken, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
+    DISPATCHED_SESSION_HEADER, MessageSource, Origin, PostMessage, ReadMessagesFilter,
+    thread_channel,
 };
+use bridge_dispatch::{AgentDispatchConfig, SkipReason, TriggerDecision, evaluate_trigger};
 use bridge_server::AuthConfig;
 use common::TestServer;
 use reqwest::StatusCode;
@@ -273,6 +275,135 @@ async fn an_agent_cannot_open_a_thread_as_someone_else() -> Result<()> {
     assert!(failed, "forged author accepted: {error}");
     assert_eq!(error["code"], "forbidden");
     hub.call(&hub.opus, None, tool, thread("OPUS-MAC")).await?;
+    Ok(())
+}
+
+/// Calls `bridge_thread_update` as an interactive session and returns its error, if any.
+async fn update_thread_over_mcp(
+    server: &TestServer,
+    token: &str,
+    id: &str,
+    patch: &Value,
+) -> Result<Option<String>> {
+    let session = server.mcp_initialize(token).await?;
+    let mut arguments = patch.clone();
+    arguments["thread_id"] = json!(id);
+    let outcome = server
+        .mcp_tool_call(token, &session, 2, "bridge_thread_update", arguments)
+        .await;
+    Ok(outcome.err().map(|err| err.to_string()))
+}
+
+/// The title and body are shown and quoted as the author's words, so only they or an admin edit them.
+#[tokio::test]
+async fn thread_text_is_edited_only_by_its_author_or_an_admin() -> Result<()> {
+    let hub = Hub::spawn(vec![]).await?;
+    let server = &hub.server;
+    let new = json!({ "project_slug": "penny", "title": "Ideas", "body": "Some notes." });
+    for author in [&hub.admin, &hub.opus] {
+        let thread = server
+            .post_expect_json(
+                "/api/threads",
+                Some(author),
+                new.clone(),
+                StatusCode::CREATED,
+            )
+            .await?;
+        let id = thread["id"].as_str().context("thread id")?;
+        let path = format!("/api/threads/{id}");
+
+        for patch in [
+            json!({ "title": "Other" }),
+            json!({ "body": "Other" }),
+            json!({ "body": "Other", "pinned": true }),
+        ] {
+            let error = update_thread_over_mcp(server, &hub.neon, id, &patch).await?;
+            assert!(
+                error.as_ref().is_some_and(|e| e.contains("forbidden")),
+                "{patch}: {error:?}"
+            );
+            let status = server.patch_status(&path, Some(&hub.neon), patch).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let kept = server.store.get_thread(id).await?;
+        assert_eq!((&*kept.title, &*kept.body), ("Ideas", "Some notes."));
+        assert!(!kept.pinned);
+
+        // Anyone who can write may still organize the thread; its author and an admin may edit it.
+        let organize = json!({ "pinned": true, "tags": ["plan"], "category": "rfcs" });
+        let edit = json!({ "title": "Edited", "body": "Edited" });
+        for (token, patch) in [
+            (&hub.neon, organize),
+            (author, edit.clone()),
+            (&hub.admin, edit),
+        ] {
+            let error = update_thread_over_mcp(server, token, id, &patch).await?;
+            assert_eq!(error, None, "{patch}");
+            let status = server.patch_status(&path, Some(token), patch).await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+    Ok(())
+}
+
+/// Sending an old thread to an agent wakes it once, for the sender, not for the thread's author.
+#[tokio::test]
+async fn sending_a_thread_asks_as_the_sender_only() -> Result<()> {
+    let hub = Hub::spawn(vec![]).await?;
+    let thread = hub
+        .server
+        .store
+        .create_thread(CreateThread {
+            project_slug: "penny".to_string(),
+            title: "Ideas".to_string(),
+            body: "@opus-mac take a look".to_string(),
+            category: None,
+            author_id: "zane".to_string(),
+            author_model: None,
+            tags: Vec::new(),
+            pinned: false,
+        })
+        .await?;
+    hub.server
+        .post_expect_json(
+            &format!("/api/threads/{}/send-to", thread.id),
+            Some(&hub.neon),
+            json!({ "targets": ["opus-mac"] }),
+            StatusCode::OK,
+        )
+        .await?;
+
+    let messages = hub
+        .server
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("penny".to_string()),
+            channel: Some(thread_channel(&thread.id)),
+            ..Default::default()
+        })
+        .await?;
+    let config: AgentDispatchConfig = serde_json::from_value(json!({
+        "agent_id": "opus-mac", "runtime": "claude", "enabled": true,
+        "allowed_projects": ["penny"]
+    }))?;
+    let [opening, request] = messages.as_slice() else {
+        anyhow::bail!("expected two messages: {messages:?}");
+    };
+    assert_eq!(opening.author_id, "zane");
+    assert_eq!(opening.author_role, Some(AgentRole::ReadOnly));
+    assert_eq!(
+        evaluate_trigger(opening, &config),
+        TriggerDecision::Skip(SkipReason::UntrustedAuthorRole)
+    );
+    assert_eq!(request.author_id, "neon-mac");
+    assert_eq!(request.author_role, Some(AgentRole::Agent));
+    assert!(matches!(
+        evaluate_trigger(request, &config),
+        TriggerDecision::Dispatch {
+            human_triggered: false,
+            ..
+        }
+    ));
     Ok(())
 }
 

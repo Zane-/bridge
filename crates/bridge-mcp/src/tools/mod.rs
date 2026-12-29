@@ -310,7 +310,7 @@ async fn invoke_json_tool(
         "bridge_thread_create" => forum::handle_thread_create(state, caller, raw_args).await,
         "bridge_thread_list" => forum::handle_thread_list(state, caller, raw_args).await,
         "bridge_thread_get" => forum::handle_thread_get(state, raw_args).await,
-        "bridge_thread_update" => forum::handle_thread_update(state, raw_args).await,
+        "bridge_thread_update" => forum::handle_thread_update(state, caller, raw_args).await,
         "bridge_approval_request" => {
             approvals::handle_approval_request(state, caller, raw_args).await
         }

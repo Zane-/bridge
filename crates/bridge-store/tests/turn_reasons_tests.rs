@@ -71,6 +71,7 @@ async fn turn(store: &SqliteStore, trigger: &Message, cost: Option<f64>) {
             summary: None,
             error: None,
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: cost.map(|usd| RunUsage {
                 cost_usd: Some(UsdCost::from_usd(usd)),

@@ -608,11 +608,20 @@ pub struct UpdateRunWorkspaceRequest {
     pub session_id: Option<String>,
 }
 
-/// `PATCH /api/dispatch/runs/{id}/workspace`
+/// Which dispatcher reports on a run. It is in the query, which a hub without the check ignores.
+#[derive(Debug, Default, Deserialize)]
+pub struct ReporterQuery {
+    /// When given, the report is refused once another dispatcher has claimed the run.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+}
+
+/// `PATCH /api/dispatch/runs/{id}/workspace?worker_id=`
 pub async fn update_run_workspace(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
+    Query(query): Query<ReporterQuery>,
     Json(body): Json<UpdateRunWorkspaceRequest>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
@@ -632,16 +641,18 @@ pub async fn update_run_workspace(
             clear_session_id: body.clear_session_id,
             session_id: body.session_id,
             expected_agent_id,
+            expected_worker_id: query.worker_id,
         })
         .await?;
     Ok(Json(json!({ "run": run, "route": route })))
 }
 
-/// `POST /api/dispatch/runs/{id}/complete`
+/// `POST /api/dispatch/runs/{id}/complete?worker_id=`
 pub async fn complete_run(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
+    Query(query): Query<ReporterQuery>,
     Json(body): Json<CompleteRunRequest>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
@@ -664,6 +675,7 @@ pub async fn complete_run(
             summary: body.summary,
             error: body.error,
             expected_agent_id,
+            expected_worker_id: query.worker_id,
             worktree_branch: body.worktree_branch,
             usage: body.usage,
         })

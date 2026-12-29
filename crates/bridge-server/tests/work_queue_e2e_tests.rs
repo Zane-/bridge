@@ -159,6 +159,7 @@ async fn turn(server: &TestServer, handout: &WorkQueueHandout, error: Option<&st
             summary: None,
             error: error.map(ToString::to_string),
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })

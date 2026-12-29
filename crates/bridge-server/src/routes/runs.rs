@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::dispatch::ReporterQuery;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
 
@@ -298,12 +299,13 @@ pub struct IngestEventsResponse {
     pub last_seq: i64,
 }
 
-/// `POST /api/dispatch/runs/{id}/events`: batched dispatcher ingest. Non-admin callers may only
+/// `POST /api/dispatch/runs/{id}/events?worker_id=`: batched dispatcher ingest. Non-admin callers may only
 /// append to their own runs.
 pub async fn ingest_events(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
+    Query(query): Query<ReporterQuery>,
     Json(body): Json<IngestEventsRequest>,
 ) -> ApiResult<Json<IngestEventsResponse>> {
     let caller = extract_caller(caller_ext)?;
@@ -311,7 +313,12 @@ pub async fn ingest_events(
     let expected = (caller.role != AgentRole::Admin).then(|| caller.agent_id.clone());
     let (run, stored) = state
         .store
-        .append_run_events(id.trim(), body.events, expected.as_deref())
+        .append_run_events(
+            id.trim(),
+            body.events,
+            expected.as_deref(),
+            query.worker_id.as_deref(),
+        )
         .await?;
     Ok(Json(IngestEventsResponse {
         last_seq: run.event_count,

@@ -118,7 +118,12 @@ pub(super) async fn wait_to_retry(
                     text: "Still waiting to try again.".to_string(),
                 },
             }];
-            if agent.client.append_run_events(&run.id, &note).await.is_ok() {
+            if agent
+                .client
+                .append_run_events(&run.id, worker_id, &note)
+                .await
+                .is_ok()
+            {
                 said_waiting = tokio::time::Instant::now();
             }
         }

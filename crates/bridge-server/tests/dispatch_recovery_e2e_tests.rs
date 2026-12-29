@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bridge_core::{
-    AgentRole, CreateThread, DispatchRouteFilter, DispatchRun, DispatchRunState, Message,
-    MessageSource, PermissionProfile, PostMessage, SessionRoute, SessionState,
+    AgentRole, ClaimDispatch, CreateThread, DispatchRouteFilter, DispatchRun, DispatchRunState,
+    Message, MessageSource, PermissionProfile, PostMessage, RunEventData, RunEventInput,
+    SessionRoute, SessionState,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, DispatchConfig, DispatchStats, DispatcherRunner, DriverRuntime,
@@ -269,7 +270,7 @@ mv "args-$n.tmp" "args-$n"
 }
 
 /// Drops every request that adds events to a run, such as the one that marks it running.
-const NO_EVENTS: (&str, &str) = ("/events ", "");
+const NO_EVENTS: (&str, &str) = ("/events?", "");
 
 /// A TCP link to the hub that can be cut.
 struct Link {
@@ -844,7 +845,7 @@ async fn a_run_that_cannot_be_recorded_as_running_is_requeued_by_a_stop() -> Res
 #[tokio::test]
 async fn an_agent_does_not_start_on_a_run_the_hub_refuses_or_an_operator_cancelled() -> Result<()> {
     const REFUSED: (&str, &str) = (
-        "/events ",
+        "/events?",
         "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
     );
     for (block, state) in [
@@ -975,5 +976,93 @@ async fn one_note_says_that_the_bounce_cap_stopped_a_conversation() -> Result<()
     live.stop().await?;
     assert_eq!(notes().await?.len(), 2);
     assert_eq!(rig.runs().await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dispatcher_cannot_report_on_a_run_another_one_has_claimed_since() -> Result<()> {
+    let rig = Rig::new(&[]).await?;
+    let asked = rig.ask().await?;
+    let store = &rig.server.store;
+    let claim = |worker: &str| ClaimDispatch {
+        agent_id: AGENT.to_string(),
+        project_slug: "penny".to_string(),
+        scope_key: "channel:general".to_string(),
+        reply_channel: "general".to_string(),
+        runtime: "claude".to_string(),
+        cwd: "/tmp".to_string(),
+        worktree_branch: None,
+        permission_profile: PermissionProfile::ReadReviewReply,
+        preassigned_session_id: Some("s-1".to_string()),
+        trigger_seq: asked.seq,
+        trigger_source: MessageSource::Web,
+        trigger_author_id: "zane".to_string(),
+        trigger_author_role: Some(AgentRole::Admin),
+        coalesced_seqs: vec![],
+        worker_id: worker.to_string(),
+        force_rotate: false,
+        streams_events: false,
+    };
+    store.claim_dispatch(claim("first")).await?;
+    store.retire_stale_dispatch_runs(None, None).await?;
+    let run = store.claim_dispatch(claim("second")).await?.run.unwrap();
+
+    let report = async |method: reqwest::Method, action: &str, worker: &str, body| {
+        let url = format!(
+            "{}/api/dispatch/runs/{}/{action}{worker}",
+            rig.server.base_url, run.id
+        );
+        let sent = reqwest::Client::new()
+            .request(method, url)
+            .bearer_auth(&rig.agent_token)
+            .json(&body)
+            .send();
+        Result::<_>::Ok(sent.await?.status().as_u16())
+    };
+    let workspace =
+        serde_json::json!({ "cwd": "/tmp/x", "permission_profile": "read_review_reply" });
+    let running = RunEventInput {
+        ts: None,
+        data: RunEventData::State {
+            state: DispatchRunState::Running,
+            reason: None,
+        },
+    };
+    let events = serde_json::json!({ "events": [running] });
+    let complete = serde_json::json!({ "run_state": "succeeded", "session_state": "idle" });
+    for (method, action, body) in [
+        (reqwest::Method::PATCH, "workspace", workspace),
+        (reqwest::Method::POST, "events", events),
+        (reqwest::Method::POST, "complete", complete),
+    ] {
+        let before = rig.runs().await?;
+        let late = report(method.clone(), action, "?worker_id=first", body.clone()).await?;
+        assert_eq!(late, 409, "{action}");
+        assert_eq!(rig.runs().await?, before, "{action}");
+        let own = report(method, action, "?worker_id=second", body).await?;
+        assert_eq!(own, 200, "{action}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_report_that_names_no_dispatcher_is_still_taken() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED]).await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    let run = rig.ended(1).await?.remove(0);
+    live.stop().await?;
+    // An older runner's repeat of its last report.
+    let status = reqwest::Client::new()
+        .post(format!(
+            "{}/api/dispatch/runs/{}/complete",
+            rig.server.base_url, run.id
+        ))
+        .bearer_auth(&rig.agent_token)
+        .json(&serde_json::json!({ "run_state": "succeeded", "session_state": "idle" }))
+        .send()
+        .await?
+        .status();
+    assert!(status.is_success(), "{status}");
     Ok(())
 }

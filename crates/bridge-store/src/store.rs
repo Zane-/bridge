@@ -1235,12 +1235,16 @@ impl BridgeStore for SqliteStore {
         run_id: &str,
         events: Vec<RunEventInput>,
         expected_agent_id: Option<&str>,
+        expected_worker_id: Option<&str>,
     ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
         let id = run_id.to_string();
         let expected = expected_agent_id.map(ToString::to_string);
+        let worker = expected_worker_id.map(ToString::to_string);
         let before = self.get_dispatch_run(run_id).await?;
         let (run, stored) = self
-            .with_conn(move |conn| runs::append_run_events(conn, &id, events, expected.as_deref()))
+            .with_conn(move |conn| {
+                runs::append_run_events(conn, &id, events, expected.as_deref(), worker.as_deref())
+            })
             .await?;
         self.emit_run_events(&run, stored.clone());
         let run_changed = before.as_ref().is_none_or(|b| {

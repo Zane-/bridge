@@ -589,8 +589,10 @@ impl DispatcherRunner {
         config.validate()?;
         let worker_id = config
             .worker_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            // As the hub stores it, so that the runner knows its own runs.
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("dispatch-{}", &Uuid::new_v4().to_string()[..8]));
 
         let (agents, hub_token) =
@@ -679,8 +681,10 @@ impl DispatcherRunner {
         config.validate()?;
         let worker_id = config
             .worker_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            // As the hub stores it, so that the runner knows its own runs.
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("dispatch-{}", &Uuid::new_v4().to_string()[..8]));
         let hub = HubClient::new(&config.hub_url, hub_token)?;
 

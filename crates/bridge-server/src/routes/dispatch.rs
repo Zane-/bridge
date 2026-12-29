@@ -614,7 +614,7 @@ pub struct UpdateRunWorkspaceRequest {
 pub(crate) fn reporting_worker(headers: &HeaderMap) -> Option<String> {
     headers
         .get(WORKER_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
         .map(ToString::to_string)
 }
 

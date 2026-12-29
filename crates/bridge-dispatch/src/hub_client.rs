@@ -774,7 +774,7 @@ pub const WORKER_ID_HEADER: &str = "x-bridge-worker-id";
 
 /// Adds [`WORKER_ID_HEADER`]. Without an id that fits in one, the hub skips the check.
 fn reported_by(request: RequestBuilder, worker_id: Option<&str>) -> RequestBuilder {
-    match worker_id.and_then(|id| HeaderValue::from_str(id).ok()) {
+    match worker_id.and_then(|id| HeaderValue::from_bytes(id.as_bytes()).ok()) {
         Some(id) => request.header(WORKER_ID_HEADER, id),
         None => request,
     }

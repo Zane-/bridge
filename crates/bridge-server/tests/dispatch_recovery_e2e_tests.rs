@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bridge_core::{
-    AgentRole, ClaimDispatch, CreateThread, DispatchRouteFilter, DispatchRun, DispatchRunState,
-    Message, MessageSource, PermissionProfile, PostMessage, RunEventData, RunEventInput,
-    SessionRoute, SessionState,
+    AgentRole, ClaimDispatch, CompleteDispatchRun, CreateThread, DispatchRouteFilter, DispatchRun,
+    DispatchRunState, Message, MessageSource, PermissionProfile, PostMessage, RunEventData,
+    RunEventInput, SessionRoute, SessionState, UpdateDispatchRunWorkspace,
 };
 use bridge_dispatch::{
-    AgentDispatchConfig, DispatchConfig, DispatchStats, DispatcherRunner, DriverRuntime,
+    AgentDispatchConfig, DispatchConfig, DispatchStats, DispatcherRunner, DriverRuntime, HubClient,
     ProjectDispatchConfig, RunOptions,
 };
 use bridge_server::AuthConfig;
@@ -709,7 +709,7 @@ async fn a_turn_left_running_by_a_crash_is_run_again_in_a_new_session() -> Resul
     rig.ask().await?;
     let mut config = rig.config();
     // The same name both times, as a dispatcher set up with one has.
-    config.worker_id = Some("mac".to_string());
+    config.worker_id = Some(" mac ".to_string());
     let live = Rig::start(rig.runner(config.clone())?);
     rig.called(1).await?;
     live.handle.abort();
@@ -1003,57 +1003,77 @@ async fn a_dispatcher_cannot_report_on_a_run_another_one_has_claimed_since() -> 
         force_rotate: false,
         streams_events: false,
     };
-    store.claim_dispatch(claim("first")).await?;
+    store.claim_dispatch(claim("first büro")).await?;
     store.retire_stale_dispatch_runs(None, None).await?;
-    let run = store.claim_dispatch(claim("second")).await?.run.unwrap();
+    let run = store
+        .claim_dispatch(claim("second büro"))
+        .await?
+        .run
+        .unwrap();
 
-    let report = async |method: reqwest::Method, action: &str, worker: &str, body| {
-        let url = format!(
-            "{}/api/dispatch/runs/{}/{action}",
-            rig.server.base_url, run.id
-        );
-        let sent = reqwest::Client::new()
-            .request(method, url)
-            .bearer_auth(&rig.agent_token)
-            .header(bridge_dispatch::WORKER_ID_HEADER, worker)
-            .json(&body)
-            .send();
-        Result::<_>::Ok(sent.await?.status().as_u16())
-    };
-    let workspace =
-        serde_json::json!({ "cwd": "/tmp/x", "permission_profile": "read_review_reply" });
-    let running = RunEventInput {
+    let hub = HubClient::new(&rig.server.base_url, &rig.agent_token)?;
+    let running = [RunEventInput {
         ts: None,
         data: RunEventData::State {
             state: DispatchRunState::Running,
             reason: None,
         },
+    }];
+    let report = async |report: usize, worker: &str| -> Result<()> {
+        match report {
+            0 => {
+                let workspace = UpdateDispatchRunWorkspace {
+                    run_id: run.id.clone(),
+                    cwd: "/tmp/x".to_string(),
+                    worktree_branch: None,
+                    permission_profile: PermissionProfile::ReadReviewReply,
+                    clear_session_id: false,
+                    session_id: None,
+                    expected_agent_id: None,
+                    expected_worker_id: Some(worker.to_string()),
+                };
+                hub.update_dispatch_run_workspace(&workspace).await?;
+            }
+            1 => hub.append_run_events(&run.id, worker, &running).await?,
+            _ => {
+                let completion = CompleteDispatchRun {
+                    run_id: run.id.clone(),
+                    run_state: DispatchRunState::Succeeded,
+                    session_state: SessionState::Idle,
+                    session_id: None,
+                    clear_session_id: false,
+                    last_dispatched_seq: None,
+                    human_triggered: true,
+                    summary: None,
+                    error: None,
+                    expected_agent_id: None,
+                    expected_worker_id: Some(worker.to_string()),
+                    worktree_branch: None,
+                    usage: None,
+                };
+                hub.complete_dispatch_run(&completion).await?;
+            }
+        }
+        Ok(())
     };
-    let events = serde_json::json!({ "events": [running] });
-    let complete = serde_json::json!({ "run_state": "succeeded", "session_state": "idle" });
-    for (method, action, body) in [
-        (reqwest::Method::PATCH, "workspace", workspace),
-        (reqwest::Method::POST, "events", events),
-        (reqwest::Method::POST, "complete", complete),
-    ] {
+    for step in 0..3 {
         let before = rig.runs().await?;
-        let late = report(method.clone(), action, "first", body.clone()).await?;
-        assert_eq!(late, 409, "{action}");
-        assert_eq!(rig.runs().await?, before, "{action}");
-        let own = report(method, action, "second", body).await?;
-        assert_eq!(own, 200, "{action}");
+        let late = report(step, "first büro").await.unwrap_err().to_string();
+        assert!(late.contains("409"), "{step}: {late}");
+        assert_eq!(rig.runs().await?, before, "{step}");
+        report(step, "second büro").await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_report_that_names_no_dispatcher_is_still_taken() -> Result<()> {
-    let rig = Rig::new(&[SUCCEED]).await?;
+    let rig = Rig::new(&[HANG]).await?;
     rig.ask().await?;
     let live = Rig::start(rig.runner(rig.config())?);
-    let run = rig.ended(1).await?.remove(0);
-    live.stop().await?;
-    // An older runner's repeat of its last report.
+    rig.called(1).await?;
+    let run = rig.runs().await?.remove(0);
+    // As an older runner sends it.
     let status = reqwest::Client::new()
         .post(format!(
             "{}/api/dispatch/runs/{}/complete",
@@ -1065,5 +1085,7 @@ async fn a_report_that_names_no_dispatcher_is_still_taken() -> Result<()> {
         .await?
         .status();
     assert!(status.is_success(), "{status}");
+    assert_eq!(rig.runs().await?[0].state, DispatchRunState::Succeeded);
+    live.handle.abort();
     Ok(())
 }

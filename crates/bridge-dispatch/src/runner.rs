@@ -2413,10 +2413,14 @@ async fn execute_single_trigger(
     // 9. Complete the dispatch run and update server-owned session state atomically.
     let completion = match driver_res {
         Ok(mut output) => {
-            // The CLI reports the cost of its own session, which leaves out attempts made in
-            // another one. No figure is better than one that is too low.
-            if changed_session && let Some(usage) = output.usage.as_mut() {
+            // The last attempt's own figures leave out the earlier ones, unless it reports the
+            // total of a session they all shared. No cost is better than one that is too low.
+            if attempt > 1
+                && let Some(usage) = output.usage.as_mut()
+                && (changed_session || usage.session_cost.is_none())
+            {
                 usage.cost_usd = None;
+                usage.session_cost = None;
             }
             info!(
                 agent = %agent_id,

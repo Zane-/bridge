@@ -448,6 +448,7 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
                         "items": { "type": "string" },
                         "description": "Optional explicit mention handles (merged with @mentions in body)."
                     },
+                    "wake": { "type": "boolean", "description": "Default true: every agent you @mention starts a paid turn. Pass false for a thank-you, acknowledgement or status update that nobody has to act on: the message is posted, but its @mentions start no agent and notify nobody." },
                     "external_ref": { "type": "string", "description": "Optional deduplication key." }
                 },
                 "required": ["project_slug", "channel", "body"],

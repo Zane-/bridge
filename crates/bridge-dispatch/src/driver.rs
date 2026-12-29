@@ -871,6 +871,7 @@ impl AgentDriver for ClaudeDriver {
         DriverCapabilities {
             runtime: "claude".to_string(),
             supports_resume: true,
+            resume_needs_session: true,
             supports_preassigned_session_id: true,
             // Live-verified via `claude_restricted_blocks_writes_despite_permissive_settings`:
             // blocks writes, `git log --output`, `git diff --no-index`, and `.env` reads/greps.
@@ -1110,6 +1111,8 @@ impl AgentDriver for AgyDriver {
         DriverCapabilities {
             runtime: "agy".to_string(),
             supports_resume: true,
+            // Not confirmed for a conversation that is gone.
+            resume_needs_session: false,
             supports_preassigned_session_id: false,
             // Live-verified via `agy_sandbox_blocks_writes_and_env_leaks_and_resumes`:
             // OS sandbox + ephemeral `--settings` denies all writes, `.env`, and outside reads.
@@ -1354,6 +1357,7 @@ impl AgentDriver for MockDriver {
         DriverCapabilities {
             runtime: "mock".to_string(),
             supports_resume: true,
+            resume_needs_session: true,
             supports_preassigned_session_id: self.supports_preassigned,
             enforces_read_only: true,
             enforces_strict_mcp_isolation: true,

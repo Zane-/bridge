@@ -543,7 +543,7 @@ impl MockStore {
             .collect())
     }
 
-    pub(super) fn op_post_message(&self, input: PostMessage) -> BridgeResult<Message> {
+    pub(super) fn op_post_message(&self, input: PostMessage, wake: bool) -> BridgeResult<Message> {
         let mut data = self.lock_data()?;
         if let Some(tid) = input.channel.strip_prefix("thread:")
             && let Some(t) = data.threads.get_mut(tid)
@@ -561,6 +561,9 @@ impl MockStore {
             if !norm.is_empty() && !raw_mentions.contains(&norm) {
                 raw_mentions.push(norm);
             }
+        }
+        if !wake {
+            raw_mentions.clear();
         }
         let agents: Vec<AgentPresence> = data.agents.values().cloned().collect();
         let mentions = resolve_mentions_against_agents(&raw_mentions, &agents);

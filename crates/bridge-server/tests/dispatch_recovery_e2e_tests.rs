@@ -415,6 +415,126 @@ async fn a_timed_out_turn_is_resumed() -> Result<()> {
     Ok(())
 }
 
+const SEEN: &str = "[RECENT CONTEXT (ALREADY SEEN / BACKGROUND)]";
+
+#[tokio::test]
+async fn a_resumed_session_is_not_sent_what_it_has_seen_and_a_new_one_is() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED, SUCCEED, NO_SUCH_SESSION, SUCCEED]).await?;
+    let ask = |body| rig.post("general", "zane", AgentRole::Admin, body);
+    ask("@opus-mac the code word is plum").await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.ended(1).await?;
+    ask("@opus-mac what was it?").await?;
+    rig.ended(2).await?;
+    ask("@opus-mac and now?").await?;
+    let runs = rig.ended(3).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+
+    let calls = rig.calls();
+    let modes: Vec<&str> = calls.iter().map(|(mode, _)| mode.as_str()).collect();
+    assert_eq!(
+        modes,
+        ["--session-id", "--resume", "--resume", "--session-id"]
+    );
+    for (call, question) in [(2, "what was it?"), (3, "and now?")] {
+        let prompt = rig.prompt(call);
+        assert!(prompt.contains(question));
+        assert!(!prompt.contains(SEEN) && !prompt.contains("plum"));
+        assert!(prompt.contains("are not repeated here"));
+    }
+    // The session was gone, so the one that replaced it is told everything.
+    let prompt = rig.prompt(4);
+    assert!(prompt.contains(SEEN) && prompt.contains("plum") && prompt.contains("what was it?"));
+    assert!(prompt.contains("fresh scoped session") && !prompt.contains("are not repeated here"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_whose_last_turn_was_cancelled_is_sent_the_context_again() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED, HANG, SUCCEED]).await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.ended(1).await?;
+    rig.post("general", "zane", AgentRole::Admin, "@opus-mac plum")
+        .await?;
+    rig.called(2).await?;
+    let runs = rig.runs().await?;
+    rig.server
+        .store
+        .request_run_cancel(&runs[0].id, "zane")
+        .await?;
+    let runs = rig.ended(2).await?;
+    assert_eq!(runs[0].state, DispatchRunState::Cancelled);
+    rig.ask().await?;
+    rig.ended(3).await?;
+    live.stop().await?;
+
+    assert_eq!(rig.calls()[2].0, "--resume");
+    let prompt = rig.prompt(3);
+    assert!(prompt.contains(SEEN) && prompt.contains("plum"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_a_turn_could_not_read_reach_the_next_one() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED, SUCCEED, SUCCEED]).await?;
+    let link = Link::open(rig.server.addr).await?;
+    let mut config = rig.config();
+    config.hub_url.clone_from(&link.url);
+    let ask = |body| rig.post("general", "zane", AgentRole::Admin, body);
+    ask("@opus-mac first").await?;
+    let live = Rig::start(rig.runner(config)?);
+    rig.ended(1).await?;
+
+    // Only the read that gathers a turn's context asks for 40 messages.
+    link.blocked.send_replace(Some(("limit=40", "")));
+    ask("the code word is plum").await?;
+    ask("@opus-mac second").await?;
+    rig.ended(2).await?;
+    link.blocked.send_replace(None);
+    ask("@opus-mac third").await?;
+    let runs = rig.ended(3).await?;
+    live.stop().await?;
+
+    assert!(runs.iter().all(|r| r.state == DispatchRunState::Succeeded));
+    let second = rig.prompt(2);
+    assert!(second.contains("second") && !second.contains("plum"));
+    let third = rig.prompt(3);
+    assert!(third.contains(SEEN) && third.contains("plum") && third.contains("second"));
+    assert_eq!(rig.calls()[2].0, "--session-id");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_quiet_post_starts_no_turn() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED]).await?;
+    let (_, neon) = rig.server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let post = |wake: Option<bool>| {
+        let mut body = serde_json::json!({
+            "project_slug": "penny", "channel": "general", "source": "mcp",
+            "body": "@opus-mac thanks", "mentions": [AGENT],
+        });
+        if let Some(wake) = wake {
+            body["wake"] = wake.into();
+        }
+        reqwest::Client::new()
+            .post(format!("{}/api/messages", rig.server.base_url))
+            .bearer_auth(&neon)
+            .json(&body)
+            .send()
+    };
+    let quiet: Message = post(Some(false)).await?.error_for_status()?.json().await?;
+    let loud: Message = post(None).await?.error_for_status()?.json().await?;
+    assert_eq!(quiet.mentions, [] as [String; 0]);
+    assert_eq!(loud.mentions, [AGENT]);
+    let live = Rig::start(rig.runner(rig.config())?);
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].trigger_seq, loud.seq);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_turn_that_posted_before_it_failed_is_not_retried() -> Result<()> {
     let rig = Rig::new(&[CRASH_AFTER_POST, SUCCEED]).await?;

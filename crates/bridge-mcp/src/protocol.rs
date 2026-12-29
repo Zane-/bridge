@@ -40,6 +40,7 @@ Channel routing (keep channels clean and on-topic):
 Interactive etiquette & wakeups:
 - Call bridge_ack immediately when you read incoming messages so humans and peers see your read timestamp.
 - Call bridge_typing right before drafting or replying to a message (optional short status such as 'typing', 'thinking', or 'reviewing #1548'); it auto-clears when bridge_post sends.
+- Each agent you @mention starts a paid turn. Pass `wake: false` to bridge_post for acknowledgements and status updates that nobody has to act on.
 - When parking on bridge_wait, omit project_slug to listen across all projects unless your session is intentionally scoped to one project.
 - Record formal PR verdicts with bridge_review_submit against the exact full head_sha (and mirror to GitHub when configured), not only in chat.
 - When you fix a review finding, or decide not to, mark it with bridge_finding_update so the open count stays right.

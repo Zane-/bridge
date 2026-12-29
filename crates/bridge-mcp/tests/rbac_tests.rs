@@ -160,6 +160,19 @@ async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
         assert_eq!(message["source"], source);
     }
 
+    // Quiet or not, a session's post is marked as one. Only the quiet one drops its mentions.
+    for (wake, mentions) in [(false, json!([])), (true, json!(["neon"]))] {
+        let post = json!({
+            "project_slug": "x", "channel": "general", "body": "thanks @neon", "wake": wake
+        });
+        let (is_err, message) = call_tool(&dispatched, &base, "bridge_post", post)
+            .await
+            .unwrap();
+        assert!(!is_err);
+        assert_eq!(message["source"], "dispatched");
+        assert_eq!(message["mentions"], mentions);
+    }
+
     for (tool, args) in [
         ("bridge_project_upsert", project),
         ("bridge_claim", json!({ "item_id": "item-1" })),

@@ -237,6 +237,15 @@ pub(crate) fn insert_session_message_in_tx(
     insert_in_tx(tx, input, &raw_mentions, session_run_id, None)
 }
 
+/// Who a posted message mentions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mentions {
+    /// Everyone named in its body or `mentions`.
+    Named,
+    /// Nobody, so it starts no agent.
+    Nobody,
+}
+
 /// [`insert_message_in_tx`] for a body that quotes text its author did not write. Mentions come
 /// from `input.mentions` and `authored_texts` only, never from the body, so quoted text can't
 /// start agents with the author's authority.
@@ -386,6 +395,7 @@ pub(crate) fn post_message(
     conn: &mut Connection,
     input: PostMessage,
     session_run_id: Option<&str>,
+    mentions: Mentions,
 ) -> BridgeResult<PostedMessageOutcome> {
     // `wakeup:`, `autoclose:`, `goal-checkin:` and `work-queue:` refs are reserved for
     // hub-generated messages (inserted in-transaction by internal store helpers); `autopilot:` /
@@ -439,7 +449,10 @@ pub(crate) fn post_message(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
-    let outcome = insert_session_message_in_tx(&tx, input, session_run_id)?;
+    let outcome = match mentions {
+        Mentions::Named => insert_session_message_in_tx(&tx, input, session_run_id)?,
+        Mentions::Nobody => insert_in_tx(&tx, input, &[], session_run_id, None)?,
+    };
     tx.commit()
         .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
     Ok(outcome)

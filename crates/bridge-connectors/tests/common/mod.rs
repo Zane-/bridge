@@ -202,6 +202,7 @@ impl BridgeStore for InMemoryStore {
             acceptance_criteria: input.acceptance_criteria,
             external_readonly: input.external_readonly,
             milestone_id: input.milestone_id,
+            archived_at: None,
             created_at: now.clone(),
             updated_at: now,
         };

@@ -387,6 +387,14 @@ CREATE TABLE IF NOT EXISTS work_queue_shift (
     started_by TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS work_queue_agents (
+    agent_id TEXT PRIMARY KEY NOT NULL,
+    opted_in INTEGER NOT NULL DEFAULT 0,
+    opted_in_by TEXT NOT NULL,
+    opted_in_member_id TEXT,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS work_queue_handouts (
     id TEXT PRIMARY KEY NOT NULL,
     shift_id TEXT NOT NULL,
@@ -1092,11 +1100,26 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
             "coalesced_seqs_json",
             "ALTER TABLE dispatch_runs ADD COLUMN coalesced_seqs_json TEXT",
         ),
+        (
+            "last_event_at",
+            "ALTER TABLE dispatch_runs ADD COLUMN last_event_at TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
             conn.execute(ddl, [])
                 .map_err(|err| map_sqlite_err(&format!("migrate dispatch_runs.{column}"), &err))?;
+            if column == "last_event_at" {
+                conn.execute(
+                    "UPDATE dispatch_runs
+                     SET last_event_at = (
+                         SELECT MAX(ts) FROM dispatch_run_events WHERE run_id = dispatch_runs.id
+                     )
+                     WHERE last_event_at IS NULL AND event_count > 0",
+                    [],
+                )
+                .map_err(|err| map_sqlite_err("backfill dispatch_runs.last_event_at", &err))?;
+            }
         }
     }
     conn.execute_batch(
@@ -1277,6 +1300,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         (
             "milestone_id",
             "ALTER TABLE work_items ADD COLUMN milestone_id TEXT",
+        ),
+        (
+            "archived_at",
+            "ALTER TABLE work_items ADD COLUMN archived_at TEXT",
         ),
     ];
     for (column, ddl) in migrations {

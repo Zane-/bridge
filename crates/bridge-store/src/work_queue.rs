@@ -3,20 +3,25 @@
 //! A handout claims the task and posts the message that starts the agent's turn in one transaction,
 //! so nobody else can take the task in between.
 
+use std::collections::BTreeSet;
+
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CloseHandout, HandOutTask, HandoutState, ItemKind,
-    ItemStatus, MessageSource, PostMessage, SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX,
-    WorkItem, WorkQueueHandout, WorkQueueShift, format_timestamp, is_expired, now_utc,
-    rfc3339_after_secs_from,
+    ItemStatus, MessageSource, Origin, PostMessage, SYSTEM_AUTHOR_ID,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
+    WorkQueueShift, format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
-use crate::delegation::has_members;
+use crate::delegation::{can_contribute, has_members, may_work};
 use crate::dispatch::get_dispatch_control;
-use crate::helpers::{map_sqlite_err, parse_stored_enum, require_non_empty};
+use crate::helpers::{
+    bool_to_i64, i64_to_bool, map_sqlite_err, parse_stored_enum, require_non_empty,
+};
 use crate::items::fetch_item_by_id;
 use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
+use crate::origin::{encode as encode_origin, member_of};
 use crate::wakeups::{all_blockers_resolved, defang_mentions, resolves_blockers};
 
 /// A task whose turn never happened is offered again this many times in a shift.
@@ -111,6 +116,144 @@ pub(crate) fn stop_shift(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
+pub(crate) fn list_agent_opt_ins(conn: &Connection) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at
+             FROM work_queue_agents
+             ORDER BY LOWER(agent_id) ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_work_queue_agent_opt_ins", &err))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkQueueAgentOptIn {
+                agent_id: row.get(0)?,
+                opted_in: i64_to_bool(row.get::<_, i64>(1)?),
+                opted_in_by: row.get(2)?,
+                opted_in_member_id: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list work_queue_agents", &err))?;
+    Ok(rows)
+}
+
+/// Whether `agent_id` is currently opted in to receive work queue tasks.
+///
+/// On a hub with members, agents must be explicitly opted in by their own human counterpart.
+/// On a solo hub with no members, agents without a saved preference default to opted in so
+/// existing single-owner workflows keep working, while explicit opt-outs are honored.
+pub(crate) fn is_agent_opted_in(conn: &Connection, agent_id: &str) -> BridgeResult<bool> {
+    let row: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT opted_in, opted_in_member_id FROM work_queue_agents
+             WHERE LOWER(agent_id) = LOWER(?1)",
+            params![agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query work_queue_agents opt-in", &err))?;
+    let owner = member_of(conn, agent_id)?;
+    match row {
+        Some((opted_in, opted_in_member_id)) => {
+            Ok(i64_to_bool(opted_in) && opted_in_member_id == owner)
+        }
+        None => Ok(!has_members(conn)?),
+    }
+}
+
+/// Returns `true` when `handle` is any member's human sign-in token handle.
+fn is_member_sign_in_handle(conn: &Connection, handle: &str) -> BridgeResult<bool> {
+    let lower = handle.to_ascii_lowercase();
+    Ok(crate::members::sign_in_handles(conn)?
+        .iter()
+        .any(|h| h == &lower))
+}
+
+/// Sets whether `agent_id` is opted in to the work queue. Enforces that `actor_member_id` matches
+/// the agent's human counterpart (`None` for hub-owner agents, `Some(member_id)` for member agents).
+pub(crate) fn set_agent_opt_in(
+    conn: &mut Connection,
+    agent_id: &str,
+    opted_in: bool,
+    actor_id: &str,
+    actor_member_id: Option<&str>,
+) -> BridgeResult<WorkQueueAgentOptIn> {
+    let agent_id = require_non_empty("agent_id", agent_id)?
+        .trim()
+        .to_ascii_lowercase();
+    let actor_id = require_non_empty("actor_id", actor_id)?.trim().to_string();
+    if agent_id.eq_ignore_ascii_case(&actor_id) {
+        return Err(BridgeError::InvalidInput(
+            "cannot opt a human account into the agent work queue".to_string(),
+        ));
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_work_queue_agent_opt_in tx", &err))?;
+
+    if is_member_sign_in_handle(&tx, &agent_id)? {
+        return Err(BridgeError::InvalidInput(
+            "cannot opt a human member handle into the agent work queue".to_string(),
+        ));
+    }
+
+    let agent_owner = member_of(&tx, &agent_id)?;
+    if agent_owner.as_deref() != actor_member_id {
+        return Err(BridgeError::Forbidden);
+    }
+    if let Some(member_id) = actor_member_id {
+        let has_active_token: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM api_tokens
+                     WHERE LOWER(agent_id) = LOWER(?1)
+                       AND member_id = ?2
+                       AND revoked_at IS NULL
+                 )",
+                params![agent_id, member_id],
+                |r| r.get(0),
+            )
+            .map_err(|err| map_sqlite_err("check member agent token", &err))?;
+        if !has_active_token {
+            return Err(BridgeError::NotFound(format!("agent '{agent_id}'")));
+        }
+    }
+
+    let now = now_rfc3339();
+    tx.execute(
+        "INSERT INTO work_queue_agents
+             (agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(agent_id) DO UPDATE SET
+             opted_in = excluded.opted_in,
+             opted_in_by = excluded.opted_in_by,
+             opted_in_member_id = excluded.opted_in_member_id,
+             updated_at = excluded.updated_at",
+        params![
+            agent_id,
+            bool_to_i64(opted_in),
+            actor_id,
+            actor_member_id,
+            now
+        ],
+    )
+    .map_err(|err| map_sqlite_err("save work_queue_agents opt-in", &err))?;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_work_queue_agent_opt_in tx", &err))?;
+
+    Ok(WorkQueueAgentOptIn {
+        agent_id,
+        opted_in,
+        opted_in_by: actor_id,
+        opted_in_member_id: actor_member_id.map(ToString::to_string),
+        updated_at: now,
+    })
+}
+
 pub(crate) fn list_handouts(
     conn: &Connection,
     shift_id: Option<&str>,
@@ -136,7 +279,8 @@ pub(crate) fn list_handouts(
 
 /// Whether the task is one an agent can be handed right now.
 fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
-    if item.status != ItemStatus::Ready
+    if item.archived_at.is_some()
+        || item.status != ItemStatus::Ready
         || item.pr_number.is_some()
         || !matches!(item.kind, ItemKind::Task | ItemKind::Bug)
     {
@@ -212,33 +356,52 @@ fn handout_body(agent: &str, item: &WorkItem, stop_at: &str) -> String {
     )
 }
 
-pub(crate) fn hand_out(
-    conn: &mut Connection,
-    input: &HandOutTask,
-) -> BridgeResult<Option<HandOutOutcome>> {
-    let agent = require_non_empty("agent_id", &input.agent_id)?.to_string();
-    let now = now_utc();
-    let now_str = format_timestamp(now);
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin hand_out_task tx", &err))?;
-
-    // Checked again here: since planning, the owner may have stopped the shift or paused
-    // dispatch, or a member may have joined.
-    let Some(shift) = get_shift(&tx)?.filter(|s| s.id == input.shift_id && s.is_active(&now_str))
-    else {
-        return Ok(None);
-    };
-    if get_dispatch_control(&tx)?.paused || has_members(&tx)? {
+/// Resolves the authorized origin for a handout on a hub with members, returning `Ok(None)` when
+/// delegation or project membership refuses the handout.
+fn resolve_member_handout_origin(
+    tx: &Connection,
+    agent: &str,
+    item: &WorkItem,
+) -> BridgeResult<Option<Origin>> {
+    let agent_owner = member_of(tx, agent)?;
+    if let Some(ref member_id) = agent_owner
+        && !can_contribute(tx, member_id, &item.project_slug)?
+    {
         return Ok(None);
     }
-    let Some(mut item) = fetch_item_by_id(&tx, &input.item_id)? else {
-        return Ok(None);
+    let task_member = member_of(tx, &item.author_id)?;
+    let origin = match (agent_owner.as_deref(), task_member.as_deref()) {
+        (None, None) => Origin::owner(),
+        (None, Some(member_id)) => Origin {
+            member_ids: BTreeSet::from([member_id.to_string()]),
+            and_owner: true,
+            unrecorded: false,
+        },
+        (Some(owner_member), None) => Origin::member(owner_member),
+        (Some(owner_member), Some(task_m)) if owner_member == task_m => {
+            Origin::member(owner_member)
+        }
+        (Some(owner_member), Some(task_m)) => Origin {
+            member_ids: BTreeSet::from([owner_member.to_string(), task_m.to_string()]),
+            and_owner: false,
+            unrecorded: false,
+        },
     };
-    if !is_free_to_take(&tx, &item)? || already_offered(&tx, &shift.id, &item.id)? {
+    if !may_work(tx, agent, &item.project_slug, Some(&origin))? {
         return Ok(None);
     }
+    Ok(Some(origin))
+}
 
+fn claim_and_record_handout(
+    tx: &rusqlite::Transaction<'_>,
+    shift: &WorkQueueShift,
+    mut item: WorkItem,
+    agent: String,
+    now_str: String,
+    lease_expires_at: String,
+    explicit_origin: Option<&Origin>,
+) -> BridgeResult<HandOutOutcome> {
     // A mirrored item's status is the task file's, as for a claim. The lease alone holds it, so
     // releasing it or letting it run out leaves the task free again.
     if !item.external_readonly {
@@ -246,7 +409,7 @@ pub(crate) fn hand_out(
     }
     item.assignee_id = Some(agent.clone());
     item.claimed_at = Some(now_str.clone());
-    item.lease_expires_at = Some(rfc3339_after_secs_from(now, input.lease_secs)?);
+    item.lease_expires_at = Some(lease_expires_at);
     item.lease_note = Some("Handed out by the work queue".to_string());
     item.updated_at.clone_from(&now_str);
     tx.execute(
@@ -267,7 +430,7 @@ pub(crate) fn hand_out(
 
     let id = Uuid::new_v4().to_string();
     let message = insert_message_in_tx(
-        &tx,
+        tx,
         PostMessage {
             project_slug: item.project_slug.clone(),
             channel: format!("item:{}", item.id),
@@ -280,9 +443,17 @@ pub(crate) fn hand_out(
             external_ref: Some(format!("{WORK_QUEUE_EXTERNAL_REF_PREFIX}{id}")),
         },
     )?;
+    if let Some(origin) = explicit_origin {
+        let origin_json = encode_origin(Some(origin))?;
+        tx.execute(
+            "UPDATE messages SET origin_json = ?1 WHERE seq = ?2",
+            params![origin_json, message.message.seq],
+        )
+        .map_err(|err| map_sqlite_err("record work queue handout origin", &err))?;
+    }
     let handout = WorkQueueHandout {
         id,
-        shift_id: shift.id,
+        shift_id: shift.id.clone(),
         item_id: item.id.clone(),
         agent_id: agent,
         project_slug: item.project_slug.clone(),
@@ -308,13 +479,62 @@ pub(crate) fn hand_out(
         ],
     )
     .map_err(|err| map_sqlite_err("insert work_queue_handout", &err))?;
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit hand_out_task tx", &err))?;
-    Ok(Some(HandOutOutcome {
+    Ok(HandOutOutcome {
         handout,
         item,
         message,
-    }))
+    })
+}
+
+pub(crate) fn hand_out(
+    conn: &mut Connection,
+    input: &HandOutTask,
+) -> BridgeResult<Option<HandOutOutcome>> {
+    let agent = require_non_empty("agent_id", &input.agent_id)?.to_string();
+    let now = now_utc();
+    let now_str = format_timestamp(now);
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin hand_out_task tx", &err))?;
+
+    // Checked again here: since planning, the owner may have stopped the shift or paused
+    // dispatch, or the agent's human counterpart may have opted it out.
+    let Some(shift) = get_shift(&tx)?.filter(|s| s.id == input.shift_id && s.is_active(&now_str))
+    else {
+        return Ok(None);
+    };
+    if get_dispatch_control(&tx)?.paused || !is_agent_opted_in(&tx, &agent)? {
+        return Ok(None);
+    }
+    let Some(item) = fetch_item_by_id(&tx, &input.item_id)? else {
+        return Ok(None);
+    };
+    if !is_free_to_take(&tx, &item)? || already_offered(&tx, &shift.id, &item.id)? {
+        return Ok(None);
+    }
+
+    let explicit_origin = if has_members(&tx)? {
+        let Some(origin) = resolve_member_handout_origin(&tx, &agent, &item)? else {
+            return Ok(None);
+        };
+        Some(origin)
+    } else {
+        None
+    };
+
+    let lease_expires_at = rfc3339_after_secs_from(now, input.lease_secs)?;
+    let outcome = claim_and_record_handout(
+        &tx,
+        &shift,
+        item,
+        agent,
+        now_str,
+        lease_expires_at,
+        explicit_origin.as_ref(),
+    )?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit hand_out_task tx", &err))?;
+    Ok(Some(outcome))
 }
 
 /// Ends an open handout, returning the task when its claim was released.

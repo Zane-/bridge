@@ -101,3 +101,17 @@ pub struct CloseHandout {
     /// Puts the task back to ready, if the agent still holds it and has not moved it on.
     pub release: bool,
 }
+
+/// Explicit opt-in controlling whether an agent may be handed tasks from the work queue.
+///
+/// Only the agent's human counterpart (the hub owner for owner agents, or the owning member's
+/// human sign-in for member agents) may change this setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkQueueAgentOptIn {
+    pub agent_id: String,
+    pub opted_in: bool,
+    pub opted_in_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opted_in_member_id: Option<String>,
+    pub updated_at: String,
+}

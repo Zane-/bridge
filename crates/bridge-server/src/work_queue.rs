@@ -11,8 +11,8 @@ use std::time::Duration;
 use bridge_core::{
     BridgeResult, BridgeStore, CloseHandout, DispatchRun, DispatchRunFilter, DispatchRunState,
     HandOutTask, HandoutState, ItemFilter, ItemStatus, MemberRole, PermissionProfile,
-    ReadMessagesFilter, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, format_timestamp,
-    start_of_utc_day,
+    ReadMessagesFilter, UsageLimit, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
+    format_timestamp, start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use jiff::{Timestamp, ToSpan};
@@ -113,7 +113,7 @@ async fn settle(
             .list_dispatch_runs(None, Some(&handout.agent_id), RECENT_RUNS)
             .await?;
         let outcome = match turn_for(&runs, handout) {
-            Some(run) => finished_turn(run),
+            Some(run) => finished_turn(run, now),
             None => unstarted(store, handout, &runs, now).await?,
         };
         if let Some((state, note, release)) = outcome {
@@ -133,8 +133,18 @@ async fn settle(
 /// How a handout ends: its state, a note, and whether to release the claim.
 type Ending = (HandoutState, Option<&'static str>, bool);
 
-fn finished_turn(run: &DispatchRun) -> Option<Ending> {
+fn finished_turn(run: &DispatchRun, now: Timestamp) -> Option<Ending> {
     use HandoutState::{Finished, Returned};
+    if run.state == DispatchRunState::Retired
+        && let Some(limit) = UsageLimit::of_run(run)
+    {
+        // The dispatcher runs it once more after the reset.
+        let given_up = limit
+            .resets_at
+            .checked_add(NEVER_STARTED_MINUTES.minutes())
+            .is_ok_and(|end| end < now);
+        return given_up.then_some((Returned, Some("the agent is rate limited"), true));
+    }
     Some(match run.state {
         DispatchRunState::Queued | DispatchRunState::Claimed | DispatchRunState::Running => {
             return None;
@@ -206,6 +216,19 @@ async fn unstarted(
 
 /// Whether the agent's recent turns say it should get no task for now.
 fn is_unwell(runs: &[DispatchRun], shift: &WorkQueueShift, now: Timestamp) -> bool {
+    // Until its usage limit resets, the agent can't start anything it is handed.
+    let last_success = runs
+        .iter()
+        .filter(|r| r.state == DispatchRunState::Succeeded)
+        .map(ended_at)
+        .max();
+    if runs.iter().any(|run| {
+        last_success.is_none_or(|at| ended_at(run) > at)
+            && UsageLimit::of_run(run)
+                .is_some_and(|limit| limit.stops_every_turn() && limit.resets_at > now)
+    }) {
+        return true;
+    }
     let mut finished: Vec<&DispatchRun> = runs
         .iter()
         .filter(|r| {

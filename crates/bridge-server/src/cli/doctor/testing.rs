@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bridge_connectors::GitHubBridge;
 use bridge_core::{
     ClaimDispatch, CompleteDispatchRun, CreateToken, DispatchRunState, MessageSource, PostMessage,
-    RegisterPushDevice, SessionState, UpsertProject,
+    RegisterPushDevice, SessionState, UpsertProject, UsageLimit,
 };
 use bridge_dispatch::DispatcherRunner;
 use jiff::ToSpan;
@@ -229,12 +229,23 @@ permission_profile = "worktree_edit"
         self.fail_turn_in("general", "channel:general", error).await;
     }
 
+    /// Ends a turn as the dispatcher does when it will run it again after `limit` resets.
+    pub(super) async fn hold_turn(&self, limit: &UsageLimit) {
+        let run_id = self.start_turn(self.post().await, "channel:general").await;
+        self.end_turn(run_id, DispatchRunState::Retired, &limit.to_string())
+            .await;
+    }
+
     pub(super) async fn fail_turn_in(&self, channel: &str, scope: &str, error: &str) {
         let run_id = self.start_turn(self.post_in(channel).await, scope).await;
+        self.end_turn(run_id, DispatchRunState::Failed, error).await;
+    }
+
+    async fn end_turn(&self, run_id: String, run_state: DispatchRunState, error: &str) {
         self.store
             .complete_dispatch_run(CompleteDispatchRun {
                 run_id,
-                run_state: DispatchRunState::Failed,
+                run_state,
                 session_state: SessionState::Idle,
                 session_id: None,
                 clear_session_id: false,

@@ -6,8 +6,8 @@ use bridge_core::{
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, MessageSource, Origin,
     PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent,
-    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsdCost,
-    WORK_BUSY_CLAIM_REASON, now_rfc3339,
+    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsageLimit,
+    UsdCost, WORK_BUSY_CLAIM_REASON, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -1191,8 +1191,10 @@ struct EarlierClaim {
     route_id: String,
     started_at: String,
     coalesced_seqs: Vec<i64>,
-    /// Cut off by a restart, not cancelled, and not requeued before.
+    /// Cut off by a restart or a usage limit, not cancelled, and not requeued before.
     interrupted: bool,
+    /// When a usage limit ended it. After a restart the time is not known.
+    limited_at: Option<String>,
 }
 
 fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Option<EarlierClaim>> {
@@ -1202,10 +1204,14 @@ fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Opt
     let found = conn
         .query_row(
             "SELECT id, route_id, started_at, coalesced_seqs_json,
-                    state = 'retired' AND requeue_count = 0 AND cancel_requested_at IS NULL
+                    state = 'retired' AND requeue_count = 0 AND cancel_requested_at IS NULL,
+                    error, finished_at
              FROM dispatch_runs WHERE agent_id = ?1 AND trigger_seq = ?2",
             params![claim.agent_id, claim.trigger_seq],
             |row| {
+                let limited = row
+                    .get::<_, Option<String>>(5)?
+                    .is_some_and(|error| UsageLimit::parse(&error).is_some());
                 Ok((
                     EarlierClaim {
                         run_id: row.get(0)?,
@@ -1213,6 +1219,7 @@ fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Opt
                         started_at: row.get(2)?,
                         coalesced_seqs: Vec::new(),
                         interrupted: row.get(4)?,
+                        limited_at: if limited { row.get(6)? } else { None },
                     },
                     row.get::<_, Option<String>>(3)?,
                 ))
@@ -1230,7 +1237,8 @@ fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Opt
     Ok(Some(earlier))
 }
 
-/// Whether a message may run a second time, which is once and only for a turn a restart cut off.
+/// Whether a message may run a second time, which is once and only for a turn that a restart or a
+/// usage limit cut off.
 /// If the agent had already posted from it, running it again could post the same thing twice.
 fn may_requeue(
     conn: &Connection,
@@ -1247,6 +1255,8 @@ fn may_requeue(
             "SELECT EXISTS(
                  SELECT 1 FROM messages m
                  WHERE m.seq > ?2 AND LOWER(m.author_id) = LOWER(?1) AND m.created_at >= ?3
+                   -- A limit can hold a message for days, and the agent may post from elsewhere.
+                   AND m.created_at <= COALESCE(?5, m.created_at)
                    -- The hub writes a send-to's opening post under the thread author's name.
                    AND COALESCE(m.external_ref, '') NOT LIKE 'sendto:%'
                    -- The dispatcher's own note that the agent stopped answering other agents.
@@ -1262,12 +1272,14 @@ fn may_requeue(
              ) OR EXISTS(
                  SELECT 1 FROM forum_threads t
                  WHERE LOWER(t.author_id) = LOWER(?1) AND t.created_at >= ?3
+                   AND t.created_at <= COALESCE(?5, t.created_at)
              )",
             params![
                 claim.agent_id,
                 claim.trigger_seq,
                 earlier.started_at,
-                earlier.run_id
+                earlier.run_id,
+                earlier.limited_at,
             ],
             |row| row.get(0),
         )
@@ -1281,7 +1293,8 @@ fn may_requeue(
 /// 3. Inserts the `dispatch_runs` claim row (protected by `UNIQUE(agent_id, trigger_seq)` when `trigger_seq > 0`).
 /// 4. Transitions the route to `working` (storing pre-assigned `session_id` if cold-starting or rotating).
 ///
-/// A message whose turn a restart cut off may be claimed once more, which reopens its run.
+/// A message whose turn a restart or a usage limit cut off may be claimed once more, which reopens
+/// its run.
 ///
 /// Before touching the route it also refuses a turn that may not edit, whose goal has spent its
 /// daily turns, or whose PR or item another editing turn is on.
@@ -1308,7 +1321,7 @@ pub(crate) fn claim_dispatch(
     }
 
     let mut coalesced_seqs = input.coalesced_seqs.clone();
-    let mut requeued: Option<String> = None;
+    let mut requeued: Option<(String, &str)> = None;
     if let Some(earlier) = earlier_claim(&tx, &claim)? {
         if may_requeue(&tx, &claim, &earlier)? {
             // The batch it was claimed with still decides who the turn is for.
@@ -1317,7 +1330,11 @@ pub(crate) fn claim_dispatch(
                     coalesced_seqs.push(*seq);
                 }
             }
-            requeued = Some(earlier.run_id);
+            let why = match earlier.limited_at {
+                Some(_) => "started again after a usage limit",
+                None => "requeued after a restart",
+            };
+            requeued = Some((earlier.run_id, why));
         } else {
             let existing_route =
                 fetch_route_by_key(&tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
@@ -1370,7 +1387,7 @@ pub(crate) fn claim_dispatch(
     let coalesced_seqs_json = serde_json::to_string(&coalesced_seqs)
         .map_err(|err| BridgeError::Storage(format!("encode batched messages: {err}")))?;
 
-    let run_id = if let Some(run_id) = requeued {
+    let run_id = if let Some((run_id, why)) = requeued {
         tx.execute(
             "UPDATE dispatch_runs
              SET state = 'claimed', requeue_count = requeue_count + 1, worker_id = ?1,
@@ -1393,7 +1410,7 @@ pub(crate) fn claim_dispatch(
             ],
         )
         .map_err(|err| map_sqlite_err("requeue dispatch_run", &err))?;
-        crate::runs::record_requeue_event(&tx, &run_id)?;
+        crate::runs::record_requeue_event(&tx, &run_id, why)?;
         run_id
     } else {
         let run_id = format!("drun-{}", Uuid::new_v4());

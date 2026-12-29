@@ -1,14 +1,14 @@
 //! Stopping: turns get a moment to finish, the rest are cut off and requeued on the next start.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use bridge_core::DispatchRunState;
+use bridge_core::{DispatchRunState, UsageLimit};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
-use super::{CursorState, DispatcherRunner, drain_tasks};
+use super::{CursorState, CutOff, DispatcherRunner, drain_tasks};
 use crate::hub_client::is_refusal;
 
 /// How long turns get to finish by themselves. The whole shutdown has to fit in the 20 seconds
@@ -150,7 +150,7 @@ impl DispatcherRunner {
         })
         .await
         .unwrap_or_default();
-        let mut interrupted = BTreeSet::new();
+        let mut interrupted = BTreeMap::new();
         // A member's token only retires its own agent's turns, so each agent asks for itself.
         for agent in &self.current_snapshot().agents {
             let agent_id = agent.config.agent_id.as_str();
@@ -164,10 +164,24 @@ impl DispatcherRunner {
             })
             .await
             .unwrap_or_default();
-            interrupted.extend(
-                runs.into_iter()
-                    .map(|run| (run.agent_id.to_ascii_lowercase(), run.trigger_seq)),
-            );
+            self.usage_limits.restore(&runs);
+            interrupted.extend(runs.into_iter().map(|run| {
+                let cut_off = match UsageLimit::of_run(&run) {
+                    Some(_) => CutOff::UsageLimit,
+                    None => CutOff::Restart,
+                };
+                (
+                    (run.agent_id.to_ascii_lowercase(), run.trigger_seq),
+                    cut_off,
+                )
+            }));
+            // A turn that may not run again leaves the same limit behind.
+            let failed = keep_asking("look up usage limits", || {
+                agent.client.list_runs(agent_id, DispatchRunState::Failed)
+            })
+            .await
+            .unwrap_or_default();
+            self.usage_limits.restore(&failed);
         }
         *self.interrupted_turns() = interrupted;
         if retired > 0 {
@@ -179,15 +193,16 @@ impl DispatcherRunner {
         }
     }
 
-    fn interrupted_turns(&self) -> std::sync::MutexGuard<'_, BTreeSet<(String, i64)>> {
+    fn interrupted_turns(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, i64), CutOff>> {
         self.interrupted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether a restart cut off the turn `agent_id` was running for message `seq`.
-    pub(super) fn was_interrupted(&self, agent_id: &str, seq: i64) -> bool {
+    /// What cut off the turn `agent_id` was running for message `seq`, if anything did.
+    pub(super) fn was_interrupted(&self, agent_id: &str, seq: i64) -> Option<CutOff> {
         self.interrupted_turns()
-            .contains(&(agent_id.to_ascii_lowercase(), seq))
+            .get(&(agent_id.to_ascii_lowercase(), seq))
+            .copied()
     }
 }

@@ -14,7 +14,7 @@ use bridge_core::{
     DispatchRouteFilter, DispatchRun, DispatchRunFilter, DispatchRunState,
     HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, ItemStatus, MemberRole, Message, MessageSource,
     PermissionProfile, PostMessage, ReadMessagesFilter, ReviewRecord, ReviewVerdict,
-    SYSTEM_AUTHOR_ID, SessionRoute, SessionState, format_timestamp, parse_timestamp,
+    SYSTEM_AUTHOR_ID, SessionRoute, SessionState, UsageLimit, format_timestamp, parse_timestamp,
 };
 use bridge_dispatch::resolve_scope;
 use jiff::{Timestamp, ToSpan};
@@ -564,7 +564,7 @@ fn waits_for_a_turn(
     })
 }
 
-/// Whether a running dispatcher could be holding `message` back over a daily limit.
+/// Whether a running dispatcher could be holding `message` back over a daily or a usage limit.
 async fn may_be_held(
     store: &dyn BridgeStore,
     settings: &[AgentDispatchSettings],
@@ -573,6 +573,9 @@ async fn may_be_held(
     member_agents: &BTreeSet<String>,
     now: Timestamp,
 ) -> BridgeResult<bool> {
+    if waits_for_a_reset(runs, message, member_agents, now) {
+        return Ok(true);
+    }
     let now = format_timestamp(now);
     let today = day(&now);
     // Members' limits count whoever the work started from, and only turns on the owner's agents.
@@ -642,6 +645,30 @@ async fn may_be_held(
         }
     }
     Ok(false)
+}
+
+/// Whether a usage limit that refused one of the owner's agents may still hold `message` back, or
+/// did until so recently that the dispatcher is catching up.
+fn waits_for_a_reset(
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
+    message: &Message,
+    member_agents: &BTreeSet<String>,
+    now: Timestamp,
+) -> bool {
+    let held_until = now
+        .checked_sub(UNREAD_MINUTES.minutes())
+        .unwrap_or(Timestamp::MIN);
+    let scope = resolve_scope(&message.channel, &message.body).scope_key;
+    runs.iter()
+        .filter(|(agent, _)| !member_agents.contains(*agent))
+        .flat_map(|(_, runs)| runs)
+        .filter_map(|run| Some((run, UsageLimit::of_run(run)?)))
+        .any(|(run, limit)| {
+            limit.resets_at > held_until
+                // Whom a message wakes is more than its mentions say, so any agent's limit counts.
+                && (limit.stops_every_turn()
+                    || (run.project_slug == message.project_slug && run.scope_key == scope))
+        })
 }
 
 /// Lowercase handles that belong to members rather than the hub owner.

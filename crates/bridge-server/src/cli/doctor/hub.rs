@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bridge_core::{
     AgentRole, BridgeResult, BridgeStore, DispatchControl, DispatchRunState, Message,
-    ReadMessagesFilter,
+    ReadMessagesFilter, UsageLimit, format_timestamp,
 };
 use bridge_dispatch::{AgentDispatchConfig, DispatchConfig, resolve_scope};
 use bridge_store::SqliteStore;
@@ -24,6 +24,8 @@ const OVERRUN_SECS: u64 = 600;
 /// A hub that has just started takes a moment to start its dispatcher.
 const START_CHECKS: u32 = 10;
 const START_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// How long after a usage limit resets the messages it held may still be waiting for their turn.
+const CATCH_UP_SECS: i64 = 120;
 const CATCH_UP_WAIT: Duration = Duration::from_secs(3);
 
 /// What to check, and what is already known about it.
@@ -332,7 +334,7 @@ async fn pickup(
     if turn_in_progress(store, target).await? {
         return Ok(Pickup::Busy);
     }
-    if let Some(why) = hold_reason(store, target.agents, &first).await? {
+    if let Some(why) = hold_reason(store, target.agents, &first, target.now).await? {
         return Ok(Pickup::Held(first.seq, why));
     }
     // One that was just started or resumed may still be catching up.
@@ -388,13 +390,36 @@ async fn turn_in_progress(store: &SqliteStore, target: &Target<'_>) -> BridgeRes
     }))
 }
 
-/// The daily limit a working dispatcher may be holding `message` for.
+/// The daily or usage limit a working dispatcher may be holding `message` for.
 async fn hold_reason(
     store: &SqliteStore,
     agents: &[AgentDispatchConfig],
     message: &Message,
+    now: Timestamp,
 ) -> BridgeResult<Option<String>> {
     let scope = resolve_scope(&message.channel, &message.body).scope_key;
+    for agent in agents {
+        let runs = store
+            .list_dispatch_runs(None, Some(&agent.agent_id), 200)
+            .await?;
+        let limit = runs
+            .iter()
+            .filter_map(|run| Some((run, UsageLimit::of_run(run)?)))
+            .filter(|(run, limit)| {
+                limit.stops_every_turn()
+                    || (run.project_slug == message.project_slug && run.scope_key == scope)
+            })
+            .map(|(_, limit)| limit.resets_at)
+            .filter(|resets_at| resets_at.as_second() + CATCH_UP_SECS > now.as_second())
+            .max();
+        if let Some(resets_at) = limit {
+            return Ok(Some(format!(
+                "{} has reached its usage limit, which resets at {}",
+                agent.agent_id,
+                format_timestamp(resets_at)
+            )));
+        }
+    }
     if store
         .goal_budget_spent(&message.project_slug, &scope, Vec::new())
         .await?

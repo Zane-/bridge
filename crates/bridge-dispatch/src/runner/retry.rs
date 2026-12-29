@@ -58,7 +58,9 @@ const SIGN_IN_MARKERS: &[&str] = &[
 pub(super) fn is_retryable(err: &DriverError) -> bool {
     match err {
         DriverError::TimedOut { .. } => true,
-        DriverError::Precondition(_) | DriverError::Cancelled => false,
+        DriverError::Precondition(_) | DriverError::Cancelled | DriverError::UsageLimited(_) => {
+            false
+        }
         DriverError::Io { source, .. } => !matches!(
             source.kind(),
             ErrorKind::NotFound | ErrorKind::PermissionDenied
@@ -213,7 +215,11 @@ async fn check(
 
 /// Whether the agent has posted a message or opened a thread since `run` was claimed, in any
 /// project. Neither names its run, so one from another of the agent's turns counts too.
-async fn posted_since(hub: &HubClient, agent_id: &str, run: &DispatchRun) -> Result<bool> {
+pub(super) async fn posted_since(
+    hub: &HubClient,
+    agent_id: &str,
+    run: &DispatchRun,
+) -> Result<bool> {
     const PAGE: usize = 100;
     // The hub writes a send-to's opening post under the thread author's name, and the dispatcher
     // its own notes under the agent's.
@@ -246,6 +252,8 @@ async fn posted_since(hub: &HubClient, agent_id: &str, run: &DispatchRun) -> Res
 
 #[cfg(test)]
 mod tests {
+    use bridge_core::UsageLimit;
+
     use super::*;
 
     fn exit(stderr: &str) -> DriverError {
@@ -279,6 +287,10 @@ mod tests {
             io(ErrorKind::NotFound),
             DriverError::Precondition("no session".to_string()),
             DriverError::Cancelled,
+            DriverError::UsageLimited(UsageLimit {
+                name: "five_hour".to_string(),
+                resets_at: jiff::Timestamp::UNIX_EPOCH,
+            }),
         ] {
             assert!(!is_retryable(&err), "{err}");
         }

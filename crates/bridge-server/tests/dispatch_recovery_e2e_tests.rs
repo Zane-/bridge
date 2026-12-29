@@ -1345,7 +1345,9 @@ async fn a_batch_held_over_a_restart_says_so_until_it_starts() -> Result<()> {
     rig.called(1).await?;
     // Both wait for the first turn, then share the next one.
     let batch = [rig.ask().await?, rig.ask().await?];
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    for message in &batch {
+        rig.shows(message, "scope_busy").await?;
+    }
     std::fs::write(rig.dir.join("finish"), "")?;
     rig.called(2).await?;
     rig.ended(2).await?;

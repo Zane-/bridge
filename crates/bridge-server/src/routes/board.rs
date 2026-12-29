@@ -698,7 +698,8 @@ pub async fn get_thread(
     })))
 }
 
-/// `PATCH /api/threads/{id}`
+/// `PATCH /api/threads/{id}` — only the author or an admin may change the title or body, because
+/// the opening post is shown and quoted as the author's own words.
 pub async fn update_thread(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
@@ -707,6 +708,14 @@ pub async fn update_thread(
 ) -> ApiResult<Json<ForumThread>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if patch.title.is_some() || patch.body.is_some() {
+        let existing = state.store.get_thread(id.trim()).await?;
+        if caller.role != AgentRole::Admin
+            && !existing.author_id.eq_ignore_ascii_case(&caller.agent_id)
+        {
+            return Err(ApiError(BridgeError::Forbidden));
+        }
+    }
     let updated = state.store.update_thread(id.trim(), patch).await?;
     Ok(Json(updated))
 }
@@ -755,7 +764,9 @@ pub async fn send_thread_to(
                 channel: thread_channel(&thread.id),
                 author_id: thread.author_id.clone(),
                 author_display: None,
-                author_role: None,
+                // The caller wrote none of this, so it must not start a turn. The message
+                // below wakes the chosen agents under the caller's own name.
+                author_role: Some(AgentRole::ReadOnly),
                 body: op_body,
                 mentions: Vec::new(),
                 source: MessageSource::Web,

@@ -2,8 +2,8 @@
 //! and project forum threads with atomic reply counting and locked enforcement.
 
 use bridge_core::{
-    BridgeError, BridgeStore, CreateThread, HubEvent, MessageSource, PostMessage,
-    ReadMessagesFilter, ThreadFilter, UpdateThread, thread_channel,
+    AgentRole, BridgeError, BridgeStore, CreateThread, CreateToken, HubEvent, MessageSource,
+    PostMessage, ReadMessagesFilter, ThreadFilter, UpdateThread, thread_channel,
 };
 use bridge_store::SqliteStore;
 
@@ -781,4 +781,35 @@ async fn forum_thread_archive_restore_and_permanent_delete() {
         store.delete_thread(&thread.id).await,
         Err(BridgeError::NotFound(_))
     ));
+}
+
+/// A name matching a token's handle says nothing about who posted the message.
+#[tokio::test]
+async fn a_message_without_a_role_stays_without_one() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    store
+        .create_token(CreateToken {
+            name: "Zane".to_string(),
+            agent_id: "zane".to_string(),
+            role: AgentRole::Admin,
+            model: None,
+        })
+        .await
+        .expect("create token");
+    for source in [MessageSource::Discord, MessageSource::Web] {
+        let posted = store
+            .post_message(msg_input("general", "zane", "hello", source, None))
+            .await
+            .expect("post");
+        assert_eq!(posted.author_role, None);
+        let read = store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                since: Some(posted.seq - 1),
+                ..Default::default()
+            })
+            .await
+            .expect("read");
+        assert_eq!(read[0].author_role, None);
+    }
 }

@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS forum_threads (
     author_model TEXT,
     pinned INTEGER NOT NULL DEFAULT 0,
     locked INTEGER NOT NULL DEFAULT 0,
+    archived_at TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     reply_count INTEGER NOT NULL DEFAULT 0,
     last_activity_at TEXT NOT NULL,
@@ -752,8 +753,18 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_invite_columns(conn)?;
     ensure_member_columns(conn)?;
     ensure_milestone_columns(conn)?;
+    ensure_forum_threads_columns(conn)?;
     ensure_search_fts(conn)?;
     ensure_shared_projects(conn)?;
+    Ok(())
+}
+
+/// Ensures `forum_threads` tables written before thread soft-archiving gain `archived_at`.
+fn ensure_forum_threads_columns(conn: &Connection) -> BridgeResult<()> {
+    if !table_columns(conn, "forum_threads")?.contains("archived_at") {
+        conn.execute("ALTER TABLE forum_threads ADD COLUMN archived_at TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate forum_threads.archived_at", &err))?;
+    }
     Ok(())
 }
 

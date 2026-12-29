@@ -1070,6 +1070,9 @@ pub struct UpdateThread {
     /// Updated locked flag.
     #[serde(default)]
     pub locked: Option<bool>,
+    /// Soft-archive (`Some(true)`) or restore (`Some(false)`) the thread.
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 /// Query filter for [`BridgeStore::list_threads`].
@@ -1983,6 +1986,15 @@ pub trait BridgeStore: Send + Sync {
         thread_id: &str,
         patch: UpdateThread,
     ) -> BridgeResult<ForumThread>;
+
+    /// Permanently deletes a forum thread along with its replies and follow records, and
+    /// broadcasts [`HubEvent::ThreadDeleted`].
+    async fn delete_thread(&self, thread_id: &str) -> BridgeResult<()> {
+        let _ = thread_id;
+        Err(crate::BridgeError::Storage(
+            "delete_thread is not implemented for this store".to_string(),
+        ))
+    }
 
     /// Sets or clears a user's follow preference on a forum thread.
     async fn set_thread_follow(

@@ -11,6 +11,7 @@ import React, {
 } from 'react';
 import {
   FlatList,
+  Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Platform,
@@ -37,12 +38,20 @@ import {
 import {
   buildMessageExcerpt,
   buildQuoteMarkdown,
+  buildSendToCandidates,
+  MessageActions,
   PinnedMessagesBar,
 } from '@/components/message-actions';
 import { MessageRow } from '@/components/message-row';
 import { RichText } from '@/components/rich-text';
 import { ChannelTypingDot, TypingIndicatorBar } from '@/components/typing-indicator-bar';
-import { formatMentionHint, formatRelativeTime } from '@/lib/format';
+import { formatThreadDeepLink } from '@/lib/bridge-links';
+import {
+  formatMentionHint,
+  formatRelativeTime,
+  getAfterTheFactMentions,
+  isHiddenSendToMessage,
+} from '@/lib/format';
 import {
   buildChannelApprovalIndex,
   collectMissingApprovalIds,
@@ -60,6 +69,7 @@ import type { AgentPresence, ApprovalRequest, ForumThread, Message } from '@/typ
 
 const DEFAULT_CHANNELS = ['general', 'reviews', 'merges'];
 const WEB_PAGE_SIZE = 35;
+const ARCHIVED_FORUM_CATEGORY = '__archived__';
 const DEFAULT_FORUM_CATEGORIES: { key: string; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'general', label: 'General' },
@@ -185,7 +195,7 @@ export function ChatScreen() {
   const channelClosedBottomHeight =
     Platform.OS === 'ios' ? Math.max(insets.bottom, 20) + 22 : 0;
 
-  const { agentProfilesById } = useBridgeMedia();
+  const { agentProfilesById, humanMembersById, copyText, sendThreadTo } = useBridgeMedia();
   const {
     agents,
     approvals,
@@ -209,6 +219,8 @@ export function ChatScreen() {
     setViewingChatTab,
     pinMessage,
     ackMessages,
+    updateThread,
+    deleteThread,
     showToast,
   } = useBridgeStore();
 
@@ -234,6 +246,9 @@ export function ChatScreen() {
   // Forum state
   const [forumCategory, setForumCategory] = useState('all');
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [desktopThreadMenuOpen, setDesktopThreadMenuOpen] = useState(false);
+  const [desktopConfirmDelete, setDesktopConfirmDelete] = useState(false);
+  const [desktopThreadBusy, setDesktopThreadBusy] = useState(false);
 
   const channelComposerRef = useRef<IsolatedComposerHandle>(null);
   const threadComposerRef = useRef<IsolatedComposerHandle>(null);
@@ -501,23 +516,55 @@ export function ChatScreen() {
     [canLoadOlder, handleLoadOlder, isLoadingOlder, isNative],
   );
 
+  const projectThreads = useMemo(
+    () =>
+      threads.filter((t) => !activeProjectSlug || t.project_slug === activeProjectSlug),
+    [activeProjectSlug, threads],
+  );
+
+  const activeProjectThreads = useMemo(
+    () => projectThreads.filter((t) => !t.archived_at),
+    [projectThreads],
+  );
+
+  const archivedProjectThreads = useMemo(
+    () => projectThreads.filter((t) => Boolean(t.archived_at)),
+    [projectThreads],
+  );
+
   const forumCategories = useMemo(() => {
     const seen = new Set<string>(DEFAULT_FORUM_CATEGORIES.map((c) => c.key));
     const list = [...DEFAULT_FORUM_CATEGORIES];
-    for (const t of threads) {
-      if (activeProjectSlug && t.project_slug !== activeProjectSlug) continue;
+    for (const t of activeProjectThreads) {
       const key = (t.category || '').trim().toLowerCase();
       if (!key || seen.has(key)) continue;
       seen.add(key);
       list.push({ key, label: formatThreadCategoryLabel(key) });
     }
+    if (archivedProjectThreads.length > 0 || forumCategory === ARCHIVED_FORUM_CATEGORY) {
+      list.push({
+        key: ARCHIVED_FORUM_CATEGORY,
+        label:
+          archivedProjectThreads.length > 0
+            ? `Archived (${archivedProjectThreads.length})`
+            : 'Archived',
+      });
+    }
     return list;
-  }, [activeProjectSlug, threads]);
+  }, [activeProjectThreads, archivedProjectThreads.length, forumCategory]);
 
   const filteredThreads = useMemo(() => {
-    return threads
+    if (forumCategory === ARCHIVED_FORUM_CATEGORY) {
+      return archivedProjectThreads
+        .slice()
+        .sort((a, b) =>
+          (b.archived_at || b.last_activity_at || b.created_at).localeCompare(
+            a.archived_at || a.last_activity_at || a.created_at,
+          ),
+        );
+    }
+    return activeProjectThreads
       .filter((t) => {
-        if (activeProjectSlug && t.project_slug !== activeProjectSlug) return false;
         if (forumCategory !== 'all' && t.category.toLowerCase() !== forumCategory) return false;
         return true;
       })
@@ -527,7 +574,7 @@ export function ChatScreen() {
           a.last_activity_at || a.created_at,
         );
       });
-  }, [threads, activeProjectSlug, forumCategory]);
+  }, [activeProjectThreads, archivedProjectThreads, forumCategory]);
 
   const activeDesktopThread: ForumThread | null = useMemo(() => {
     if (!isDesktop) return null;
@@ -537,11 +584,101 @@ export function ChatScreen() {
     return filteredThreads[0] ?? null;
   }, [filteredThreads, isDesktop, selectedThreadId]);
 
-  const desktopThreadReplies = useMemo(() => {
+  const desktopThreadAllMessages = useMemo(() => {
     if (!activeDesktopThread) return [];
     const targetCh = `thread:${activeDesktopThread.id}`;
     return messages.filter((m) => m.channel === targetCh);
   }, [activeDesktopThread, messages]);
+
+  const desktopOpMessage = useMemo(() => {
+    if (!activeDesktopThread) return null;
+    const opRef = `thread_op:${activeDesktopThread.id}`;
+    return desktopThreadAllMessages.find((m) => m.external_ref === opRef) ?? null;
+  }, [activeDesktopThread, desktopThreadAllMessages]);
+
+  const desktopThreadReplies = useMemo(() => {
+    if (!activeDesktopThread) return [];
+    const opRef = `thread_op:${activeDesktopThread.id}`;
+    return desktopThreadAllMessages.filter(
+      (m) => m.external_ref !== opRef && !isHiddenSendToMessage(m),
+    );
+  }, [activeDesktopThread, desktopThreadAllMessages]);
+
+  const desktopSendToAgents = useMemo(() => {
+    const humanIds = new Set<string>(humanMembersById.keys());
+    return buildSendToCandidates(agentProfilesById, humanIds, caller?.agent_id);
+  }, [agentProfilesById, caller?.agent_id, humanMembersById]);
+
+  const canWriteDesktopThread = caller?.role !== 'read_only';
+  const canDeleteDesktopThread = Boolean(
+    activeDesktopThread &&
+      caller &&
+      (caller.role === 'admin' ||
+        activeDesktopThread.author_id.toLowerCase() === caller.agent_id.toLowerCase()),
+  );
+
+  const handleDesktopToggleThreadPin = useCallback(async () => {
+    if (!activeDesktopThread || desktopThreadBusy) return;
+    setDesktopThreadBusy(true);
+    try {
+      const updated = await updateThread(activeDesktopThread.id, {
+        pinned: !activeDesktopThread.pinned,
+      });
+      showToast(updated.pinned ? 'Thread pinned' : 'Thread unpinned', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
+    } finally {
+      setDesktopThreadBusy(false);
+    }
+  }, [activeDesktopThread, desktopThreadBusy, showToast, updateThread]);
+
+  const handleDesktopToggleThreadLock = useCallback(async () => {
+    if (!activeDesktopThread || desktopThreadBusy) return;
+    setDesktopThreadBusy(true);
+    try {
+      const updated = await updateThread(activeDesktopThread.id, {
+        locked: !activeDesktopThread.locked,
+      });
+      showToast(updated.locked ? 'Thread locked' : 'Thread unlocked', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
+    } finally {
+      setDesktopThreadBusy(false);
+    }
+  }, [activeDesktopThread, desktopThreadBusy, showToast, updateThread]);
+
+  const handleDesktopToggleThreadArchive = useCallback(async () => {
+    if (!activeDesktopThread || desktopThreadBusy) return;
+    setDesktopThreadBusy(true);
+    try {
+      const updated = await updateThread(activeDesktopThread.id, {
+        archived: !activeDesktopThread.archived_at,
+      });
+      showToast(
+        updated.archived_at ? 'Thread archived' : 'Thread restored to active list',
+        'info',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
+    } finally {
+      setDesktopThreadBusy(false);
+    }
+  }, [activeDesktopThread, desktopThreadBusy, showToast, updateThread]);
+
+  const handleDesktopDeleteThread = useCallback(async () => {
+    if (!activeDesktopThread || desktopThreadBusy) return;
+    setDesktopThreadBusy(true);
+    try {
+      await deleteThread(activeDesktopThread.id);
+      setDesktopThreadMenuOpen(false);
+      setDesktopConfirmDelete(false);
+      showToast('Thread deleted', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not delete thread', 'danger');
+    } finally {
+      setDesktopThreadBusy(false);
+    }
+  }, [activeDesktopThread, deleteThread, desktopThreadBusy, showToast]);
 
   const pinnedDesktopReplies = useMemo(
     () => desktopThreadReplies.filter((m) => Boolean(m.pinned)),
@@ -557,7 +694,8 @@ export function ChatScreen() {
     if (jump.mode === 'forum') {
       setMode('forum');
       if (jump.threadId) {
-        setForumCategory('all');
+        const targetThread = threads.find((t) => t.id === jump.threadId);
+        setForumCategory(targetThread?.archived_at ? ARCHIVED_FORUM_CATEGORY : 'all');
         setSelectedThreadId(jump.threadId);
         if (typeof jump.seq === 'number') {
           setPendingDesktopReplyScroll({
@@ -979,7 +1117,7 @@ export function ChatScreen() {
                 ? totalChannelUnread > 0
                   ? `Channels (${totalChannelUnread})`
                   : 'Channels'
-                : `Threads (${filteredThreads.length})`;
+                : `Threads (${activeProjectThreads.length})`;
             return (
               <Pressable
                 key={tab}
@@ -1292,6 +1430,7 @@ export function ChatScreen() {
           >
             {forumCategories.map((cat) => {
               const selected = cat.key === forumCategory;
+              const isArchivedPill = cat.key === ARCHIVED_FORUM_CATEGORY;
               return (
                 <Pressable
                   key={cat.key}
@@ -1301,19 +1440,41 @@ export function ChatScreen() {
                     minHeight: 34,
                     paddingHorizontal: spacing.md,
                     borderRadius: radius.full,
+                    flexDirection: 'row',
+                    alignItems: 'center',
                     justifyContent: 'center',
+                    gap: 5,
                     flexShrink: 0,
-                    backgroundColor: selected ? colors.accentSoft : colors.surface,
+                    backgroundColor: selected
+                      ? isArchivedPill
+                        ? colors.warningSoft
+                        : colors.accentSoft
+                      : colors.surface,
                     borderWidth: 1,
-                    borderColor: selected ? colors.accentBorder : colors.border,
+                    borderColor: selected
+                      ? isArchivedPill
+                        ? colors.warningBorder
+                        : colors.accentBorder
+                      : colors.border,
                     opacity: pressed ? 0.78 : 1,
                   })}
                 >
+                  {isArchivedPill ? (
+                    <Icon
+                      name="archive"
+                      size={12}
+                      color={selected ? colors.warning : colors.textMuted}
+                    />
+                  ) : null}
                   <Text
                     style={[
                       typography.caption,
                       {
-                        color: selected ? colors.accent : colors.textSecondary,
+                        color: selected
+                          ? isArchivedPill
+                            ? colors.warning
+                            : colors.accent
+                          : colors.textSecondary,
                         fontWeight: '600',
                       },
                     ]}
@@ -1349,12 +1510,22 @@ export function ChatScreen() {
             >
               {filteredThreads.length === 0 ? (
                 <View style={{ padding: spacing.xl, alignItems: 'center', gap: spacing.sm }}>
-                  <Icon name="message" size={28} color={colors.textMuted} />
-                  <Text style={[typography.headline, { color: colors.text }]}>No threads yet</Text>
+                  <Icon
+                    name={forumCategory === ARCHIVED_FORUM_CATEGORY ? 'archive' : 'message'}
+                    size={28}
+                    color={colors.textMuted}
+                  />
+                  <Text style={[typography.headline, { color: colors.text }]}>
+                    {forumCategory === ARCHIVED_FORUM_CATEGORY
+                      ? 'No archived threads'
+                      : 'No threads yet'}
+                  </Text>
                   <Text
                     style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}
                   >
-                    Start an RFC or architecture thread for your agents and team.
+                    {forumCategory === ARCHIVED_FORUM_CATEGORY
+                      ? 'Archived threads will appear here so you can restore or permanently delete them.'
+                      : 'Start an RFC or architecture thread for your agents and team.'}
                   </Text>
                 </View>
               ) : (
@@ -1391,6 +1562,9 @@ export function ChatScreen() {
                           gap: spacing.xs,
                         }}
                       >
+                        {thread.archived_at ? (
+                          <Badge label="Archived" tone="warning" icon="archive" />
+                        ) : null}
                         {thread.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
                         {thread.locked ? <Badge label="Locked" tone="muted" icon="lock" /> : null}
                         <Badge label={thread.category} tone="neutral" />
@@ -1513,21 +1687,60 @@ export function ChatScreen() {
                             <View
                               style={{
                                 flexDirection: 'row',
-                                alignItems: 'center',
-                                gap: spacing.xs,
-                                flexWrap: 'wrap',
+                                alignItems: 'flex-start',
+                                justifyContent: 'space-between',
+                                gap: spacing.sm,
                               }}
                             >
-                              {activeDesktopThread.pinned ? (
-                                <Badge label="Pinned" tone="accent" icon="pin" />
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: spacing.xs,
+                                  flexWrap: 'wrap',
+                                  flex: 1,
+                                  minWidth: 0,
+                                }}
+                              >
+                                {activeDesktopThread.archived_at ? (
+                                  <Badge label="Archived" tone="warning" icon="archive" />
+                                ) : null}
+                                {activeDesktopThread.pinned ? (
+                                  <Badge label="Pinned" tone="accent" icon="pin" />
+                                ) : null}
+                                {activeDesktopThread.locked ? (
+                                  <Badge label="Locked" tone="muted" icon="lock" />
+                                ) : null}
+                                <Badge label={activeDesktopThread.category} tone="neutral" />
+                                {activeDesktopThread.tags.map((t) => (
+                                  <Badge key={t} label={`#${t}`} tone="muted" />
+                                ))}
+                              </View>
+                              {canWriteDesktopThread ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="Thread actions"
+                                  onPress={() => {
+                                    setDesktopConfirmDelete(false);
+                                    setDesktopThreadMenuOpen(true);
+                                  }}
+                                  style={({ pressed }) => ({
+                                    width: 34,
+                                    height: 34,
+                                    borderRadius: radius.sm,
+                                    borderCurve: 'continuous',
+                                    backgroundColor: pressed
+                                      ? colors.surfaceRaised
+                                      : colors.surface,
+                                    borderWidth: 1,
+                                    borderColor: colors.border,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  })}
+                                >
+                                  <Icon name="more" size={16} color={colors.textSecondary} />
+                                </Pressable>
                               ) : null}
-                              {activeDesktopThread.locked ? (
-                                <Badge label="Locked" tone="muted" icon="lock" />
-                              ) : null}
-                              <Badge label={activeDesktopThread.category} tone="neutral" />
-                              {activeDesktopThread.tags.map((t) => (
-                                <Badge key={t} label={`#${t}`} tone="muted" />
-                              ))}
                             </View>
                             <Text style={[typography.title, { color: colors.text }]}>
                               {activeDesktopThread.title}
@@ -1545,11 +1758,110 @@ export function ChatScreen() {
                               borderWidth: 1,
                               borderColor: colors.border,
                               padding: spacing.lg,
+                              gap: spacing.sm,
                             }}
                           >
                             <RichText
                               content={activeDesktopThread.body || '(No opening body)'}
                             />
+                            <MessageActions
+                              pinned={activeDesktopThread.pinned}
+                              onQuote={() => {
+                                threadComposerRef.current?.insertQuote(
+                                  buildQuoteMarkdown(
+                                    activeDesktopThread.author_id,
+                                    activeDesktopThread.body || activeDesktopThread.title,
+                                  ),
+                                );
+                              }}
+                              onCopyLink={() => {
+                                void copyText(
+                                  formatThreadDeepLink(activeDesktopThread),
+                                  'Copied thread link',
+                                );
+                              }}
+                              onTogglePin={
+                                canWriteDesktopThread
+                                  ? () => void handleDesktopToggleThreadPin()
+                                  : undefined
+                              }
+                              onSendTo={
+                                canWriteDesktopThread && !activeDesktopThread.locked
+                                  ? async (targets) => {
+                                      try {
+                                        await sendThreadTo(activeDesktopThread.id, targets);
+                                      } catch (err) {
+                                        showToast(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Failed to send thread to agents',
+                                          'danger',
+                                        );
+                                        throw err;
+                                      }
+                                    }
+                                  : undefined
+                              }
+                              sendToAgents={desktopSendToAgents}
+                              existingMentions={desktopOpMessage?.mentions}
+                            />
+                            {desktopOpMessage
+                              ? (() => {
+                                  const extra = getAfterTheFactMentions(
+                                    desktopOpMessage.body,
+                                    desktopOpMessage.mentions,
+                                    agentProfilesById,
+                                  );
+                                  if (extra.length === 0) return null;
+                                  return (
+                                    <View
+                                      style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        flexWrap: 'wrap',
+                                        gap: 4,
+                                      }}
+                                    >
+                                      <View
+                                        style={{
+                                          flexDirection: 'row',
+                                          alignItems: 'center',
+                                          flexWrap: 'wrap',
+                                          gap: 4,
+                                          paddingHorizontal: 7,
+                                          paddingVertical: 2,
+                                          borderRadius: radius.full,
+                                          backgroundColor: colors.accentSoft,
+                                          borderWidth: 1,
+                                          borderColor: colors.accentBorder,
+                                        }}
+                                      >
+                                        <Icon name="paperplane" size={10} color={colors.accent} />
+                                        <Text
+                                          style={[
+                                            typography.caption,
+                                            {
+                                              color: colors.accent,
+                                              fontSize: 11,
+                                              fontWeight: '600',
+                                            },
+                                          ]}
+                                        >
+                                          Sent to{' '}
+                                          {extra
+                                            .map((h) =>
+                                              h.toLowerCase() === 'all'
+                                                ? 'Everyone'
+                                                : agentProfilesById.get(h.toLowerCase())
+                                                    ?.display_name || `@${h}`,
+                                            )
+                                            .join(', ')}
+                                        </Text>
+                                      </View>
+                                    </View>
+                                  );
+                                })()
+                              : null}
                           </View>
 
                           {unlinkedDesktopThreadApprovals.length > 0 ? (
@@ -1638,6 +1950,282 @@ export function ChatScreen() {
         existingChannels={channels}
         onClose={() => setCreateChannelOpen(false)}
       />
+
+      {desktopThreadMenuOpen && activeDesktopThread ? (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          onRequestClose={() => {
+            if (!desktopThreadBusy) {
+              setDesktopThreadMenuOpen(false);
+              setDesktopConfirmDelete(false);
+            }
+          }}
+        >
+          <Pressable
+            style={{
+              flex: 1,
+              backgroundColor: 'rgba(6, 10, 18, 0.38)',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: spacing.lg,
+            }}
+            onPress={() => {
+              if (!desktopThreadBusy) {
+                setDesktopThreadMenuOpen(false);
+                setDesktopConfirmDelete(false);
+              }
+            }}
+          >
+            <Pressable
+              onPress={(e) => e.stopPropagation()}
+              style={{
+                width: 300,
+                maxWidth: '100%',
+                backgroundColor: colors.surface,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                borderWidth: 1,
+                borderColor: colors.border,
+                boxShadow: colors.shadowCard,
+                padding: desktopConfirmDelete ? spacing.md : 6,
+                gap: desktopConfirmDelete ? spacing.sm : 2,
+                overflow: 'hidden',
+              }}
+            >
+              {desktopConfirmDelete ? (
+                <>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                    <View
+                      style={{
+                        width: 30,
+                        height: 30,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.dangerSoft,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Icon name="trash" size={15} color={colors.danger} />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[typography.headline, { color: colors.text }]}>
+                        Delete thread?
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.caption, { color: colors.textMuted }]}
+                      >
+                        {activeDesktopThread.title}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: colors.textSecondary, lineHeight: 17 },
+                    ]}
+                  >
+                    Permanently deletes this thread and all of its replies. This cannot be undone.
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'flex-end',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                      marginTop: 2,
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={desktopThreadBusy}
+                      onPress={() => setDesktopConfirmDelete(false)}
+                      style={({ pressed }) => ({
+                        minHeight: 34,
+                        paddingHorizontal: spacing.md,
+                        borderRadius: radius.sm,
+                        backgroundColor: pressed ? colors.surfaceRaised : colors.surfaceMuted,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      })}
+                    >
+                      <Text
+                        style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}
+                      >
+                        Cancel
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={desktopThreadBusy}
+                      onPress={() => void handleDesktopDeleteThread()}
+                      style={({ pressed }) => ({
+                        minHeight: 34,
+                        paddingHorizontal: spacing.md,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.danger,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        opacity: pressed || desktopThreadBusy ? 0.78 : 1,
+                      })}
+                    >
+                      {desktopThreadBusy ? (
+                        <BridgeLoader size="xs" color="#ffffff" accessibilityLabel="Deleting" />
+                      ) : (
+                        <Icon name="trash" size={13} color="#ffffff" />
+                      )}
+                      <Text style={[typography.caption, { color: '#ffffff', fontWeight: '700' }]}>
+                        {desktopThreadBusy ? 'Deleting…' : 'Delete'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </>
+              ) : (
+                <>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={desktopThreadBusy}
+                    onPress={() => {
+                      setDesktopThreadMenuOpen(false);
+                      void handleDesktopToggleThreadPin();
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.sm,
+                      paddingHorizontal: spacing.sm + 2,
+                      paddingVertical: 10,
+                      borderRadius: radius.sm,
+                      backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                    })}
+                  >
+                    <Icon
+                      name="pin"
+                      size={15}
+                      filled={Boolean(activeDesktopThread.pinned)}
+                      color={activeDesktopThread.pinned ? colors.accent : colors.textSecondary}
+                    />
+                    <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                      {activeDesktopThread.pinned ? 'Unpin thread' : 'Pin thread'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={desktopThreadBusy}
+                    onPress={() => {
+                      setDesktopThreadMenuOpen(false);
+                      void handleDesktopToggleThreadLock();
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.sm,
+                      paddingHorizontal: spacing.sm + 2,
+                      paddingVertical: 10,
+                      borderRadius: radius.sm,
+                      backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                    })}
+                  >
+                    <Icon
+                      name="lock"
+                      size={15}
+                      color={activeDesktopThread.locked ? colors.warning : colors.textSecondary}
+                    />
+                    <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                      {activeDesktopThread.locked ? 'Unlock thread' : 'Lock thread'}
+                    </Text>
+                  </Pressable>
+                  <View
+                    style={{
+                      height: 1,
+                      backgroundColor: colors.borderSubtle,
+                      marginVertical: 4,
+                    }}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={desktopThreadBusy}
+                    onPress={() => {
+                      setDesktopThreadMenuOpen(false);
+                      void handleDesktopToggleThreadArchive();
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.sm,
+                      paddingHorizontal: spacing.sm + 2,
+                      paddingVertical: 10,
+                      borderRadius: radius.sm,
+                      backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                    })}
+                  >
+                    <Icon
+                      name={activeDesktopThread.archived_at ? 'refresh' : 'archive'}
+                      size={15}
+                      color={activeDesktopThread.archived_at ? colors.accent : colors.warning}
+                    />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text
+                        style={[
+                          typography.subhead,
+                          {
+                            color: activeDesktopThread.archived_at
+                              ? colors.accent
+                              : colors.warning,
+                            fontWeight: '600',
+                          },
+                        ]}
+                      >
+                        {activeDesktopThread.archived_at ? 'Restore thread' : 'Archive thread'}
+                      </Text>
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>
+                        {activeDesktopThread.archived_at
+                          ? 'Move back to active Threads'
+                          : 'Hide from active Threads list'}
+                      </Text>
+                    </View>
+                  </Pressable>
+                  {canDeleteDesktopThread ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={desktopThreadBusy}
+                      onPress={() => setDesktopConfirmDelete(true)}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.sm,
+                        paddingHorizontal: spacing.sm + 2,
+                        paddingVertical: 10,
+                        borderRadius: radius.sm,
+                        backgroundColor: pressed ? colors.dangerSoft : 'transparent',
+                      })}
+                    >
+                      <Icon name="trash" size={15} color={colors.danger} />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text
+                          style={[typography.subhead, { color: colors.danger, fontWeight: '600' }]}
+                        >
+                          Delete thread
+                        </Text>
+                        <Text style={[typography.caption, { color: colors.textMuted }]}>
+                          Permanently remove thread & replies
+                        </Text>
+                      </View>
+                    </Pressable>
+                  ) : null}
+                </>
+              )}
+            </Pressable>
+          </Pressable>
+        </Modal>
+      ) : null}
     </View>
   );
 }

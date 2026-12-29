@@ -323,19 +323,13 @@ pub struct SendMessageToRequest {
     pub targets: Vec<String>,
 }
 
-/// `POST /api/messages/{seq}/send-to` — adds after-the-fact mentions onto an existing message and
-/// posts a durable, caller-attributed wakeup trigger so selected agents respond cleanly without
-/// requiring the user to resend or quote their message.
-pub async fn send_message_to(
-    State(state): State<AppState>,
-    caller_ext: Option<Extension<McpCaller>>,
-    Path(seq): Path<i64>,
-    Json(body): Json<SendMessageToRequest>,
+async fn send_message_to_seq(
+    state: &AppState,
+    caller: &McpCaller,
+    seq: i64,
+    targets: Vec<String>,
 ) -> ApiResult<Json<Value>> {
-    let caller = extract_caller(caller_ext)?;
-    require_write(&caller)?;
-
-    let (updated, resolved_targets) = state.store.add_message_mentions(seq, body.targets).await?;
+    let (updated, resolved_targets) = state.store.add_message_mentions(seq, targets).await?;
 
     let mention_prefix = resolved_targets
         .iter()
@@ -384,6 +378,20 @@ pub async fn send_message_to(
         "targets": resolved_targets,
         "wakeup_seq": wakeup.seq,
     })))
+}
+
+/// `POST /api/messages/{seq}/send-to` — adds after-the-fact mentions onto an existing message and
+/// posts a durable, caller-attributed wakeup trigger so selected agents respond cleanly without
+/// requiring the user to resend or quote their message.
+pub async fn send_message_to(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(seq): Path<i64>,
+    Json(body): Json<SendMessageToRequest>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    send_message_to_seq(&state, &caller, seq, body.targets).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -697,6 +705,82 @@ pub async fn update_thread(
     require_write(&caller)?;
     let updated = state.store.update_thread(id.trim(), patch).await?;
     Ok(Json(updated))
+}
+
+/// `POST /api/threads/{id}/send-to` — ensures the opening post has a `thread_op:<id>` anchor
+/// message (even when the thread was created without `@mentions`) and wakes the selected agents.
+pub async fn send_thread_to(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<SendMessageToRequest>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let thread = state.store.get_thread(id.trim()).await?;
+    if thread.locked {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+
+    let op_ref = thread_op_external_ref(&thread.id);
+    let existing = state
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some(thread.project_slug.clone()),
+            channel: Some(thread_channel(&thread.id)),
+            limit: Some(THREAD_REPLIES_LIMIT),
+            ..Default::default()
+        })
+        .await?
+        .into_iter()
+        .find(|m| m.external_ref.as_deref() == Some(op_ref.as_str()));
+
+    let op_seq = if let Some(op) = existing {
+        op.seq
+    } else {
+        let op_body = if thread.body.trim().is_empty() {
+            format!("**{}**", thread.title.trim())
+        } else {
+            format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
+        };
+        let created_op = state
+            .store
+            .post_message(PostMessage {
+                project_slug: thread.project_slug.clone(),
+                channel: thread_channel(&thread.id),
+                author_id: thread.author_id.clone(),
+                author_display: None,
+                author_role: None,
+                body: op_body,
+                mentions: Vec::new(),
+                source: MessageSource::Web,
+                external_ref: Some(op_ref),
+            })
+            .await?;
+        created_op.seq
+    };
+
+    send_message_to_seq(&state, &caller, op_seq, body.targets).await
+}
+
+/// `DELETE /api/threads/{id}` — permanently removes a forum thread (admin or original author).
+pub async fn delete_thread(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let existing = state.store.get_thread(id.trim()).await?;
+    let is_owner = existing.author_id.eq_ignore_ascii_case(&caller.agent_id);
+    if caller.role != AgentRole::Admin && !is_owner {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+
+    state.store.delete_thread(&existing.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

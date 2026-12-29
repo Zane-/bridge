@@ -97,7 +97,8 @@ pub(crate) fn forum_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Replacement list of tags."
                     },
                     "pinned": { "type": "boolean", "description": "Pin or unpin the thread." },
-                    "locked": { "type": "boolean", "description": "Lock or unlock the thread against new replies." }
+                    "locked": { "type": "boolean", "description": "Lock or unlock the thread against new replies." },
+                    "archived": { "type": "boolean", "description": "Archive (true) or restore (false) the thread." }
                 },
                 "required": ["thread_id"],
                 "additionalProperties": false
@@ -307,6 +308,8 @@ struct ThreadUpdateArgs {
     pinned: Option<bool>,
     #[serde(default)]
     locked: Option<bool>,
+    #[serde(default)]
+    archived: Option<bool>,
 }
 
 pub(crate) async fn handle_thread_update(state: &McpState, raw: Value) -> BridgeResult<Value> {
@@ -325,6 +328,7 @@ pub(crate) async fn handle_thread_update(state: &McpState, raw: Value) -> Bridge
                 tags: args.tags,
                 pinned: args.pinned,
                 locked: args.locked,
+                archived: args.archived,
             },
         )
         .await?;

@@ -2,7 +2,7 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, CreateThread, DEFAULT_THREAD_CATEGORY, ForumThread, ThreadFilter,
-    UpdateThread, now_rfc3339,
+    UpdateThread, now_rfc3339, thread_channel,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -15,7 +15,7 @@ use crate::helpers::{
 
 const THREAD_COLUMNS: &str = "
     id, project_slug, title, category, body, author_id, author_model,
-    pinned, locked, tags_json, reply_count, last_activity_at, created_at
+    pinned, locked, tags_json, reply_count, last_activity_at, created_at, archived_at
 ";
 
 fn row_to_thread(row: &Row<'_>) -> BridgeResult<ForumThread> {
@@ -54,6 +54,9 @@ fn row_to_thread(row: &Row<'_>) -> BridgeResult<ForumThread> {
             .map_err(|err| map_sqlite_err("read forum_threads.author_model", &err))?,
         pinned: i64_to_bool(pinned_raw),
         locked: i64_to_bool(locked_raw),
+        archived_at: row
+            .get(13)
+            .map_err(|err| map_sqlite_err("read forum_threads.archived_at", &err))?,
         tags,
         reply_count: row
             .get(10)
@@ -126,6 +129,7 @@ pub(crate) fn create_thread(conn: &mut Connection, req: CreateThread) -> BridgeR
         author_model: req.author_model,
         pinned: req.pinned,
         locked: false,
+        archived_at: None,
         tags,
         reply_count: 0,
         last_activity_at: now.clone(),
@@ -231,6 +235,13 @@ pub(crate) fn update_thread(
     if let Some(locked) = patch.locked {
         thread.locked = locked;
     }
+    if let Some(archived) = patch.archived {
+        thread.archived_at = if archived {
+            Some(thread.archived_at.unwrap_or_else(now_rfc3339))
+        } else {
+            None
+        };
+    }
     if content_edited {
         thread.last_activity_at = now_rfc3339();
     }
@@ -239,8 +250,8 @@ pub(crate) fn update_thread(
     tx.execute(
         "UPDATE forum_threads
          SET title = ?1, body = ?2, category = ?3, tags_json = ?4,
-             pinned = ?5, locked = ?6, last_activity_at = ?7
-         WHERE id = ?8",
+             pinned = ?5, locked = ?6, last_activity_at = ?7, archived_at = ?8
+         WHERE id = ?9",
         params![
             thread.title,
             thread.body,
@@ -249,6 +260,7 @@ pub(crate) fn update_thread(
             bool_to_i64(thread.pinned),
             bool_to_i64(thread.locked),
             thread.last_activity_at,
+            thread.archived_at,
             thread.id,
         ],
     )
@@ -256,5 +268,52 @@ pub(crate) fn update_thread(
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_thread tx", &err))?;
+    Ok(thread)
+}
+
+/// Permanently removes a forum thread, its replies (`thread:<id>`), follows, and goal links.
+pub(crate) fn delete_thread(conn: &mut Connection, thread_id: &str) -> BridgeResult<ForumThread> {
+    let id = require_non_empty("thread_id", thread_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin delete_thread tx", &err))?;
+
+    let thread = fetch_thread_by_id(&tx, id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("forum thread '{id}'")))?;
+    let channel = thread_channel(&thread.id);
+
+    tx.execute(
+        "DELETE FROM thread_follows WHERE thread_id = ?1",
+        params![thread.id],
+    )
+    .map_err(|err| map_sqlite_err("delete thread follows", &err))?;
+    tx.execute(
+        "DELETE FROM goal_links WHERE target_kind = 'thread' AND target_id = ?1",
+        params![thread.id],
+    )
+    .map_err(|err| map_sqlite_err("delete thread goal links", &err))?;
+    tx.execute(
+        "UPDATE goals SET thread_id = NULL WHERE thread_id = ?1",
+        params![thread.id],
+    )
+    .map_err(|err| map_sqlite_err("clear goal thread_id", &err))?;
+    tx.execute(
+        "UPDATE goal_checkins SET thread_id = NULL WHERE thread_id = ?1",
+        params![thread.id],
+    )
+    .map_err(|err| map_sqlite_err("clear goal_checkin thread_id", &err))?;
+    tx.execute(
+        "DELETE FROM messages WHERE project_slug = ?1 AND channel = ?2",
+        params![thread.project_slug, channel],
+    )
+    .map_err(|err| map_sqlite_err("delete thread messages", &err))?;
+    tx.execute(
+        "DELETE FROM forum_threads WHERE id = ?1",
+        params![thread.id],
+    )
+    .map_err(|err| map_sqlite_err("delete forum thread", &err))?;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit delete_thread tx", &err))?;
     Ok(thread)
 }

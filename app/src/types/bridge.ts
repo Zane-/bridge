@@ -151,6 +151,7 @@ export interface ForumThread {
   author_model?: string | null;
   pinned: boolean;
   locked: boolean;
+  archived_at?: string | null;
   tags: string[];
   reply_count: number;
   last_activity_at: string;
@@ -1334,6 +1335,13 @@ export type HubEvent =
     }
   | { type: 'agent_updated'; data: AgentPresence }
   | { type: 'thread_updated'; data: ForumThread }
+  | {
+      type: 'thread_deleted';
+      data: {
+        project_slug: string;
+        thread_id: string;
+      };
+    }
   | {
       type: 'typing_updated';
       data: {

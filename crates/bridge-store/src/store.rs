@@ -14,20 +14,22 @@ use bridge_core::{
     ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout, CompleteDispatchRun,
     CreateApproval, CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread,
     CreateToken, CreatedInvite, CreatedToken, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
-    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
-    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask,
-    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member,
-    MemberRole, MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone,
-    NotificationPreferences, Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
-    StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow,
-    TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem,
-    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile,
-    UserProfile, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
-    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DailyReport, DecideApproval,
+    DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
+    ForumThread, HandOutTask, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS,
+    MaskCredentials, Member, MemberRole, MemberWorkGrant, Message, MessageReadEvent, MessageSource,
+    Milestone, NotificationPreferences, Origin, PostMessage, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership,
+    PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ReportSettings,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SaveDailyReport,
+    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar,
+    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateReportSettings, UpdateThread, UpsertProject,
+    UpsertUserProfile, UserProfile, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
+    WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -39,8 +41,8 @@ use crate::messages::Mentions;
 use crate::{
     approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
-    notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
-    task_sync, threads, tokens, verifications, work_queue,
+    notifications, origin, profiles, projects, releases, reports, reviews, runs, schema, search,
+    skills, task_sync, threads, tokens, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -2481,6 +2483,156 @@ impl BridgeStore for SqliteStore {
             goal_checkins::count_daily_goal_turns(conn, &project, &scope_keys, &since)
         })
         .await
+    }
+
+    async fn count_goal_turns_between(
+        &self,
+        project_slug: &str,
+        scope_keys: Vec<String>,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<u64> {
+        let project = project_slug.to_string();
+        let since = since_iso.to_string();
+        let until = until_iso.to_string();
+        self.with_conn(move |conn| {
+            goal_checkins::count_goal_turns_between(conn, &project, &scope_keys, &since, &until)
+        })
+        .await
+    }
+
+    async fn get_report_settings(&self, project_slug: &str) -> BridgeResult<ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::get_report_settings(conn, &slug))
+            .await
+    }
+
+    async fn update_report_settings(
+        &self,
+        project_slug: &str,
+        update: UpdateReportSettings,
+    ) -> BridgeResult<ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::update_report_settings(conn, &slug, &update))
+            .await
+    }
+
+    async fn get_daily_report(
+        &self,
+        project_slug: &str,
+        report_date: &str,
+    ) -> BridgeResult<Option<DailyReport>> {
+        let slug = project_slug.to_string();
+        let date = report_date.to_string();
+        self.with_conn(move |conn| reports::get_daily_report(conn, &slug, &date))
+            .await
+    }
+
+    async fn list_daily_reports(
+        &self,
+        project_slug: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<DailyReport>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::list_daily_reports(conn, &slug, limit))
+            .await
+    }
+
+    async fn list_unannounced_daily_reports(&self) -> BridgeResult<Vec<DailyReport>> {
+        self.with_conn(|conn| reports::list_unannounced_daily_reports(conn))
+            .await
+    }
+
+    async fn save_daily_report(&self, input: SaveDailyReport) -> BridgeResult<(DailyReport, bool)> {
+        if !input.regenerate {
+            let slug = input.project_slug.clone();
+            let date = input.report_date.clone();
+            if let Some(existing) = self
+                .with_conn(move |conn| reports::get_daily_report(conn, &slug, &date))
+                .await?
+            {
+                return Ok((existing, false));
+            }
+        }
+        let att_input = CreateAttachment {
+            project_slug: input.project_slug.clone(),
+            uploader_id: bridge_core::SYSTEM_AUTHOR_ID.to_string(),
+            filename: format!("daily-report-{}.md", input.report_date),
+            content_type: "text/markdown".to_string(),
+            data: input.markdown.clone().into_bytes(),
+        };
+        let att_input = tokio::task::spawn_blocking(move || masked(att_input))
+            .await
+            .map_err(|err| storage_err("join report attachment masking", err))?;
+        let prepared = attachments::prepare_attachment(&att_input)?;
+        let max_total = self.max_attachment_storage_bytes();
+        let adding = prepared.meta.size_bytes;
+
+        self.with_conn(move |conn| attachments::ensure_quota(conn, adding, max_total))
+            .await?;
+
+        if let Some(dir) = self.attachment_dir.clone() {
+            let id = prepared.meta.id.clone();
+            let data = att_input.data;
+            let write_dir = dir.clone();
+            let tmp_path = tokio::task::spawn_blocking(move || {
+                attachments::write_blob_temp(&write_dir, &id, &data)
+            })
+            .await
+            .map_err(|err| storage_err("join report blob writer", err))??;
+
+            let commit_dir = dir.clone();
+            let commit_tmp = tmp_path.clone();
+            let res = self
+                .with_conn(move |conn| {
+                    reports::save_daily_report(
+                        conn,
+                        &input,
+                        prepared,
+                        &[],
+                        Some((&commit_tmp, &commit_dir)),
+                        max_total,
+                    )
+                })
+                .await;
+            // Remove the temp file if the tx returned early (existing row) or errored.
+            if matches!(res, Err(_) | Ok((_, false))) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(tmp_path);
+                })
+                .await;
+            }
+            return res;
+        }
+
+        let data = att_input.data;
+        self.with_conn(move |conn| {
+            reports::save_daily_report(conn, &input, prepared, &data, None, max_total)
+        })
+        .await
+    }
+
+    async fn set_daily_report_message(
+        &self,
+        attachment_id: &str,
+        message_seq: i64,
+    ) -> BridgeResult<()> {
+        let id = attachment_id.to_string();
+        self.with_conn(move |conn| reports::set_daily_report_message(conn, &id, message_seq))
+            .await
+    }
+
+    async fn list_items_merged_between(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let slug = project_slug.to_string();
+        let since = since_iso.to_string();
+        let until = until_iso.to_string();
+        self.with_conn(move |conn| reports::list_items_merged_between(conn, &slug, &since, &until))
+            .await
     }
 
     async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {

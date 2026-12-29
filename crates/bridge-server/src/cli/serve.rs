@@ -189,7 +189,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     )
     .with_push(Arc::clone(&push_service))
     .with_shutdown(shutdown_rx.clone())
-    .with_dispatch_baseline(dispatch_baseline.clone());
+    .with_dispatch_baseline(dispatch_baseline.clone())
+    .with_daily_report_hour(args.daily_report_hour);
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();

@@ -18,6 +18,7 @@ pub mod model_family;
 pub mod not_started;
 pub mod origin;
 pub mod pr_refs;
+pub mod report;
 pub mod runs;
 pub mod skill;
 pub mod store;
@@ -102,6 +103,10 @@ pub use model_family::{
 pub use not_started::{NotStarted, NotStartedReason, ReportNotStarted};
 pub use origin::Origin;
 pub use pr_refs::extract_pr_numbers;
+pub use report::{
+    DEFAULT_REPORT_CHANNEL, DEFAULT_REPORTS_LIMIT, DailyReport, MAX_REPORTS_LIMIT, ReportSettings,
+    SaveDailyReport, UpdateReportSettings, normalize_report_channel, parse_report_time,
+};
 pub use runs::{
     AgentActivity, AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS,
     MAX_STEER_CHARS, RunEvent, RunEventData, RunEventInput, RunUsage, SessionCost, SteerMode,

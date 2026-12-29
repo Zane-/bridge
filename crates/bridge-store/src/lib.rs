@@ -25,6 +25,7 @@ mod origin;
 mod profiles;
 mod projects;
 mod releases;
+mod reports;
 mod reviews;
 mod runs;
 mod schema;

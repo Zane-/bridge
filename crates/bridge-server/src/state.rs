@@ -42,6 +42,8 @@ pub struct AppState {
     pub work_queue_wake: Arc<Notify>,
     /// Task file syncs under way.
     pub task_sync: Arc<TaskSyncRunner>,
+    /// Hub-wide default daily report hour (in hub local time) for projects without `time_utc`.
+    pub daily_report_hour: i8,
 }
 
 #[derive(Debug, Default)]
@@ -229,7 +231,15 @@ impl AppState {
             github_diffs: Arc::default(),
             work_queue_wake: Arc::default(),
             task_sync: Arc::default(),
+            daily_report_hour: crate::daily_report::DEFAULT_DAILY_REPORT_HOUR,
         }
+    }
+
+    /// Sets the hub-wide default daily report hour (in hub local time) shown by report settings.
+    #[must_use]
+    pub const fn with_daily_report_hour(mut self, hour: i8) -> Self {
+        self.daily_report_hour = hour;
+        self
     }
 
     /// Shares a [`DispatchBaseline`] that the embedded dispatcher fills once its config loads.

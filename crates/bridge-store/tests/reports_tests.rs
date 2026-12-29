@@ -1,0 +1,436 @@
+//! Store tests for daily report settings, report indexing, merge times, and goal turn windows.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use bridge_core::{
+    AgentRole, BridgeStore, ClaimDispatch, CompleteDispatchRun, CreateItem, CreateVerificationRun,
+    DispatchRunState, ItemKind, ItemStatus, MessageSource, PermissionProfile, Priority,
+    SaveDailyReport, SessionState, UpdateItem, UpdateReportSettings, UpsertProject,
+    VerificationState,
+};
+use bridge_store::SqliteStore;
+use rusqlite::Connection;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("bridge-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn project(slug: &str) -> UpsertProject {
+    UpsertProject {
+        slug: slug.to_string(),
+        name: slug.to_uppercase(),
+        repo: None,
+        default_branch: None,
+        goal: None,
+        codepaths: None,
+        conventions: None,
+        discord_channel_id: None,
+        discord_webhook_url: None,
+    }
+}
+
+fn save_input(slug: &str, date: &str, markdown: &str, regenerate: bool) -> SaveDailyReport {
+    SaveDailyReport {
+        project_slug: slug.to_string(),
+        report_date: date.to_string(),
+        window_start: "2026-12-28T08:00:00.000Z".to_string(),
+        window_end: "2026-12-29T08:00:00.000Z".to_string(),
+        summary: "1 PR merged".to_string(),
+        markdown: markdown.to_string(),
+        channel: "ops".to_string(),
+        generated_by: "bridge".to_string(),
+        regenerate,
+    }
+}
+
+#[tokio::test]
+async fn report_settings_default_patch_validate_and_clear_time_utc() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.upsert_project(project("alpha")).await.unwrap();
+
+    let defaults = store.get_report_settings("alpha").await.unwrap();
+    assert!(defaults.enabled);
+    assert_eq!(defaults.time_utc, None);
+    assert_eq!(defaults.channel, "general");
+
+    let updated = store
+        .update_report_settings(
+            "ALPHA",
+            UpdateReportSettings {
+                enabled: Some(false),
+                time_utc: Some(Some("08:30".to_string())),
+                channel: Some("#Ops-1".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!updated.enabled);
+    assert_eq!(updated.time_utc.as_deref(), Some("08:30"));
+    assert_eq!(updated.channel, "ops-1");
+
+    // Omitting `time_utc` keeps it; explicit `null` clears back to hub default.
+    let toggled = store
+        .update_report_settings(
+            "alpha",
+            UpdateReportSettings {
+                enabled: Some(true),
+                ..UpdateReportSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(toggled.enabled);
+    assert_eq!(toggled.time_utc.as_deref(), Some("08:30"));
+    assert_eq!(toggled.channel, "ops-1");
+
+    let cleared = store
+        .update_report_settings(
+            "alpha",
+            UpdateReportSettings {
+                time_utc: Some(None),
+                ..UpdateReportSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.time_utc, None);
+    assert_eq!(cleared.channel, "ops-1");
+
+    for bad_time in ["24:00", "8:00", "12:60"] {
+        assert!(
+            store
+                .update_report_settings(
+                    "alpha",
+                    UpdateReportSettings {
+                        time_utc: Some(Some(bad_time.to_string())),
+                        ..UpdateReportSettings::default()
+                    },
+                )
+                .await
+                .is_err(),
+            "{bad_time}"
+        );
+    }
+    for bad_channel in ["thread:abc", "item:123", "bad channel"] {
+        assert!(
+            store
+                .update_report_settings(
+                    "alpha",
+                    UpdateReportSettings {
+                        channel: Some(bad_channel.to_string()),
+                        ..UpdateReportSettings::default()
+                    },
+                )
+                .await
+                .is_err(),
+            "{bad_channel}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reports_are_idempotent_until_regenerated_and_track_unannounced_rows() {
+    let dir = TempDir::new("reports-test");
+    let db_path = dir.path().join("bridge.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    store.upsert_project(project("alpha")).await.unwrap();
+
+    let (first, created) = store
+        .save_daily_report(save_input("alpha", "2026-12-29", "# v1\n", false))
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(first.revision, 1);
+    assert_eq!(first.filename, "daily-report-2026-12-29.md");
+    assert_eq!(first.channel, "ops");
+    assert_eq!(first.message_seq, None);
+
+    // Without regenerate, the existing report is returned and no new attachment is created.
+    let (same, created) = store
+        .save_daily_report(save_input("alpha", "2026-12-29", "# ignored\n", false))
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(same.attachment_id, first.attachment_id);
+
+    let pending = store.list_unannounced_daily_reports().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].attachment_id, first.attachment_id);
+
+    // Regenerating bumps revision, points the index to `-r2.md`, and preserves `-r1` bytes.
+    let (second, created) = store
+        .save_daily_report(save_input("alpha", "2026-12-29", "# v2\n", true))
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.filename, "daily-report-2026-12-29-r2.md");
+    assert_ne!(second.attachment_id, first.attachment_id);
+    assert_eq!(
+        store
+            .get_attachment(&first.attachment_id)
+            .await
+            .unwrap()
+            .data,
+        b"# v1\n"
+    );
+    assert_eq!(
+        store
+            .get_attachment(&second.attachment_id)
+            .await
+            .unwrap()
+            .data,
+        b"# v2\n"
+    );
+
+    store
+        .set_daily_report_message(&second.attachment_id, 42)
+        .await
+        .unwrap();
+    assert_eq!(store.list_unannounced_daily_reports().await.unwrap(), []);
+    let listed = store.list_daily_reports("alpha", 10).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].message_seq, Some(42));
+}
+
+fn pr_item(slug: &str, title: &str, pr_number: u64) -> CreateItem {
+    CreateItem {
+        project_slug: slug.to_string(),
+        external_id: None,
+        title: title.to_string(),
+        kind: ItemKind::Pr,
+        status: Some(ItemStatus::InReview),
+        priority: Priority::P2,
+        description: String::new(),
+        author_id: "zane".to_string(),
+        author_model: None,
+        pr_number: Some(pr_number),
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        parent_id: None,
+        blocked_by: vec![],
+        acceptance_criteria: vec![],
+        external_readonly: false,
+        milestone_id: None,
+        from_github_sync: false,
+    }
+}
+
+#[tokio::test]
+async fn item_merge_times_keep_first_merge_and_ignore_later_edits_or_reopens() {
+    let dir = TempDir::new("reports-test");
+    let db_path = dir.path().join("bridge.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    store.upsert_project(project("alpha")).await.unwrap();
+
+    let pr = store
+        .create_item(pr_item("alpha", "Ship feature", 12))
+        .await
+        .unwrap();
+    let merged = store
+        .update_item(
+            &pr.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..UpdateItem::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE item_merge_times SET merged_at = '2026-12-20T10:00:00.000Z' WHERE item_id = ?1",
+        [&pr.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Editing the merged item moves updated_at forward, not merged_at.
+    store
+        .update_item(
+            &pr.id,
+            UpdateItem {
+                title: Some("Ship feature (edited)".to_string()),
+                ..UpdateItem::default()
+            },
+        )
+        .await
+        .unwrap();
+    let merged_between =
+        |s: &'static str, u: &'static str| store.list_items_merged_between("alpha", s, u);
+    let old = merged_between("2026-12-20T00:00:00.000Z", "2026-12-21T00:00:00.000Z")
+        .await
+        .unwrap();
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].id, merged.id);
+    assert_eq!(
+        merged_between("2026-12-21T00:00:00.000Z", "2030-01-01T00:00:00.000Z")
+            .await
+            .unwrap(),
+        []
+    );
+
+    // Reopening excludes the item from merged queries while preserving first merge time.
+    let reopen = UpdateItem {
+        status: Some(ItemStatus::InProgress),
+        ..UpdateItem::default()
+    };
+    store.update_item(&pr.id, reopen).await.unwrap();
+    assert_eq!(
+        merged_between("2026-12-20T00:00:00.000Z", "2026-12-21T00:00:00.000Z")
+            .await
+            .unwrap(),
+        []
+    );
+    let remerge = UpdateItem {
+        status: Some(ItemStatus::Merged),
+        from_github_sync: true,
+        ..UpdateItem::default()
+    };
+    store.update_item(&pr.id, remerge).await.unwrap();
+    let still_old = merged_between("2026-12-20T00:00:00.000Z", "2026-12-21T00:00:00.000Z")
+        .await
+        .unwrap();
+    assert_eq!(still_old.len(), 1);
+
+    // Deleting a work item cascades its merge-time row.
+    store.delete_item(&pr.id).await.unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM item_merge_times WHERE item_id = ?1",
+            [&pr.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn count_goal_turns_between_bounds_window_and_excludes_queued_and_retired() {
+    let dir = TempDir::new("reports-test");
+    let db_path = dir.path().join("bridge.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    store.upsert_project(project("alpha")).await.unwrap();
+
+    let mut run_ids = Vec::new();
+    for trigger_seq in 1..=4 {
+        let claim = store
+            .claim_dispatch(ClaimDispatch {
+                agent_id: "opus-mac".to_string(),
+                project_slug: "alpha".to_string(),
+                scope_key: "item:goal-1".to_string(),
+                reply_channel: "general".to_string(),
+                runtime: "mock".to_string(),
+                cwd: "/tmp/alpha".to_string(),
+                worktree_branch: None,
+                permission_profile: PermissionProfile::ReadReviewReply,
+                preassigned_session_id: None,
+                trigger_seq,
+                trigger_source: MessageSource::Web,
+                trigger_author_id: "zane".to_string(),
+                trigger_author_role: Some(AgentRole::Admin),
+                coalesced_seqs: vec![],
+                worker_id: "test".to_string(),
+                force_rotate: false,
+                streams_events: false,
+            })
+            .await
+            .unwrap();
+        let run = claim.run.unwrap();
+        store
+            .complete_dispatch_run(CompleteDispatchRun {
+                run_id: run.id.clone(),
+                run_state: DispatchRunState::Succeeded,
+                session_state: SessionState::Idle,
+                session_id: None,
+                clear_session_id: false,
+                last_dispatched_seq: None,
+                human_triggered: true,
+                summary: None,
+                error: None,
+                expected_agent_id: None,
+                expected_worker_id: None,
+                worktree_branch: None,
+                usage: None,
+            })
+            .await
+            .unwrap();
+        run_ids.push(run.id);
+    }
+
+    let conn = Connection::open(&db_path).unwrap();
+    // Inside window, counted.
+    conn.execute(
+        "UPDATE dispatch_runs SET started_at = '2026-12-28T10:00:00.000Z', state = 'succeeded' WHERE id = ?1",
+        [&run_ids[0]],
+    )
+    .unwrap();
+    // At exact upper bound (exclusive), excluded.
+    conn.execute(
+        "UPDATE dispatch_runs SET started_at = '2026-12-29T08:00:00.000Z', state = 'succeeded' WHERE id = ?1",
+        [&run_ids[1]],
+    )
+    .unwrap();
+    // Queued inside window, excluded.
+    conn.execute(
+        "UPDATE dispatch_runs SET started_at = '2026-12-28T11:00:00.000Z', state = 'queued' WHERE id = ?1",
+        [&run_ids[2]],
+    )
+    .unwrap();
+    // Retired inside window, excluded.
+    conn.execute(
+        "UPDATE dispatch_runs SET started_at = '2026-12-28T12:00:00.000Z', state = 'retired' WHERE id = ?1",
+        [&run_ids[3]],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Sanity check: verification creation works cleanly with the new store methods.
+    let vrun = store
+        .create_verification_run(CreateVerificationRun {
+            project_slug: "alpha".to_string(),
+            sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            suite: "rust".to_string(),
+            command: vec!["cargo".to_string(), "test".to_string()],
+            required: true,
+            requested_by: "zane".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(vrun.state, VerificationState::Queued);
+
+    let counted = store
+        .count_goal_turns_between(
+            "alpha",
+            vec!["item:goal-1".to_string()],
+            "2026-12-28T08:00:00.000Z",
+            "2026-12-29T08:00:00.000Z",
+        )
+        .await
+        .unwrap();
+    assert_eq!(counted, 1);
+}

@@ -34,6 +34,14 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/github-repo", OwnerOnly),
     (Method::GET, "/api/projects/github-repo/options", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/files", Project(Named, Viewer)),
+    // Daily reports omit agent run and goal turn data whenever a project has a Viewer. Generating
+    // one posts to the project and schedule settings steer the hub, so both stay owner-only.
+    (Method::GET, "/api/projects/{slug}/reports", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/reports", OwnerOnly),
+    (Method::GET, "/api/projects/{slug}/reports/{date}", Project(Named, Viewer)),
+    (Method::GET, "/api/projects/{slug}/reports/{date}/download", Project(Named, Viewer)),
+    (Method::GET, "/api/projects/{slug}/report-settings", OwnerOnly),
+    (Method::PATCH, "/api/projects/{slug}/report-settings", OwnerOnly),
     (Method::GET, "/api/agents", MemberProjects(Viewer)),
     (Method::POST, "/api/agents", OwnData),
     (Method::GET, "/api/agents/{id}/stats", OwnerOnly),

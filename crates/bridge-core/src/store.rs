@@ -884,7 +884,7 @@ pub struct CreateApproval {
 /// Deserializes a field so that "absent" (`None`) and explicit `null` (`Some(None)`) differ.
 // `Option<Option<T>>` is the standard serde idiom for JSON merge-patch tri-state fields.
 #[allow(clippy::option_option)]
-fn tri_state<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn tri_state<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -3018,6 +3018,101 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<u64> {
         let _ = (project_slug, scope_keys, since_iso);
         Ok(0)
+    }
+
+    /// Counts dispatched turns (excluding `queued` and `retired`) for `project_slug` whose
+    /// `scope_key` matches any of `scope_keys` with `started_at` in `[since_iso, until_iso)`.
+    async fn count_goal_turns_between(
+        &self,
+        project_slug: &str,
+        scope_keys: Vec<String>,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<u64> {
+        let _ = (project_slug, scope_keys, since_iso, until_iso);
+        Ok(0)
+    }
+
+    /// Returns a project's daily report settings, or defaults when none are stored.
+    async fn get_report_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<crate::report::ReportSettings> {
+        Ok(crate::report::ReportSettings::defaults(project_slug))
+    }
+
+    /// Applies a partial update to a project's daily report settings and returns the saved row.
+    async fn update_report_settings(
+        &self,
+        project_slug: &str,
+        update: crate::report::UpdateReportSettings,
+    ) -> BridgeResult<crate::report::ReportSettings> {
+        let _ = update;
+        Err(crate::BridgeError::Storage(format!(
+            "update_report_settings is not implemented for project '{project_slug}'"
+        )))
+    }
+
+    /// Fetches a project's indexed daily report for `report_date`, if present.
+    async fn get_daily_report(
+        &self,
+        project_slug: &str,
+        report_date: &str,
+    ) -> BridgeResult<Option<crate::report::DailyReport>> {
+        let _ = (project_slug, report_date);
+        Ok(None)
+    }
+
+    /// Lists a project's indexed daily reports, newest date first.
+    async fn list_daily_reports(
+        &self,
+        project_slug: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::report::DailyReport>> {
+        let _ = (project_slug, limit);
+        Ok(Vec::new())
+    }
+
+    /// Lists indexed daily reports whose announcement message has not been recorded yet.
+    async fn list_unannounced_daily_reports(
+        &self,
+    ) -> BridgeResult<Vec<crate::report::DailyReport>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically saves a daily report attachment and updates its `(project_slug, report_date)`
+    /// index row. Returns `(report, true)` when a new revision was written, or `(existing, false)`
+    /// when `regenerate` is `false` and the date already has a report.
+    async fn save_daily_report(
+        &self,
+        input: crate::report::SaveDailyReport,
+    ) -> BridgeResult<(crate::report::DailyReport, bool)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "save_daily_report is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records the announcement message sequence for the daily report identified by `attachment_id`.
+    async fn set_daily_report_message(
+        &self,
+        attachment_id: &str,
+        message_seq: i64,
+    ) -> BridgeResult<()> {
+        let _ = (attachment_id, message_seq);
+        Ok(())
+    }
+
+    /// Lists items currently in `merged` whose first recorded merge time falls in
+    /// `[since_iso, until_iso)`.
+    async fn list_items_merged_between(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let _ = (project_slug, since_iso, until_iso);
+        Ok(Vec::new())
     }
 
     /// The dispatch scope keys whose turns count against `goal_id`: its check-in thread, linked

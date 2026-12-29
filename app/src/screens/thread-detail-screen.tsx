@@ -280,7 +280,7 @@ const IsolatedThreadComposer = React.memo(
     const handleSend = useCallback(
       async (composedBody: string) => {
         const body = composedBody.trim();
-        if (!body || sending) return;
+        if (!body || sending) return false;
         setSending(true);
         try {
           const created = await postMessage(`thread:${threadId}`, body, false);
@@ -289,6 +289,7 @@ const IsolatedThreadComposer = React.memo(
           setReplyContext(null);
         } catch (err) {
           showToast(err instanceof Error ? err.message : 'Failed to send reply', 'danger');
+          return false;
         } finally {
           setSending(false);
         }

@@ -8,6 +8,7 @@ export function useNeedsYouCounts(): { activity: number; reviews: number } {
   const {
     activeProject,
     caller,
+    dispatchControl,
     items,
     pendingApprovals,
     projectDispatchSettings,
@@ -15,6 +16,7 @@ export function useNeedsYouCounts(): { activity: number; reviews: number } {
     sessionRoutes,
   } = useBridgeStore();
   const projectSlug = activeProject?.slug;
+  const dispatchPaused = dispatchControl.paused;
 
   return useMemo(
     () =>
@@ -26,9 +28,11 @@ export function useNeedsYouCounts(): { activity: number; reviews: number } {
         pendingApprovals,
         sessionRoutes,
         projectDispatchSettings,
+        dispatchPaused,
       }),
     [
       caller,
+      dispatchPaused,
       items,
       pendingApprovals,
       projectDispatchSettings,

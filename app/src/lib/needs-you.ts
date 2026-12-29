@@ -116,6 +116,8 @@ export interface NeedsYouInput {
   pendingApprovals: readonly ApprovalRequest[];
   sessionRoutes: readonly SessionRoute[];
   projectDispatchSettings: readonly ProjectDispatchSettings[];
+  /** A hub-wide pause suspends auto-merge, so ready PRs wait for the owner again. */
+  dispatchPaused: boolean;
 }
 
 /**
@@ -126,7 +128,8 @@ export interface NeedsYouInput {
  *
  * Reviews (default view, so drafts are left out): their own PRs that need changes and, for the
  * hub owner, PRs that need an owner decision or are ready to merge. Ready PRs are not counted
- * when the project merges them itself. PRs waiting for an agent's review or for checks never count.
+ * while the project has auto-merge on and dispatch is running; goal or delegated PRs that still need
+ * a card there show up under Activity once the card is raised. PRs waiting for an agent's review or for checks never count.
  */
 export function countNeedsYou({
   caller,
@@ -136,6 +139,7 @@ export function countNeedsYou({
   pendingApprovals,
   sessionRoutes,
   projectDispatchSettings,
+  dispatchPaused,
 }: NeedsYouInput): { activity: number; reviews: number } {
   if (!caller) return { activity: 0, reviews: 0 };
   const isOwner = caller.role === 'admin';
@@ -171,9 +175,11 @@ export function countNeedsYou({
         if (sameId(item.author_id, caller.agent_id)) reviews += 1;
         break;
       case 'ready': {
-        const autoMerges = projectDispatchSettings.some(
-          (s) => s.project_slug === item.project_slug && s.auto_merge === true,
-        );
+        const autoMerges =
+          !dispatchPaused &&
+          projectDispatchSettings.some(
+            (s) => s.project_slug === item.project_slug && s.auto_merge === true,
+          );
         if (isOwner && !autoMerges) reviews += 1;
         break;
       }

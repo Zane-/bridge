@@ -63,6 +63,7 @@ function count(overrides: Partial<Parameters<typeof countNeedsYou>[0]> = {}) {
     pendingApprovals: [],
     sessionRoutes: [],
     projectDispatchSettings: [],
+    dispatchPaused: false,
     ...overrides,
   });
 }
@@ -141,6 +142,11 @@ test('owner Reviews badge counts owner decisions and mergeable PRs, not waits on
   // With auto-merge on, a ready PR does not wait for the owner.
   const projectDispatchSettings = [{ project_slug: 'web', auto_merge: true }];
   assert.equal(count({ items, reviewSummaries, projectDispatchSettings }).reviews, 1);
+  // A dispatch pause suspends auto-merge, so it waits for the owner again.
+  assert.equal(
+    count({ items, reviewSummaries, projectDispatchSettings, dispatchPaused: true }).reviews,
+    2,
+  );
 });
 
 test('the copied SHA is the one the row shows, even when the item disagrees or has none', () => {

@@ -520,6 +520,12 @@ fn apply_update_fields(
         item.branch = Some(branch);
     }
     if let Some(head_sha) = patch.head_sha {
+        // A checks verdict belongs to the commit it ran on. Until the new head reports, a PR that
+        // had checks is pending, not whatever the old head was (`None` would pass the merge gate).
+        let moved = item.head_sha.as_ref().is_some_and(|old| *old != head_sha);
+        if moved && item.checks_status.is_some() {
+            item.checks_status = Some("pending".to_string());
+        }
         item.head_sha = Some(head_sha);
     }
     if let Some(checks_status) = patch.checks_status {

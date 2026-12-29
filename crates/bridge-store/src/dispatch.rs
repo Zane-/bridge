@@ -28,7 +28,7 @@ pub(crate) const RUN_COLUMNS: &str = "
     id, route_id, agent_id, project_slug, scope_key, trigger_seq, trigger_source,
     trigger_author_id, trigger_author_role, state, worker_id, summary, error,
     started_at, finished_at, reply_channel, permission_profile, runtime, streams_events,
-    reply_message_seq, input_tokens, output_tokens, cache_read_tokens, cost_micros,
+    reply_message_seq, input_tokens, output_tokens, cache_read_tokens, turn_cost_micros,
     duration_ms, event_count, cancel_requested_at, cancel_requested_by, worktree_branch,
     origin_json, last_event_at
 ";

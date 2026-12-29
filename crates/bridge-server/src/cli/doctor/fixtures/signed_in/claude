@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stands in for a signed-in Claude Code.
+[ "$*" = "auth status" ] || exit 2
+echo '{ "loggedIn": true, "authMethod": "claude.ai" }'

@@ -1,7 +1,14 @@
 import * as Haptics from 'expo-haptics';
 import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   Modal,
   Platform,
@@ -69,6 +76,13 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
+import {
+  classifyItemLoadError,
+  describeLoadError,
+  itemNoteDraftKey,
+  itemNoteDrafts,
+  type ItemLoadFailure,
+} from '@/lib/item-detail-load';
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
@@ -113,7 +127,76 @@ function severityTone(sev: FindingSeverity): BadgeTone {
   return 'muted';
 }
 
+/** The API client returns null for a response that was cut off part way. */
+const INCOMPLETE_RESPONSE = 'The hub sent an incomplete response.';
+
+function LoadErrorNotice({
+  title,
+  message,
+  retrying,
+  onRetry,
+}: {
+  title: string;
+  message: string;
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  const { colors } = useAppTheme();
+  return (
+    <View
+      accessibilityRole="alert"
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: spacing.md,
+        padding: spacing.md,
+        borderRadius: radius.md,
+        borderCurve: 'continuous',
+        borderWidth: 1,
+        borderColor: colors.dangerBorder,
+        backgroundColor: colors.dangerSoft,
+        maxWidth: 820,
+        width: '100%',
+        alignSelf: 'center',
+      }}
+    >
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={[typography.body, { color: colors.text, fontWeight: '600' }]}>{title}</Text>
+        <Text selectable style={[typography.caption, { color: colors.textSecondary }]}>
+          {message}
+        </Text>
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Retry loading task"
+        accessibilityState={{ disabled: retrying, busy: retrying }}
+        disabled={retrying}
+        onPress={onRetry}
+        style={{
+          minHeight: MIN_TOUCH_TARGET,
+          justifyContent: 'center',
+          paddingHorizontal: spacing.md,
+          borderRadius: radius.sm,
+          borderWidth: 1,
+          borderColor: colors.dangerBorder,
+          backgroundColor: colors.surface,
+          opacity: retrying ? 0.6 : 1,
+        }}
+      >
+        <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+          {retrying ? 'Retrying…' : 'Retry'}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+/** Keyed by item so no fetched data, form text or late response carries over to another item. */
 export function ItemDetailScreen({ itemId }: { itemId: string }) {
+  return <ItemDetailContent key={itemId} itemId={itemId} />;
+}
+
+function ItemDetailContent({ itemId }: { itemId: string }) {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -153,7 +236,23 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const [fetchedMessages, setFetchedMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
-  const [commentText, setCommentText] = useState('');
+  const [loadFailure, setLoadFailure] = useState<ItemLoadFailure | null>(null);
+  const [threadLoadError, setThreadLoadError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const noteDraftKey = itemNoteDraftKey(caller?.agent_id, itemId);
+  const readNoteDraft = () => itemNoteDrafts.get(noteDraftKey);
+  const commentText = useSyncExternalStore(itemNoteDrafts.subscribe, readNoteDraft, readNoteDraft);
+  const setCommentText = useCallback(
+    (next: string | ((prev: string) => string)) => itemNoteDrafts.set(noteDraftKey, next),
+    [noteDraftKey],
+  );
   const [sendingComment, setSendingComment] = useState(false);
   const [subtaskModalOpen, setSubtaskModalOpen] = useState(false);
   const [assignRunOpen, setAssignRunOpen] = useState(false);
@@ -279,21 +378,33 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   draftCountRef.current = draftFindings.length;
 
   const loadItem = useCallback(async () => {
+    loadSeqRef.current += 1;
+    const seq = loadSeqRef.current;
     setLoading(true);
-    try {
-      const [itemRes, reviewsRes, msgsRes] = await Promise.all([
-        api.getItem(itemId),
-        api.listReviews(itemId),
-        api.listMessages({ channel: `item:${itemId}`, limit: 100 }),
-      ]);
-      setFetchedItem(itemRes);
-      setFetchedReviews(reviewsRes);
-      setFetchedMessages(msgsRes);
-    } catch {
-      // Fall back to bootstrap cache if present
-    } finally {
-      setLoading(false);
+    const [itemRes, reviewsRes, msgsRes] = await Promise.allSettled([
+      api.getItem(itemId),
+      api.listReviews(itemId),
+      api.listMessages({ channel: `item:${itemId}`, limit: 100 }),
+    ]);
+    // A newer load owns the screen now.
+    if (seq !== loadSeqRef.current) return;
+    if (itemRes.status === 'rejected') {
+      setLoadFailure(classifyItemLoadError(itemRes.reason));
+    } else if (!itemRes.value) {
+      setLoadFailure({ kind: 'error', message: INCOMPLETE_RESPONSE });
+    } else {
+      setFetchedItem(itemRes.value);
+      setLoadFailure(null);
     }
+    let threadError: string | null = null;
+    if (reviewsRes.status === 'rejected') threadError = describeLoadError(reviewsRes.reason);
+    else if (reviewsRes.value) setFetchedReviews(reviewsRes.value);
+    else threadError = INCOMPLETE_RESPONSE;
+    if (msgsRes.status === 'rejected') threadError ??= describeLoadError(msgsRes.reason);
+    else if (msgsRes.value) setFetchedMessages(msgsRes.value);
+    else threadError ??= INCOMPLETE_RESPONSE;
+    setThreadLoadError(threadError);
+    setLoading(false);
   }, [api, itemId]);
 
   useEffect(() => {
@@ -324,9 +435,11 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     [],
   );
 
+  // The hub's 404 wins over a cached copy, which can outlive a deleted item.
+  const itemMissing = loadFailure?.kind === 'not_found';
   const item = useMemo(
-    () => items.find((i) => i.id === itemId) ?? fetchedItem,
-    [items, itemId, fetchedItem],
+    () => (itemMissing ? null : (items.find((i) => i.id === itemId) ?? fetchedItem)),
+    [items, itemId, itemMissing, fetchedItem],
   );
 
   // Hydrate all approval & decision cards (including decided/expired) for this item thread.
@@ -462,6 +575,10 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
 
   const isReadOnly = Boolean(item?.external_readonly) || caller?.role === 'read_only';
+  // Same rule as the board: no run is offered on items mirrored from elsewhere.
+  const canAssignRun = Boolean(
+    item && !isReadOnly && item.status !== 'merged' && item.status !== 'closed',
+  );
   const isClaimedByMe = Boolean(
     item?.assignee_id &&
       caller?.agent_id &&
@@ -667,11 +784,13 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     async (composedBody: string) => {
       const body = composedBody.trim();
       if (!body || !item || sendingComment) return false;
+      const sentDraft = itemNoteDrafts.get(noteDraftKey);
       setSendingComment(true);
       try {
         const msg = await postMessage(`item:${item.id}`, body, false);
         setFetchedMessages((prev) => [...prev, msg]);
-        setCommentText('');
+        // Text typed after leaving and reopening the item during the send is a new note.
+        setCommentText((prev) => (mountedRef.current || prev === sentDraft ? '' : prev));
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to post note', 'danger');
         return false;
@@ -679,7 +798,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
         setSendingComment(false);
       }
     },
-    [item, postMessage, sendingComment, showToast],
+    [item, noteDraftKey, postMessage, sendingComment, setCommentText, showToast],
   );
 
   const handleCommentOnDiffLine = useCallback(
@@ -704,7 +823,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
       setTimeout(() => composerRef.current?.focus(), 60);
       showToast(`Drafting comment on ${ref}`, 'info');
     },
-    [showToast],
+    [setCommentText, showToast],
   );
 
   const handlePostInlineComment = useCallback(
@@ -1587,10 +1706,43 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
         </View>
       ) : !item ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl }}>
-          <Text style={[typography.headline, { color: colors.textMuted }]}>Work item not found</Text>
+          {loadFailure?.kind === 'error' ? (
+            <LoadErrorNotice
+              title="Couldn’t load this task"
+              message={loadFailure.message}
+              retrying={loading}
+              onRetry={() => void loadItem()}
+            />
+          ) : (
+            <Text style={[typography.headline, { color: colors.textMuted }]}>Work item not found</Text>
+          )}
         </View>
       ) : (
         <>
+          {loadFailure?.kind === 'error' || threadLoadError ? (
+            <View
+              style={{
+                paddingHorizontal: spacing.lg,
+                paddingTop: spacing.md,
+                maxWidth: 820,
+                width: '100%',
+                alignSelf: 'center',
+              }}
+            >
+              <LoadErrorNotice
+                title={
+                  loadFailure?.kind === 'error'
+                    ? 'Couldn’t refresh this task'
+                    : 'Couldn’t load all messages and reviews'
+                }
+                message={
+                  loadFailure?.kind === 'error' ? loadFailure.message : (threadLoadError ?? '')
+                }
+                retrying={loading}
+                onRetry={() => void loadItem()}
+              />
+            </View>
+          ) : null}
           <GestureDetector gesture={verticalScrollGesture}>
             <ScrollView
               ref={scrollRef}
@@ -2021,9 +2173,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 </View>
 
                 {/* Agent Dispatch Quick Action Card */}
-                {caller?.role !== 'read_only' &&
-                item.status !== 'merged' &&
-                item.status !== 'closed' ? (
+                {canAssignRun ? (
                   <View
                     style={{
                       backgroundColor: colors.surface,
@@ -2933,9 +3083,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                 {/* Live & Scoped Agent Sessions + 1-Tap Assign & Run */}
                 {itemRuns.length > 0 ||
                 itemRoutes.length > 0 ||
-                (caller?.role !== 'read_only' &&
-                  item.status !== 'merged' &&
-                  item.status !== 'closed') ? (
+                canAssignRun ? (
                   <View
                     style={{
                       backgroundColor: colors.surface,
@@ -2965,9 +3113,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                               : 'Agent Sessions'}
                         </Text>
                       </View>
-                      {caller?.role !== 'read_only' &&
-                      item.status !== 'merged' &&
-                      item.status !== 'closed' ? (
+                      {canAssignRun ? (
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => setAssignRunOpen(true)}

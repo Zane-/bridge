@@ -264,6 +264,55 @@ fn review_input(
 }
 
 #[tokio::test]
+async fn stored_reviews_remember_whether_github_sync_wrote_them() {
+    let dir = std::env::temp_dir().join(format!("bridge-store-reviews-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("bridge.db");
+    let synced_flags = async |store: &SqliteStore, item_id: &str| {
+        let reviews = store.list_reviews(item_id).await.expect("reviews");
+        let all = store.list_all_reviews().await.expect("all reviews");
+        assert_eq!(reviews, all);
+        reviews
+            .iter()
+            .map(|r| r.from_github_sync)
+            .collect::<Vec<_>>()
+    };
+
+    let store = SqliteStore::open(&path).expect("open store");
+    let item = store
+        .create_item(pr_item("PR", "opus-1", "claude-opus-4-6", 30, "sha-1"))
+        .await
+        .expect("create item");
+    for from_github_sync in [false, true] {
+        let mut input = review_input(&item.id, "neon-1", "sha-1", ReviewVerdict::Approved);
+        input.from_github_sync = from_github_sync;
+        store.submit_review(input).await.expect("review");
+    }
+    assert_eq!(synced_flags(&store, &item.id).await, [false, true]);
+    drop(store);
+
+    // A database from before the column: nothing says where its reviews came from, so none of
+    // them may pass for a review submitted in Bridge.
+    rusqlite::Connection::open(&path)
+        .expect("open raw")
+        .execute_batch("ALTER TABLE reviews DROP COLUMN from_github_sync")
+        .expect("drop column");
+    let store = SqliteStore::open(&path).expect("migrate");
+    assert_eq!(synced_flags(&store, &item.id).await, [true, true]);
+    store
+        .submit_review(review_input(
+            &item.id,
+            "neon-1",
+            "sha-1",
+            ReviewVerdict::Approved,
+        ))
+        .await
+        .expect("review again");
+    assert_eq!(synced_flags(&store, &item.id).await, [true, true, false]);
+    drop(store);
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+#[tokio::test]
 async fn late_review_is_recorded_without_reopening_finished_work() {
     let store = SqliteStore::open_in_memory().expect("open store");
 

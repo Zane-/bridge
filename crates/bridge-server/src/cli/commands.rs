@@ -1,4 +1,4 @@
-//! Non-server CLI subcommands: `mcp-stdio`, `token`, `project`, `sync-github`, `config-snippet`, `doctor`.
+//! Non-server CLI subcommands: `mcp-stdio`, `token`, `project`, `sync-github`, `config-snippet`, `dispatch`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,11 +12,9 @@ use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions, starter_conf
 use bridge_store::SqliteStore;
 
 use crate::cli::{
-    CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_FALLBACK_DISCORD_TOKEN_ENV, ConfigSnippetArgs, DispatchArgs,
-    DoctorArgs, McpStdioArgs, ProjectCmd, SyncGitHubArgs, TokenCmd, default_dispatch_config_path,
-    resolve_db_path, resolve_discord_bot_token, resolve_hub_url, resolve_project_slug,
+    ConfigSnippetArgs, DispatchArgs, McpStdioArgs, ProjectCmd, SyncGitHubArgs, TokenCmd,
+    default_dispatch_config_path, resolve_db_path, resolve_hub_url, resolve_project_slug,
 };
-use crate::hooks::check_gh_available;
 use crate::snippets::build_config_snippets;
 
 pub(super) async fn run_mcp_stdio(args: McpStdioArgs) -> Result<()> {
@@ -201,47 +199,6 @@ pub(super) fn run_config_snippet(args: &ConfigSnippetArgs) {
         println!("{}", snippet.description);
         println!("{}\n", snippet.code);
     }
-}
-
-pub(super) async fn run_doctor(args: DoctorArgs) -> Result<()> {
-    let db_path = resolve_db_path(args.db.as_deref());
-    println!("Bridge Doctor");
-    println!("  database:   {}", db_path.display());
-
-    let store = open_store(&db_path)?;
-    let tokens = store.list_tokens().await?;
-    let active_tokens = tokens.iter().filter(|t| t.revoked_at.is_none()).count();
-    let revoked_tokens = tokens.len().saturating_sub(active_tokens);
-    let projects = store.list_projects().await?;
-
-    println!("  db_status:  ok");
-    println!("  tokens:     {active_tokens} active, {revoked_tokens} revoked");
-    println!("  projects:   {}", projects.len());
-
-    match check_gh_available().await {
-        Some(ver) => println!("  gh_cli:     available ({ver})"),
-        None => println!("  gh_cli:     not found on PATH"),
-    }
-
-    let env_name = args.discord_token_env.trim();
-    match resolve_discord_bot_token(env_name) {
-        Some((resolved_env, _)) => println!("  discord:    {resolved_env}=set (redacted)"),
-        None if env_name == CLI_DEFAULT_DISCORD_TOKEN_ENV => println!(
-            "  discord:    {CLI_DEFAULT_DISCORD_TOKEN_ENV} / {CLI_FALLBACK_DISCORD_TOKEN_ENV}=not set"
-        ),
-        None => println!("  discord:    {env_name}=not set"),
-    }
-
-    if active_tokens == 0 {
-        println!();
-        println!(
-            "Hint: mint an admin token before starting `bridge serve`:\n  \
-             bridge token create --agent alice --role admin --name local-admin --db {}",
-            db_path.display()
-        );
-    }
-
-    Ok(())
 }
 
 pub(super) async fn run_dispatch(args: DispatchArgs) -> Result<()> {

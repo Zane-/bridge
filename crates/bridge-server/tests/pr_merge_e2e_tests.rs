@@ -468,6 +468,65 @@ async fn auto_merge_is_admin_opt_in_and_requires_cross_model_approval_at_head() 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_verdict_synced_from_github_never_authorizes_an_auto_merge() -> Result<()> {
+    let open_prs = gh_ok(
+        json!([{
+            "number": 7, "title": "Feature PR", "headRefName": "bridge/opus-mac/feature",
+            "headRefOid": SHA, "isDraft": false, "body": "Author: Claude Opus",
+            "comments": [{
+                "author": {"login": "zane"},
+                "authorAssociation": "OWNER",
+                "body": format!("CROSS-REVIEW: APPROVED (reviewer: neon-mac, head: {SHA})\n\nOk."),
+                "url": "https://github.com/acme/penny/pull/7#issuecomment-1"
+            }]
+        }])
+        .to_string(),
+    );
+    let srv = TestServer::spawn(
+        AuthConfig::default(),
+        vec![open_prs, pr_view(SHA), pr_view(SHA), gh_ok(String::new())],
+    )
+    .await?;
+    let (_, admin) = srv.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus) = srv.mint_token("opus-mac", AgentRole::Agent).await?;
+    srv.seed_penny_project(&admin).await?;
+    let opus_sid = srv.mcp_initialize(&opus).await?;
+    let on = srv
+        .patch_json(
+            "/api/dispatch/projects/penny",
+            Some(&admin),
+            json!({ "auto_merge": true }),
+        )
+        .await?;
+    assert_eq!(on.status(), StatusCode::OK);
+    let synced = srv
+        .post_expect_json(
+            "/api/github/sync",
+            Some(&admin),
+            json!({ "project_slug": "penny" }),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(synced["reviews_imported"], 1);
+
+    let (err, body) = call(
+        &srv,
+        &opus,
+        &opus_sid,
+        "bridge_pr_merge",
+        json!({ "project_slug": "penny", "pr_number": 7, "head_sha": SHA }),
+    )
+    .await?;
+    assert!(err, "a synced approval must not auto-merge: {body}");
+    assert!(
+        body.to_string().contains("no cross-model approval"),
+        "refused for the approval: {body}"
+    );
+    assert_eq!(srv.gh_runner.calls().len(), 1, "only the sync reached gh");
+    Ok(())
+}
+
 /// A server with auto-merge on and PR #7 approved cross-model, whose item's parent is a goal task.
 struct GoalPr {
     srv: TestServer,

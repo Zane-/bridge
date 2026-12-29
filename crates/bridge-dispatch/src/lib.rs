@@ -10,6 +10,7 @@ pub mod driver;
 pub mod hub_client;
 pub mod models;
 pub mod prompt;
+mod retry;
 pub mod router;
 mod run_live;
 pub mod run_stream;

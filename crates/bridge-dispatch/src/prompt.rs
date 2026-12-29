@@ -61,6 +61,17 @@ pub struct TurnPromptInput<'a> {
     pub collaborator: bool,
 }
 
+/// `prompt` for another attempt at a turn whose last one `ended` ("timed out", "failed").
+#[must_use]
+pub(crate) fn retry_prompt(prompt: &str, ended: &str) -> String {
+    format!(
+        "{prompt}\n[RETRY]\n\
+         An earlier attempt at this turn {ended} before you posted anything. Files it changed are \
+         still in the working directory, and other actions it took may have gone through, so check \
+         before you repeat any.\n"
+    )
+}
+
 fn write_lead_triage(out: &mut String, roster: &[String]) {
     let _ = writeln!(out);
     let _ = writeln!(out, "[LEAD TRIAGE]");

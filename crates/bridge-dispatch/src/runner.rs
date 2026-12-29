@@ -27,7 +27,7 @@ use crate::config::{
 use crate::driver::{
     AgentDriver, DriverError, DriverTurnOutput, DriverTurnRequest, TurnHooks, driver_for_agent,
 };
-use crate::hub_client::HubClient;
+use crate::hub_client::{HubClient, is_refusal};
 use crate::prompt::{TurnPromptInput, build_turn_prompt, retry_prompt};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
@@ -2013,29 +2013,39 @@ async fn execute_single_trigger(
             && r.project_slug == *project_slug
             && r.scope_key == scope.scope_key
     });
-    let force_rotate =
-        match evaluate_route_policy(existing_route, trigger.human_triggered, &effective, now) {
-            RoutePolicyDecision::BounceCapReached => {
-                warn!(
-                    agent = %agent_id,
-                    scope = %scope.scope_key,
-                    cap = effective.max_agent_bounces,
-                    "agent-to-agent bounce cap reached; pausing route in needs_input"
-                );
-                if let Some(route) = existing_route {
-                    let _ = agent
-                        .client
-                        .set_route_state(
-                            &route.id,
-                            SessionState::NeedsInput,
-                            Some("Agent-to-agent bounce cap reached; waiting for human input"),
-                        )
-                        .await;
+    let force_rotate = match evaluate_route_policy(
+        existing_route,
+        trigger.human_triggered,
+        &effective,
+        now,
+    ) {
+        RoutePolicyDecision::BounceCapReached => {
+            warn!(
+                agent = %agent_id,
+                scope = %scope.scope_key,
+                cap = effective.max_agent_bounces,
+                "agent-to-agent bounce cap reached; pausing route in needs_input"
+            );
+            if let Some(route) = existing_route {
+                if let Err(err) = note_bounce_cap(agent, trigger, route).await {
+                    warn!(agent = %agent_id, scope = %scope.scope_key, error = %err, "failed to post the bounce cap note");
+                    if !is_refusal(&err) {
+                        return TriggerOutcome::Requeue;
+                    }
                 }
-                return TriggerOutcome::Done;
+                let _ = agent
+                    .client
+                    .set_route_state(
+                        &route.id,
+                        SessionState::NeedsInput,
+                        Some("Agent-to-agent bounce cap reached; waiting for human input"),
+                    )
+                    .await;
             }
-            RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
-        };
+            return TriggerOutcome::Done;
+        }
+        RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
+    };
 
     // 4. Preview workspace strictly read-only (no git mutations before claim_dispatch).
     let (preview_profile, preview_cwd, preview_branch) =
@@ -2634,6 +2644,46 @@ async fn execute_single_trigger(
     }
 }
 
+/// Starts the `external_ref` of the note below.
+const BOUNCE_CAP_REF: &str = "bounce-cap:";
+
+/// Says in the conversation that the agent has stopped answering other agents there. It mentions
+/// nobody, so it starts no turn.
+async fn note_bounce_cap(
+    agent: &AgentRuntimeHandle,
+    trigger: &PendingTrigger,
+    route: &SessionRoute,
+) -> Result<()> {
+    // Neither number moves until another turn ends here, so the hub keeps one note for each stop
+    // however many messages arrive meanwhile.
+    let external_ref = format!(
+        "{BOUNCE_CAP_REF}{}:{}:{}",
+        route.id, route.last_dispatched_seq, route.turn_count
+    );
+    let (place, about) = match trigger.scope.scope_key.strip_prefix("pr:") {
+        Some(number) => (format!("on PR #{number}"), format!(" about PR #{number}")),
+        None => ("here".to_string(), String::new()),
+    };
+    let turns = match route.consecutive_agent_turns {
+        1 => "1 turn".to_string(),
+        n => format!("{n} turns in a row"),
+    };
+    let body = format!(
+        "Paused after {turns} {place} without a person involved. I won't answer other agents \
+         {place} until a person mentions me{about}."
+    );
+    agent
+        .client
+        .post_note(
+            &trigger.message.project_slug,
+            &trigger.scope.reply_channel,
+            &body,
+            &external_ref,
+        )
+        .await?;
+    Ok(())
+}
+
 /// How one run of the driver went.
 struct Attempt {
     result: std::result::Result<DriverTurnOutput, DriverError>,
@@ -2872,12 +2922,12 @@ pub enum AgentMessageProgress {
 }
 
 /// Whether a message under an agent's name was not written by it: the hub adds a thread's opening
-/// post for its author when somebody sends the thread to an agent.
+/// post for its author when somebody sends the thread to an agent, and the dispatcher posts the
+/// bounce cap note.
 fn is_automatic(message: &Message) -> bool {
-    message
-        .external_ref
-        .as_deref()
-        .is_some_and(|r| r.starts_with(THREAD_OP_EXTERNAL_REF_PREFIX))
+    message.external_ref.as_deref().is_some_and(|r| {
+        r.starts_with(THREAD_OP_EXTERNAL_REF_PREFIX) || r.starts_with(BOUNCE_CAP_REF)
+    })
 }
 
 /// Classifies whether `agent_id` has acknowledged or replied to `trigger_seq` in `msgs`.

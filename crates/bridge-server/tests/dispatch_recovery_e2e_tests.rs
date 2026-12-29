@@ -893,3 +893,87 @@ async fn a_hub_that_is_still_starting_does_not_lose_a_cut_off_turn() -> Result<(
     assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     Ok(())
 }
+
+#[tokio::test]
+async fn one_note_says_that_the_bounce_cap_stopped_a_conversation() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED; 5]).await?;
+    // The other agent is one this dispatcher runs too, so a note that woke it would show.
+    let other = "sonnet-mac";
+    let (_, other_token) = rig.server.mint_token(other, AgentRole::Agent).await?;
+    let mut config = rig.config();
+    let mut second = config.agents[0].clone();
+    second.agent_id = other.to_string();
+    config.agents.push(second);
+    let runner = |config: DispatchConfig| -> Result<DispatcherRunner> {
+        Ok(DispatcherRunner::with_tokens_and_drivers(
+            config,
+            &rig.admin_token,
+            &BTreeMap::from([
+                (AGENT.to_string(), rig.agent_token.clone()),
+                (other.to_string(), other_token.clone()),
+            ]),
+            &BTreeMap::new(),
+            false,
+        )?
+        .with_worktree_root(rig.dir.join("worktrees")))
+    };
+    let notes = async || -> Result<Vec<Message>> {
+        Ok(rig
+            .server
+            .store
+            .read_messages(bridge_core::ReadMessagesFilter {
+                channel: Some("general".to_string()),
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .filter(|m| m.body.starts_with("Paused after 1 turn here"))
+            .collect())
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(1500));
+    let bounce = || rig.post("general", other, AgentRole::Agent, "@opus-mac your turn");
+
+    // The cap is one turn. A cut link on the way must not lose the note.
+    let link = Link::open(rig.server.addr).await?;
+    config.hub_url = link.url.clone();
+    let live = Rig::start(runner(config.clone())?);
+    bounce().await?;
+    rig.ended(1).await?;
+    assert_eq!(notes().await?.len(), 0);
+    link.blocked.send_replace(Some(("POST /api/messages ", "")));
+    bounce().await?;
+    settle().await;
+    assert_eq!(notes().await?.len(), 0);
+    link.blocked.send_replace(None);
+    // A dispatcher catches up every three seconds.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for _ in 0..3 {
+        bounce().await?;
+        settle().await;
+    }
+    live.stop().await?;
+    let live = Rig::start_from(runner(config)?, None);
+    settle().await;
+    bounce().await?;
+    settle().await;
+    let posted = notes().await?;
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].author_id, AGENT);
+    assert_eq!(posted[0].mentions, Vec::<String>::new());
+    assert_eq!(rig.runs().await?.len(), 1, "the note started a turn");
+    assert_eq!(rig.route().await?.state, SessionState::NeedsInput);
+
+    // A person sets it going again, and the next stop gets its own note.
+    rig.ask().await?;
+    rig.ended(2).await?;
+    bounce().await?;
+    rig.ended(3).await?;
+    bounce().await?;
+    settle().await;
+    bounce().await?;
+    settle().await;
+    live.stop().await?;
+    assert_eq!(notes().await?.len(), 2);
+    assert_eq!(rig.runs().await?.len(), 3);
+    Ok(())
+}

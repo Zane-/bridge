@@ -162,6 +162,11 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/goals/{id}/checkins", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/checkin", OwnerOnly),
 
+    // Task file sync. It runs a command on the hub machine, and its errors quote the output.
+    (Method::GET, "/api/projects/{slug}/task-sync", OwnerOnly),
+    (Method::POST, "/api/projects/{slug}/task-sync", OwnerOnly),
+    (Method::POST, "/api/projects/{slug}/task-sync/reset", OwnerOnly),
+
     // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
     // unsandboxed. Autopilots start agents, which is delegation.
     (Method::GET, "/api/verifications", MemberProjects(Viewer)),

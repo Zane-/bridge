@@ -41,7 +41,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound for the git plumbing commands (fetch/worktree) run around a job.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Host environment variables passed through to suites (everything else is cleared).
-const PASSTHROUGH_ENV: [&str; 8] = [
+pub(crate) const PASSTHROUGH_ENV: [&str; 8] = [
     "PATH",
     "HOME",
     "USER",
@@ -286,7 +286,11 @@ async fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-async fn prepare_worktree(repo: &Path, sha: &str, worktree: &Path) -> Result<(), String> {
+pub(crate) async fn prepare_worktree(
+    repo: &Path,
+    sha: &str,
+    worktree: &Path,
+) -> Result<(), String> {
     let commit = format!("{sha}^{{commit}}");
     if git(repo, &["cat-file", "-e", &commit]).await.is_err() {
         git(repo, &["fetch", "--no-tags", "--quiet", "origin", sha])
@@ -307,7 +311,7 @@ async fn prepare_worktree(repo: &Path, sha: &str, worktree: &Path) -> Result<(),
     .map_err(|err| format!("could not create verification worktree: {err}"))
 }
 
-async fn cleanup_worktree(repo: &Path, worktree: &Path) {
+pub(crate) async fn cleanup_worktree(repo: &Path, worktree: &Path) {
     let path = worktree.to_string_lossy();
     if let Err(err) = git(repo, &["worktree", "remove", "--force", path.as_ref()]).await {
         warn!(path = %path, error = %err, "failed to remove verification worktree");
@@ -614,7 +618,7 @@ fn base_env() -> Vec<(String, String)> {
 }
 
 /// Kills the suite's whole process group (it was spawned as its own group leader).
-async fn kill_group(pid: Option<u32>) {
+pub(crate) async fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
         let _ = Command::new("kill")

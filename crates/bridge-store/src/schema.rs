@@ -374,7 +374,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     updated_by TEXT,
     auto_merge INTEGER,
     verify_suites_json TEXT,
-    model_overrides_json TEXT
+    model_overrides_json TEXT,
+    task_sync_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS work_queue_shift (
@@ -1001,6 +1002,13 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
                 &err,
             )
         })?;
+    }
+    if !columns.contains("task_sync_json") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN task_sync_json TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.task_sync_json", &err))?;
     }
     Ok(())
 }

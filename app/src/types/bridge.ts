@@ -728,6 +728,7 @@ export interface ProjectDispatchSettings {
   lead_agent?: string | null;
   auto_merge?: boolean | null;
   verify_suites?: VerifySuite[] | null;
+  task_sync?: TaskSyncConfig | null;
   model_overrides?: Record<string, AgentPhaseModelOverrides> | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
@@ -744,9 +745,42 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'lead_agent'
     | 'auto_merge'
     | 'verify_suites'
+    | 'task_sync'
     | 'model_overrides'
   >
 >;
+
+/** The owner-set command that prints a project's task files as JSON. */
+export interface TaskSyncConfig {
+  command: string[];
+  timeout_secs?: number | null;
+  env?: Record<string, string>;
+}
+
+export interface TaskSyncReport {
+  commit: string;
+  created: number;
+  updated: number;
+  unchanged: number;
+  milestones_created: number;
+  milestones_updated: number;
+  not_created: number;
+  missing: string[];
+  dropped_blockers: { task: string; blocker: string }[];
+}
+
+export interface TaskSyncStatus {
+  configured: boolean;
+  running: boolean;
+  state?: {
+    project_slug: string;
+    commit?: string | null;
+    synced_at?: string | null;
+    report?: TaskSyncReport | null;
+    last_error?: string | null;
+    last_error_at?: string | null;
+  } | null;
+}
 
 export interface SessionRoute {
   id: string;

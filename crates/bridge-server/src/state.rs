@@ -15,6 +15,7 @@ use crate::auth::AuthConfig;
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::push::PushService;
+use crate::task_sync::TaskSyncRunner;
 
 /// Shared state cloned across all REST, SSE, and auth middleware handlers.
 #[derive(Clone)]
@@ -39,6 +40,8 @@ pub struct AppState {
     pub github_diffs: Arc<GithubDiffCache>,
     /// Asks the work queue worker to run now instead of at its next tick.
     pub work_queue_wake: Arc<Notify>,
+    /// Task file syncs under way.
+    pub task_sync: Arc<TaskSyncRunner>,
 }
 
 #[derive(Debug, Default)]
@@ -225,6 +228,7 @@ impl AppState {
             dispatch_baseline: DispatchBaseline::default(),
             github_diffs: Arc::default(),
             work_queue_wake: Arc::default(),
+            task_sync: Arc::default(),
         }
     }
 

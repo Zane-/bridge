@@ -799,6 +799,7 @@ async fn a_collaborator_does_not_see_the_owners_verification_settings() -> Resul
             "command": ["cargo", "test"],
             "env": { "DEPLOY_KEY": "owner-only-value" },
         }],
+        "task_sync": { "command": ["export"], "env": { "TRACKER_KEY": "owner-only-value" } },
         "model_overrides": {
             "opus-mac": { "default": { "model": "owner-model" } },
             AGENT: { "default": { "model": "sams-model" } },
@@ -815,7 +816,13 @@ async fn a_collaborator_does_not_see_the_owners_verification_settings() -> Resul
         .await?;
     let settings = &status["project_settings"][0];
     assert_eq!(settings["project_slug"], "penny", "{status}");
-    for field in ["auto_merge", "verify_suites", "updated_at", "updated_by"] {
+    for field in [
+        "auto_merge",
+        "verify_suites",
+        "task_sync",
+        "updated_at",
+        "updated_by",
+    ] {
         assert_eq!(settings[field], Value::Null, "{field}");
     }
     assert_eq!(

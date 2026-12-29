@@ -876,6 +876,9 @@ pub struct ProjectDispatchSettingsPatch {
     /// Hub verification suites (`null` clears them).
     #[serde(default, deserialize_with = "tri_state")]
     pub verify_suites: Option<Option<Vec<crate::verify::VerifySuite>>>,
+    /// Task file export command (`null` turns the sync off).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub task_sync: Option<Option<crate::task_sync::TaskSyncConfig>>,
     /// Per-agent, per-phase model and effort overrides (`null` clears all overrides).
     #[serde(default, deserialize_with = "tri_state")]
     pub model_overrides:
@@ -906,6 +909,9 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.verify_suites {
             current.verify_suites = v;
+        }
+        if let Some(v) = self.task_sync {
+            current.task_sync = v;
         }
         if let Some(v) = self.model_overrides {
             current.model_overrides = v;
@@ -1677,6 +1683,15 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<Option<crate::task_sync::TaskSyncState>> {
         let _ = project_slug;
         Ok(None)
+    }
+
+    /// Forgets the last synced commit, so the next export is accepted whatever it descends from.
+    /// For an admin, after the default branch's history was rewritten.
+    async fn reset_task_sync_commit(&self, project_slug: &str) -> BridgeResult<()> {
+        let _ = project_slug;
+        Err(crate::BridgeError::Storage(
+            "reset_task_sync_commit is not implemented for this store".to_string(),
+        ))
     }
 
     /// Records why a task sync failed, keeping what the last successful one recorded.

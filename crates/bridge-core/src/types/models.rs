@@ -95,6 +95,10 @@ pub struct ProjectDispatchSettings {
     /// admin-only REST settings endpoint; never read from the commit under test.
     #[serde(default)]
     pub verify_suites: Option<Vec<crate::verify::VerifySuite>>,
+    /// Command that exports the project's task files (see [`crate::task_sync`]). Set only through
+    /// the admin-only REST settings endpoint. `None` means the project isn't synced.
+    #[serde(default)]
+    pub task_sync: Option<crate::task_sync::TaskSyncConfig>,
     /// Per-agent, per-phase model and effort overrides (`agent_id` -> `{ default, plan, implement, review }`).
     #[serde(default)]
     pub model_overrides: Option<BTreeMap<String, AgentPhaseModelOverrides>>,

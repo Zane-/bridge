@@ -1589,7 +1589,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                   >
                     <Icon name="lock" size={14} color={colors.textMuted} />
                     <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
-                      Mirrored read-only task from external git tracker. Edit it in its source repo rather than in Bridge.
+                      Mirrored read-only task from the project&apos;s repository. Edit its task file there rather than in Bridge.
                     </Text>
                   </View>
                 ) : null}

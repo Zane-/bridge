@@ -137,7 +137,6 @@ pub(crate) fn list_handouts(
 /// Whether the task is one an agent can be handed right now.
 fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     if item.status != ItemStatus::Ready
-        || item.external_readonly
         || item.pr_number.is_some()
         || !matches!(item.kind, ItemKind::Task | ItemKind::Bug)
     {
@@ -148,6 +147,10 @@ fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
             Some(expires_at) if is_expired(expires_at, now_utc())? => {}
             _ => return Ok(false),
         }
+    }
+    // A mirrored item's status is only worth acting on while something keeps it current.
+    if item.external_readonly && !is_synced_project(conn, &item.project_slug)? {
+        return Ok(false);
     }
     if !all_blockers_resolved(conn, item)? {
         return Ok(false);
@@ -168,6 +171,17 @@ fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     Ok(true)
 }
 
+/// Whether the project's tasks are synced from its task files.
+fn is_synced_project(conn: &Connection, project_slug: &str) -> BridgeResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dispatch_project_settings
+                       WHERE project_slug = ?1 AND task_sync_json IS NOT NULL)",
+        params![project_slug],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("check task sync setting", &err))
+}
+
 /// Whether the shift has already offered this task as often as it may.
 fn already_offered(conn: &Connection, shift_id: &str, item_id: &str) -> BridgeResult<bool> {
     conn.query_row(
@@ -181,11 +195,17 @@ fn already_offered(conn: &Connection, shift_id: &str, item_id: &str) -> BridgeRe
 }
 
 fn handout_body(agent: &str, item: &WorkItem, stop_at: &str) -> String {
+    let synced = if item.external_readonly {
+        "\nThis task is synced from the repository's task files, so change its status there, in \
+         your pull request."
+    } else {
+        ""
+    };
     format!(
         "@{agent} [Work queue] {title}\nItem: {id} · Priority: {priority} · Shift ends: {stop_at}\n\
          This task is claimed for you; check it still is before you start. Do the work on your own \
          branch, open a pull request and report here. If you cannot do it, release the claim and \
-         say why.",
+         say why.{synced}",
         title = defang_mentions(&item.title),
         id = item.id,
         priority = item.priority.as_str(),
@@ -219,7 +239,11 @@ pub(crate) fn hand_out(
         return Ok(None);
     }
 
-    item.status = ItemStatus::InProgress;
+    // A mirrored item's status is the task file's, as for a claim. The lease alone holds it, so
+    // releasing it or letting it run out leaves the task free again.
+    if !item.external_readonly {
+        item.status = ItemStatus::InProgress;
+    }
     item.assignee_id = Some(agent.clone());
     item.claimed_at = Some(now_str.clone());
     item.lease_expires_at = Some(rfc3339_after_secs_from(now, input.lease_secs)?);
@@ -320,9 +344,11 @@ pub(crate) fn close_handout(
         let changed = tx
             .execute(
                 "UPDATE work_items
-                 SET status = 'ready', assignee_id = NULL, claimed_at = NULL,
-                     lease_expires_at = NULL, lease_note = NULL, updated_at = ?1
-                 WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE AND status = 'in_progress'
+                 SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
+                     assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+                     lease_note = NULL, updated_at = ?1
+                 WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE
+                   AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
                    AND pr_number IS NULL
                    AND NOT EXISTS (SELECT 1 FROM pr_task_refs WHERE item_id = ?2)
                    AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?2

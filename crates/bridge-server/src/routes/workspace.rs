@@ -22,6 +22,7 @@ use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
 use crate::review_summary::ReviewSummary;
+use crate::routes::dispatch::hide_admin_settings;
 use crate::routes::telemetry::{
     TelemetrySignals, compute_agent_telemetry_with_loaded, load_signals,
 };
@@ -242,7 +243,7 @@ async fn load_bootstrap_dispatch(
         "routes": routes,
         "waiters": signals.waiters,
         "agent_settings": agent_settings,
-        "project_settings": project_settings,
+        "project_settings": hide_admin_settings(caller, project_settings),
         "active_runs": active_runs,
         "recent_runs": recent_runs,
     }))

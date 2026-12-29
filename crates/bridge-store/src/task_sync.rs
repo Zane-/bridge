@@ -91,6 +91,16 @@ pub(crate) fn record_error(
     Ok(())
 }
 
+pub(crate) fn reset_commit(conn: &Connection, project_slug: &str) -> BridgeResult<()> {
+    let project_slug = require_non_empty("project_slug", project_slug)?;
+    conn.execute(
+        "UPDATE task_sync_state SET commit_sha = NULL WHERE project_slug = ?1",
+        params![project_slug],
+    )
+    .map_err(|err| map_sqlite_err("reset task sync commit", &err))?;
+    Ok(())
+}
+
 fn save_state(
     tx: &Connection,
     project_slug: &str,

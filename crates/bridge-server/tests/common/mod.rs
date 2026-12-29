@@ -93,6 +93,8 @@ pub struct TestServer {
     pub client: Client,
     pub gh_runner: Arc<FakeCommandRunner>,
     pub dispatch_baseline: DispatchBaseline,
+    /// The served router's state, for driving background workers by hand.
+    pub state: AppState,
     handle: JoinHandle<()>,
 }
 
@@ -127,7 +129,7 @@ impl TestServer {
 
         let state = AppState::new(Arc::clone(&store), hooks, auth, bridges, base_url.clone());
         let dispatch_baseline = state.dispatch_baseline.clone();
-        let router = build_router(state);
+        let router = build_router(state.clone());
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
@@ -140,6 +142,7 @@ impl TestServer {
             client,
             gh_runner,
             dispatch_baseline,
+            state,
             handle,
         })
     }

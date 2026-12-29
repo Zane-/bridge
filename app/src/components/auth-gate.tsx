@@ -31,7 +31,7 @@ function signInErrorText(err: unknown): string {
     return err.message;
   }
   const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
-  return `Could not reach the hub. Check that it is running and that you are on its network, then try again.${detail}`;
+  return `Could not finish signing in. Check that the hub is running and that you are on its network, then try again.${detail}`;
 }
 
 export function AuthGate() {

@@ -117,7 +117,9 @@ export const ApprovalCard = React.memo(function ApprovalCard({
   const draftKey = approvalDraftKey(caller?.agent_id, approval.id);
   const getDraft = useCallback(() => readApprovalDraft(draftKey), [draftKey]);
   const draft = useSyncExternalStore(subscribeApprovalDrafts, getDraft, getDraft);
-  const { note, detailsExpanded, selectedLabels, otherSelected, otherText } = draft;
+  const { note, selectedLabels, otherSelected, otherText } = draft;
+  // Remembered for a remount, but kept here too so details stay open once the request closes.
+  const [detailsExpanded, setDetailsExpanded] = useState(() => draft.detailsExpanded);
   const setNote = (value: string) => updateApprovalDraft(draftKey, () => ({ note: value }));
   const setOtherText = (value: string) =>
     updateApprovalDraft(draftKey, () => ({ otherText: value }));
@@ -318,9 +320,11 @@ export const ApprovalCard = React.memo(function ApprovalCard({
           {detailsNeedExpansion ? (
             <Pressable
               accessibilityRole="button"
-              onPress={() =>
-                updateApprovalDraft(draftKey, (prev) => ({ detailsExpanded: !prev.detailsExpanded }))
-              }
+              onPress={() => {
+                const next = !detailsExpanded;
+                setDetailsExpanded(next);
+                if (isPending) updateApprovalDraft(draftKey, () => ({ detailsExpanded: next }));
+              }}
               style={{
                 alignSelf: 'flex-start',
                 paddingHorizontal: spacing.sm,

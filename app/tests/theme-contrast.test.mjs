@@ -18,9 +18,8 @@ function rgba(color) {
   return color.match(/[\d.]+/g).map(Number);
 }
 
-function blend(top, base) {
+function blend(top, under) {
   const [r, g, b, a] = rgba(top);
-  const under = rgba(base);
   return [r, g, b].map((channel, i) => channel * a + under[i] * (1 - a));
 }
 
@@ -40,12 +39,18 @@ function ratio(a, b) {
 for (const token of TEXT) {
   test(`light ${token} is readable on every surface and tint`, () => {
     for (const surface of SURFACES) {
-      for (const tint of TINTS) {
-        const base = lightPalette[surface];
-        const background = tint ? blend(lightPalette[tint], base) : rgba(base).slice(0, 3);
-        const value = ratio(rgba(lightPalette[token]).slice(0, 3), background);
-        const where = tint ? `${tint} over ${surface}` : surface;
-        assert.ok(value >= MIN_RATIO, `${token} on ${where} is ${value.toFixed(2)}:1`);
+      // A row can be tinted, and a badge or chip inside it tinted again.
+      for (const outer of TINTS) {
+        for (const inner of TINTS) {
+          const layers = [outer, inner].filter(Boolean);
+          const background = layers.reduce(
+            (base, tint) => blend(lightPalette[tint], base),
+            rgba(lightPalette[surface]).slice(0, 3),
+          );
+          const value = ratio(rgba(lightPalette[token]).slice(0, 3), background);
+          const where = [surface, ...layers].join(' + ');
+          assert.ok(value >= MIN_RATIO, `${token} on ${where} is ${value.toFixed(2)}:1`);
+        }
       }
     }
   });

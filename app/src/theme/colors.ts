@@ -87,10 +87,11 @@ export const lightPalette: BridgePalette = {
   borderSubtle: 'rgba(15, 23, 42, 0.09)',
   text: '#0f172a',
   textSecondary: '#334155',
-  // Text and status colors read at 4.5:1 or better on every light surface, including tinted ones.
+  // Text and status colors read at 4.5:1 or better on every light surface, on any tint, and on a
+  // tint inside another tint (a badge in a highlighted row).
   // app/tests/theme-contrast.test.mjs checks this.
-  textMuted: '#526077',
-  accent: '#0369a1',
+  textMuted: '#4b5a70',
+  accent: '#075985',
   accentSoft: 'rgba(2, 132, 199, 0.10)',
   accentBorder: 'rgba(2, 132, 199, 0.30)',
   onAccent: '#ffffff',
@@ -100,7 +101,7 @@ export const lightPalette: BridgePalette = {
   warning: '#92400e',
   warningSoft: 'rgba(217, 119, 6, 0.12)',
   warningBorder: 'rgba(217, 119, 6, 0.30)',
-  danger: '#be123c',
+  danger: '#9f1239',
   dangerSoft: 'rgba(225, 29, 72, 0.10)',
   dangerBorder: 'rgba(225, 29, 72, 0.28)',
   neutralSoft: 'rgba(15, 23, 42, 0.05)',

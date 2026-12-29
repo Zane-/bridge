@@ -992,7 +992,7 @@ export function NowScreen() {
                   <Text style={[typography.subhead, { color: colors.textSecondary }]}>
                     New messages will not start agents in any project until you resume. Work already
                     running keeps going, and messages sent while paused are picked up when you
-                    resume.
+                    resume. Autopilots due while paused are skipped, and auto-merge waits.
                   </Text>
                   <View
                     style={{

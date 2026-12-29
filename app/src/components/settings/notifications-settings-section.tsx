@@ -139,7 +139,7 @@ export function NotificationsSettingsSection() {
 
   const apnsEnvSnippet = [
     '# Place your Apple APNs .p8 key at ~/.local/share/bridge/apns.p8',
-    'BRIDGE_APNS_KEY_PATH=/Users/zane/.local/share/bridge/apns.p8',
+    'BRIDGE_APNS_KEY_PATH=/Users/<YOUR_USER>/.local/share/bridge/apns.p8',
     'BRIDGE_APNS_KEY_ID=<YOUR_10_CHAR_KEY_ID>',
     'BRIDGE_APNS_TEAM_ID=5JJEQPGEML',
   ].join('\n');

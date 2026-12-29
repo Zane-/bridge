@@ -31,15 +31,18 @@ import {
   useComposerBubbleMenu,
 } from '@/components/composer-bubble-menu';
 import { Icon, type IconName } from '@/components/icon';
-import { WebRichInput, type WebRichInputHandle } from '@/components/web-rich-input';
+import {
+  isTouchWeb,
+  WebRichInput,
+  type WebRichInputHandle,
+} from '@/components/web-rich-input';
+import { composerDrafts } from '@/lib/composer-drafts';
 import { classifyModel, formatBytes } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
-import { draftStorage } from '@/lib/prefs-storage';
 import {
   type ComposerDraft,
   composerDraftKey,
   type ComposerTurnMode,
-  createDraftStore,
   type PendingAttachment,
   type ReplyContext,
 } from '@/lib/prefs-storage-drafts';
@@ -60,8 +63,6 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
 export type { ComposerTurnMode, ReplyContext };
-
-const composerDrafts = createDraftStore(draftStorage);
 
 /**
  * The saved draft for `channel`. `update` stays bound to the channel it was created for, so an
@@ -87,15 +88,6 @@ export function useComposerDraft(channel: string): {
     [draftKey],
   );
   return { draftKey, draft, updateDraft };
-}
-
-/** Phones and tablets, whose on-screen keyboards have no Shift+Return for a newline. */
-function isTouchWeb(): boolean {
-  return (
-    Platform.OS === 'web' &&
-    typeof window !== 'undefined' &&
-    Boolean(window.matchMedia?.('(pointer: coarse)').matches)
-  );
 }
 
 const COMPOSER_TURN_MODES: {
@@ -436,6 +428,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const focusComposer = useCallback(() => {
       if (Platform.OS === 'web') {
         webInputRef.current?.focus();
+        // Focusing a contenteditable from code puts the caret at its start.
+        const { start, end } = selectionRef.current;
+        webInputRef.current?.setSelection(start, end);
       } else {
         inputRef.current?.focus();
       }

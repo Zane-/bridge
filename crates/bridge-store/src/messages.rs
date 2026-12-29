@@ -133,7 +133,7 @@ fn attach_reads(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()>
     Ok(())
 }
 
-fn fetch_message_by_external_ref(
+pub(crate) fn fetch_message_by_external_ref(
     conn: &Connection,
     external_ref: &str,
 ) -> BridgeResult<Option<Message>> {

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun, CreateItem,
+    AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun, CreateItem, CreateToken,
     DispatchRunState, MemberRole, Message, MessageSource, NotificationPreferences,
     PermissionProfile, PostMessage, ReadMessagesFilter, ReviewVerdict, SessionState, SubmitReview,
     UpsertProject,
@@ -571,5 +571,136 @@ async fn a_dispatcher_that_dies_mid_turn_is_one_incident() -> Result<()> {
     assert_eq!(watch.check(&server, 55).await?, 0);
     let posted = alerts(&server, "penny").await?;
     assert!(posted[0].body.contains("dispatcher seems to have stopped"));
+    Ok(())
+}
+
+/// Adds a member of `penny` who posts as `sam` and owns the agent `sam-bot`; returns their ID.
+async fn add_sam(server: &TestServer) -> Result<String> {
+    let member = server.store.create_member("sam").await?;
+    for agent_id in ["sam", "sam-bot"] {
+        let token = CreateToken {
+            name: agent_id.to_string(),
+            agent_id: agent_id.to_string(),
+            role: AgentRole::Agent,
+            model: None,
+        };
+        server.store.create_member_token(&member.id, token).await?;
+    }
+    server
+        .store
+        .set_project_membership(&member.id, "penny", MemberRole::Contributor)
+        .await?;
+    Ok(member.id)
+}
+
+fn message_from(author: &str, body: &str, mention: &str, source: MessageSource) -> PostMessage {
+    PostMessage {
+        project_slug: "penny".to_string(),
+        channel: "general".to_string(),
+        author_id: author.to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Agent),
+        body: body.to_string(),
+        mentions: vec![mention.to_string()],
+        source,
+        external_ref: None,
+    }
+}
+
+#[tokio::test]
+async fn work_passed_on_for_a_member_at_their_limit_is_only_waiting() -> Result<()> {
+    let server = server_with(&["penny", "private"]).await?;
+    let sam = add_sam(&server).await?;
+    server
+        .store
+        .set_member_daily_turn_limit(&sam, Some(1))
+        .await?;
+    let ask = message_from("sam", "@opus-mac go", "opus-mac", MessageSource::Web);
+    let ask = server.store.post_message(ask).await?.seq;
+    let run = start(&server, "opus-mac", ask).await?;
+    let relayed = message_from(
+        "opus-mac",
+        "@fable-mac go",
+        "fable-mac",
+        MessageSource::Dispatched,
+    );
+    server.store.post_session_message(relayed, &run).await?;
+    finish(&server, run, None).await?;
+    server.store.set_dispatch_cursor(ask).await?;
+
+    let mut watch = Watch::default();
+    let now = Timestamp::now();
+    if now.to_string()[..10] == now.checked_add(30.minutes())?.to_string()[..10] {
+        watch.check(&server, 25).await?;
+        assert_eq!(watch.check(&server, 30).await?, 0);
+    }
+    // The limit starts over the next day, so by then it no longer explains the wait.
+    watch.check(&server, 25 * 60).await?;
+    assert_eq!(watch.check(&server, 25 * 60 + 5).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_members_working_agent_does_not_hide_a_stopped_dispatcher() -> Result<()> {
+    let server = server_with(&["penny", "private"]).await?;
+    add_sam(&server).await?;
+    server.store.set_dispatch_cursor(0).await?;
+    say(&server, "@opus-mac go", &["opus-mac"]).await?;
+    start(&server, "sam-bot", 500).await?;
+    let mut watch = Watch::default();
+    watch.check(&server, 25).await?;
+    assert_eq!(watch.check(&server, 30).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn turns_with_different_limits_still_make_one_incident() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    set_time_limit(&server, "slow", 7200).await?;
+    set_time_limit(&server, "fast", 1800).await?;
+    server.store.set_dispatch_cursor(0).await?;
+    let first = say(&server, "@slow go", &["slow"]).await?;
+    let second = say(&server, "@fast go", &["fast"]).await?;
+    start(&server, "slow", first).await?;
+    start(&server, "fast", second).await?;
+
+    let mut watch = Watch::default();
+    let mut posted = 0;
+    for minutes in (0..240).step_by(5) {
+        posted += watch.check(&server, minutes).await?;
+    }
+    assert_eq!(posted, 1);
+    let posted = alerts(&server, "penny").await?;
+    assert!(posted[0].body.contains("dispatcher seems to have stopped"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_limit_lowered_during_a_turn_does_not_make_it_late() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    set_time_limit(&server, "opus-mac", 7200).await?;
+    start(&server, "opus-mac", 1).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    set_time_limit(&server, "opus-mac", 60).await?;
+    let mut watch = Watch::default();
+    watch.check(&server, 60).await?;
+    assert_eq!(watch.check(&server, 65).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn many_turns_elsewhere_do_not_repeat_a_timeout_alert() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    let mut watch = Watch::default();
+    for seq in 1..=2 {
+        let run = start_in(&server, "opus-mac", "thread:a", seq).await?;
+        time_out(&server, run).await?;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(watch.check(&server, 0).await?, 1);
+    for seq in 3..=201 {
+        turn(&server, seq, None).await?;
+    }
+    assert_eq!(watch.check(&server, 5).await?, 0);
     Ok(())
 }

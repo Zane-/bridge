@@ -1206,20 +1206,8 @@ impl BridgeStore for SqliteStore {
                 let has_run =
                     outcome.claimed || outcome.reason.as_deref() == Some("already_claimed");
                 let cleared = if has_run {
-                    let mut seqs = input.coalesced_seqs;
-                    seqs.push(input.trigger_seq);
                     // The claim stands whether or not this works.
-                    not_started::report(
-                        conn,
-                        &ReportNotStarted {
-                            agent_id: input.agent_id,
-                            project_slug: input.project_slug,
-                            seqs,
-                            reason: None,
-                            until: None,
-                        },
-                    )
-                    .unwrap_or_else(|err| {
+                    not_started::clear_batch(conn, input).unwrap_or_else(|err| {
                         warn!(error = %err, "failed to clear why an agent had not started");
                         Vec::new()
                     })

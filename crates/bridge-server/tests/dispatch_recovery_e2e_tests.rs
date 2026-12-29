@@ -1119,6 +1119,27 @@ impl Rig {
             .with_capped_retry(Duration::from_millis(100));
         Ok(Self::start_from(runner, since_seq))
     }
+
+    /// Why agents have not started on `message`.
+    async fn why(&self, message: &Message) -> Result<Vec<NotStarted>> {
+        let read = self.server.store.read_messages(ReadMessagesFilter {
+            since: Some(message.seq - 1),
+            limit: Some(1),
+            ..Default::default()
+        });
+        Ok(read.await?.remove(0).not_started)
+    }
+
+    /// Waits until `message` gives `reason` for an agent that has not started.
+    async fn shows(&self, message: &Message, reason: &str) -> Result<()> {
+        for _ in 0..300 {
+            if self.why(message).await?.iter().any(|n| n.reason == reason) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        bail!("expected {reason}, got {:?}", self.why(message).await?)
+    }
 }
 
 #[tokio::test]
@@ -1143,16 +1164,8 @@ async fn a_usage_limit_holds_the_agents_turns_and_runs_each_once_after_the_reset
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(rig.calls().len(), 1);
     let resets_at = UsageLimit::of_run(&runs[0]).unwrap().resets_at;
-    let why = async |message: &Message| -> Result<Vec<NotStarted>> {
-        let read = rig.server.store.read_messages(ReadMessagesFilter {
-            since: Some(message.seq - 1),
-            limit: Some(1),
-            ..Default::default()
-        });
-        Ok(read.await?.remove(0).not_started)
-    };
     for message in [&refused, &held] {
-        let shown = why(message).await?;
+        let shown = rig.why(message).await?;
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].reason, "usage_limit");
         assert_eq!(shown[0].until, Some(format_timestamp(resets_at)));
@@ -1161,7 +1174,7 @@ async fn a_usage_limit_holds_the_agents_turns_and_runs_each_once_after_the_reset
     rig.called(3).await?;
     let runs = rig.ended(2).await?;
     for message in [&refused, &held] {
-        assert_eq!(why(message).await?, Vec::new());
+        assert_eq!(rig.why(message).await?, Vec::new());
     }
     live.stop().await?;
     assert!(runs.iter().all(|r| r.state == DispatchRunState::Succeeded));
@@ -1209,6 +1222,69 @@ async fn a_restart_does_not_use_up_the_retry_after_a_usage_limit() -> Result<()>
     live.stop().await?;
     assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     assert!(rig.prompt(2).contains("was stopped by a usage limit"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_held_over_a_restart_says_so_until_it_starts() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED_WHEN_TOLD, &refused(6), SUCCEED]).await?;
+    rig.ask().await?;
+    let live = rig.start_checking(Some(0))?;
+    rig.called(1).await?;
+    // Both wait for the first turn, then share the next one.
+    let batch = [rig.ask().await?, rig.ask().await?];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(rig.dir.join("finish"), "")?;
+    rig.called(2).await?;
+    rig.ended(2).await?;
+    for message in &batch {
+        rig.shows(message, "usage_limit").await?;
+    }
+    live.stop().await?;
+
+    // The next dispatcher finds only the message that the cut-off run was started for.
+    let live = rig.start_checking(Some(batch[0].seq))?;
+    rig.called(3).await?;
+    rig.ended(2).await?;
+    live.stop().await?;
+    for message in &batch {
+        assert_eq!(rig.why(message).await?, Vec::new());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_whose_usage_limit_has_reset_says_that_the_agent_is_busy() -> Result<()> {
+    let busy = "while [ ! -e refused ]; do sleep 0.02; done";
+    let other = format!("{busy}\n{SUCCEED}");
+    let rig = Rig::new(&[&other, &refused(1), SUCCEED]).await?;
+    let mut config = rig.config();
+    config.agents[0].max_concurrent = 2;
+    let runner = rig
+        .runner(config)?
+        .with_capped_retry(Duration::from_millis(100));
+    rig.post("ideas", "zane", AgentRole::Admin, "@opus-mac hi")
+        .await?;
+    let live = Rig::start(runner);
+    rig.called(1).await?;
+    let held = rig.ask().await?;
+    rig.called(2).await?;
+    rig.shows(&held, "usage_limit").await?;
+    // The other turn keeps the only slot that is left.
+    let settings = serde_json::json!({ "max_concurrent": 1 });
+    rig.server
+        .patch_json(
+            &format!("/api/dispatch/agents/{AGENT}"),
+            Some(&rig.admin_token),
+            settings,
+        )
+        .await?;
+    rig.shows(&held, "at_capacity").await?;
+    std::fs::write(rig.dir.join("refused"), "")?;
+    rig.called(3).await?;
+    rig.ended(2).await?;
+    live.stop().await?;
+    assert_eq!(rig.why(&held).await?, Vec::new());
     Ok(())
 }
 

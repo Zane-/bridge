@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
-    BridgeResult, Message, NotStarted, NotStartedReason, ReportNotStarted,
+    BridgeResult, ClaimDispatch, Message, NotStarted, NotStartedReason, ReportNotStarted,
     SENDTO_EXTERNAL_REF_PREFIX, format_timestamp, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
-use crate::helpers::{map_sqlite_err, require_non_empty};
+use crate::helpers::{decode_json, map_sqlite_err, require_non_empty};
 use crate::messages::fetch_messages;
 
 /// Records or clears why `input.agent_id` has not started on some messages. Returns the messages
@@ -52,6 +52,39 @@ pub(crate) fn report(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit report not started tx", &err))?;
     Ok(messages)
+}
+
+/// Clears the reasons on every message that `claim` covers: those it names, and those already on
+/// record for its run, which the dispatcher doesn't name when it takes up a turn that was cut off.
+pub(crate) fn clear_batch(
+    conn: &mut Connection,
+    claim: ClaimDispatch,
+) -> BridgeResult<Vec<Message>> {
+    let recorded: Option<Option<String>> = conn
+        .query_row(
+            "SELECT coalesced_seqs_json FROM dispatch_runs
+             WHERE agent_id = ?1 AND trigger_seq = ?2 AND trigger_seq > 0",
+            params![claim.agent_id.trim(), claim.trigger_seq],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("find a claimed batch", &err))?;
+    let mut seqs: Vec<i64> = match recorded.flatten() {
+        Some(raw) => decode_json("dispatch_runs.coalesced_seqs", &raw)?,
+        None => Vec::new(),
+    };
+    seqs.extend(claim.coalesced_seqs);
+    seqs.push(claim.trigger_seq);
+    report(
+        conn,
+        &ReportNotStarted {
+            agent_id: claim.agent_id,
+            project_slug: claim.project_slug,
+            seqs,
+            reason: None,
+            until: None,
+        },
+    )
 }
 
 /// The message people see `seq` as, if it is in `project`. Sending a message on to an agent posts

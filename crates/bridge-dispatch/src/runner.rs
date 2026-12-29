@@ -1951,6 +1951,8 @@ async fn admit_turn(
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let mut warned = false;
+    // How long the reason that this put on the message stands.
+    let mut explained_until = None;
     loop {
         // A held turn may have outlived the config its task started with.
         let (agent, cwd, project) = if hold.held {
@@ -1968,7 +1970,7 @@ async fn admit_turn(
             (Arc::clone(agent), cwd.to_path_buf(), None)
         };
         let late = hold.held || trigger.replayed;
-        match acquire_permit_after_waiters(&agent, trigger, late, hold.held).await {
+        match acquire_permit_after_waiters(&agent, trigger, late, explained_until).await {
             PermitWaitResult::Ready(snapshot, permit) => {
                 let effective = effective_agent_config(&agent.config, &snapshot.agent_settings);
                 if !effective.enabled || !effective.allows_project(project_slug) {
@@ -2014,7 +2016,8 @@ async fn admit_turn(
                         warned = true;
                     }
                     let why = Some(NotStartedReason::UsageLimit);
-                    note_trigger_until(&agent, trigger, why, Some(limit.resets_at)).await;
+                    explained_until = Some(limit.resets_at);
+                    note_trigger_until(&agent, trigger, why, explained_until).await;
                     hold.held = true;
                 } else if let Some(used) = over_cap {
                     if !warned {
@@ -2028,6 +2031,7 @@ async fn admit_turn(
                         warned = true;
                     }
                     note_trigger(&agent, trigger, Some(NotStartedReason::DailyCap)).await;
+                    explained_until = Some(jiff::Timestamp::MAX);
                     hold.held = true;
                 } else {
                     let mut trigger = trigger.clone();
@@ -2997,13 +3001,15 @@ const MAX_GRACE_WINDOW_RETRIES: usize = 6;
 /// already acknowledged/replied to the triggering message. Returns `Requeue` when globally paused
 /// or on transient HTTP failures so the triggering message is never dropped.
 ///
-/// A turn that is `held` keeps the reason it is held for: neither a resume nor a free slot starts it.
+/// A held turn keeps the reason it is held for while that stands, `explained_until`: neither a
+/// resume nor a free slot starts it.
 async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
     late: bool,
-    held: bool,
+    explained_until: Option<jiff::Timestamp>,
 ) -> PermitWaitResult {
+    let explained = || explained_until.is_some_and(|until| now_utc() < until);
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let channel = &trigger.message.channel;
@@ -3018,7 +3024,7 @@ async fn acquire_permit_after_waiters(
         };
         if snapshot.control.paused {
             info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; deferring for replay");
-            if !held {
+            if !explained() {
                 note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
             }
             return PermitWaitResult::Requeue;
@@ -3053,10 +3059,8 @@ async fn acquire_permit_after_waiters(
         }
 
         let live_cfg = effective_agent_config(&agent.config, &snapshot.agent_settings);
-        if !held && agent.concurrency.is_full(live_cfg.max_concurrent) {
-            note_trigger(agent, trigger, Some(NotStartedReason::AtCapacity)).await;
-        }
-        let permit = agent.concurrency.acquire(live_cfg.max_concurrent).await;
+        let max = live_cfg.max_concurrent;
+        let permit = acquire_slot(agent, trigger, max, explained_until).await;
 
         // Re-check waiters & pause right after acquiring the concurrency permit.
         let mut fresh = match agent.client.get_dispatch_status(Some(agent_id)).await {
@@ -3068,7 +3072,7 @@ async fn acquire_permit_after_waiters(
         };
         if fresh.control.paused {
             info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused while queued; deferring for replay");
-            if !held {
+            if !explained() {
                 note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
             }
             return PermitWaitResult::Requeue;
@@ -3104,6 +3108,31 @@ async fn acquire_permit_after_waiters(
         }
     }
     PermitWaitResult::Skip(Some(NotStartedReason::Listening))
+}
+
+/// Waits for one of the agent's `max` slots, and says so on the message once the reason it already
+/// shows no longer stands.
+async fn acquire_slot(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+    max: usize,
+    explained_until: Option<jiff::Timestamp>,
+) -> DynamicPermit {
+    let slot = agent.concurrency.acquire(max);
+    if !agent.concurrency.is_full(max) {
+        return slot.await;
+    }
+    tokio::pin!(slot);
+    if let Some(until) = explained_until {
+        let left = Duration::try_from(until.duration_since(now_utc())).unwrap_or_default();
+        tokio::select! {
+            biased;
+            permit = &mut slot => return permit,
+            () = tokio::time::sleep(left) => {}
+        }
+    }
+    note_trigger(agent, trigger, Some(NotStartedReason::AtCapacity)).await;
+    slot.await
 }
 
 async fn sleep_through_grace(

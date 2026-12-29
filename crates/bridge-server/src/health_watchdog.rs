@@ -493,6 +493,7 @@ async fn dispatcher_state(
     // tell the hub.
     let own_turn = in_the_way
         .iter()
+        .filter(|r| !member_agents.contains(&r.agent_id.to_ascii_lowercase()))
         .find(|r| latest_run(r, runs).is_some_and(|run| run.trigger_seq == message.seq));
     let own_turn_stuck = own_turn.and_then(|r| stuck.iter().find(|s| s.route.id == r.id));
     if !own_turn_stuck.is_some_and(|s| s.overdue) {
@@ -574,7 +575,15 @@ async fn may_be_held(
                         .is_some_and(|o| o.member_ids.contains(&member.id))
                 })
                 .count();
-            if used >= usize::try_from(limit).unwrap_or(usize::MAX) {
+            // Older turns of today's may be missing from a full list.
+            let uncounted = runs
+                .iter()
+                .filter(|(agent, _)| !member_agents.contains(*agent))
+                .any(|(_, runs)| {
+                    runs.len() >= RECENT_RUNS
+                        && runs.last().is_some_and(|r| day(&r.started_at) == today)
+                });
+            if uncounted || used >= usize::try_from(limit).unwrap_or(usize::MAX) {
                 return Ok(true);
             }
         }

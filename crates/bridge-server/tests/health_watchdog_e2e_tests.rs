@@ -52,27 +52,31 @@ async fn start(server: &TestServer, agent: &str, seq: i64) -> Result<String> {
 async fn start_in(server: &TestServer, agent: &str, scope: &str, seq: i64) -> Result<String> {
     let claim = server
         .store
-        .claim_dispatch(ClaimDispatch {
-            agent_id: agent.to_string(),
-            project_slug: "penny".to_string(),
-            scope_key: scope.to_string(),
-            reply_channel: "general".to_string(),
-            runtime: "mock".to_string(),
-            cwd: "/tmp/penny".to_string(),
-            worktree_branch: None,
-            permission_profile: PermissionProfile::ReadReviewReply,
-            preassigned_session_id: None,
-            trigger_seq: seq,
-            trigger_source: MessageSource::Web,
-            trigger_author_id: "zane".to_string(),
-            trigger_author_role: Some(AgentRole::Admin),
-            coalesced_seqs: vec![],
-            worker_id: "test".to_string(),
-            force_rotate: false,
-            streams_events: false,
-        })
+        .claim_dispatch(claim_of(agent, scope, seq))
         .await?;
     Ok(claim.run.context("claimed")?.id)
+}
+
+fn claim_of(agent: &str, scope: &str, seq: i64) -> ClaimDispatch {
+    ClaimDispatch {
+        agent_id: agent.to_string(),
+        project_slug: "penny".to_string(),
+        scope_key: scope.to_string(),
+        reply_channel: "general".to_string(),
+        runtime: "mock".to_string(),
+        cwd: "/tmp/penny".to_string(),
+        worktree_branch: None,
+        permission_profile: PermissionProfile::ReadReviewReply,
+        preassigned_session_id: None,
+        trigger_seq: seq,
+        trigger_source: MessageSource::Web,
+        trigger_author_id: "zane".to_string(),
+        trigger_author_role: Some(AgentRole::Admin),
+        coalesced_seqs: vec![],
+        worker_id: "test".to_string(),
+        force_rotate: false,
+        streams_events: false,
+    }
 }
 
 /// Ends a run, as failed when there is an `error`.
@@ -702,5 +706,48 @@ async fn many_turns_elsewhere_do_not_repeat_a_timeout_alert() -> Result<()> {
         turn(&server, seq, None).await?;
     }
     assert_eq!(watch.check(&server, 5).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_members_stuck_turn_is_not_blamed_on_the_owners_dispatcher() -> Result<()> {
+    let server = server_with(&["penny", "private"]).await?;
+    add_sam(&server).await?;
+    let item = server
+        .store
+        .create_item(serde_json::from_value::<CreateItem>(serde_json::json!({
+            "project_slug": "penny",
+            "title": "Rename the queue",
+            "kind": "task",
+            "author_id": "zane"
+        }))?)
+        .await?;
+    let scope = format!("item:{}", item.id);
+    let mut ask = message_from(
+        "sam",
+        "@sam-bot @opus-mac go",
+        "sam-bot",
+        MessageSource::Web,
+    );
+    ask.channel.clone_from(&scope);
+    ask.mentions.push("opus-mac".to_string());
+    let seq = server.store.post_message(ask).await?.seq;
+    server.store.set_dispatch_cursor(seq - 1).await?;
+    // Sam's agent edits, so the owner's has to wait for it, and then sam's machine goes away.
+    let claim = server
+        .store
+        .claim_dispatch(ClaimDispatch {
+            permission_profile: PermissionProfile::WorktreeEdit,
+            ..claim_of("sam-bot", &scope, seq)
+        })
+        .await?;
+    assert!(claim.claimed, "{:?}", claim.reason);
+
+    let mut watch = Watch::default();
+    watch.check(&server, 140).await?;
+    assert_eq!(watch.check(&server, 145).await?, 1);
+    let posted = alerts(&server, "private").await?;
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].body.contains("**sam-bot** may be stuck"));
     Ok(())
 }

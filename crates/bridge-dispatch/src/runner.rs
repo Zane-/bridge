@@ -10,10 +10,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
-    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRun, DispatchRunState, GOAL_BUDGET_CLAIM_REASON,
-    HubEvent, MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, PermissionProfile, Project,
-    RunEventData, RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    TypingIndicator, UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
+    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
+    MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, PermissionProfile, Project, RunEventData,
+    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, TypingIndicator,
+    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
     select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
@@ -29,7 +29,6 @@ use crate::driver::{
 };
 use crate::hub_client::HubClient;
 use crate::prompt::{TurnPromptInput, build_turn_prompt, retry_prompt};
-use crate::retry::{DEFAULT_RETRY_DELAYS, is_retryable};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
@@ -42,6 +41,10 @@ use crate::worktree::{
     default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
     existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
+
+mod retry;
+
+use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, wait_to_retry};
 
 /// Runtime options controlling [`DispatcherRunner`].
 #[derive(Debug, Clone, Default)]
@@ -2336,6 +2339,7 @@ async fn execute_single_trigger(
     let first_prompt = turn_req.prompt.clone();
     let mut delays = hold.retry_delays.iter();
     let mut attempt = 1;
+    let mut changed_session = false;
     let (driver_res, streamed_lines) = loop {
         let (result, streamed_lines) = run_attempt(agent, trigger, turn_req.clone(), permit).await;
         let err = match result {
@@ -2370,12 +2374,9 @@ async fn execute_single_trigger(
         }
         let timed_out = matches!(err, DriverError::TimedOut { .. });
         match wait_to_retry(agent, trigger, &run, delay, hold).await {
-            RetryWait::Go(max_concurrent) => {
-                permit = agent.concurrency.acquire(max_concurrent).await;
-                if *hold.draining.borrow() {
-                    break (Err(err), streamed_lines);
-                }
-            }
+            RetryWait::Go(slot) => permit = slot,
+            // Whoever ended the run owns its record and the route now.
+            RetryWait::RunEnded => return TriggerOutcome::Done,
             RetryWait::GiveUp => break (Err(err), streamed_lines),
             // Only a session the clock cut off is known to be usable.
             RetryWait::Cancelled => {
@@ -2387,8 +2388,11 @@ async fn execute_single_trigger(
         // failure that session may not exist, so a cold start is made cold again.
         turn_req.resume_existing = resume_existing
             || (timed_out && streamed_lines > 0 && !turn_req.session_id.trim().is_empty());
-        if !turn_req.resume_existing && caps.supports_preassigned_session_id {
-            turn_req.session_id = Uuid::new_v4().to_string();
+        if !turn_req.resume_existing {
+            changed_session = true;
+            if caps.supports_preassigned_session_id {
+                turn_req.session_id = Uuid::new_v4().to_string();
+            }
         }
         let ended = if timed_out { "timed out" } else { "failed" };
         turn_req.prompt = retry_prompt(&first_prompt, ended);
@@ -2396,7 +2400,12 @@ async fn execute_single_trigger(
 
     // 9. Complete the dispatch run and update server-owned session state atomically.
     let completion = match driver_res {
-        Ok(output) => {
+        Ok(mut output) => {
+            // The CLI reports the cost of its own session, which leaves out attempts made in
+            // another one. No figure is better than one that is too low.
+            if changed_session && let Some(usage) = output.usage.as_mut() {
+                usage.cost_usd = None;
+            }
             info!(
                 agent = %agent_id,
                 scope = %scope.scope_key,
@@ -2565,124 +2574,6 @@ async fn keep_typing(
             AgentMessageProgress::Replied => break,
             AgentMessageProgress::Acked => acked = true,
             AgentMessageProgress::Unhandled => {}
-        }
-    }
-}
-
-enum RetryWait {
-    /// Run the turn again, under this concurrency cap.
-    Go(usize),
-    GiveUp,
-    Cancelled,
-}
-
-/// How often a turn waiting to be retried looks for a cancel, and asks a hub that didn't answer
-/// again.
-const RETRY_POLL: Duration = Duration::from_secs(5);
-/// How many times in a row the hub may fail to answer before a retry is given up.
-const RETRY_HUB_FAILURES: usize = 24;
-
-/// Waits out `delay`, then decides whether the failed turn may run again. It may not once the
-/// agent has posted, or the retry could post the same thing twice.
-async fn wait_to_retry(
-    agent: &AgentRuntimeHandle,
-    trigger: &PendingTrigger,
-    run: &DispatchRun,
-    delay: Duration,
-    hold: &CapHold,
-) -> RetryWait {
-    let mut draining = hold.draining.clone();
-    let due = tokio::time::Instant::now() + delay;
-    let mut failures = 0;
-    loop {
-        let left = due.saturating_duration_since(tokio::time::Instant::now());
-        let check = async {
-            if agent
-                .client
-                .get_run(&run.id)
-                .await?
-                .cancel_requested_at
-                .is_some()
-            {
-                return Ok(Some(RetryWait::Cancelled));
-            }
-            if left.is_zero() {
-                may_retry(agent, trigger, run).await
-            } else {
-                Ok(None)
-            }
-        };
-        match check.await {
-            Ok(Some(decision)) => return decision,
-            Ok(None) => failures = 0,
-            Err(err) => {
-                failures += 1;
-                warn!(run_id = %run.id, error = %err, "could not check a failed turn before retrying it");
-                if failures >= RETRY_HUB_FAILURES {
-                    return RetryWait::GiveUp;
-                }
-            }
-        }
-        let pause = if left.is_zero() {
-            RETRY_POLL
-        } else {
-            left.min(RETRY_POLL)
-        };
-        tokio::select! {
-            biased;
-            _ = draining.wait_for(|draining| *draining) => return RetryWait::GiveUp,
-            () = tokio::time::sleep(pause) => {}
-        }
-    }
-}
-
-/// `None` while the dispatcher is paused, which holds the retry.
-async fn may_retry(
-    agent: &AgentRuntimeHandle,
-    trigger: &PendingTrigger,
-    run: &DispatchRun,
-) -> Result<Option<RetryWait>> {
-    let agent_id = &agent.config.agent_id;
-    let project_slug = &trigger.message.project_slug;
-    let status = agent.client.get_dispatch_status(Some(agent_id)).await?;
-    if status.control.paused {
-        return Ok(None);
-    }
-    let live = effective_agent_config(&agent.config, &status.agent_settings);
-    if !live.enabled || !live.allows_project(project_slug) {
-        info!(agent = %agent_id, run_id = %run.id, "agent may no longer run here; not retrying its failed turn");
-        return Ok(Some(RetryWait::GiveUp));
-    }
-    if posted_since(&agent.client, agent_id, project_slug, run).await? {
-        info!(agent = %agent_id, run_id = %run.id, "failed turn had already posted; not retrying it");
-        return Ok(Some(RetryWait::GiveUp));
-    }
-    Ok(Some(RetryWait::Go(live.max_concurrent)))
-}
-
-/// Whether the agent has posted anywhere in the project since `run` was claimed. Posts don't
-/// name their run, so one from another of the agent's turns counts too.
-async fn posted_since(
-    hub: &HubClient,
-    agent_id: &str,
-    project_slug: &str,
-    run: &DispatchRun,
-) -> Result<bool> {
-    const PAGE: usize = 100;
-    let mut since = run.trigger_seq;
-    loop {
-        let page = hub
-            .read_messages(Some(project_slug), None, Some(since), PAGE)
-            .await?;
-        if page
-            .iter()
-            .any(|m| m.author_id.eq_ignore_ascii_case(agent_id) && m.created_at >= run.started_at)
-        {
-            return Ok(true);
-        }
-        match page.last() {
-            Some(last) if page.len() == PAGE => since = last.seq,
-            _ => return Ok(false),
         }
     }
 }

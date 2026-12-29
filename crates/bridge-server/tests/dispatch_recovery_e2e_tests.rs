@@ -13,14 +13,15 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bridge_core::{
-    AgentRole, DispatchRouteFilter, DispatchRun, DispatchRunState, Message, MessageSource,
-    PermissionProfile, PostMessage, SessionRoute, SessionState,
+    AgentRole, CreateThread, DispatchRouteFilter, DispatchRun, DispatchRunState, Message,
+    MessageSource, PermissionProfile, PostMessage, SessionRoute, SessionState,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, DispatchConfig, DispatchStats, DispatcherRunner, DriverRuntime,
     ProjectDispatchConfig, RunOptions,
 };
 use bridge_server::AuthConfig;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -168,7 +169,13 @@ mv "args-$n.tmp" "args-$n"
         Live { stop, handle }
     }
 
-    async fn post(&self, author: &str, role: AgentRole, body: &str) -> Result<Message> {
+    async fn post(
+        &self,
+        channel: &str,
+        author: &str,
+        role: AgentRole,
+        body: &str,
+    ) -> Result<Message> {
         let mentions = body
             .contains("@opus-mac")
             .then(|| AGENT.to_string())
@@ -179,7 +186,7 @@ mv "args-$n.tmp" "args-$n"
             .store
             .post_message(PostMessage {
                 project_slug: "penny".to_string(),
-                channel: "general".to_string(),
+                channel: channel.to_string(),
                 author_id: author.to_string(),
                 author_display: None,
                 author_role: Some(role),
@@ -192,7 +199,8 @@ mv "args-$n.tmp" "args-$n"
     }
 
     async fn ask(&self) -> Result<Message> {
-        self.post("zane", AgentRole::Admin, "@opus-mac go").await
+        self.post("general", "zane", AgentRole::Admin, "@opus-mac go")
+            .await
     }
 
     /// The arguments of every call so far: `--session-id <id>` or `--resume <id>`.
@@ -244,6 +252,42 @@ mv "args-$n.tmp" "args-$n"
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         bail!("expected {count} CLI calls, got {:?}", self.calls())
+    }
+}
+
+/// A TCP link to the hub that can be cut.
+struct Link {
+    url: String,
+    cut: watch::Sender<bool>,
+}
+
+impl Link {
+    async fn open(hub: std::net::SocketAddr) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (cut, cut_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut cut = cut_rx.clone();
+                if *cut.borrow() {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut upstream = TcpStream::connect(hub).await?;
+                    tokio::select! {
+                        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                            res.map(|_| ())
+                        }
+                        _ = cut.wait_for(|cut| *cut) => Ok(()),
+                    }
+                });
+            }
+        });
+        Ok(Self { url, cut })
+    }
+
+    fn cut(&self, cut: bool) {
+        self.cut.send_replace(cut);
     }
 }
 
@@ -327,7 +371,7 @@ async fn a_turn_that_posted_before_it_failed_is_not_retried() -> Result<()> {
     rig.ask().await?;
     let live = Rig::start(rig.runner(rig.config())?);
     rig.called(1).await?;
-    rig.post(AGENT, AgentRole::Agent, "Here is my answer.")
+    rig.post("general", AGENT, AgentRole::Agent, "Here is my answer.")
         .await?;
     std::fs::write(rig.dir.join("posted"), "")?;
     let runs = rig.ended(1).await?;
@@ -335,6 +379,106 @@ async fn a_turn_that_posted_before_it_failed_is_not_retried() -> Result<()> {
 
     assert_eq!(runs[0].state, DispatchRunState::Failed);
     assert_eq!(rig.calls().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_that_opened_a_thread_before_it_failed_is_not_retried() -> Result<()> {
+    let rig = Rig::new(&[CRASH_AFTER_POST, SUCCEED]).await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    rig.server
+        .store
+        .create_thread(CreateThread {
+            project_slug: "penny".to_string(),
+            title: "Findings".to_string(),
+            body: "Here they are.".to_string(),
+            category: None,
+            author_id: AGENT.to_string(),
+            author_model: None,
+            tags: vec![],
+            pinned: false,
+        })
+        .await?;
+    std::fs::write(rig.dir.join("posted"), "")?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+
+    assert_eq!(runs[0].state, DispatchRunState::Failed);
+    assert_eq!(rig.calls().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_waits_out_a_pause_and_a_hub_outage() -> Result<()> {
+    let rig = Rig::new(&[CRASH, SUCCEED]).await?;
+    rig.ask().await?;
+    let mut config = rig.config();
+    let link = Link::open(rig.server.addr).await?;
+    config.hub_url = link.url.clone();
+    let runner = rig
+        .runner(config)?
+        .with_retry_delays(&[Duration::from_secs(2)]);
+    let live = Rig::start(runner);
+    rig.called(1).await?;
+    rig.server.store.set_dispatch_paused(true, "zane").await?;
+    link.cut(true);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    link.cut(false);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(rig.calls().len(), 1, "retried while paused");
+
+    rig.server.store.set_dispatch_paused(false, "zane").await?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_retired_while_it_waits_is_left_alone() -> Result<()> {
+    let rig = Rig::new(&[CRASH, SUCCEED]).await?;
+    rig.ask().await?;
+    let runner = rig
+        .runner(rig.config())?
+        .with_retry_delays(&[Duration::from_secs(2)]);
+    let live = Rig::start(runner);
+    rig.called(1).await?;
+    rig.server
+        .store
+        .retire_stale_dispatch_runs(None, None)
+        .await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    live.stop().await?;
+
+    assert_eq!(rig.runs().await?[0].state, DispatchRunState::Retired);
+    assert_eq!(rig.calls().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_retry_gives_its_slot_to_other_work_and_does_not_hold_up_a_stop() -> Result<()> {
+    let rig = Rig::new(&[CRASH, SUCCEED]).await?;
+    rig.ask().await?;
+    let runner = rig
+        .runner(rig.config())?
+        .with_retry_delays(&[Duration::from_secs(600)]);
+    let live = Rig::start(runner);
+    rig.called(1).await?;
+    // The agent may run one turn at a time, and this one is in another scope.
+    rig.post("reviews", "zane", AgentRole::Admin, "@opus-mac look at #7")
+        .await?;
+    rig.called(2).await?;
+    tokio::time::timeout(Duration::from_secs(30), live.stop()).await??;
+
+    let mut states: Vec<_> = rig.runs().await?.into_iter().map(|r| r.state).collect();
+    states.sort_by_key(|s| s.as_str());
+    assert_eq!(
+        states,
+        [DispatchRunState::Failed, DispatchRunState::Succeeded]
+    );
     Ok(())
 }
 

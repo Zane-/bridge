@@ -66,7 +66,7 @@ pub struct TurnPromptInput<'a> {
 pub(crate) fn retry_prompt(prompt: &str, ended: &str) -> String {
     format!(
         "{prompt}\n[RETRY]\n\
-         An earlier attempt at this turn {ended} before you posted anything. Files it changed are \
+         An earlier attempt at this turn {ended} before it finished. Files it changed are \
          still in the working directory, and other actions it took may have gone through, so check \
          before you repeat any.\n"
     )

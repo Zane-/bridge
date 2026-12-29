@@ -661,6 +661,7 @@ async fn claim_for_sam(
     token: &str,
     agent: &str,
     profile: &str,
+    branch: Option<&str>,
 ) -> Result<String> {
     let ask = srv
         .store
@@ -684,7 +685,7 @@ async fn claim_for_sam(
                 "agent_id": agent, "project_slug": "penny", "scope_key": "channel:general",
                 "reply_channel": "general", "runtime": "mock", "trigger_seq": ask.seq,
                 "trigger_source": "web", "trigger_author_id": "sam", "worker_id": "w",
-                "permission_profile": profile
+                "permission_profile": profile, "worktree_branch": branch
             }),
             StatusCode::OK,
         )
@@ -796,7 +797,7 @@ async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
 
     // An approval given in a turn a member started does not count.
     // Read-only turns cannot submit reviews at all, so this is one with the member's work grant.
-    let reviewing = claim_for_sam(&srv, &neon, "neon-mac", "worktree_edit").await?;
+    let reviewing = claim_for_sam(&srv, &neon, "neon-mac", "worktree_edit", None).await?;
     let (err, body) = call_in_run(
         &srv,
         &neon,
@@ -815,7 +816,7 @@ async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
     // An approval from the owner's own session does, but a member's turn then pushes the branch.
     let (err, body) = call(&srv, &gem, &gem_sid, "bridge_review_submit", review).await?;
     assert!(!err, "review: {body}");
-    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit").await?;
+    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit", None).await?;
     // The test project has no checkout to push from; the hub records the branch first.
     call_in_run(
         &srv,
@@ -848,6 +849,116 @@ async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
     Ok(())
 }
 
+const FEATURE_BRANCH: &str = "bridge/opus-mac/feature";
+
+/// A member's edit turn works on PR #7's branch, then `later` reports are sent for its run.
+/// Returns their statuses and how an auto-merge of the PR then goes.
+async fn auto_merge_after_reports(
+    later: &[(&str, Value)],
+) -> Result<(Vec<StatusCode>, bool, String)> {
+    let MemberPr {
+        srv,
+        opus,
+        gem,
+        opus_sid,
+        gem_sid,
+        review,
+        auto_args,
+        ..
+    } = server_with_member_and_pr(vec![pr_view(SHA), pr_view(SHA), gh_ok(String::new())]).await?;
+    let (err, body) = call(&srv, &gem, &gem_sid, "bridge_review_submit", review).await?;
+    assert!(!err, "review: {body}");
+
+    let branch = Some(FEATURE_BRANCH);
+    let run = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit", branch).await?;
+    let mut statuses = Vec::new();
+    for (report, body) in later {
+        let path = format!("/api/dispatch/runs/{run}/{report}");
+        let sent = if *report == "workspace" {
+            srv.patch_json(&path, Some(&opus), body.clone()).await?
+        } else {
+            srv.post_json(&path, Some(&opus), body.clone()).await?
+        };
+        statuses.push(sent.status());
+    }
+
+    let (err, body) = call(&srv, &opus, &opus_sid, "bridge_pr_merge", auto_args).await?;
+    Ok((statuses, err, body.to_string()))
+}
+
+fn workspace(branch: &str, profile: &str) -> Value {
+    json!({ "cwd": "/tmp/w", "worktree_branch": branch, "permission_profile": profile })
+}
+
+fn completed(run_state: &str, branch: Option<&str>) -> Value {
+    json!({ "run_state": run_state, "session_state": "idle", "worktree_branch": branch })
+}
+
+#[tokio::test]
+async fn a_runs_record_keeps_the_branches_it_worked_on() -> Result<()> {
+    let other = "bridge/opus-mac/other";
+    let running = json!({ "events": [{ "kind": "state", "data": { "state": "running" } }] });
+    let (ok, conflict) = (StatusCode::OK, StatusCode::CONFLICT);
+    let cases = [
+        ("no later report", vec![], vec![]),
+        (
+            "branch after the run finished",
+            vec![
+                ("complete", completed("succeeded", None)),
+                ("workspace", workspace(other, "worktree_edit")),
+            ],
+            vec![ok, conflict],
+        ),
+        (
+            "profile after the run finished",
+            vec![
+                ("complete", completed("succeeded", None)),
+                ("workspace", workspace(FEATURE_BRANCH, "read_review_reply")),
+            ],
+            vec![ok, conflict],
+        ),
+        (
+            "profile while the run is going",
+            vec![
+                ("events", running),
+                ("workspace", workspace(FEATURE_BRANCH, "read_review_reply")),
+            ],
+            vec![ok, conflict],
+        ),
+        (
+            "branch in the completion report",
+            vec![("complete", completed("succeeded", Some(other)))],
+            vec![ok],
+        ),
+        (
+            "completion into an unfinished state",
+            vec![
+                ("complete", completed("claimed", None)),
+                ("complete", completed("succeeded", None)),
+                ("workspace", workspace(other, "read_review_reply")),
+            ],
+            vec![StatusCode::BAD_REQUEST, ok, conflict],
+        ),
+        (
+            "branch and profile before the run starts",
+            vec![("workspace", workspace(other, "read_review_reply"))],
+            vec![ok],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, later, expected) in cases {
+        let (statuses, refused, body) = auto_merge_after_reports(&later).await?;
+        if statuses != expected
+            || !refused
+            || !body.contains("work done for someone other than the hub owner")
+        {
+            wrong.push(format!("{case}: {statuses:?} {body}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_session_acting_for_a_member_cannot_auto_merge() -> Result<()> {
     // Only the owner's auto-merge reaches GitHub.
@@ -866,7 +977,7 @@ async fn a_session_acting_for_a_member_cannot_auto_merge() -> Result<()> {
     assert!(!err, "review: {body}");
 
     // The member's work grant lets the run start; it does not let the run merge.
-    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit").await?;
+    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit", None).await?;
     let (err, body) = call_in_run(
         &srv,
         &opus,

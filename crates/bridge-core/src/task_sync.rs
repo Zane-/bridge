@@ -30,6 +30,71 @@ pub struct TaskExport {
     pub items: Vec<ExportedTask>,
 }
 
+impl TaskExport {
+    /// Checks that the export is in [`TASK_EXPORT_FORMAT`] and doesn't contradict itself.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] naming the first thing wrong with it.
+    pub fn validate(&self) -> BridgeResult<()> {
+        check_format(&self.format)?;
+        if !is_full_commit_sha(&self.commit) {
+            return Err(invalid(&format!(
+                "'{}' is not a full commit SHA",
+                self.commit
+            )));
+        }
+        let mut milestones = BTreeSet::new();
+        for milestone in &self.milestones {
+            check_named("milestone", &milestone.external_id, &milestone.title)?;
+            if !milestones.insert(milestone.external_id.as_str()) {
+                return Err(invalid(&format!(
+                    "milestone {} is listed twice",
+                    milestone.external_id
+                )));
+            }
+        }
+        let mut tasks = BTreeSet::new();
+        for task in &self.items {
+            let id = task.external_id.as_str();
+            check_named("task", id, &task.title)?;
+            if !tasks.insert(id) {
+                return Err(invalid(&format!("task {id} is listed twice")));
+            }
+            if !matches!(task.kind, ItemKind::Task | ItemKind::Bug | ItemKind::Design) {
+                return Err(invalid(&format!(
+                    "task {id} has the kind '{}'",
+                    task.kind.as_str()
+                )));
+            }
+            // Review and merge states come from the pull request, never from a file.
+            if !matches!(
+                task.status,
+                ItemStatus::Backlog
+                    | ItemStatus::Ready
+                    | ItemStatus::InProgress
+                    | ItemStatus::Blocked
+                    | ItemStatus::Closed
+            ) {
+                return Err(invalid(&format!(
+                    "task {id} has the status '{}'",
+                    task.status.as_str()
+                )));
+            }
+            if let Some(milestone) = task.milestone.as_deref()
+                && !milestones.contains(milestone)
+            {
+                return Err(invalid(&format!(
+                    "task {id} is in milestone {milestone}, which is not listed"
+                )));
+            }
+            if task.blocked_by.iter().any(|blocker| blocker == id) {
+                return Err(invalid(&format!("task {id} blocks itself")));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedMilestone {
     pub external_id: String,
@@ -99,19 +164,23 @@ pub fn parse_task_export(raw: &str) -> BridgeResult<TaskExport> {
     // Checked first, so a newer format is reported as such and not as a missing field.
     let header: Header = serde_json::from_str(raw)
         .map_err(|err| invalid(&format!("the output is not a task export: {err}")))?;
-    if header.format != TASK_EXPORT_FORMAT {
-        return Err(invalid(&format!(
-            "unknown format '{}'; this hub reads '{TASK_EXPORT_FORMAT}'",
-            header.format
-        )));
-    }
+    check_format(&header.format)?;
     let export: TaskExport = serde_json::from_str(raw).map_err(|err| invalid(&err.to_string()))?;
-    validate_task_export(&export)?;
+    export.validate()?;
     Ok(export)
 }
 
 fn invalid(message: &str) -> BridgeError {
     BridgeError::InvalidInput(format!("task export: {message}"))
+}
+
+fn check_format(format: &str) -> BridgeResult<()> {
+    if format == TASK_EXPORT_FORMAT {
+        return Ok(());
+    }
+    Err(invalid(&format!(
+        "unknown format '{format}'; this hub reads '{TASK_EXPORT_FORMAT}'"
+    )))
 }
 
 fn check_named(what: &str, external_id: &str, title: &str) -> BridgeResult<()> {
@@ -120,64 +189,6 @@ fn check_named(what: &str, external_id: &str, title: &str) -> BridgeResult<()> {
     }
     if title.trim().is_empty() {
         return Err(invalid(&format!("{what} {external_id} has no title")));
-    }
-    Ok(())
-}
-
-fn validate_task_export(export: &TaskExport) -> BridgeResult<()> {
-    if !is_full_commit_sha(&export.commit) {
-        return Err(invalid(&format!(
-            "'{}' is not a full commit SHA",
-            export.commit
-        )));
-    }
-    let mut milestones = BTreeSet::new();
-    for milestone in &export.milestones {
-        check_named("milestone", &milestone.external_id, &milestone.title)?;
-        if !milestones.insert(milestone.external_id.as_str()) {
-            return Err(invalid(&format!(
-                "milestone {} is listed twice",
-                milestone.external_id
-            )));
-        }
-    }
-    let mut tasks = BTreeSet::new();
-    for task in &export.items {
-        let id = task.external_id.as_str();
-        check_named("task", id, &task.title)?;
-        if !tasks.insert(id) {
-            return Err(invalid(&format!("task {id} is listed twice")));
-        }
-        if !matches!(task.kind, ItemKind::Task | ItemKind::Bug | ItemKind::Design) {
-            return Err(invalid(&format!(
-                "task {id} has the kind '{}'",
-                task.kind.as_str()
-            )));
-        }
-        // Review and merge states come from the pull request, never from a file.
-        if !matches!(
-            task.status,
-            ItemStatus::Backlog
-                | ItemStatus::Ready
-                | ItemStatus::InProgress
-                | ItemStatus::Blocked
-                | ItemStatus::Closed
-        ) {
-            return Err(invalid(&format!(
-                "task {id} has the status '{}'",
-                task.status.as_str()
-            )));
-        }
-        if let Some(milestone) = task.milestone.as_deref()
-            && !milestones.contains(milestone)
-        {
-            return Err(invalid(&format!(
-                "task {id} is in milestone {milestone}, which is not listed"
-            )));
-        }
-        if task.blocked_by.iter().any(|blocker| blocker == id) {
-            return Err(invalid(&format!("task {id} blocks itself")));
-        }
     }
     Ok(())
 }

@@ -212,3 +212,50 @@ async fn a_pr_takes_a_mirrored_task_through_review_but_never_finishes_it() {
     assert_eq!(after.description, "Task file");
     assert_eq!(after.head_sha.as_deref(), Some(sha));
 }
+
+#[tokio::test]
+async fn importing_github_reviews_leaves_a_mirrored_task_where_its_pr_put_it() {
+    let store = InMemoryStore::new();
+    let mut input = task_item("P4.3 — From the file", ItemStatus::Ready, Some(70), None);
+    input.external_readonly = true;
+    let task = store.create_item(input).await.unwrap();
+
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let review = |verdict: &str, head: &str| {
+        serde_json::json!([{
+            "author": { "login": "reviewer" },
+            "body": format!("CROSS-REVIEW: {verdict} (reviewer: codex, head: {head})\n\nNotes."),
+            "createdAt": "2026-12-28T11:00:00Z"
+        }])
+    };
+    // A verdict on an older head, while the pull request is open.
+    let open = serde_json::json!([{
+        "number": 70, "headRefName": "bridge/opus-mac/p4-3", "headRefOid": sha, "isDraft": false,
+        "comments": review("CHANGES REQUESTED", "bbbbbbb")
+    }]);
+    // A verdict on the merged head, seen by the sync that follows the merge.
+    let merged = serde_json::json!({
+        "number": 70, "headRefName": "bridge/opus-mac/p4-3", "headRefOid": sha, "isDraft": false,
+        "state": "MERGED", "mergedAt": "2026-12-28T12:00:00Z",
+        "comments": review("APPROVED", sha)
+    });
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(open.to_string())),
+        Ok(ok_out(merged.to_string())),
+    ]);
+    let gh = GitHubBridge::new(store.clone(), runner);
+
+    let report = gh
+        .sync_open_prs("bridge", "Zane-/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(report.reviews_imported, 1);
+    assert_status(&store, &task.id, ItemStatus::InReview).await;
+
+    let report = gh
+        .sync_open_prs("bridge", "Zane-/bridge", Some(&[70]))
+        .await
+        .unwrap();
+    assert_eq!(report.reviews_imported, 1);
+    assert_status(&store, &task.id, ItemStatus::InProgress).await;
+}

@@ -457,6 +457,88 @@ async fn finishing_a_task_wakes_who_waits_on_it_but_not_importers() {
 }
 
 #[tokio::test]
+async fn pings_once_however_many_blockers_finish_and_not_while_others_remain() {
+    let store = store().await;
+    let open = |status| {
+        vec![
+            task("P1", status, &[]),
+            task("P2", status, &[]),
+            task("P3", "ready", &[]),
+        ]
+    };
+    let mut before = open("ready");
+    before.push(task("BOTH", "blocked", &["P1", "P2"]));
+    before.push(task("MORE", "blocked", &["P1"]));
+    before.push(task("ELSEWHERE", "blocked", &["P1"]));
+    before.push(task("HELD", "blocked", &["P1"]));
+    sync(&store, before).await;
+    for id in ["BOTH", "MORE", "ELSEWHERE", "HELD"] {
+        claim(&store, &item(&store, id).await, "neon-mac").await;
+    }
+
+    let mut after = open("closed");
+    after.push(task("BOTH", "ready", &[]));
+    // Gains a blocker as the old one finishes.
+    after.push(task("MORE", "blocked", &["P3"]));
+    // Waits on something Bridge has no item for.
+    after.push(task("ELSEWHERE", "ready", &["ROADMAP"]));
+    // The file holds it back for a reason of its own.
+    after.push(task("HELD", "blocked", &[]));
+    sync(&store, after).await;
+
+    assert_eq!(messages(&store, &item(&store, "BOTH").await).await, 1);
+    for id in ["MORE", "ELSEWHERE", "HELD"] {
+        assert_eq!(messages(&store, &item(&store, id).await).await, 0, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_blocker_change_refreshes_its_milestone() {
+    let store = store().await;
+    let milestones = json!([{ "external_id": "M1", "title": "M1 — First", "sort_order": 1 }]);
+    let waiting = |blocked_by: &[&str]| {
+        let mut waiting = task("P2", "ready", blocked_by);
+        waiting["milestone"] = json!("M1");
+        vec![task("P1", "ready", &[]), waiting]
+    };
+    sync_with(&store, FIRST, milestones.clone(), waiting(&[]))
+        .await
+        .unwrap();
+    let milestone = item(&store, "P2").await.milestone_id.unwrap();
+    let mut events = store.subscribe();
+
+    sync_with(&store, FIRST, milestones, waiting(&["P1"]))
+        .await
+        .unwrap();
+
+    let mut refreshed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let HubEvent::MilestoneUpdated(updated) = event {
+            refreshed.push(updated.id);
+        }
+    }
+    assert_eq!(refreshed, vec![milestone]);
+}
+
+#[tokio::test]
+async fn refuses_an_export_that_skipped_parsing() {
+    let store = store().await;
+    let raw = json!({
+        "format": "bridge-tasks/1", "commit": FIRST, "items": [task("P1", "ready", &[])]
+    });
+    let mut export = parse_task_export(&raw.to_string()).unwrap();
+    export.items.push(export.items[0].clone());
+    let input = ApplyTaskExport {
+        project_slug: "penny".to_string(),
+        export,
+        expected_commit: None,
+    };
+    let err = store.apply_task_export(input).await;
+    assert!(matches!(err, Err(BridgeError::InvalidInput(_))), "{err:?}");
+    assert!(all_items(&store).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_failure_is_recorded_until_the_next_success() {
     let store = store().await;
     assert!(store.get_task_sync_state("penny").await.unwrap().is_none());

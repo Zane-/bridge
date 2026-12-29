@@ -16,12 +16,21 @@ use uuid::Uuid;
 
 use crate::helpers::{decode_json, encode_json, map_sqlite_err, require_non_empty};
 use crate::items::{
-    ITEM_COLUMNS, MAX_BLOCKERS_PER_ITEM, fetch_item_by_id, finalize_item_transitions, insert_item,
+    ITEM_COLUMNS, MAX_BLOCKERS_PER_ITEM, fetch_item_by_id, insert_item, maybe_auto_complete_parent,
     row_to_item, validate_blocked_by,
 };
 use crate::messages::PostedMessageOutcome;
 use crate::milestones::MAX_MILESTONES_PER_PROJECT;
-use crate::wakeups::{just_resolved, resolves_blockers};
+use crate::wakeups::{
+    all_blockers_resolved, dependents_of, just_resolved, resolves_blockers, wake_dependent,
+};
+
+/// An item waiting on tasks this export finished.
+struct Waiting {
+    /// One of the finished ones, to name in the ping.
+    blocker: WorkItem,
+    finished: Vec<String>,
+}
 
 /// An applied export, with what the hub has to broadcast about it.
 pub(crate) struct TaskSyncOutcome {
@@ -110,6 +119,7 @@ pub(crate) fn apply(
     input: &ApplyTaskExport,
 ) -> BridgeResult<TaskSyncOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?;
+    input.export.validate()?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin apply_task_export tx", &err))?;
@@ -147,10 +157,13 @@ pub(crate) fn apply(
     };
     sync.apply_milestones(&input.export.milestones)?;
     let resolved = sync.apply_tasks(&input.export.items)?;
-    // Before the blockers change: the export only lists open ones, so afterwards nothing would
-    // connect a finished task to those waiting on it.
-    sync.announce_resolved(resolved)?;
+    // Found before the blockers change: the export only lists open ones, so afterwards nothing
+    // would connect a finished task to those waiting on it. Woken after, so that a blocker added
+    // by this export counts.
+    let waiting = sync.waiting_on(&resolved)?;
     sync.apply_blockers(&input.export.items)?;
+    sync.wake(waiting, &input.export.items)?;
+    sync.complete_parents(&resolved)?;
     sync.note_missing(&input.export.items);
 
     let Sync {
@@ -220,7 +233,7 @@ struct Sync<'a> {
     milestones: BTreeMap<String, String>,
     created: BTreeSet<String>,
     updated: BTreeSet<String>,
-    /// Items outside the export that changed because a task was finished.
+    /// Other items that changed because a task was finished.
     touched: BTreeSet<String>,
     milestone_ids: BTreeSet<String>,
     wakeups: Vec<PostedMessageOutcome>,
@@ -343,8 +356,8 @@ impl Sync<'_> {
     }
 
     /// Writes everything but the blockers, which may name tasks further down the list. Returns the
-    /// items this finished, with the status each had before.
-    fn apply_tasks(&mut self, tasks: &[ExportedTask]) -> BridgeResult<Vec<(WorkItem, ItemStatus)>> {
+    /// items this finished.
+    fn apply_tasks(&mut self, tasks: &[ExportedTask]) -> BridgeResult<Vec<WorkItem>> {
         let mut resolved = Vec::new();
         for task in tasks {
             let milestone_id = task
@@ -393,7 +406,7 @@ impl Sync<'_> {
             self.milestone_ids.extend(current.milestone_id);
             self.milestone_ids.extend(next.milestone_id.clone());
             if just_resolved(current.status, next.status) {
-                resolved.push((next.clone(), current.status));
+                resolved.push(next.clone());
             }
             self.items.insert(task.external_id.clone(), vec![next]);
         }
@@ -437,20 +450,89 @@ impl Sync<'_> {
         Ok(())
     }
 
-    fn announce_resolved(&mut self, resolved: Vec<(WorkItem, ItemStatus)>) -> BridgeResult<()> {
-        for (item, previous) in resolved {
-            let parent = item.parent_id.clone();
-            let (changed, wakeups) =
-                finalize_item_transitions(self.tx, &item, previous, parent.as_deref(), None)?;
+    /// The items blocked by any of `resolved`, once each however many of those they waited on.
+    fn waiting_on(&self, resolved: &[WorkItem]) -> BridgeResult<BTreeMap<String, Waiting>> {
+        let mut waiting: BTreeMap<String, Waiting> = BTreeMap::new();
+        for blocker in resolved {
+            for dependent in dependents_of(self.tx, blocker)? {
+                waiting
+                    .entry(dependent.id)
+                    .or_insert_with(|| Waiting {
+                        blocker: blocker.clone(),
+                        finished: Vec::new(),
+                    })
+                    .finished
+                    .push(blocker.id.clone());
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// Pings whoever now has nothing left to wait for.
+    fn wake(
+        &mut self,
+        waiting: BTreeMap<String, Waiting>,
+        tasks: &[ExportedTask],
+    ) -> BridgeResult<()> {
+        // A file can say its task still waits on something Bridge has no item for.
+        let held: BTreeSet<&str> = tasks
+            .iter()
+            .filter(|task| task.status == ItemStatus::Blocked || !task.blocked_by.is_empty())
+            .map(|task| task.external_id.as_str())
+            .collect();
+        for (id, Waiting { blocker, finished }) in waiting {
+            let Some(dependent) = fetch_item_by_id(self.tx, &id)? else {
+                continue;
+            };
+            // Its milestone may no longer count it as blocked.
+            self.milestone_ids.extend(dependent.milestone_id.clone());
+            let held_by_its_file = dependent.external_readonly
+                && dependent
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|external_id| held.contains(external_id));
+            if held_by_its_file
+                || resolves_blockers(dependent.status)
+                || !all_blockers_resolved(self.tx, &dependent)?
+            {
+                continue;
+            }
+            // What it was waiting on: what it still lists, and what this export took off the list.
+            let blockers = dependent
+                .blocked_by
+                .iter()
+                .chain(&finished)
+                .collect::<BTreeSet<_>>()
+                .len();
+            let (unblocked, wakeup) = wake_dependent(self.tx, dependent, &blocker, blockers, None)?;
+            if let Some(item) = unblocked {
+                self.note_touched(item.id);
+            }
+            self.wakeups.extend(wakeup);
+        }
+        Ok(())
+    }
+
+    /// Finishes the parents whose last open subtask this export finished.
+    fn complete_parents(&mut self, resolved: &[WorkItem]) -> BridgeResult<()> {
+        for item in resolved {
+            let Some(parent_id) = item.parent_id.as_deref() else {
+                continue;
+            };
+            let (changed, wakeups) = maybe_auto_complete_parent(self.tx, parent_id, item, None)?;
             for other in changed {
                 self.milestone_ids.extend(other.milestone_id);
-                if !self.updated.contains(&other.id) {
-                    self.touched.insert(other.id);
-                }
+                self.note_touched(other.id);
             }
             self.wakeups.extend(wakeups);
         }
         Ok(())
+    }
+
+    fn note_touched(&mut self, id: String) {
+        if !self.updated.contains(&id) {
+            self.touched.insert(id);
+        }
     }
 
     fn apply_blockers(&mut self, tasks: &[ExportedTask]) -> BridgeResult<()> {
@@ -473,6 +555,8 @@ impl Sync<'_> {
                 }
             }
             if item.blocked_by != blockers {
+                // Milestones count their blocked items.
+                self.milestone_ids.extend(item.milestone_id);
                 changed.push((item.id, blockers));
             }
         }

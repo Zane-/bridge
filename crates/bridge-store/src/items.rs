@@ -592,7 +592,7 @@ fn actor_origin(conn: &Connection, actor: Option<&ActingSession>) -> BridgeResul
 ///   parent task.
 /// - Releases any stale claim lease on the parent, records a deduplicated `[Auto-Completed]`
 ///   system audit note, and wakes any items that were blocked on the parent.
-fn maybe_auto_complete_parent(
+pub(crate) fn maybe_auto_complete_parent(
     tx: &Connection,
     parent_id: &str,
     trigger_item: &WorkItem,

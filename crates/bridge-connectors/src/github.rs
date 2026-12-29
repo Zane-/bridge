@@ -1559,7 +1559,10 @@ impl GitHubBridge {
         let initial_reviews_len = reviews.len();
         let mut next_pos_by_reviewer: BTreeMap<String, usize> = BTreeMap::new();
         let mut imported = 0usize;
-        let is_terminal = matches!(item.status, ItemStatus::Merged | ItemStatus::Closed);
+        // A mirrored task stays open after its pull request ends, so the item alone can't say.
+        let is_terminal = matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+            || pr.is_merged()
+            || pr.is_closed_unmerged();
         let mut desired_status = item.status;
         let mut observed_status = item.status;
 
@@ -1640,6 +1643,7 @@ impl GitHubBridge {
                     &item.id,
                     UpdateItem {
                         status: Some(desired_status),
+                        from_github_sync: true,
                         ..Default::default()
                     },
                 )

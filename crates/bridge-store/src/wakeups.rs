@@ -28,7 +28,7 @@ pub(crate) const fn just_resolved(previous: ItemStatus, next: ItemStatus) -> boo
     !resolves_blockers(previous) && resolves_blockers(next)
 }
 
-fn dependents_of(tx: &Connection, blocker: &WorkItem) -> BridgeResult<Vec<WorkItem>> {
+pub(crate) fn dependents_of(tx: &Connection, blocker: &WorkItem) -> BridgeResult<Vec<WorkItem>> {
     // `blocked_by_json` is a JSON array of item ID strings; match the quoted ID exactly.
     let needle = format!("\"{}\"", blocker.id);
     let sql = format!(
@@ -86,11 +86,10 @@ pub(crate) fn defang_mentions(text: &str) -> String {
     text.replace('@', "@\u{200B}")
 }
 
-fn wakeup_body(owner: &str, dependent: &WorkItem, blocker: &WorkItem) -> String {
+fn wakeup_body(owner: &str, dependent: &WorkItem, blocker: &WorkItem, blockers: usize) -> String {
     let dependent_title = defang_mentions(&dependent.title);
     let blocker_title = defang_mentions(&blocker.title);
-    let others = dependent.blocked_by.len().saturating_sub(1);
-    let resolved_line = if others == 0 {
+    let resolved_line = if blockers <= 1 {
         format!(
             "Its only blocker **{}** is now {}.",
             blocker_title,
@@ -101,7 +100,7 @@ fn wakeup_body(owner: &str, dependent: &WorkItem, blocker: &WorkItem) -> String 
             "Its last open blocker **{}** is now {} (all {} blockers are resolved).",
             blocker_title,
             blocker.status.as_str(),
-            dependent.blocked_by.len()
+            blockers
         )
     };
     format!(
@@ -127,48 +126,65 @@ pub(crate) fn wake_unblocked_dependents(
     }
     let mut unblocked_items = Vec::new();
     let mut posted = Vec::new();
-    for mut dependent in dependents_of(tx, blocker)? {
+    for dependent in dependents_of(tx, blocker)? {
         if resolves_blockers(dependent.status) || !all_blockers_resolved(tx, &dependent)? {
             continue;
         }
-        if dependent.status == ItemStatus::Blocked && !dependent.external_readonly {
-            dependent.status = ItemStatus::Ready;
-            dependent.updated_at = now_rfc3339();
-            tx.execute(
-                "UPDATE work_items SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                params![
-                    dependent.status.as_str(),
-                    dependent.updated_at,
-                    dependent.id
-                ],
-            )
-            .map_err(|err| map_sqlite_err("unblock dependent work item", &err))?;
-            unblocked_items.push(dependent.clone());
-        }
-        let Some(owner) = wakeup_owner(&dependent) else {
-            continue;
-        };
-        let outcome = insert_caused_message_in_tx(
-            tx,
-            PostMessage {
-                project_slug: dependent.project_slug.clone(),
-                channel: format!("item:{}", dependent.id),
-                author_id: SYSTEM_AUTHOR_ID.to_string(),
-                author_display: Some("Bridge".to_string()),
-                author_role: Some(AgentRole::Agent),
-                body: wakeup_body(&owner, &dependent, blocker),
-                mentions: vec![owner],
-                source: MessageSource::System,
-                external_ref: Some(format!(
-                    "{WAKEUP_EXTERNAL_REF_PREFIX}{}:{}",
-                    dependent.id, blocker.id
-                )),
-            },
-            actor,
-        )?;
-        if outcome.is_new {
-            posted.push(outcome);
-        }
+        let blockers = dependent.blocked_by.len();
+        let (unblocked, wakeup) = wake_dependent(tx, dependent, blocker, blockers, actor)?;
+        unblocked_items.extend(unblocked);
+        posted.extend(wakeup);
     }
     Ok((unblocked_items, posted))
+}
+
+/// Puts `dependent`, which has nothing left to wait for, back in the queue if it was `Blocked`, and
+/// pings its owner that `blocker` resolved. `blockers` is how many it was waiting on. Returns the
+/// dependent if its status changed, and the ping if it is a new one.
+pub(crate) fn wake_dependent(
+    tx: &Connection,
+    mut dependent: WorkItem,
+    blocker: &WorkItem,
+    blockers: usize,
+    actor: Option<&Origin>,
+) -> BridgeResult<(Option<WorkItem>, Option<PostedMessageOutcome>)> {
+    let unblocked = dependent.status == ItemStatus::Blocked && !dependent.external_readonly;
+    if unblocked {
+        dependent.status = ItemStatus::Ready;
+        dependent.updated_at = now_rfc3339();
+        tx.execute(
+            "UPDATE work_items SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                dependent.status.as_str(),
+                dependent.updated_at,
+                dependent.id
+            ],
+        )
+        .map_err(|err| map_sqlite_err("unblock dependent work item", &err))?;
+    }
+    let Some(owner) = wakeup_owner(&dependent) else {
+        return Ok((unblocked.then_some(dependent), None));
+    };
+    let outcome = insert_caused_message_in_tx(
+        tx,
+        PostMessage {
+            project_slug: dependent.project_slug.clone(),
+            channel: format!("item:{}", dependent.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: wakeup_body(&owner, &dependent, blocker, blockers),
+            mentions: vec![owner],
+            source: MessageSource::System,
+            external_ref: Some(format!(
+                "{WAKEUP_EXTERNAL_REF_PREFIX}{}:{}",
+                dependent.id, blocker.id
+            )),
+        },
+        actor,
+    )?;
+    Ok((
+        unblocked.then_some(dependent),
+        outcome.is_new.then_some(outcome),
+    ))
 }

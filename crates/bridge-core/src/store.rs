@@ -1659,6 +1659,34 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Applies an export of a project's task files, all or nothing.
+    async fn apply_task_export(
+        &self,
+        input: crate::task_sync::ApplyTaskExport,
+    ) -> BridgeResult<crate::task_sync::TaskSyncReport> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "apply_task_export is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// How a project's task sync stands, or `None` if it has never been tried.
+    async fn get_task_sync_state(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Option<crate::task_sync::TaskSyncState>> {
+        let _ = project_slug;
+        Ok(None)
+    }
+
+    /// Records why a task sync failed, keeping what the last successful one recorded.
+    async fn record_task_sync_error(&self, project_slug: &str, error: &str) -> BridgeResult<()> {
+        let _ = (project_slug, error);
+        Err(crate::BridgeError::Storage(
+            "record_task_sync_error is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Records a new queued hub verification run.
     async fn create_verification_run(
         &self,

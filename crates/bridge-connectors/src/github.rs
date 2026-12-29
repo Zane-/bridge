@@ -1401,6 +1401,11 @@ impl GitHubBridge {
                 if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
                     return None;
                 }
+                // A mirrored task stays open after its PR, so once it has left review there is
+                // nothing more to look up.
+                if item.external_readonly && !is_reviewing(item.status) {
+                    return None;
+                }
                 let pr_num = item.pr_number?;
                 (!open_pr_numbers.contains(&pr_num)).then_some((pr_num, item))
             })
@@ -1450,7 +1455,7 @@ impl GitHubBridge {
             };
 
             let mut patch = UpdateItem {
-                status: Some(status),
+                status: status_after_pr(&item, status),
                 from_github_sync: true,
                 ..Default::default()
             };
@@ -1554,7 +1559,10 @@ impl GitHubBridge {
         let initial_reviews_len = reviews.len();
         let mut next_pos_by_reviewer: BTreeMap<String, usize> = BTreeMap::new();
         let mut imported = 0usize;
-        let is_terminal = matches!(item.status, ItemStatus::Merged | ItemStatus::Closed);
+        // A mirrored task stays open after its pull request ends, so the item alone can't say.
+        let is_terminal = matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+            || pr.is_merged()
+            || pr.is_closed_unmerged();
         let mut desired_status = item.status;
         let mut observed_status = item.status;
 
@@ -1635,6 +1643,7 @@ impl GitHubBridge {
                     &item.id,
                     UpdateItem {
                         status: Some(desired_status),
+                        from_github_sync: true,
                         ..Default::default()
                     },
                 )
@@ -1873,6 +1882,23 @@ fn build_pr_create_input(
     }
 }
 
+const fn is_reviewing(status: ItemStatus) -> bool {
+    matches!(
+        status,
+        ItemStatus::InReview | ItemStatus::ChangesRequested | ItemStatus::Approved
+    )
+}
+
+/// The status change, if any, for the item tracking a PR that ended as `finished` (merged or
+/// closed). A mirrored task is only done once its file says so, so its PR just takes it out of
+/// review. Finishing it here would make this sync and the task sync undo each other forever.
+fn status_after_pr(item: &WorkItem, finished: ItemStatus) -> Option<ItemStatus> {
+    if item.external_readonly {
+        return is_reviewing(item.status).then_some(ItemStatus::InProgress);
+    }
+    (item.status != finished).then_some(finished)
+}
+
 fn build_pr_update_patch(
     existing: &WorkItem,
     pr: &GhPullRequest,
@@ -1889,11 +1915,14 @@ fn build_pr_update_patch(
         from_github_sync: true,
         ..Default::default()
     };
-    if existing.title != pr.title && !pr.title.is_empty() {
-        patch.title = Some(pr.title.clone());
-    }
-    if existing.description != pr.body {
-        patch.description = Some(pr.body.clone());
+    // A mirrored task's title comes from its file, and its description isn't the PR's either.
+    if !existing.external_readonly {
+        if existing.title != pr.title && !pr.title.is_empty() {
+            patch.title = Some(pr.title.clone());
+        }
+        if existing.description != pr.body {
+            patch.description = Some(pr.body.clone());
+        }
     }
     if let Some(url) = non_empty(&pr.url)
         && existing.pr_url.as_deref() != Some(url)
@@ -1916,15 +1945,11 @@ fn build_pr_update_patch(
     }
 
     if pr.is_merged() {
-        if existing.status != ItemStatus::Merged {
-            patch.status = Some(ItemStatus::Merged);
-        }
+        patch.status = status_after_pr(existing, ItemStatus::Merged);
         return (patch, false);
     }
     if pr.is_closed_unmerged() {
-        if existing.status != ItemStatus::Closed {
-            patch.status = Some(ItemStatus::Closed);
-        }
+        patch.status = status_after_pr(existing, ItemStatus::Closed);
         return (patch, false);
     }
 
@@ -1938,7 +1963,12 @@ fn build_pr_update_patch(
         } else {
             ItemStatus::InReview
         });
-    } else if existing.status == ItemStatus::InProgress && !pr.is_draft {
+    } else if !pr.is_draft
+        && (existing.status == ItemStatus::InProgress
+            // The file of a mirrored task can still say it hasn't been started.
+            || (existing.external_readonly
+                && matches!(existing.status, ItemStatus::Backlog | ItemStatus::Ready)))
+    {
         patch.status = Some(ItemStatus::InReview);
     }
 

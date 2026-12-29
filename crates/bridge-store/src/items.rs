@@ -27,7 +27,7 @@ pub(crate) struct ItemMutationOutcome {
     pub(crate) wakeups: Vec<PostedMessageOutcome>,
 }
 
-const MAX_BLOCKERS_PER_ITEM: usize = 20;
+pub(crate) const MAX_BLOCKERS_PER_ITEM: usize = 20;
 const MAX_ACCEPTANCE_CRITERIA: usize = 30;
 const MAX_AC_TEXT_CHARS: usize = 300;
 const MAX_AC_PROOF_CHARS: usize = 500;
@@ -249,7 +249,7 @@ fn validate_parent_id(
     Ok(Some(parent_id.to_string()))
 }
 
-fn validate_blocked_by(
+pub(crate) fn validate_blocked_by(
     conn: &Connection,
     self_id: Option<&str>,
     project_slug: &str,
@@ -357,6 +357,17 @@ fn reject_forged_pr_merge(
 
 /// Inserts a new work item.
 pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeResult<WorkItem> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_item tx", &err))?;
+    let item = insert_item(&tx, input)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit create_item tx", &err))?;
+    Ok(item)
+}
+
+/// Validates and inserts a new work item inside the caller's write transaction.
+pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<WorkItem> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let title = require_non_empty("title", &input.title)?.to_string();
     let author_id = require_non_empty("author_id", &input.author_id)?.to_string();
@@ -370,13 +381,10 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
 
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin create_item tx", &err))?;
 
-    let parent_id = validate_parent_id(&tx, Some(&id), &project_slug, input.parent_id.as_deref())?;
-    let blocked_by = validate_blocked_by(&tx, Some(&id), &project_slug, &input.blocked_by)?;
-    let milestone_id = validate_milestone_id(&tx, &project_slug, input.milestone_id.as_deref())?;
+    let parent_id = validate_parent_id(tx, Some(&id), &project_slug, input.parent_id.as_deref())?;
+    let blocked_by = validate_blocked_by(tx, Some(&id), &project_slug, &input.blocked_by)?;
+    let milestone_id = validate_milestone_id(tx, &project_slug, input.milestone_id.as_deref())?;
     let blocked_by_json = encode_json("work_items.blocked_by_json", &blocked_by)?;
     let ac_json = encode_json("work_items.acceptance_criteria_json", &acceptance_criteria)?;
 
@@ -430,9 +438,6 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
         }
         return Err(map_sqlite_err("insert work item", &err));
     }
-
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit create_item tx", &err))?;
 
     Ok(WorkItem {
         id,
@@ -587,7 +592,7 @@ fn actor_origin(conn: &Connection, actor: Option<&ActingSession>) -> BridgeResul
 ///   parent task.
 /// - Releases any stale claim lease on the parent, records a deduplicated `[Auto-Completed]`
 ///   system audit note, and wakes any items that were blocked on the parent.
-fn maybe_auto_complete_parent(
+pub(crate) fn maybe_auto_complete_parent(
     tx: &Connection,
     parent_id: &str,
     trigger_item: &WorkItem,
@@ -659,7 +664,7 @@ fn maybe_auto_complete_parent(
     Ok((updated, messages))
 }
 
-fn finalize_item_transitions(
+pub(crate) fn finalize_item_transitions(
     tx: &Connection,
     item: &WorkItem,
     previous_status: ItemStatus,

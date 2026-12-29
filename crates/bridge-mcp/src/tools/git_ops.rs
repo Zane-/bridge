@@ -434,6 +434,9 @@ async fn link_or_seed_pr_item(
                 is_draft: Some(pr.is_draft),
                 author_id,
                 author_model,
+                // The hub just got these fields from GitHub, so they may go on an item that
+                // mirrors a task file, which can't otherwise be edited in Bridge.
+                from_github_sync: item.external_readonly,
                 ..Default::default()
             };
             let _ = state.store.update_item(&item.id, patch).await?;

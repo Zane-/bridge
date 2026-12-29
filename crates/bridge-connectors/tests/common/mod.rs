@@ -217,6 +217,13 @@ impl BridgeStore for InMemoryStore {
             .get_mut(item_id)
             .ok_or_else(|| BridgeError::NotFound(item_id.to_string()))?;
 
+        // As the SQLite store does, so a sync that forgets to identify itself fails here too.
+        if item.external_readonly && !patch.from_github_sync {
+            return Err(BridgeError::Conflict(format!(
+                "work item '{item_id}' is external_readonly"
+            )));
+        }
+
         if let Some(v) = patch.title {
             item.title = v;
         }

@@ -18,6 +18,7 @@ pub mod pr_refs;
 pub mod runs;
 pub mod skill;
 pub mod store;
+pub mod task_sync;
 pub mod time;
 pub mod types;
 pub mod verify;
@@ -122,6 +123,11 @@ pub use store::{
     thread_op_external_ref, validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
+pub use task_sync::{
+    ApplyTaskExport, DroppedBlocker, EXTERNAL_ID_TITLE_SEPARATOR, ExportedMilestone, ExportedTask,
+    TASK_EXPORT_FORMAT, TaskExport, TaskSyncReport, TaskSyncState, parse_task_export,
+    synced_status,
+};
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,

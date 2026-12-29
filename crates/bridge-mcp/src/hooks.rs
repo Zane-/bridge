@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bridge_core::{
-    BridgeError, BridgeResult, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, ReviewRecord,
-    VerificationRun, VerifySuite, WorkItem,
+    BridgeError, BridgeResult, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, PullRequestChecks,
+    ReviewRecord, VerificationRun, VerifySuite, WorkItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -149,6 +149,16 @@ pub trait BridgeHooks: Send + Sync {
         head_sha: &str,
     ) -> BridgeResult<PullRequestDiff> {
         let _ = (project, pr_number, head_sha);
+        Err(github_not_configured())
+    }
+
+    /// Reads the failed checks of `pr_number` in `project`'s repository, with log tails.
+    async fn github_failed_checks(
+        &self,
+        project: &str,
+        pr_number: u64,
+    ) -> BridgeResult<PullRequestChecks> {
+        let _ = (project, pr_number);
         Err(github_not_configured())
     }
 

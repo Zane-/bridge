@@ -96,6 +96,7 @@ pub fn api_router() -> Router<AppState> {
             get(items::list_reviews).post(items::submit_review),
         )
         .route("/api/items/{id}/diff", get(item_diff::get_item_diff))
+        .route("/api/items/{id}/checks", get(items::get_item_checks))
         .route("/api/review-queue", get(items::get_review_queue))
         .merge(message_thread_and_attachment_routes())
         .merge(approval_and_dispatch_routes())

@@ -3,6 +3,7 @@
 pub mod access;
 pub mod auth;
 pub mod autopilot;
+pub mod checks;
 pub mod config;
 pub mod diff;
 pub mod error;
@@ -24,6 +25,7 @@ pub mod types;
 pub mod verify;
 pub mod work_queue;
 
+pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use auth::{
     INVITE_PREFIX, TOKEN_PREFIX, extract_mentions, generate_invite_code, generate_token,
     hash_token, redact_webhook_url, resolve_mentions_against_agents, validate_discord_webhook_url,

@@ -67,6 +67,8 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_goal_upsert", Project(Goal, Contributor)),
     ("bridge_goal_link", Project(Goal, Contributor)),
     ("bridge_goal_evidence_record", Project(Goal, Contributor)),
+    // CI logs can say more than the diff does, so viewers don't get them.
+    ("bridge_pr_checks", Project(Item, Contributor)),
 ];
 
 /// The rule for `tool`. A tool without one is closed to members.

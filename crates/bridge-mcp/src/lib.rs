@@ -27,5 +27,5 @@ pub use tools::{
     VerifyRequest, WAIT_PRESENCE_HEARTBEAT_INTERVAL, authorize_goal_create,
     authorize_goal_evidence, authorize_goal_update, authorize_project_codepaths,
     authorize_project_default_branch, authorize_project_repo, is_mutating_tool,
-    start_verifications, tool_definitions,
+    read_item_checks, start_verifications, tool_definitions,
 };

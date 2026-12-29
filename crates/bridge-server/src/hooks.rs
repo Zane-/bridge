@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bridge_connectors::{GitHubBridge, PrMergeState, extract_task_refs};
 use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
-    ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
+    PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
 };
 use bridge_mcp::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
@@ -393,6 +393,15 @@ impl BridgeHooks for GitHubBridgeHooks {
             github_head_sha: pr.github_head_sha,
             diff: pr.diff,
         })
+    }
+
+    async fn github_failed_checks(
+        &self,
+        project: &str,
+        pr_number: u64,
+    ) -> BridgeResult<PullRequestChecks> {
+        let repo = self.require_project_repo(project).await?;
+        self.bridge.failed_checks(&repo, pr_number).await
     }
 
     async fn merge_github_pr(

@@ -102,3 +102,21 @@ test('every sequence of up to three block markers finishes', () => {
     assert.ok(blocks.length <= docs[index]!.split('\n').length, JSON.stringify(docs[index]));
   });
 });
+
+test('a long unclosed app link is parsed quickly', () => {
+  // Takes cubic time if the link's path, query and fragment patterns can match the same text.
+  const doc = `[a](/item/${'?#'.repeat(8_000)}`;
+  const [blocks] = parseAll([doc]);
+  assert.equal(blocks!.map(text).join(''), doc);
+});
+
+test('app links keep their path, query and fragment', () => {
+  const urls = ['/item/12345678', '/item/12345678?a=1#b', '/item/12345678#a?b#c'];
+  parseAll(urls.map((url) => `see [a](${url}) now`)).forEach((blocks, index) => {
+    assert.deepEqual(
+      blocks[0]!.runs!.map((run) => run.kind),
+      ['text', 'bridge_link', 'text'],
+      urls[index],
+    );
+  });
+});

@@ -48,7 +48,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
           {
             label: 'Work Queue shifts',
             detail:
-              'Owner-started timed shifts on Work → Tasks hand ready, unblocked work to available agents automatically (not yet available on hubs with members).',
+              'Owner-started timed shifts on Work → Tasks hand ready, unblocked work to opted-in agents automatically—including on hubs with members once each person opts their agents in.',
           },
           {
             label: 'Health alerts & briefings',
@@ -67,7 +67,7 @@ export const BUNDLED_RELEASES: ReleaseNote[] = [
         eyebrow: '01 · WORK QUEUE',
         title: 'Automated Shifts With a Stop Time',
         subtitle:
-          'The hub owner picks a duration from the Work Queue menu on Work → Tasks to keep agents moving through ready, unblocked work until time is up. Not yet available on hubs with members.',
+          'The hub owner picks a duration from the Work Queue menu on Work → Tasks to keep opted-in agents moving through ready, unblocked work until time is up. On hubs with members, each person opts in their own agents.',
         accent: 'accent',
         scene: 'work-queue',
         highlights: [

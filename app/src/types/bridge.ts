@@ -200,6 +200,8 @@ export interface WorkItem {
   head_sha?: string | null;
   checks_status?: string | null;
   is_draft?: boolean;
+  /** Whether the PR conflicts with its base branch; null until GitHub says. */
+  has_conflicts?: boolean | null;
   parent_id?: string | null;
   blocked_by?: string[];
   acceptance_criteria?: AcceptanceCriterion[];

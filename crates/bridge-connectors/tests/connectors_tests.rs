@@ -128,7 +128,7 @@ async fn github_sync_open_prs_upserts_and_reopens_on_sha_advance() {
         "--limit",
         "50",
         "--json",
-        "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews",
+        "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,mergeable,isCrossRepository",
     ];
     assert_eq!(runner.calls()[0].program, "gh");
     assert_eq!(runner.calls()[0].args, expected_args);
@@ -1401,4 +1401,52 @@ async fn create_branch_from_base_creates_cleanly_and_never_overwrites() {
 
     let _ = fs::remove_dir_all(&origin);
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
+async fn github_sync_keeps_githubs_last_definite_answer_on_conflicts() {
+    let listing = |head: &str, mergeable: &str| {
+        Ok(ok_out(format!(
+            r#"[{{"number": 7, "title": "T", "url": "https://github.com/org/penny/pull/7",
+                "headRefName": "task/x", "headRefOid": "{head}", "isDraft": false, "body": "B",
+                "statusCheckRollup": [], "comments": [], "reviews": [],
+                "mergeable": "{mergeable}", "isCrossRepository": false}}]"#
+        )))
+    };
+    let steps = [
+        ("aaaa1111", "UNKNOWN", None, 0),
+        ("aaaa1111", "CONFLICTING", Some(true), 1),
+        ("aaaa1111", "CONFLICTING", Some(true), 0),
+        ("bbbb2222", "UNKNOWN", Some(true), 1),
+        ("bbbb2222", "MERGEABLE", Some(false), 1),
+        ("bbbb2222", "UNKNOWN", Some(false), 0),
+        ("bbbb2222", "CONFLICTING", Some(true), 1),
+    ];
+    let mut outputs: Vec<_> = steps.iter().map(|s| listing(s.0, s.1)).collect();
+    // Then the PR is gone from the open list because it merged.
+    outputs.push(Ok(ok_out("[]".to_string())));
+    outputs.push(Ok(ok_out(
+        r#"[{"number": 7, "mergedAt": "2026-12-29T00:00:00Z", "headRefOid": "bbbb2222"}]"#
+            .to_string(),
+    )));
+    let store = InMemoryStore::new();
+    let bridge = GitHubBridge::new(store.clone(), FakeCommandRunner::new(outputs));
+
+    for (step, (_, _, conflicts, updated)) in steps.into_iter().enumerate() {
+        let report = bridge
+            .sync_open_prs("penny", "org/penny", None)
+            .await
+            .unwrap();
+        let item = store.find_item_by_pr("penny", 7).await.unwrap().unwrap();
+        assert_eq!(item.has_conflicts, conflicts, "step {step}");
+        assert_eq!(report.updated, updated, "step {step}");
+    }
+
+    bridge
+        .sync_open_prs("penny", "org/penny", None)
+        .await
+        .unwrap();
+    let item = store.find_item_by_pr("penny", 7).await.unwrap().unwrap();
+    assert_eq!(item.status, ItemStatus::Merged);
+    assert_eq!(item.has_conflicts, Some(false));
 }

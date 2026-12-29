@@ -1339,6 +1339,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "ALTER TABLE work_items ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0",
         ),
         (
+            "has_conflicts",
+            "ALTER TABLE work_items ADD COLUMN has_conflicts INTEGER",
+        ),
+        (
             "milestone_id",
             "ALTER TABLE work_items ADD COLUMN milestone_id TEXT",
         ),

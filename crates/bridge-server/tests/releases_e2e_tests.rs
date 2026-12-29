@@ -39,7 +39,7 @@ async fn releases_endpoint_tracks_seen_per_person_across_devices_and_rejects_unk
         .json()
         .await?;
     let latest = initial["latest_version"].as_str().unwrap().to_string();
-    assert_eq!(latest, "0.8.0");
+    assert_eq!(latest, "0.9.0");
     assert!(initial["last_seen_version"].is_null());
     assert_eq!(initial["seen_versions"], json!([]));
     assert!(initial["releases"].as_array().unwrap().len() >= 3);

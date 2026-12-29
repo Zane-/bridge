@@ -83,6 +83,7 @@ fn member_project_settings(
             .filter(|overrides| !overrides.is_empty()),
         auto_merge: None,
         verify_suites: None,
+        task_sync: None,
         updated_at: None,
         updated_by: None,
         local: None,

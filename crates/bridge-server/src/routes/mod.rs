@@ -22,6 +22,7 @@ mod repos;
 mod runs;
 mod search;
 mod skills;
+mod task_sync;
 mod telemetry;
 mod verifications;
 mod work_queue;
@@ -151,6 +152,8 @@ pub fn api_router() -> Router<AppState> {
 
 fn channels_search_and_notifications_routes() -> Router<AppState> {
     Router::new()
+        // Task file sync status, "Sync now" and reset
+        .merge(task_sync::routes())
         // Custom project chat channels
         .route(
             "/api/channels",

@@ -124,9 +124,9 @@ pub use store::{
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
 pub use task_sync::{
-    ApplyTaskExport, DroppedBlocker, EXTERNAL_ID_TITLE_SEPARATOR, ExportedMilestone, ExportedTask,
-    TASK_EXPORT_FORMAT, TaskExport, TaskSyncReport, TaskSyncState, parse_task_export,
-    synced_status,
+    ApplyTaskExport, DEFAULT_TASK_SYNC_TIMEOUT_SECS, DroppedBlocker, EXTERNAL_ID_TITLE_SEPARATOR,
+    ExportedMilestone, ExportedTask, TASK_EXPORT_FORMAT, TaskExport, TaskSyncConfig,
+    TaskSyncReport, TaskSyncState, TaskSyncStatus, parse_task_export, synced_status,
 };
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,

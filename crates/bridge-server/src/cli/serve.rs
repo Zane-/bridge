@@ -193,6 +193,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
+    let state_for_task_sync = state.clone();
     let router = build_router(state);
 
     let listener = TcpListener::bind(&bind_addr)
@@ -289,6 +290,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         let queue_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::work_queue::run_work_queue(state_for_work_queue, queue_rx).await;
+        }));
+    }
+
+    {
+        let sync_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::task_sync::run_task_sync_worker(state_for_task_sync, sync_rx).await;
         }));
     }
 

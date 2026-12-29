@@ -443,6 +443,12 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn reset_task_sync_commit(&self, project_slug: &str) -> BridgeResult<()> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| task_sync::reset_commit(conn, &project_slug))
+            .await
+    }
+
     async fn record_task_sync_error(&self, project_slug: &str, error: &str) -> BridgeResult<()> {
         let project_slug = project_slug.to_string();
         let error = error.to_string();

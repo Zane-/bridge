@@ -24,6 +24,7 @@ pub mod routes;
 pub mod skills;
 pub mod snippets;
 pub mod state;
+pub mod task_sync;
 pub mod telemetry;
 mod verify;
 pub mod work_queue;

@@ -5,19 +5,83 @@
 //! milestone and blockers. Everything that happens in Bridge (claims, messages, reviews, the
 //! linked pull request) stays Bridge's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::types::{ItemKind, ItemStatus, Priority, WorkItem};
-use crate::verify::is_full_commit_sha;
+use crate::verify::{VerifySuite, is_full_commit_sha, normalize_verify_suites};
 
 /// The only export format the hub accepts.
 pub const TASK_EXPORT_FORMAT: &str = "bridge-tasks/1";
 
 /// Separates a task's or milestone's external ID from the rest of its title, as in `M1 — First run`.
 pub const EXTERNAL_ID_TITLE_SEPARATOR: &str = " \u{2014} ";
+
+/// Time the export command may run when the project doesn't say, in seconds.
+pub const DEFAULT_TASK_SYNC_TIMEOUT_SECS: u64 = 300;
+
+/// The name the export command goes by where it is checked like a verification suite.
+const SUITE_NAME: &str = "task-sync";
+
+/// The export command of one project. Like a verification suite, only the hub owner can set it,
+/// and it is never read from the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSyncConfig {
+    /// Program and arguments, run without a shell from the root of a checkout of the default
+    /// branch. It prints a [`TASK_EXPORT_FORMAT`] export on stdout.
+    pub command: Vec<String>,
+    /// Timeout in seconds (default 300, max 3600).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Extra environment variables. The hub's own environment is not inherited.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl TaskSyncConfig {
+    /// Checks the command, timeout and environment against the limits verification suites have.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] naming the first thing wrong with it.
+    pub fn validate(&self) -> BridgeResult<()> {
+        match normalize_verify_suites(vec![self.as_suite()]) {
+            Ok(_) => Ok(()),
+            Err(BridgeError::InvalidInput(message)) => Err(BridgeError::InvalidInput(
+                message.replace(&format!("suite {SUITE_NAME:?}"), "task_sync"),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The command as a suite, so the hub runs it under the same rules.
+    #[must_use]
+    pub fn as_suite(&self) -> VerifySuite {
+        VerifySuite {
+            name: SUITE_NAME.to_string(),
+            command: self.command.clone(),
+            timeout_secs: Some(self.timeout_secs.unwrap_or(DEFAULT_TASK_SYNC_TIMEOUT_SECS)),
+            required: false,
+            env: self.env.clone(),
+            link_paths: Vec::new(),
+            paths: Vec::new(),
+            npm_dirs: Vec::new(),
+        }
+    }
+}
+
+/// How one project's sync stands, as the app shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSyncStatus {
+    /// Whether the project has an export command.
+    pub configured: bool,
+    /// Whether an export is being run or applied right now.
+    pub running: bool,
+    /// `None` before the first attempt.
+    pub state: Option<TaskSyncState>,
+}
 
 /// Everything one run of the export command printed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

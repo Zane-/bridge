@@ -8,8 +8,9 @@ use anyhow::{Context, Result};
 use bridge_core::{
     AddGoalLink, AgentRole, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateGoal, CreateItem,
     DispatchRunState, GoalKind, GoalLinkKind, GoalStatus, HandoutState, ItemKind, ItemStatus,
-    MessageSource, PermissionProfile, PostMessage, Priority, ReadMessagesFilter, SessionState,
-    UpdateItem, UpsertProject, WorkItem, WorkQueueHandout, format_timestamp,
+    MessageSource, PermissionProfile, PostMessage, Priority, ProjectDispatchSettingsPatch,
+    ReadMessagesFilter, SessionState, TaskSyncConfig, UpdateItem, UpsertProject, WorkItem,
+    WorkQueueHandout, format_timestamp,
 };
 use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
 use bridge_server::AuthConfig;
@@ -378,6 +379,57 @@ async fn the_handout_message_starts_an_edit_turn_and_cannot_ping_others() -> Res
     assert_eq!(
         message.mentions,
         [handouts(&server).await?[0].agent_id.clone()]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mirrored_task_goes_out_only_while_its_project_is_synced() -> Result<()> {
+    let server = on_shift().await?;
+    let mirrored = server
+        .store
+        .create_item(CreateItem {
+            external_readonly: true,
+            ..new_task("from a task file", Priority::P1)
+        })
+        .await?;
+
+    assert_eq!(pass(&server, &config(true, 0)).await?, 0);
+
+    let sync = TaskSyncConfig {
+        command: vec!["export".to_string()],
+        timeout_secs: None,
+        env: std::collections::BTreeMap::new(),
+    };
+    server
+        .store
+        .patch_project_dispatch_settings(
+            "penny",
+            ProjectDispatchSettingsPatch {
+                task_sync: Some(Some(sync)),
+                ..ProjectDispatchSettingsPatch::default()
+            },
+            "zane",
+        )
+        .await?;
+    assert_eq!(pass(&server, &config(true, 0)).await?, 1);
+    assert_eq!(
+        item(&server, &mirrored.id).await?.status,
+        ItemStatus::InProgress
+    );
+    let message = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            channel: Some(format!("item:{}", mirrored.id)),
+            ..ReadMessagesFilter::default()
+        })
+        .await?
+        .pop()
+        .context("message posted")?;
+    assert!(
+        message.body.contains("change its status there"),
+        "{}",
+        message.body
     );
     Ok(())
 }

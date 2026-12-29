@@ -8,8 +8,9 @@ use axum::http::StatusCode;
 use bridge_core::{
     AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, MemberRole, Message,
     MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock,
-    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, ThreadFilter, TypingIndicator,
-    UpdateThread, extract_mentions, now_rfc3339, thread_channel, thread_op_external_ref,
+    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, THREAD_OP_EXTERNAL_REF_PREFIX,
+    ThreadFilter, TypingIndicator, UpdateThread, extract_mentions, now_rfc3339, thread_channel,
+    thread_op_external_ref,
 };
 use bridge_mcp::{McpCaller, reach};
 use serde::Deserialize;
@@ -259,14 +260,16 @@ pub async fn post_message(
             "source 'system' and author 'bridge' are reserved for messages Bridge generates",
         ));
     }
-    if body
-        .external_ref
-        .as_deref()
-        .is_some_and(|r| r.trim().starts_with(SENDTO_EXTERNAL_REF_PREFIX))
-    {
-        return Err(ApiError::bad_request(
-            "external_ref prefix 'sendto:' is reserved for Bridge send-to wakeups",
-        ));
+    for prefix in [SENDTO_EXTERNAL_REF_PREFIX, THREAD_OP_EXTERNAL_REF_PREFIX] {
+        if body
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.trim().starts_with(prefix))
+        {
+            return Err(ApiError::bad_request(format!(
+                "external_ref prefix '{prefix}' is reserved for messages Bridge posts"
+            )));
+        }
     }
 
     let source = body.source.unwrap_or(MessageSource::Web);
@@ -720,6 +723,14 @@ pub async fn update_thread(
     Ok(Json(updated))
 }
 
+/// Whether `message` is the opening post of `thread` in its own channel, by its own author.
+fn is_opening_post(message: &Message, thread: &ForumThread) -> bool {
+    message.external_ref.as_deref() == Some(thread_op_external_ref(&thread.id).as_str())
+        && message.project_slug == thread.project_slug
+        && message.channel == thread_channel(&thread.id)
+        && message.author_id.eq_ignore_ascii_case(&thread.author_id)
+}
+
 /// `POST /api/threads/{id}/send-to` — ensures the opening post has a `thread_op:<id>` anchor
 /// message (even when the thread was created without `@mentions`) and wakes the selected agents.
 pub async fn send_thread_to(
@@ -747,7 +758,7 @@ pub async fn send_thread_to(
         })
         .await?
         .into_iter()
-        .find(|m| m.external_ref.as_deref() == Some(op_ref.as_str()));
+        .find(|m| is_opening_post(m, &thread));
 
     let op_seq = if let Some(op) = existing {
         op.seq
@@ -773,6 +784,13 @@ pub async fn send_thread_to(
                 external_ref: Some(op_ref),
             })
             .await?;
+        // The store returns whichever message already holds the reference.
+        if !is_opening_post(&created_op, &thread) {
+            return Err(ApiError(BridgeError::Conflict(format!(
+                "message #{} holds the opening-post reference of thread '{}'",
+                created_op.seq, thread.id
+            ))));
+        }
         created_op.seq
     };
 

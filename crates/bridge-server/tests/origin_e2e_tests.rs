@@ -408,6 +408,67 @@ async fn sending_a_thread_asks_as_the_sender_only() -> Result<()> {
 }
 
 #[tokio::test]
+async fn only_the_hub_names_a_message_as_a_threads_opening_post() -> Result<()> {
+    let hub = Hub::spawn(vec![]).await?;
+    let server = &hub.server;
+    let session = server.mcp_initialize(&hub.neon).await?;
+    for reference in ["thread_op:t1", " thread_op:t1", "sendto:1:x", " sendto:1:x"] {
+        let message = json!({
+            "project_slug": "penny", "channel": "general", "body": "hi", "external_ref": reference
+        });
+        let status = server
+            .post_status("/api/messages", Some(&hub.neon), message.clone())
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reference}");
+        let error = server
+            .mcp_tool_call(&hub.neon, &session, 2, "bridge_post", message)
+            .await
+            .expect_err(reference)
+            .to_string();
+        assert!(error.contains("reserved"), "{error}");
+    }
+
+    // A message stored before that rule is not taken for the thread's opening post.
+    for elsewhere in [true, false] {
+        let new = json!({ "project_slug": "penny", "title": "Ideas", "body": "Some notes." });
+        let thread = server
+            .post_expect_json("/api/threads", Some(&hub.admin), new, StatusCode::CREATED)
+            .await?;
+        let id = thread["id"].as_str().context("thread id")?;
+        let channel = if elsewhere {
+            "general".to_string()
+        } else {
+            thread_channel(id)
+        };
+        server
+            .store
+            .post_message(PostMessage {
+                project_slug: "penny".to_string(),
+                channel,
+                author_id: "neon-mac".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "Something else".to_string(),
+                mentions: Vec::new(),
+                source: MessageSource::Web,
+                external_ref: Some(format!("thread_op:{id}")),
+            })
+            .await?;
+        let before = server.store.latest_seq().await?;
+        let status = server
+            .post_status(
+                &format!("/api/threads/{id}/send-to"),
+                Some(&hub.admin),
+                json!({ "targets": ["opus-mac"] }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(server.store.latest_seq().await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn approval_cards_and_merge_audits_keep_the_sessions_run() -> Result<()> {
     let live = json!({
         "number": 7, "state": "OPEN", "mergedAt": null, "headRefOid": SHA, "isDraft": false

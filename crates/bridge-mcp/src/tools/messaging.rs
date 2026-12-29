@@ -82,6 +82,20 @@ pub(crate) async fn handle_post(
             "author 'bridge' is reserved for messages Bridge generates".to_string(),
         ));
     }
+    for prefix in [
+        bridge_core::SENDTO_EXTERNAL_REF_PREFIX,
+        bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX,
+    ] {
+        if args
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.trim().starts_with(prefix))
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref prefix '{prefix}' is reserved for messages Bridge posts"
+            )));
+        }
+    }
     let author_role = Some(caller.role);
 
     let message = state

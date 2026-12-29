@@ -88,11 +88,10 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      # test_loader_wave.mts is left out: one of its size checks already fails on main.
       - name: Unit tests
         run: |
-          shopt -s nullglob extglob
-          node --test tests/*.test.mjs ../scripts/!(test_loader_wave).mts
+          shopt -s nullglob
+          node --test tests/*.test.mjs ../scripts/test_*.mts
 
   smoke:
     name: Browser smoke test

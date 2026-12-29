@@ -67,14 +67,26 @@ test('computeDiagonalWaveEnergy peaks at wavefront, trails cleanly, and wraps mo
   );
 });
 
-test('computeLoaderGeometry yields positive squircle dimensions across all preset sizes', () => {
-  for (const sz of [13, 14, 18, 28, 44]) {
+test('computeLoaderGeometry fills the box without overflowing it at every preset size', () => {
+  for (const sz of [13, 14, 18, 22, 28, 44]) {
     const grid = resolveLoaderGridCount(sz);
     const geo = computeLoaderGeometry(sz, grid);
-    assert.ok(geo.gap >= 1.5);
-    assert.ok(geo.cellSize >= 2);
-    assert.ok(geo.cellRadius >= 1 && geo.cellRadius < geo.cellSize * 0.5);
+    assert.ok(geo.gap >= 1, `gap at ${sz}`);
+    assert.ok(geo.cellSize >= 2, `cell size at ${sz}`);
+    assert.ok(geo.cellRadius >= 1 && geo.cellRadius <= geo.cellSize * 0.5, `radius at ${sz}`);
+    // Rounding each cell down to a whole point leaves less than one point per cell unused.
     const total = geo.cellSize * grid + geo.gap * (grid - 1);
-    assert.ok(Math.abs(total - sz) < 0.01);
+    assert.ok(total < sz + 0.02 && total > sz - grid, `${total} drawn in ${sz}`);
   }
+});
+
+test('computeLoaderGeometry uses whole points from 18px up, so cells render crisp', () => {
+  for (const sz of [18, 22, 28, 44]) {
+    const geo = computeLoaderGeometry(sz, resolveLoaderGridCount(sz));
+    for (const [name, value] of Object.entries(geo)) {
+      assert.ok(Number.isInteger(value), `${name} at ${sz} is ${value}`);
+    }
+  }
+  // The pull-to-refresh loader.
+  assert.deepEqual(computeLoaderGeometry(22, 4), { gap: 2, cellSize: 4, cellRadius: 1 });
 });

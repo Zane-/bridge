@@ -1,0 +1,120 @@
+# Publishes the built web app so that installing Bridge does not need Node.
+#
+# - Each bundle is named after git's fingerprint of the app folder (`git rev-parse HEAD:app`),
+#   so a checkout can find the bundle built from exactly its own app code.
+# - Bundles are files on one rolling pre-release, `web-bundles`. It is not a Bridge version.
+# - The build job runs third-party npm code, so it gets a read-only token. Only the publish
+#   job, which runs none of it, can sign and upload.
+# - Anyone with write access can replace a release file. Check who built one with:
+#     gh attestation verify <file> --repo <owner>/<repo> --source-ref refs/heads/main \
+#       --signer-workflow <owner>/<repo>/.github/workflows/web-bundle.yml
+# - Pull requests that change this file run the build job only.
+# - Runs are not grouped: GitHub drops queued runs in a group, which would skip a bundle.
+
+name: Web bundle
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - app/**
+      - .github/workflows/web-bundle.yml
+  pull_request:
+    paths:
+      - .github/workflows/web-bundle.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the web app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tree: ${{ steps.pack.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # No npm cache: a published bundle should come only from the lockfile.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Export the web app
+        working-directory: app
+        run: npx expo export --platform web --output-dir "$RUNNER_TEMP/web"
+
+      - name: Check and pack it
+        id: pack
+        run: |
+          web="$RUNNER_TEMP/web"
+          tree="$(git rev-parse HEAD:app)"
+          grep -q '/_expo/static/js/' "$web/index.html"
+          # Such paths mean a dependency was loaded from outside app/, and the hub cannot serve them.
+          if find "$web" -path '*assets/____*' | grep .; then
+            echo "::error::The export contains files from outside app/."
+            exit 1
+          fi
+          printf '{"app_tree":"%s","commit":"%s"}\n' "$tree" "$(git rev-parse HEAD)" > "$web/web-bundle.json"
+          mkdir "$RUNNER_TEMP/out"
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$RUNNER_TEMP/out/web-$tree.tar.gz" -C "$web" .
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: web-bundle
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Sign and publish
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUNDLE: web-${{ needs.build.outputs.tree }}.tar.gz
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: web-bundle
+
+      - uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.BUNDLE }}
+
+      - name: Upload
+        run: |
+          # Two first runs can race to create the release, so a failed create is fine if it exists.
+          gh release view web-bundles >/dev/null 2>&1 ||
+            gh release create web-bundles --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Web app bundles" \
+              --notes "Built web app files that the Bridge installer downloads. These are not Bridge versions." ||
+            gh release view web-bundles >/dev/null
+          gh release upload web-bundles "$BUNDLE" --clobber
+
+      # GitHub allows 1,000 files per release.
+      - name: Delete all but the newest 300 bundles
+        run: |
+          id="$(gh api "repos/$GH_REPO/releases/tags/web-bundles" --jq .id)"
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" \
+              --jq '.[] | select(.name | startswith("web-")) | [.created_at, .id] | @tsv' |
+            sort -r | tail -n +301 | cut -f2 |
+            while read -r asset; do
+              gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset" || echo "Already deleted: $asset"
+            done

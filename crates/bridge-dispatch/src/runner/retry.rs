@@ -215,11 +215,7 @@ async fn check(
 
 /// Whether the agent has posted a message or opened a thread since `run` was claimed, in any
 /// project. Neither names its run, so one from another of the agent's turns counts too.
-pub(super) async fn posted_since(
-    hub: &HubClient,
-    agent_id: &str,
-    run: &DispatchRun,
-) -> Result<bool> {
+async fn posted_since(hub: &HubClient, agent_id: &str, run: &DispatchRun) -> Result<bool> {
     const PAGE: usize = 100;
     let ours = |author: &str, at: &str| {
         author.eq_ignore_ascii_case(agent_id) && at >= run.started_at.as_str()

@@ -876,6 +876,7 @@ impl AgentDriver for ClaudeDriver {
         DriverCapabilities {
             runtime: "claude".to_string(),
             supports_resume: true,
+            resume_needs_session: true,
             supports_preassigned_session_id: true,
             // Live-verified via `claude_restricted_blocks_writes_despite_permissive_settings`:
             // blocks writes, `git log --output`, `git diff --no-index`, and `.env` reads/greps.
@@ -1115,6 +1116,8 @@ impl AgentDriver for AgyDriver {
         DriverCapabilities {
             runtime: "agy".to_string(),
             supports_resume: true,
+            // Not confirmed for a conversation that is gone.
+            resume_needs_session: false,
             supports_preassigned_session_id: false,
             // Live-verified via `agy_sandbox_blocks_writes_and_env_leaks_and_resumes`:
             // OS sandbox + ephemeral `--settings` denies all writes, `.env`, and outside reads.
@@ -1359,6 +1362,7 @@ impl AgentDriver for MockDriver {
         DriverCapabilities {
             runtime: "mock".to_string(),
             supports_resume: true,
+            resume_needs_session: true,
             supports_preassigned_session_id: self.supports_preassigned,
             enforces_read_only: true,
             enforces_strict_mcp_isolation: true,
@@ -2295,6 +2299,8 @@ mod usage_limit_tests {
     const EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798534662,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":1798534662,"status":"rejected"}}},"session_id":"s1"}"#;
     const RESULT: &str = r#"{"duration_api_ms":0,"session_id":"s1","is_error":true,"subtype":"success","api_error_status":429,"api_error":"usage_limit_reached","result":"You've hit your 5-hour limit · resets 8:57am (UTC)","type":"result"}"#;
     const RESETS_AT: i64 = 1_798_534_662;
+    /// From the real service, for a turn it allowed.
+    const ALLOWED: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1799128800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.02,"resetsAt":1799128800,"status":"allowed"}}},"session_id":"s1"}"#;
 
     fn limit_in(stdout: &str, secs_before_reset: i64) -> Option<UsageLimit> {
         let now = Timestamp::from_second(RESETS_AT - secs_before_reset).unwrap();
@@ -2322,6 +2328,7 @@ mod usage_limit_tests {
             ),
             ("extra usage", with("Overage\":false", "Overage\":true"), 60),
             ("allowed since", format!("{EVENT}\n{allowed}\n{RESULT}"), 60),
+            ("allowed", format!("{ALLOWED}\n{RESULT}"), 60),
             ("no event", RESULT.to_string(), 60),
             ("no result", EVENT.to_string(), 60),
             (

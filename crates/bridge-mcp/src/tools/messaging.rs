@@ -62,6 +62,8 @@ struct PostArgs {
     mentions: Vec<String>,
     #[serde(default)]
     external_ref: Option<String>,
+    #[serde(default = "default_true")]
+    wake: bool,
 }
 
 pub(crate) async fn handle_post(
@@ -85,6 +87,8 @@ pub(crate) async fn handle_post(
     for prefix in [
         bridge_core::SENDTO_EXTERNAL_REF_PREFIX,
         bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX,
+        // The dispatcher's note that the bounce cap stopped a conversation (`BOUNCE_CAP_REF`).
+        "bounce-cap:",
     ] {
         if args
             .external_ref
@@ -98,22 +102,22 @@ pub(crate) async fn handle_post(
     }
     let author_role = Some(caller.role);
 
-    let message = state
-        .post_as(
-            caller,
-            PostMessage {
-                project_slug,
-                channel,
-                author_id,
-                author_display: args.author_display,
-                author_role,
-                body,
-                mentions: args.mentions,
-                source: caller.message_source(),
-                external_ref: args.external_ref,
-            },
-        )
-        .await?;
+    let post = PostMessage {
+        project_slug,
+        channel,
+        author_id,
+        author_display: args.author_display,
+        author_role,
+        body,
+        mentions: args.mentions,
+        source: caller.message_source(),
+        external_ref: args.external_ref,
+    };
+    let message = if args.wake {
+        state.post_as(caller, post).await?
+    } else {
+        state.post_quietly_as(caller, post).await?
+    };
 
     serde_json::to_value(message).map_err(|err| BridgeError::Storage(err.to_string()))
 }

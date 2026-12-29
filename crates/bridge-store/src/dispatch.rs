@@ -1245,14 +1245,53 @@ fn may_requeue(
     claim: &NormalizedClaim,
     earlier: &EarlierClaim,
 ) -> BridgeResult<bool> {
-    if !earlier.interrupted || overtaken(conn, &earlier.route_id, &earlier.run_id)? {
-        return Ok(false);
-    }
+    Ok(earlier.interrupted
+        && !overtaken(conn, &earlier.route_id, &earlier.run_id)?
+        && !posted_from(
+            conn,
+            &earlier.run_id,
+            &claim.agent_id,
+            claim.trigger_seq,
+            &earlier.started_at,
+            earlier.limited_at.as_deref(),
+        )?)
+}
+
+/// Whether a turn that a usage limit has just refused may run again after the reset.
+fn may_run_after_limit(conn: &Connection, run: &DispatchRun) -> BridgeResult<bool> {
+    let untried: bool = conn
+        .query_row(
+            "SELECT requeue_count = 0 AND cancel_requested_at IS NULL
+             FROM dispatch_runs WHERE id = ?1",
+            params![run.id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("read a refused run's retries", &err))?;
+    Ok(untried
+        && !overtaken(conn, &run.route_id, &run.id)?
+        && !posted_from(
+            conn,
+            &run.id,
+            &run.agent_id,
+            run.trigger_seq,
+            &run.started_at,
+            None,
+        )?)
+}
+
+/// Whether the agent has posted from this run, up to `until` if that is known.
+fn posted_from(
+    conn: &Connection,
+    run_id: &str,
+    agent_id: &str,
+    trigger_seq: i64,
+    started_at: &str,
+    until: Option<&str>,
+) -> BridgeResult<bool> {
     // A post elsewhere belongs to another of the agent's runs if that one was replying there. In
     // this run's own channel nothing tells them apart, so it counts.
-    let posted: bool = conn
-        .query_row(
-            "SELECT EXISTS(
+    conn.query_row(
+        "SELECT EXISTS(
                  SELECT 1 FROM messages m
                  WHERE m.seq > ?2 AND LOWER(m.author_id) = LOWER(?1) AND m.created_at >= ?3
                    -- A limit can hold a message for days, and the agent may post from elsewhere.
@@ -1274,17 +1313,10 @@ fn may_requeue(
                  WHERE LOWER(t.author_id) = LOWER(?1) AND t.created_at >= ?3
                    AND t.created_at <= COALESCE(?5, t.created_at)
              )",
-            params![
-                claim.agent_id,
-                claim.trigger_seq,
-                earlier.started_at,
-                earlier.run_id,
-                earlier.limited_at,
-            ],
-            |row| row.get(0),
-        )
-        .map_err(|err| map_sqlite_err("check whether an interrupted turn posted", &err))?;
-    Ok(!posted)
+        params![agent_id, trigger_seq, started_at, run_id, until,],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("check whether an interrupted turn posted", &err))
 }
 
 /// Record-first atomic dispatch claim:
@@ -1622,7 +1654,13 @@ pub(crate) fn complete_dispatch_run(
     }
 
     // A repeat of a report whose answer got lost. Applying it again would count the turn twice.
-    if existing_run.state.is_terminal() && existing_run.state == input.run_state {
+    let limited = input.run_state == DispatchRunState::Retired
+        && input.error.as_deref().and_then(UsageLimit::parse).is_some();
+    let already_failed = limited
+        && existing_run.state == DispatchRunState::Failed
+        && existing_run.error == input.error;
+    if existing_run.state.is_terminal() && (existing_run.state == input.run_state || already_failed)
+    {
         let route = fetch_route_by_id(&tx, &existing_run.route_id)?.ok_or_else(|| {
             BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
         })?;
@@ -1630,6 +1668,13 @@ pub(crate) fn complete_dispatch_run(
             .map_err(|err| map_sqlite_err("commit repeated complete_dispatch_run tx", &err))?;
         return Ok((existing_run, route, Vec::new()));
     }
+
+    // `retired` says that the message will run again, so one that may not has failed.
+    let (run_state, session_state) = if limited && !may_run_after_limit(&tx, &existing_run)? {
+        (DispatchRunState::Failed, SessionState::Failed)
+    } else {
+        (input.run_state, input.session_state)
+    };
 
     let clean = |v: &Option<String>| {
         v.as_deref()
@@ -1642,7 +1687,7 @@ pub(crate) fn complete_dispatch_run(
     let final_branch = clean(&input.worktree_branch);
 
     let duration_ms = crate::runs::duration_ms(&existing_run.started_at, &now);
-    let state = input.run_state.as_str();
+    let state = run_state.as_str();
     tx.execute(
         "UPDATE dispatch_runs
          SET state = ?1, summary = ?2, error = ?3, finished_at = ?4, duration_ms = ?5,
@@ -1671,7 +1716,7 @@ pub(crate) fn complete_dispatch_run(
         &tx,
         &run_id,
         input.usage.clone(),
-        input.run_state,
+        run_state,
         error.clone(),
     )?;
 
@@ -1698,14 +1743,14 @@ pub(crate) fn complete_dispatch_run(
             .filter(|s| !s.is_empty())
             .map_or_else(|| route.session_id.clone(), ToString::to_string)
     };
-    let next_turn_count = if input.run_state == DispatchRunState::Succeeded {
+    let next_turn_count = if run_state == DispatchRunState::Succeeded {
         route.turn_count.saturating_add(1)
     } else {
         route.turn_count
     };
     let next_agent_turns = if input.human_triggered {
         0
-    } else if input.run_state == DispatchRunState::Succeeded {
+    } else if run_state == DispatchRunState::Succeeded {
         route.consecutive_agent_turns.saturating_add(1)
     } else {
         route.consecutive_agent_turns
@@ -1724,7 +1769,7 @@ pub(crate) fn complete_dispatch_run(
              worktree_branch = COALESCE(?8, worktree_branch)
          WHERE id = ?9",
         params![
-            input.session_state.as_str(),
+            session_state.as_str(),
             next_session_id,
             next_turn_count,
             next_agent_turns,

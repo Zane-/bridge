@@ -48,9 +48,7 @@ mod shutdown;
 mod usage_limit;
 
 use completion::{Start, record_start, report_completion};
-use retry::{
-    DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, posted_since, session_missing, wait_to_retry,
-};
+use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
 pub(crate) use shutdown::{Stop, reached};
 use usage_limit::UsageLimits;
@@ -2388,11 +2386,28 @@ async fn execute_single_trigger(
             debug!(run_id = %run.id, error = %err, "failed to record active skills event");
         }
     }
-    let channel_msgs = agent
-        .client
-        .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
-        .await
-        .unwrap_or_else(|_| vec![trigger.message.clone()]);
+    let read = || {
+        agent
+            .client
+            .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
+    };
+    let mut channel_msgs = read().await;
+    if channel_msgs.is_err() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        channel_msgs = read().await;
+    }
+    // Set when the agent is only shown its trigger. Its session must not be resumed then, or the
+    // next turn would take the messages missing from this one for seen.
+    let context_missing = channel_msgs.is_err();
+    let channel_msgs = channel_msgs.unwrap_or_else(|err| {
+        warn!(
+            agent = %agent_id,
+            run_id = %run.id,
+            error = %err,
+            "failed to read the conversation; running the turn on its trigger alone"
+        );
+        vec![trigger.message.clone()]
+    });
 
     let prev_seq = existing_route.map_or(0, |r| r.last_dispatched_seq);
     let (prior_context, new_messages): (Vec<Message>, Vec<Message>) = channel_msgs
@@ -2414,26 +2429,39 @@ async fn execute_single_trigger(
         turn_profile == PermissionProfile::WorktreeEdit && trigger.allow_approval_gated_merge;
     let skills_section = (!selected_skills.prompt_section.is_empty())
         .then_some(selected_skills.prompt_section.as_str());
-    let prompt = build_turn_prompt(&TurnPromptInput {
-        agent_id,
-        project: project_meta.as_ref(),
-        thread: thread_meta.as_ref(),
-        project_slug,
-        scope_key: &scope.scope_key,
-        reply_channel: &scope.reply_channel,
-        permission_profile: turn_profile,
-        cwd: Some(effective_cwd.as_path()),
-        worktree_branch: worktree_branch.as_deref(),
-        worktree_rotated_from: worktree_rotated_from.as_deref(),
-        worktree_dirty_warning: worktree_dirty_warning.as_deref(),
-        allow_approval_gated_merge,
-        resumed: resume_existing,
-        prior_context: &prior_context,
-        new_messages: &new_messages,
-        lead_roster: trigger.lead_roster.as_deref(),
-        skills_section,
-        collaborator: trigger.collaborator,
-    });
+    // The session already has the earlier messages, unless its last turn ended before it had read
+    // them all.
+    let already_seen = resume_existing
+        && caps.resume_needs_session
+        && existing_route
+            .is_some_and(|r| r.session_id == route.session_id && r.last_error.is_none());
+    let prompt_with = |resumed: bool, prior_context: &[Message]| {
+        build_turn_prompt(&TurnPromptInput {
+            agent_id,
+            project: project_meta.as_ref(),
+            thread: thread_meta.as_ref(),
+            project_slug,
+            scope_key: &scope.scope_key,
+            reply_channel: &scope.reply_channel,
+            permission_profile: turn_profile,
+            cwd: Some(effective_cwd.as_path()),
+            worktree_branch: worktree_branch.as_deref(),
+            worktree_rotated_from: worktree_rotated_from.as_deref(),
+            worktree_dirty_warning: worktree_dirty_warning.as_deref(),
+            allow_approval_gated_merge,
+            resumed,
+            prior_context,
+            new_messages: &new_messages,
+            lead_roster: trigger.lead_roster.as_deref(),
+            skills_section,
+            collaborator: trigger.collaborator,
+        })
+    };
+    let mut first_prompt = if already_seen {
+        prompt_with(true, &[])
+    } else {
+        prompt_with(resume_existing, &prior_context)
+    };
 
     // 7-8. Run the turn, again if it fails in a way that may pass.
     let mut turn_req = DriverTurnRequest {
@@ -2442,14 +2470,14 @@ async fn execute_single_trigger(
         project_slug: project_slug.clone(),
         scope_key: scope.scope_key.clone(),
         reply_channel: scope.reply_channel.clone(),
-        cwd: effective_cwd,
+        cwd: effective_cwd.clone(),
         permission_profile: turn_profile,
         allow_approval_gated_merge,
         hub_url: agent.client.base_url().to_string(),
         bridge_token: agent.token.clone(),
         session_id: route.session_id.clone(),
         resume_existing,
-        prompt,
+        prompt: first_prompt.clone(),
         timeout_secs: effective.turn_timeout_secs,
         model: turn_model,
         effort: turn_effort,
@@ -2458,7 +2486,6 @@ async fn execute_single_trigger(
         shared_cargo_target_dir,
         hooks: TurnHooks::default(),
     };
-    let first_prompt = turn_req.prompt.clone();
     // The hub claims a message a second time only if its turn was cut off.
     match trigger.interrupted {
         Some(CutOff::Restart) => {
@@ -2560,6 +2587,8 @@ async fn execute_single_trigger(
         if !turn_req.resume_existing {
             changed_session = true;
             lost_session = false;
+            // A new session has none of the earlier messages.
+            first_prompt = prompt_with(false, &prior_context);
             if caps.supports_preassigned_session_id {
                 turn_req.session_id = Uuid::new_v4().to_string();
             }
@@ -2578,7 +2607,6 @@ async fn execute_single_trigger(
         }
     };
 
-    let mut limited = false;
     if let Err(DriverError::UsageLimited(limit)) = &driver_res {
         hold.usage_limits.refused(
             agent_id,
@@ -2587,20 +2615,14 @@ async fn execute_single_trigger(
             limit.clone(),
             now_utc(),
         );
-        // One more try is all the hub allows, and none once the agent has posted.
-        limited = trigger.interrupted.is_none()
-            && !posted_since(&agent.client, agent_id, &run)
-                .await
-                .unwrap_or_else(|err| {
-                    warn!(run_id = %run.id, error = %err, "could not check whether a turn stopped by a usage limit had posted");
-                    false
-                });
     }
+    let limited = matches!(driver_res, Err(DriverError::UsageLimited(_)));
 
     // 9. Complete the dispatch run and update server-owned session state atomically.
     let completion = match driver_res {
-        Err(DriverError::UsageLimited(limit)) if limited => {
-            info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, %limit, "routed turn stopped by a usage limit; holding it until the reset");
+        // The hub makes this a failure if the message may not run again.
+        Err(DriverError::UsageLimited(limit)) => {
+            info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, %limit, "routed turn stopped by a usage limit");
             let session_started = !lost_session && (turn_req.resume_existing || streamed_lines > 0);
             CompleteDispatchRun {
                 run_id: run.id,
@@ -2657,7 +2679,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::Succeeded,
                 session_state: SessionState::Idle,
                 session_id: output.session_id,
-                clear_session_id: false,
+                clear_session_id: context_missing,
                 last_dispatched_seq: Some(highest_seq),
                 human_triggered: trigger.human_triggered,
                 summary: output.summary,
@@ -2723,8 +2745,8 @@ async fn execute_single_trigger(
         }
     };
 
-    report_completion(&agent.client, &completion, worker_id, hold).await;
-    if limited {
+    let recorded = report_completion(&agent.client, &completion, worker_id, hold).await;
+    if limited && recorded.is_none_or(|state| state == DispatchRunState::Retired) {
         TriggerOutcome::Limited
     } else if interrupted {
         TriggerOutcome::Interrupted

@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bridge_core::{
-    BridgeResult, BridgeStore, CloseHandout, DispatchRun, DispatchRunFilter, DispatchRunState,
-    HandOutTask, HandoutState, ItemFilter, ItemStatus, MemberRole, PermissionProfile,
-    ReadMessagesFilter, UsageLimit, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
-    format_timestamp, start_of_utc_day,
+    BridgeResult, BridgeStore, CloseHandout, DispatchControl, DispatchRun, DispatchRunFilter,
+    DispatchRunState, HandOutTask, HandoutState, ItemFilter, ItemStatus, MemberRole,
+    PermissionProfile, ReadMessagesFilter, UsageLimit, WorkQueueAgentOptIn, WorkQueueHandout,
+    WorkQueueShift, format_timestamp, parse_timestamp, start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use jiff::{Timestamp, ToSpan};
@@ -113,7 +113,10 @@ async fn settle(
             .list_dispatch_runs(None, Some(&handout.agent_id), RECENT_RUNS)
             .await?;
         let outcome = match turn_for(&runs, handout) {
-            Some(run) => finished_turn(run, now),
+            Some(run) if held_by_limit(&runs, run, &store.get_dispatch_control().await?, now) => {
+                None
+            }
+            Some(run) => finished_turn(run),
             None => unstarted(store, handout, &runs, now).await?,
         };
         if let Some((state, note, release)) = outcome {
@@ -133,17 +136,38 @@ async fn settle(
 /// How a handout ends: its state, a note, and whether to release the claim.
 type Ending = (HandoutState, Option<&'static str>, bool);
 
-fn finished_turn(run: &DispatchRun, now: Timestamp) -> Option<Ending> {
+/// Whether the dispatcher has yet to run a turn again that a usage limit refused. It does so once
+/// the limit has reset, it isn't paused and the agent has room, so it is given up on only when none
+/// of those has explained the wait for a while.
+fn held_by_limit(
+    runs: &[DispatchRun],
+    run: &DispatchRun,
+    control: &DispatchControl,
+    now: Timestamp,
+) -> bool {
+    let Some(limit) = UsageLimit::of_run(run).filter(|_| run.state == DispatchRunState::Retired)
+    else {
+        return false;
+    };
+    if control.paused || runs.iter().any(|r| !r.state.is_terminal()) {
+        return true;
+    }
+    let resumed = control.updated_by.as_ref().map(|_| &*control.updated_at);
+    let free_since = runs
+        .iter()
+        .map(ended_at)
+        .chain(resumed)
+        .filter_map(|at| parse_timestamp(at).ok())
+        .fold(limit.resets_at, Timestamp::max);
+    free_since
+        .checked_add(NEVER_STARTED_MINUTES.minutes())
+        .is_ok_and(|end| now <= end)
+}
+
+fn finished_turn(run: &DispatchRun) -> Option<Ending> {
     use HandoutState::{Finished, Returned};
-    if run.state == DispatchRunState::Retired
-        && let Some(limit) = UsageLimit::of_run(run)
-    {
-        // The dispatcher runs it once more after the reset.
-        let given_up = limit
-            .resets_at
-            .checked_add(NEVER_STARTED_MINUTES.minutes())
-            .is_ok_and(|end| end < now);
-        return given_up.then_some((Returned, Some("the agent is rate limited"), true));
+    if run.state == DispatchRunState::Retired && UsageLimit::of_run(run).is_some() {
+        return Some((Returned, Some("the agent is rate limited"), true));
     }
     Some(match run.state {
         DispatchRunState::Queued | DispatchRunState::Claimed | DispatchRunState::Running => {
@@ -215,18 +239,16 @@ async fn unstarted(
 }
 
 /// Whether the agent's recent turns say it should get no task for now.
-fn is_unwell(runs: &[DispatchRun], shift: &WorkQueueShift, now: Timestamp) -> bool {
+fn is_unwell(
+    runs: &[DispatchRun],
+    control: &DispatchControl,
+    shift: &WorkQueueShift,
+    now: Timestamp,
+) -> bool {
     // Until its usage limit resets, the agent can't start anything it is handed.
-    let last_success = runs
-        .iter()
-        .filter(|r| r.state == DispatchRunState::Succeeded)
-        .map(ended_at)
-        .max();
-    if runs.iter().any(|run| {
-        last_success.is_none_or(|at| ended_at(run) > at)
-            && UsageLimit::of_run(run)
-                .is_some_and(|limit| limit.stops_every_turn() && limit.resets_at > now)
-    }) {
+    if UsageLimit::standing(runs, control)
+        .any(|(_, limit)| limit.stops_every_turn() && limit.resets_at > now)
+    {
         return true;
     }
     let mut finished: Vec<&DispatchRun> = runs
@@ -392,7 +414,8 @@ async fn build_worker_slot(
     let runs = store
         .list_dispatch_runs(None, Some(agent_id), RECENT_RUNS)
         .await?;
-    if is_unwell(&runs, shift, now) {
+    let control = store.get_dispatch_control().await?;
+    if is_unwell(&runs, &control, shift, now) {
         return Ok(None);
     }
     let waiting = handouts

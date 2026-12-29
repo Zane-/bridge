@@ -137,30 +137,45 @@ async fn end_turn(
 ) -> Result<()> {
     let claim = server
         .store
-        .claim_dispatch(ClaimDispatch {
-            agent_id: handout.agent_id.clone(),
-            project_slug: handout.project_slug.clone(),
-            scope_key: format!("item:{}", handout.item_id),
-            reply_channel: format!("item:{}", handout.item_id),
-            runtime: "mock".to_string(),
-            cwd: "/tmp/penny".to_string(),
-            worktree_branch: None,
-            permission_profile: PermissionProfile::WorktreeEdit,
-            preassigned_session_id: None,
-            trigger_seq: handout.message_seq,
-            trigger_source: MessageSource::System,
-            trigger_author_id: "bridge".to_string(),
-            trigger_author_role: Some(AgentRole::Agent),
-            coalesced_seqs: vec![],
-            worker_id: "test".to_string(),
-            force_rotate: false,
-            streams_events: false,
-        })
+        .claim_dispatch(claim_for(handout, handout.message_seq))
         .await?;
+    let run_id = claim.run.context("claimed")?.id;
+    complete(server, run_id, run_state, error).await
+}
+
+/// A claim for the handout's item and agent, by the message `seq`.
+fn claim_for(handout: &WorkQueueHandout, seq: i64) -> ClaimDispatch {
+    ClaimDispatch {
+        agent_id: handout.agent_id.clone(),
+        project_slug: handout.project_slug.clone(),
+        scope_key: format!("item:{}", handout.item_id),
+        reply_channel: format!("item:{}", handout.item_id),
+        runtime: "mock".to_string(),
+        cwd: "/tmp/penny".to_string(),
+        worktree_branch: None,
+        permission_profile: PermissionProfile::WorktreeEdit,
+        preassigned_session_id: None,
+        trigger_seq: seq,
+        trigger_source: MessageSource::System,
+        trigger_author_id: "bridge".to_string(),
+        trigger_author_role: Some(AgentRole::Agent),
+        coalesced_seqs: vec![],
+        worker_id: "test".to_string(),
+        force_rotate: false,
+        streams_events: false,
+    }
+}
+
+async fn complete(
+    server: &TestServer,
+    run_id: String,
+    run_state: DispatchRunState,
+    error: Option<&str>,
+) -> Result<()> {
     server
         .store
         .complete_dispatch_run(CompleteDispatchRun {
-            run_id: claim.run.context("claimed")?.id,
+            run_id,
             run_state,
             session_state: SessionState::Idle,
             session_id: None,
@@ -635,6 +650,24 @@ async fn a_task_held_until_a_usage_limit_resets_stays_handed_out() -> Result<()>
     let during = Timestamp::now().checked_add(90.minutes())?;
     assert_eq!(pass_at(&server, &config, during).await?, 0);
     assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+
+    // Past the reset, a pause or another turn can still be what it waits for.
+    let after = Timestamp::now().checked_add(160.minutes())?;
+    server.store.set_dispatch_paused(true, "zane").await?;
+    pass_at(&server, &config, after).await?;
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    server.store.set_dispatch_paused(false, "zane").await?;
+    let other = server
+        .store
+        .claim_dispatch(ClaimDispatch {
+            scope_key: "channel:general".to_string(),
+            ..claim_for(&first, first.message_seq + 100)
+        })
+        .await?;
+    pass_at(&server, &config, after).await?;
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    let run_id = other.run.context("claimed")?.id;
+    complete(&server, run_id, DispatchRunState::Cancelled, None).await?;
 
     // The retry never came.
     let after = Timestamp::now().checked_add(160.minutes())?;

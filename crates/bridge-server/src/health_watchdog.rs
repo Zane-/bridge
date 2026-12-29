@@ -83,6 +83,7 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
     "usage limit",
     "session limit",
     "weekly limit",
+    "hour limit",
     "hit your limit",
     "quota exceeded",
     "quota limit",
@@ -108,7 +109,8 @@ fn plain_words(text: &str) -> String {
 }
 
 pub(crate) fn classify_failure(error: &str) -> Option<Failure> {
-    let error = plain_words(error);
+    // A full disk is no fault of the provider's.
+    let error = plain_words(error).replace("disk quota exceeded", "");
     // These quote the refused command, which may itself mention logging in.
     if error.contains("denied actions") {
         return None;
@@ -573,7 +575,8 @@ async fn may_be_held(
     member_agents: &BTreeSet<String>,
     now: Timestamp,
 ) -> BridgeResult<bool> {
-    if waits_for_a_reset(runs, message, member_agents, now) {
+    let control = store.get_dispatch_control().await?;
+    if waits_for_a_reset(runs, &control, message, member_agents, now) {
         return Ok(true);
     }
     let now = format_timestamp(now);
@@ -651,6 +654,7 @@ async fn may_be_held(
 /// did until so recently that the dispatcher is catching up.
 fn waits_for_a_reset(
     runs: &BTreeMap<String, Vec<DispatchRun>>,
+    control: &DispatchControl,
     message: &Message,
     member_agents: &BTreeSet<String>,
     now: Timestamp,
@@ -661,8 +665,7 @@ fn waits_for_a_reset(
     let scope = resolve_scope(&message.channel, &message.body).scope_key;
     runs.iter()
         .filter(|(agent, _)| !member_agents.contains(*agent))
-        .flat_map(|(_, runs)| runs)
-        .filter_map(|run| Some((run, UsageLimit::of_run(run)?)))
+        .flat_map(|(_, runs)| UsageLimit::standing(runs, control))
         .any(|(run, limit)| {
             limit.resets_at > held_until
                 // Whom a message wakes is more than its mentions say, so any agent's limit counts.
@@ -941,6 +944,11 @@ mod tests {
                 Some(Failure::RateLimit),
             ),
             ("rate-limit reached", Some(Failure::RateLimit)),
+            (
+                "You've hit your 5-hour limit · resets 8:57am (UTC)",
+                Some(Failure::RateLimit),
+            ),
+            ("Disk quota exceeded (os error 122)", None),
             ("oauth2: \"invalid_grant\"", Some(Failure::SignIn)),
             ("authentication_failed", Some(Failure::SignIn)),
             ("Please re-authenticate", Some(Failure::SignIn)),

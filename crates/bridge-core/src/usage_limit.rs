@@ -8,7 +8,7 @@ use std::fmt;
 use jiff::Timestamp;
 
 use crate::time::{format_timestamp, parse_timestamp};
-use crate::types::{DispatchRun, DispatchRunState};
+use crate::types::{DispatchControl, DispatchRun, DispatchRunState};
 
 const PREFIX: &str = "usage limit reached (";
 const RESETS: &str = "), resets at ";
@@ -36,6 +36,29 @@ impl UsageLimit {
             return None;
         }
         Self::parse(run.error.as_deref()?)
+    }
+
+    /// The limits that ended one agent's `runs`, less those it has since got past: a turn started
+    /// later has succeeded, or dispatching was resumed, which ends the wait.
+    pub fn standing<'a>(
+        runs: &'a [DispatchRun],
+        control: &'a DispatchControl,
+    ) -> impl Iterator<Item = (&'a DispatchRun, Self)> {
+        let resumed = control
+            .updated_by
+            .is_some()
+            .then_some(control.updated_at.as_str());
+        runs.iter().filter_map(move |run| {
+            let limit = Self::of_run(run)?;
+            let ended = run.finished_at.as_deref().unwrap_or(&run.started_at);
+            let past = resumed.is_some_and(|at| at > ended)
+                || runs.iter().any(|later| {
+                    later.state == DispatchRunState::Succeeded
+                        && later.started_at.as_str() > ended
+                        && (limit.stops_every_turn() || later.route_id == run.route_id)
+                });
+            (!past).then_some((run, limit))
+        })
     }
 
     /// Reads the text that [`fmt::Display`] writes.

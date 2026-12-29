@@ -560,12 +560,10 @@ async fn a_message_that_has_to_wait_does_not_mean_the_dispatcher_stopped() -> Re
     Ok(())
 }
 
-#[tokio::test]
-async fn a_message_held_until_a_usage_limit_resets_raises_no_alert() -> Result<()> {
-    let server = server_with(&["penny"]).await?;
-    server.store.set_dispatch_cursor(0).await?;
-    let seq = say(&server, "@opus-mac go", &["opus-mac"]).await?;
-    let run_id = start(&server, "opus-mac", seq).await?;
+/// Posts a message whose turn a usage limit refuses for the next hour.
+async fn say_past_the_limit(server: &TestServer) -> Result<i64> {
+    let seq = say(server, "@opus-mac go", &["opus-mac"]).await?;
+    let run_id = start(server, "opus-mac", seq).await?;
     let limit = UsageLimit {
         name: "five_hour".to_string(),
         resets_at: Timestamp::now().checked_add(60.minutes())?,
@@ -587,6 +585,14 @@ async fn a_message_held_until_a_usage_limit_resets_raises_no_alert() -> Result<(
             usage: None,
         })
         .await?;
+    Ok(seq)
+}
+
+#[tokio::test]
+async fn a_message_held_until_a_usage_limit_resets_raises_no_alert() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    server.store.set_dispatch_cursor(0).await?;
+    say_past_the_limit(&server).await?;
     let mut watch = Watch::default();
     watch.check(&server, 50).await?;
     assert_eq!(watch.check(&server, 55).await?, 0, "held");
@@ -594,6 +600,19 @@ async fn a_message_held_until_a_usage_limit_resets_raises_no_alert() -> Result<(
     // Long past the reset, nothing explains the wait any more.
     watch.check(&server, 90).await?;
     assert_eq!(watch.check(&server, 95).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_usage_limit_the_agent_got_past_does_not_hide_a_stopped_dispatcher() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    server.store.set_dispatch_cursor(0).await?;
+    let seq = say_past_the_limit(&server).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    turn(&server, seq + 100, None).await?;
+    let mut watch = Watch::default();
+    watch.check(&server, 50).await?;
+    assert_eq!(watch.check(&server, 55).await?, 1);
     Ok(())
 }
 

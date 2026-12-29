@@ -668,13 +668,40 @@ fn maybe_spawn_embedded_dispatcher(
             }
             () = tokio::time::sleep(Duration::from_millis(150)) => {}
         }
-        if let Err(err) = runner
-            .run_until_shutdown(RunOptions::default(), shutdown_rx)
-            .await
-        {
-            warn!(error = %err, "embedded auto-routing dispatcher exited with error");
-        }
+        let stop = shutdown_rx.clone();
+        run_until_stopped(
+            || runner.run_until_shutdown(RunOptions::default(), stop.clone()),
+            shutdown_rx,
+            DISPATCHER_RESTART_DELAY,
+        )
+        .await;
     }))
+}
+
+/// The wait before the embedded dispatcher starts again after a failed start. It doubles up to
+/// [`LONGEST_DISPATCHER_RESTART_DELAY`].
+const DISPATCHER_RESTART_DELAY: Duration = Duration::from_secs(2);
+const LONGEST_DISPATCHER_RESTART_DELAY: Duration = Duration::from_mins(1);
+
+/// Runs the dispatcher, again after each error, until it ends cleanly or the hub shuts down. It
+/// only fails while starting, for example when the hub is too busy to answer it.
+async fn run_until_stopped<T, F: Future<Output = anyhow::Result<T>>>(
+    run: impl Fn() -> F,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut delay: Duration,
+) {
+    while let Err(err) = run().await {
+        warn!(
+            error = %err,
+            retry_secs = delay.as_secs(),
+            "embedded auto-routing dispatcher failed to start; trying again"
+        );
+        tokio::select! {
+            _ = shutdown_rx.wait_for(|stop| *stop) => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(LONGEST_DISPATCHER_RESTART_DELAY);
+    }
 }
 
 async fn shutdown_signal() {
@@ -715,7 +742,7 @@ mod tests {
     use clap::Parser;
     use tokio::sync::watch;
 
-    use super::{resolve_serve_config, run_github_sync_loop};
+    use super::{resolve_serve_config, run_github_sync_loop, run_until_stopped};
     use crate::cli::{
         CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_GITHUB_SYNC_SECS,
         CLI_FALLBACK_DISCORD_TOKEN_ENV, Cli, Commands, ServeArgs, resolve_discord_bot_token_with,
@@ -759,6 +786,34 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| BridgeError::Connector("no queued gh output".to_string()))
         }
+    }
+
+    #[tokio::test]
+    async fn a_dispatcher_that_fails_to_start_is_started_again_until_the_hub_stops() {
+        let starts = std::cell::Cell::new(0);
+        let start = |fails: u32| {
+            starts.set(starts.get() + 1);
+            let failed = starts.get() <= fails;
+            async move {
+                anyhow::ensure!(!failed, "the hub did not answer");
+                Ok(())
+            }
+        };
+        let (stop, stop_rx) = watch::channel(false);
+        run_until_stopped(|| start(2), stop_rx.clone(), Duration::from_millis(1)).await;
+        assert_eq!(starts.get(), 3);
+
+        starts.set(0);
+        let waiting = run_until_stopped(|| start(u32::MAX), stop_rx, Duration::from_secs(600));
+        let stopping = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stop.send_replace(true);
+        };
+        let ended = async { tokio::join!(waiting, stopping) };
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("a stop ends the wait");
+        assert_eq!(starts.get(), 1);
     }
 
     #[test]

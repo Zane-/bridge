@@ -398,13 +398,12 @@ async fn hold_reason(
     now: Timestamp,
 ) -> BridgeResult<Option<String>> {
     let scope = resolve_scope(&message.channel, &message.body).scope_key;
+    let control = store.get_dispatch_control().await?;
     for agent in agents {
         let runs = store
             .list_dispatch_runs(None, Some(&agent.agent_id), 200)
             .await?;
-        let limit = runs
-            .iter()
-            .filter_map(|run| Some((run, UsageLimit::of_run(run)?)))
+        let limit = UsageLimit::standing(&runs, &control)
             .filter(|(run, limit)| {
                 limit.stops_every_turn()
                     || (run.project_slug == message.project_slug && run.scope_key == scope)

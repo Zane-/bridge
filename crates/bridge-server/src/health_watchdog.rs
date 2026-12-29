@@ -33,7 +33,7 @@ const RECENT_RUNS: usize = 200;
 /// How long a message may go unread before the dispatcher counts as stopped. It polls every few
 /// seconds, and waits out an interactive listener for up to a quarter of an hour.
 const UNREAD_MINUTES: i64 = 20;
-/// Allowed on top of a turn's own time limit, for preparing its workspace and reporting its end.
+/// Allowed on top of an attempt's own time limit, for preparing its workspace and reporting its end.
 const TURN_GRACE_MINUTES: i64 = 10;
 /// Longest time limit an agent can have, assumed when the hub has not been told the agent's own.
 const MAX_TURN_SECS: i64 = 7_200;
@@ -173,7 +173,13 @@ async fn find_suspects(store: &dyn BridgeStore, now: Timestamp) -> BridgeResult<
         .collect();
     let member_agents = member_handles(store).await?;
     let is_member = |r: &SessionRoute| member_agents.contains(&r.agent_id.to_ascii_lowercase());
-    let stuck = stuck_routes(&working, &runs, &settings, now);
+    let control = store.get_dispatch_control().await?;
+    // A failed turn waits in silence to be tried again while the dispatcher is paused.
+    let stuck = if control.paused {
+        Vec::new()
+    } else {
+        stuck_routes(&working, &runs, &settings, &control.updated_at, now)
+    };
     // Members' agents run under their own dispatchers, so they hold up the owner's only by working
     // on the same thing.
     let in_the_way: Vec<&SessionRoute> = working
@@ -351,7 +357,7 @@ impl Stuck {
     fn into_problem(self) -> Problem {
         let Self { route, overdue } = self;
         let why = if overdue {
-            "is past its time limit but was never reported as finished"
+            "has gone past its time limit without a word"
         } else {
             "has shown no activity for hours"
         };
@@ -372,29 +378,28 @@ impl Stuck {
     }
 }
 
-/// The `working` routes whose turn should have ended by now. A route is last updated when its turn
-/// starts.
+/// The `working` routes whose turn should have ended by now. Every attempt at a turn has a time
+/// limit of its own and starts with an event, so time counts from the last sign of life, or from
+/// `resumed_at`, when dispatching was last unpaused.
 fn stuck_routes(
     working: &[SessionRoute],
     runs: &BTreeMap<String, Vec<DispatchRun>>,
     settings: &[AgentDispatchSettings],
+    resumed_at: &str,
     now: Timestamp,
 ) -> Vec<Stuck> {
-    let grace = TURN_GRACE_MINUTES * 60;
     working
         .iter()
         .filter_map(|route| {
             let limit = time_limit(route, latest_run(route, runs), settings);
-            let (allowed, quiet) = match limit {
-                Some(limit) => (limit + grace, grace),
-                None => (UNLIMITED_QUIET_SECS, UNLIMITED_QUIET_SECS),
-            };
-            (seconds_since(&route.updated_at, now)? > allowed
-                && quiet_secs(route, runs, now)? > quiet)
-                .then(|| Stuck {
-                    route: route.clone(),
-                    overdue: limit.is_some(),
-                })
+            let allowed = limit.map_or(UNLIMITED_QUIET_SECS, |limit| {
+                limit + TURN_GRACE_MINUTES * 60
+            });
+            let quiet = quiet_secs(route, runs, now)?.min(seconds_since(resumed_at, now)?);
+            (quiet > allowed).then(|| Stuck {
+                route: route.clone(),
+                overdue: limit.is_some(),
+            })
         })
         .collect()
 }
@@ -433,11 +438,16 @@ fn quiet_secs(
     runs: &BTreeMap<String, Vec<DispatchRun>>,
     now: Timestamp,
 ) -> Option<i64> {
-    let started = seconds_since(&route.updated_at, now)?;
-    let last_event = latest_run(route, runs)
-        .and_then(|run| run.last_event_at.as_deref())
-        .and_then(|at| seconds_since(at, now));
-    Some(last_event.map_or(started, |secs| secs.min(started)))
+    let run = latest_run(route, runs);
+    [
+        Some(route.updated_at.as_str()),
+        run.map(|r| r.started_at.as_str()),
+        run.and_then(|r| r.last_event_at.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|at| seconds_since(at, now))
+    .min()
 }
 
 fn latest_run<'a>(
@@ -867,6 +877,7 @@ pub async fn run_health_watchdog(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -905,5 +916,40 @@ mod tests {
         ] {
             assert_eq!(classify_failure(error), expected, "{error}");
         }
+    }
+
+    #[test]
+    fn each_attempt_at_a_turn_gets_the_time_limit_again() {
+        let route: SessionRoute = serde_json::from_value(serde_json::json!({
+            "id": "rt", "agent_id": "opus-mac", "project_slug": "penny", "scope_key": "thread:a",
+            "reply_channel": "thread:a", "runtime": "claude", "session_id": "", "cwd": "/tmp",
+            "state": "working", "permission_profile": "read_review_reply", "turn_count": 0,
+            "consecutive_agent_turns": 0, "last_dispatched_seq": 0,
+            "created_at": "2026-12-29T01:00:00.000Z", "updated_at": "2026-12-29T01:00:00.000Z"
+        }))
+        .unwrap();
+        // The first attempt ran out of time at 01:30, and the next started at 01:31.
+        let run: DispatchRun = serde_json::from_value(serde_json::json!({
+            "id": "run", "route_id": "rt", "agent_id": "opus-mac", "project_slug": "penny",
+            "scope_key": "thread:a", "trigger_seq": 1, "trigger_source": "web",
+            "trigger_author_id": "zane", "state": "running", "worker_id": "w",
+            "started_at": "2026-12-29T01:00:00.000Z", "last_event_at": "2026-12-29T01:31:00.000Z"
+        }))
+        .unwrap();
+        let settings = AgentDispatchSettings {
+            agent_id: "opus-mac".to_string(),
+            turn_timeout_secs: Some(1800),
+            ..AgentDispatchSettings::default()
+        };
+        let runs = BTreeMap::from([("opus-mac".to_string(), vec![run])]);
+        let stuck_at = |at: &str| {
+            let resumed_at = "2026-12-29T00:00:00.000Z";
+            let now = parse_timestamp(at).unwrap();
+            let working = std::slice::from_ref(&route);
+            let settings = std::slice::from_ref(&settings);
+            !stuck_routes(working, &runs, settings, resumed_at, now).is_empty()
+        };
+        assert!(!stuck_at("2026-12-29T02:05:00.000Z"));
+        assert!(stuck_at("2026-12-29T02:12:00.000Z"));
     }
 }

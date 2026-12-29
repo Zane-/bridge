@@ -751,3 +751,18 @@ async fn a_members_stuck_turn_is_not_blamed_on_the_owners_dispatcher() -> Result
     assert!(posted[0].body.contains("**sam-bot** may be stuck"));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_turn_is_not_stuck_while_dispatching_is_paused() -> Result<()> {
+    let server = server_with(&["penny"]).await?;
+    set_time_limit(&server, "opus-mac", 1800).await?;
+    start(&server, "opus-mac", 1).await?;
+    server.store.set_dispatch_paused(true, "zane").await?;
+    let mut watch = Watch::default();
+    watch.check(&server, 60).await?;
+    assert_eq!(watch.check(&server, 65).await?, 0);
+    server.store.set_dispatch_paused(false, "zane").await?;
+    watch.check(&server, 60).await?;
+    assert_eq!(watch.check(&server, 65).await?, 1);
+    Ok(())
+}

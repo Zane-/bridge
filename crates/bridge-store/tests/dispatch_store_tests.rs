@@ -598,9 +598,11 @@ async fn a_cut_off_turn_that_posted_is_not_claimed_again() {
         .await
         .expect("claim");
     store.post_message(post("reviews")).await.expect("post");
-    let mut sent_to = post("general");
-    sent_to.external_ref = Some("sendto:1:x:y".to_string());
-    store.post_message(sent_to).await.expect("post");
+    for not_the_agent in ["sendto:1:x:y", "bounce-cap:r:1:1"] {
+        let mut note = post("general");
+        note.external_ref = Some(not_the_agent.to_string());
+        store.post_message(note).await.expect("post");
+    }
     store
         .retire_stale_dispatch_runs(None, None)
         .await

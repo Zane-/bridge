@@ -6,9 +6,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
-    DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, Project,
-    ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute,
-    SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
+    DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, MessageSource,
+    Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput,
+    SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -523,6 +523,39 @@ impl HubClient {
             .await
             .context("decode GET /api/runs")?;
         Ok(parsed.runs)
+    }
+
+    /// Posts a message as this client's identity. The hub stores one per `external_ref`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn post_note(
+        &self,
+        project_slug: &str,
+        channel: &str,
+        body: &str,
+        external_ref: &str,
+    ) -> Result<Message> {
+        let resp = self
+            .http
+            .post(format!("{}/api/messages", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "project_slug": project_slug,
+                "channel": channel,
+                "body": body,
+                "source": MessageSource::Mcp,
+                "external_ref": external_ref,
+            }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/messages")?;
+        ensure_ok(resp, "POST /api/messages")
+            .await?
+            .json()
+            .await
+            .context("decode POST /api/messages")
     }
 
     /// Updates a route's server-owned state (e.g. `needs_input` when bounce cap triggers).

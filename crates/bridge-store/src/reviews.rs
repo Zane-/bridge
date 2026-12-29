@@ -5,9 +5,10 @@ use bridge_core::{
     ReviewVerdict, SubmitReview, WorkItem, known_model_family, now_rfc3339,
 };
 use rusqlite::types::Value;
-use rusqlite::{Connection, Row, TransactionBehavior, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use uuid::Uuid;
 
+use crate::findings::attach_updates;
 use crate::helpers::{
     decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty,
 };
@@ -49,6 +50,7 @@ fn row_to_review(row: &Row<'_>) -> BridgeResult<ReviewRecord> {
             .get(6)
             .map_err(|err| map_sqlite_err("read reviews.summary", &err))?,
         findings,
+        finding_updates: Vec::new(),
         github_comment_url: row
             .get(8)
             .map_err(|err| map_sqlite_err("read reviews.github_comment_url", &err))?,
@@ -132,12 +134,25 @@ pub(crate) fn submit_review(
         verdict: input.verdict,
         summary: input.summary,
         findings: input.findings,
+        finding_updates: Vec::new(),
         github_comment_url: input.github_comment_url,
         from_github_sync: input.from_github_sync,
         created_at,
     };
 
     Ok((review, item))
+}
+
+/// Reads one review, without its [`ReviewRecord::finding_updates`].
+pub(crate) fn fetch_review(
+    conn: &Connection,
+    review_id: &str,
+) -> BridgeResult<Option<ReviewRecord>> {
+    let sql = format!("{REVIEW_SELECT} WHERE id = ?1");
+    conn.query_row(&sql, params![review_id], |row| Ok(row_to_review(row)))
+        .optional()
+        .map_err(|err| map_sqlite_err("fetch review", &err))?
+        .transpose()
 }
 
 /// Lists all reviews for `item_id` in chronological order.
@@ -155,6 +170,7 @@ pub(crate) fn list_reviews(conn: &Connection, item_id: &str) -> BridgeResult<Vec
         let parsed = row.map_err(|err| map_sqlite_err("read review row", &err))?;
         reviews.push(parsed?);
     }
+    attach_updates(conn, &mut reviews, Some(item_id.trim()))?;
     Ok(reviews)
 }
 
@@ -173,6 +189,7 @@ pub(crate) fn list_all_reviews(conn: &Connection) -> BridgeResult<Vec<ReviewReco
         let parsed = row.map_err(|err| map_sqlite_err("read all reviews row", &err))?;
         reviews.push(parsed?);
     }
+    attach_updates(conn, &mut reviews, None)?;
     Ok(reviews)
 }
 

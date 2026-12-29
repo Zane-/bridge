@@ -9,6 +9,7 @@ mod claim_guards;
 mod delegation;
 mod dispatch;
 mod files;
+mod findings;
 mod goal_checkins;
 mod goals;
 mod helpers;

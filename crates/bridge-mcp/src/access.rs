@@ -27,6 +27,8 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_release", Project(Item, Contributor)),
     // Members may not set `post_to_github`: it uses the hub's GitHub login.
     ("bridge_review_submit", Project(Item, Contributor)),
+    // Records progress only: approvals and the merge gate never read it.
+    ("bridge_finding_update", Project(Item, Contributor)),
     ("bridge_review_queue", MemberProjects(Viewer)),
     ("bridge_lock_acquire", Project(Named, Contributor)),
     ("bridge_lock_release", Project(Named, Contributor)),

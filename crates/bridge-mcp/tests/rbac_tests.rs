@@ -42,6 +42,10 @@ async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
             }),
         ),
         (
+            "bridge_finding_update",
+            json!({ "item_id": "item-1", "review_id": "r", "finding_index": 0, "state": "fixed" }),
+        ),
+        (
             "bridge_lock_acquire",
             json!({ "project_slug": "x", "resource": "merge" }),
         ),

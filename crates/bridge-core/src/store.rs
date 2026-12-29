@@ -11,7 +11,7 @@ use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
     ChatSearchHit, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
-    ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, Milestone,
+    FindingState, ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, Milestone,
     MilestoneStatus, NotificationPreferences, PermissionProfile, Priority, Project, ProjectChannel,
     ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
     ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
@@ -531,6 +531,24 @@ pub struct SubmitReview {
     /// (suppresses outbound Discord backfill notifications; omitted when `false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub from_github_sync: bool,
+}
+
+/// Input for [`BridgeStore::update_finding`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFinding {
+    /// Work item the review belongs to.
+    pub item_id: String,
+    /// Review that reported the finding.
+    pub review_id: String,
+    /// Zero-based position in the review's `findings`.
+    pub index: usize,
+    /// New state.
+    pub state: FindingState,
+    /// Why, or what fixed it. Required to dismiss.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Handle making the change.
+    pub updated_by: String,
 }
 
 /// Query filter for [`BridgeStore::review_queue`].
@@ -1309,6 +1327,16 @@ pub trait BridgeStore: Send + Sync {
     /// Lists all reviews across every work item in chronological order in a single query.
     async fn list_all_reviews(&self) -> BridgeResult<Vec<ReviewRecord>> {
         Ok(Vec::new())
+    }
+
+    /// Marks one review finding open, fixed or dismissed and returns the updated review.
+    ///
+    /// Broadcasts [`HubEvent::ItemUpdated`] when something changed, never
+    /// [`HubEvent::ReviewSubmitted`], which would wake the author as if by a new review.
+    async fn update_finding(&self, _input: UpdateFinding) -> BridgeResult<ReviewRecord> {
+        Err(crate::BridgeError::Storage(
+            "update_finding is not supported by this store".to_string(),
+        ))
     }
 
     /// Returns work items awaiting review according to `filter`.

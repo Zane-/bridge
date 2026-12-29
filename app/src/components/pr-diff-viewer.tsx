@@ -16,6 +16,7 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { DiffHunkBlock } from '@/components/diff-hunk-block';
 import { Icon } from '@/components/icon';
 import type { DiffStaleInfo, DraftFindingItem } from '@/components/pr-review-composer';
+import { FindingStateBadge } from '@/components/review-finding-card';
 import { ApiError } from '@/lib/api';
 import {
   type AnchoredFinding,
@@ -314,6 +315,7 @@ function AnchoredFindingCard({
                   : 'neutral'
             }
           />
+          {entry.state !== 'open' ? <FindingStateBadge state={entry.state} /> : null}
           {entry.isOldHead ? (
             <Badge
               label={`Old head ${shortSha(entry.reviewHeadSha, 7)}`}

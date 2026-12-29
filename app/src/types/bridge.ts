@@ -65,6 +65,8 @@ export interface ReviewSummary {
   gate_blockers?: string[];
   next_actor?: string | null;
   last_reviewed_sha?: string | null;
+  /** Findings nobody has marked fixed or dismissed, across every review of the item. */
+  open_findings?: number;
 }
 
 export interface AgentPresence {
@@ -242,6 +244,18 @@ export interface ReviewFinding {
   fix?: string | null;
 }
 
+export type FindingState = 'open' | 'fixed' | 'dismissed';
+
+/** The latest state somebody gave one finding of a review. */
+export interface FindingUpdate {
+  /** Position in the review's `findings`. */
+  index: number;
+  state: FindingState;
+  note?: string | null;
+  updated_by: string;
+  updated_at: string;
+}
+
 export interface ReviewRecord {
   id: string;
   item_id: string;
@@ -251,6 +265,8 @@ export interface ReviewRecord {
   verdict: ReviewVerdict;
   summary: string;
   findings: ReviewFinding[];
+  /** Absent when nobody has updated a finding yet. */
+  finding_updates?: FindingUpdate[];
   github_comment_url?: string | null;
   created_at: string;
 }

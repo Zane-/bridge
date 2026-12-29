@@ -39,6 +39,7 @@ import type {
   DispatchRun,
   DispatchRunState,
   FileKind,
+  FindingState,
   ForumThread,
   GithubRepoOptionsResponse,
   Goal,
@@ -694,6 +695,18 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<{ review: ReviewRecord; item: WorkItem | null }>(
         'POST',
         `/api/items/${encodeURIComponent(itemId)}/reviews`,
+        payload,
+      ),
+
+    updateFinding: (
+      itemId: string,
+      reviewId: string,
+      index: number,
+      payload: { state: FindingState; note?: string },
+    ) =>
+      request<ReviewRecord>(
+        'PATCH',
+        `/api/items/${encodeURIComponent(itemId)}/reviews/${encodeURIComponent(reviewId)}/findings/${index}`,
         payload,
       ),
 

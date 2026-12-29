@@ -3,6 +3,7 @@
 mod approvals;
 mod attachments;
 mod checks;
+mod findings;
 mod forum;
 mod git_ops;
 mod goals;
@@ -34,8 +35,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (47 tools).
-pub const TOOL_NAMES: [&str; 47] = [
+/// All supported MCP tool names in deterministic order (48 tools).
+pub const TOOL_NAMES: [&str; 48] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -47,6 +48,7 @@ pub const TOOL_NAMES: [&str; 47] = [
     "bridge_claim",
     "bridge_release",
     "bridge_review_submit",
+    "bridge_finding_update",
     "bridge_review_queue",
     "bridge_lock_acquire",
     "bridge_lock_release",
@@ -97,6 +99,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_claim"
             | "bridge_release"
             | "bridge_review_submit"
+            | "bridge_finding_update"
             | "bridge_lock_acquire"
             | "bridge_lock_release"
             | "bridge_post"
@@ -144,6 +147,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_claim"
                 | "bridge_release"
                 | "bridge_review_submit"
+                | "bridge_finding_update"
                 | "bridge_lock_acquire"
                 | "bridge_lock_release"
                 | "bridge_attachment_upload"
@@ -293,6 +297,7 @@ async fn invoke_json_tool(
         "bridge_claim" => work::handle_claim(state, caller, raw_args).await,
         "bridge_release" => work::handle_release(state, caller, raw_args).await,
         "bridge_review_submit" => review_lock::handle_review_submit(state, caller, raw_args).await,
+        "bridge_finding_update" => findings::handle_finding_update(state, caller, raw_args).await,
         "bridge_review_queue" => review_lock::handle_review_queue(state, caller, raw_args).await,
         "bridge_lock_acquire" => review_lock::handle_lock_acquire(state, caller, raw_args).await,
         "bridge_lock_release" => review_lock::handle_lock_release(state, caller, raw_args).await,

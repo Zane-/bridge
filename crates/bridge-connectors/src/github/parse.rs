@@ -873,14 +873,57 @@ fn trim_list_marker(line: &str) -> &str {
     line.trim().trim_start_matches(['-', '*', '>', ' '])
 }
 
+/// Removes the markdown that can hide an ID or a label. Emphasis is dropped, so `**Task**:`
+/// reads `Task:`, and brackets become spaces, so link text is a word of its own.
+fn strip_markdown(body: &str) -> String {
+    body.chars()
+        .filter(|c| !matches!(c, '*' | '_'))
+        .map(|c| match c {
+            '<' | '>' | '[' | ']' | '(' | ')' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// The IDs listed directly after a label anywhere in a line, as in `Part of Task: 41f46a03`.
+/// The list ends at the first other word, so an ID further on in a sentence isn't one.
+fn inline_label_refs(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut listing = false;
+    for token in line.split_whitespace() {
+        let after_label = ITEM_LINE_LABELS
+            .iter()
+            .find_map(|label| strip_prefix_ignore_case(token, label));
+        listing |= after_label.is_some();
+        if !listing {
+            continue;
+        }
+        let word = after_label.unwrap_or(token);
+        let mut ids = word
+            .split(',')
+            .filter_map(parse_bridge_item_id_token)
+            .peekable();
+        let joins = matches!(word, "" | "," | "&") || word.eq_ignore_ascii_case("and");
+        listing = ids.peek().is_some() || joins;
+        for id in ids {
+            push_unique(&mut out, id);
+        }
+    }
+    out
+}
+
 /// Extracts every Bridge work item a PR says it is for: branch segments, `Parent:` / `Item:` /
-/// `Task:` / `Bridge-Item:` lines, `bridge://item/<id>` links, and closing directives.
+/// `Task:` / `Bridge-Item:` labels, `bridge://item/<id>` links, and closing directives, with or
+/// without markdown around them.
 ///
 /// Unlike [`extract_linked_item_ref`], which picks one parent, this feeds the goal merge gate,
-/// so it must not drop a reference because the PR names another item first.
+/// so it must not drop a reference because the PR names another item first. It reads more
+/// formatting than parent linking and auto-close do: here a missed reference lets a PR merge
+/// without its approval card.
 #[must_use]
 pub fn extract_task_refs(branch: &str, body: &str) -> Vec<String> {
     let mut out = branch_item_refs(branch);
+    let body = strip_markdown(body);
     for line in body.lines() {
         let trimmed = trim_list_marker(line);
         for label in ITEM_LINE_LABELS {
@@ -893,6 +936,9 @@ pub fn extract_task_refs(branch: &str, body: &str) -> Vec<String> {
                 }
             }
         }
+        for id in inline_label_refs(line) {
+            push_unique(&mut out, id);
+        }
         // Links can sit inside markdown, e.g. `[task](bridge://item/<id>)`. ASCII lowercasing
         // keeps byte offsets.
         for link in line.to_ascii_lowercase().split(ITEM_LINK_PREFIX).skip(1) {
@@ -904,7 +950,7 @@ pub fn extract_task_refs(branch: &str, body: &str) -> Vec<String> {
             }
         }
     }
-    for id in extract_closing_item_refs(body) {
+    for id in extract_closing_item_refs(&body) {
         push_unique(&mut out, id);
     }
     out
@@ -979,6 +1025,40 @@ Mentions 99999999 in passing; fixed #12.
             Vec::<String>::new()
         );
         assert_eq!(extract_linked_item_ref("item-é1234567", "………"), None);
+    }
+
+    #[test]
+    fn task_refs_see_through_markdown_and_labels_mid_line() {
+        let body = "\
+Closes **11111111** and _22222222_
+**Task**: 33333333
+Task: [44444444](https://example.com/t/1)
+Part of Task: 55555555, 66666666 and aaaaaaaa
+Fixes <77777777>
+";
+        assert_eq!(
+            extract_task_refs("", body),
+            [
+                "33333333", "44444444", "55555555", "66666666", "aaaaaaaa", "11111111", "22222222",
+                "77777777",
+            ]
+        );
+
+        let prose = "\
+Reverts 88888888 from the **last** run.
+This is part of the task: see 99999999.
+Fixes **#123** and commit _49c2530f8a1234567890abcdef1234567890abcd_
+";
+        assert_eq!(extract_task_refs("", prose), Vec::<String>::new());
+    }
+
+    #[test]
+    fn markdown_does_not_widen_auto_close() {
+        assert_eq!(
+            extract_closing_item_refs("Closes **11111111**"),
+            Vec::<String>::new()
+        );
+        assert_eq!(extract_linked_item_ref("", "Part of Task: 11111111"), None);
     }
 
     #[test]

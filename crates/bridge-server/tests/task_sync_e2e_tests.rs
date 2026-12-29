@@ -251,6 +251,39 @@ async fn only_the_admin_can_set_read_or_start_a_sync() -> Result<()> {
 }
 
 #[tokio::test]
+async fn only_the_admin_reads_a_verify_suites_environment() -> Result<()> {
+    let hub = Hub::new().await?;
+    let (_, agent) = hub.server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let (_, viewer) = hub.server.mint_token("viewer", AgentRole::ReadOnly).await?;
+    let suite = json!({ "verify_suites": [{
+        "name": "rust",
+        "command": ["cargo", "test"],
+        "env": { "API_KEY": "s3cret" },
+    }] });
+    assert_eq!(
+        hub.server
+            .patch_status(SETTINGS, Some(&hub.admin), suite)
+            .await?,
+        StatusCode::OK
+    );
+
+    for (token, sees_it) in [(&hub.admin, true), (&agent, false), (&viewer, false)] {
+        for (path, pointer) in [
+            ("/api/dispatch/projects", "/0"),
+            ("/api/dispatch/status", "/project_settings/0"),
+            ("/api/bootstrap", "/dispatch/project_settings/0"),
+        ] {
+            let body = hub.server.get_json(path, Some(token)).await?;
+            let settings = body.pointer(pointer).context("project settings")?;
+            // Everyone still sees which checks run, so the app can list them.
+            assert_eq!(settings["verify_suites"][0]["name"], "rust", "{path}");
+            assert_eq!(body.to_string().contains("s3cret"), sees_it, "{path}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_poll_follows_the_default_branch_and_failures_change_nothing() -> Result<()> {
     let hub = Hub::new().await?;
     let first = hub

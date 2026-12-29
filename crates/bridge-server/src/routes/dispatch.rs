@@ -90,8 +90,8 @@ fn member_project_settings(
     }
 }
 
-/// The export command and its environment are the admin's alone. The owner's agent and read-only
-/// tokens read the other settings.
+/// The export command and every command's environment are the admin's alone. The owner's agent and
+/// read-only tokens read the other settings, including which checks a project runs.
 pub(super) fn hide_admin_settings(
     caller: &McpCaller,
     mut rows: Vec<ProjectDispatchSettings>,
@@ -99,6 +99,9 @@ pub(super) fn hide_admin_settings(
     if !caller.role.is_admin() {
         for row in &mut rows {
             row.task_sync = None;
+            for suite in row.verify_suites.iter_mut().flatten() {
+                suite.env.clear();
+            }
         }
     }
     rows

@@ -253,6 +253,10 @@ impl BridgeStore for InMemoryStore {
             item.branch = Some(v);
         }
         if let Some(v) = patch.head_sha {
+            // Mirrors the SQLite store: a checks verdict does not follow to a new head.
+            if item.head_sha.as_ref().is_some_and(|old| *old != v) && item.checks_status.is_some() {
+                item.checks_status = Some("pending".to_string());
+            }
             item.head_sha = Some(v);
         }
         if let Some(v) = patch.checks_status {

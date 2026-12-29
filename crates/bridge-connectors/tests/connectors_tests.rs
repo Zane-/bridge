@@ -301,12 +301,14 @@ fn lifecycle_sync1_open_json() -> String {
             "comments": [
                 {
                     "author": {"login": "Zane-"},
+                    "authorAssociation": "OWNER",
                     "body": "> CROSS-REVIEW: CHANGES REQUESTED @ aaaa111 by Neon\n\nQuoting earlier note.",
                     "createdAt": "2026-12-25T10:00:00Z",
                     "url": "https://github.com/Zane-/penny/pull/1518#issuecomment-1"
                 },
                 {
                     "author": {"login": "Zane-"},
+                    "authorAssociation": "OWNER",
                     "body": "CROSS-REVIEW: APPROVED @ aaaa111 by Antigravity (Gemini Neon)\n\nVerified clean.",
                     "createdAt": "2026-12-25T11:00:00Z",
                     "url": "https://github.com/Zane-/penny/pull/1518#issuecomment-2"
@@ -315,12 +317,14 @@ fn lifecycle_sync1_open_json() -> String {
             "reviews": [
                 {
                     "author": {"login": "Zane-"},
+                    "authorAssociation": "OWNER",
                     "body": "CROSS-REVIEW: COMMENTED (reviewer: external-auditor, head: aaaa111)\n\nNit checked.",
                     "state": "COMMENTED",
                     "submittedAt": "2026-12-25T10:30:00Z"
                 },
                 {
                     "author": {"login": "Zane-"},
+                    "authorAssociation": "OWNER",
                     "body": "CROSS-REVIEW: APPROVED (reviewer: Gemini, head: aaaa111)\n\nDuplicate tuple in review.",
                     "state": "APPROVED",
                     "submittedAt": "2026-12-25T11:05:00Z"
@@ -339,6 +343,7 @@ fn lifecycle_sync1_open_json() -> String {
             "comments": [],
             "reviews": [{
                 "author": {"login": "Zane-"},
+                "authorAssociation": "OWNER",
                 "body": "CROSS-REVIEW: APPROVED (reviewer: Claude (Opus 5.6), head: 0000111)\n\nApproved earlier head.",
                 "state": "APPROVED",
                 "submittedAt": "2026-12-25T09:00:00Z"
@@ -372,11 +377,13 @@ fn lifecycle_sync2_fixtures() -> (String, String, String) {
         "statusCheckRollup": [],
         "comments": [{
             "author": {"login": "Zane-"},
+            "authorAssociation": "OWNER",
             "body": "CROSS-REVIEW: APPROVED @ ffff999 by Tuppence\n\nRe-verified new head.",
             "createdAt": "2026-12-25T12:00:00Z"
         }],
         "reviews": [{
             "author": {"login": "Zane-"},
+            "authorAssociation": "OWNER",
             "body": "CROSS-REVIEW: APPROVED (reviewer: Claude (Opus 5.6), head: 0000111)\n\nApproved earlier head.",
             "state": "APPROVED",
             "submittedAt": "2026-12-25T09:00:00Z"
@@ -503,6 +510,63 @@ async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconcil
 }
 
 #[tokio::test]
+async fn github_sync_ignores_verdicts_from_outside_the_repository() {
+    let head = "abcd1234ef567890";
+    let sync = |association: Option<&str>| {
+        let mut entry = serde_json::json!({
+            "author": {"login": "someone"},
+            "body": format!("CROSS-REVIEW: APPROVED (reviewer: neon-mac, head: {head})\n\nOk."),
+        });
+        if let Some(association) = association {
+            entry["authorAssociation"] = association.into();
+        }
+        ["comments", "reviews"].map(|field| {
+            let mut pr = serde_json::json!({
+                "number": 1541, "title": "Feature", "headRefName": "claude/feature",
+                "headRefOid": head, "isDraft": false, "body": "Author: Claude Opus"
+            });
+            pr[field] = serde_json::json!([entry]);
+            ok_out(serde_json::json!([pr]).to_string())
+        })
+    };
+
+    for (association, trusted) in [
+        (None, false),
+        (Some(""), false),
+        (Some("NONE"), false),
+        (Some("CONTRIBUTOR"), false),
+        (Some("FIRST_TIME_CONTRIBUTOR"), false),
+        (Some("COLLABORATOR"), true),
+        (Some("MEMBER"), true),
+        (Some("OWNER"), true),
+    ] {
+        for output in sync(association) {
+            let store = InMemoryStore::new();
+            let runner = FakeCommandRunner::new(vec![Ok(output)]);
+            let report = GitHubBridge::new(store.clone(), runner)
+                .sync_open_prs("penny", "Zane-/penny", None)
+                .await
+                .unwrap();
+            let item = store.find_item_by_pr("penny", 1541).await.unwrap().unwrap();
+            let reviews = store.list_reviews(&item.id).await.unwrap();
+            assert_eq!(
+                report.reviews_imported,
+                usize::from(trusted),
+                "{association:?}"
+            );
+            assert_eq!(reviews.len(), usize::from(trusted), "{association:?}");
+            assert!(reviews.iter().all(|r| r.from_github_sync));
+            let status = if trusted {
+                ItemStatus::Approved
+            } else {
+                ItemStatus::InReview
+            };
+            assert_eq!(item.status, status, "{association:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn github_sync_preserves_verdict_reversals_on_same_head_sha() {
     let store = InMemoryStore::new();
     let pr_json = serde_json::json!([{
@@ -517,18 +581,21 @@ async fn github_sync_preserves_verdict_reversals_on_same_head_sha() {
         "comments": [
             {
                 "author": {"login": "Zane-"},
+                "authorAssociation": "OWNER",
                 "body": "CROSS-REVIEW: CHANGES REQUESTED @ abcd123 by Antigravity (Gemini Neon)\n\nInitial issue.",
                 "createdAt": "2026-12-25T10:00:00Z",
                 "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-1"
             },
             {
                 "author": {"login": "Zane-"},
+                "authorAssociation": "OWNER",
                 "body": "CROSS-REVIEW: APPROVED @ abcd123 by Antigravity (Gemini Neon)\n\nAuthor explained.",
                 "createdAt": "2026-12-25T10:10:00Z",
                 "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-2"
             },
             {
                 "author": {"login": "Zane-"},
+                "authorAssociation": "OWNER",
                 "body": "CROSS-REVIEW: CHANGES REQUESTED @ abcd123 by Antigravity (Gemini Neon)\n\nSpotted second bug.",
                 "createdAt": "2026-12-25T10:20:00Z",
                 "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-3"
@@ -677,12 +744,14 @@ async fn discord_outbound_skips_github_imported_reviews_while_mirroring_bridge_r
         "statusCheckRollup": [],
         "comments": [{
             "author": {"login": "Zane-"},
+            "authorAssociation": "OWNER",
             "body": "CROSS-REVIEW: APPROVED @ 9999aaa by Antigravity (Gemini Neon)\n\nFrom comment.",
             "createdAt": "2026-12-25T10:00:00Z",
             "url": "https://github.com/org/penny/pull/1700#issuecomment-5"
         }],
         "reviews": [{
             "author": {"login": "Zane-"},
+            "authorAssociation": "OWNER",
             "body": "CROSS-REVIEW: COMMENTED (reviewer: external-bot, head: 1111000)\n\nOlder URL-less review.",
             "state": "COMMENTED",
             "submittedAt": "2026-12-25T09:00:00Z"

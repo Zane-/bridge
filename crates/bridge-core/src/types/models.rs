@@ -515,8 +515,9 @@ pub struct ReviewRecord {
     /// Optional URL of a mirrored GitHub review/comment.
     #[serde(default)]
     pub github_comment_url: Option<String>,
-    /// `true` when emitted from a GitHub sync import rather than authored in Bridge
-    /// (used to suppress Discord backfill spam; omitted when `false`).
+    /// `true` when emitted from a GitHub sync import rather than authored in Bridge, or when a
+    /// stored review predates that record. Such a review never counts as an auto-merge approval
+    /// and is not mirrored to Discord (omitted when `false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub from_github_sync: bool,
     /// RFC 3339 UTC creation timestamp.

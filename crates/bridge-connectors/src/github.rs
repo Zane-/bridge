@@ -17,7 +17,7 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use self::parse::{GhPrLifecycle, GhPullRequest, failed_checks};
+use self::parse::{GhPrLifecycle, GhPullRequest, failed_checks, is_trusted_association};
 pub use self::parse::{
     GhStatusCheck, ParsedCrossReview, detect_author_model, extract_task_refs,
     format_cross_review_comment, normalize_reviewer_identity, parse_bridge_branch_agent,
@@ -1830,33 +1830,39 @@ fn is_review_already_recorded(
     false
 }
 
+/// Collects the `CROSS-REVIEW` verdicts that repository members posted on `pr`. The reviewer named
+/// in the text is only what its author claims, so these never count as an auto-merge approval.
 fn collect_cross_review_candidates(pr: &GhPullRequest) -> Vec<ReviewCandidate> {
     let mut candidates = Vec::new();
     let mut order = 0usize;
 
     for comment in &pr.comments {
-        if let Some(candidate) = build_review_candidate(
-            pr,
-            &comment.body,
-            comment.author.as_ref().map(|a| a.login.as_str()),
-            comment.url.as_deref(),
-            comment.created_at.as_deref(),
-            order,
-        ) {
+        if is_trusted_association(comment.author_association.as_deref())
+            && let Some(candidate) = build_review_candidate(
+                pr,
+                &comment.body,
+                comment.author.as_ref().map(|a| a.login.as_str()),
+                comment.url.as_deref(),
+                comment.created_at.as_deref(),
+                order,
+            )
+        {
             candidates.push(candidate);
         }
         order += 1;
     }
 
     for review in &pr.reviews {
-        if let Some(candidate) = build_review_candidate(
-            pr,
-            &review.body,
-            review.author.as_ref().map(|a| a.login.as_str()),
-            review.url.as_deref(),
-            review.submitted_at.as_deref(),
-            order,
-        ) {
+        if is_trusted_association(review.author_association.as_deref())
+            && let Some(candidate) = build_review_candidate(
+                pr,
+                &review.body,
+                review.author.as_ref().map(|a| a.login.as_str()),
+                review.url.as_deref(),
+                review.submitted_at.as_deref(),
+                order,
+            )
+        {
             candidates.push(candidate);
         }
         order += 1;

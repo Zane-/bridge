@@ -1464,6 +1464,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                 {item.pr_number ? (
                   <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />
                 ) : null}
+                {item.has_conflicts ? <Badge label="Conflicts" tone="danger" icon="alert" /> : null}
                 {itemMilestone ? (
                   <Badge label={itemMilestone.title} tone="neutral" icon="sparkles" />
                 ) : null}

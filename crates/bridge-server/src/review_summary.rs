@@ -315,9 +315,11 @@ enum HeadReviewState {
     Pending,
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent facts about the PR
 struct GateContext<'a> {
     is_pr: bool,
     is_draft: bool,
+    has_conflicts: bool,
     status: ItemStatus,
     has_open_dependency: bool,
     head_sha: Option<&'a str>,
@@ -344,16 +346,18 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
         return ("No head SHA".to_string(), ReviewBucket::NeedsReviewer);
     }
     match ctx.head_review {
-        HeadReviewState::StaleHead => (
-            "New head, review again".to_string(),
-            ReviewBucket::NeedsReviewer,
-        ),
         HeadReviewState::ChangesRequested { .. } => {
             ("Changes requested".to_string(), ReviewBucket::NeedsAuthor)
         }
         HeadReviewState::Pending if ctx.status == ItemStatus::ChangesRequested => {
             ("Changes requested".to_string(), ReviewBucket::NeedsAuthor)
         }
+        // Resolving them makes a new head, so a review of this one would be wasted.
+        _ if ctx.has_conflicts => ("Conflicts".to_string(), ReviewBucket::NeedsAuthor),
+        HeadReviewState::StaleHead => (
+            "New head, review again".to_string(),
+            ReviewBucket::NeedsReviewer,
+        ),
         HeadReviewState::Approved => {
             if ctx.checks_state == MarkState::Failed {
                 ("Checks failed".to_string(), ReviewBucket::NeedsAuthor)
@@ -389,6 +393,7 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
     }
 }
 
+#[allow(clippy::too_many_lines)] // One block per blocker
 fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<String>) {
     if matches!(ctx.status, ItemStatus::Merged | ItemStatus::Closed) {
         return (false, Vec::new(), None);
@@ -404,6 +409,9 @@ fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<Str
     }
     if ctx.is_draft {
         blockers.push("PR is still a draft".to_string());
+    }
+    if ctx.has_conflicts {
+        blockers.push("Conflicts with the base branch".to_string());
     }
     if ctx.head_sha.is_none() {
         blockers.push("Missing commit head SHA".to_string());
@@ -476,6 +484,7 @@ fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<Str
             Some("Owner".to_string())
         }
     } else if is_changes
+        || ctx.has_conflicts
         || ctx.checks_state == MarkState::Failed
         || (ctx.status == ItemStatus::ChangesRequested && !is_approved)
         || (ctx.is_draft && is_approved)
@@ -621,6 +630,7 @@ pub fn compute_review_summary_with_dependency_state(
     let ctx = GateContext {
         is_pr,
         is_draft,
+        has_conflicts: item.has_conflicts == Some(true),
         status: item.status,
         has_open_dependency,
         head_sha,
@@ -679,6 +689,7 @@ mod tests {
             head_sha: Some("1234567890abcdef".to_string()),
             checks_status: Some("passing".to_string()),
             is_draft: false,
+            has_conflicts: None,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -1072,5 +1083,49 @@ mod tests {
         assert_eq!(op_summary.review_status, "Needs owner");
         assert_eq!(op_summary.review_bucket, ReviewBucket::NeedsZane);
         assert_eq!(op_summary.next_actor.as_deref(), Some("Owner"));
+    }
+
+    #[test]
+    fn a_conflicting_pr_waits_for_its_author_whatever_its_reviews_say() {
+        const HEAD: &str = "1234567890abcdef";
+        let review = |sha: &str, verdict| {
+            sample_review(
+                "r1",
+                "neon-mac",
+                "Gemini Neon",
+                sha,
+                verdict,
+                "2026-12-25T21:00:00Z",
+            )
+        };
+        let mut pr = sample_pr("opus-mac", "Claude Opus", ItemStatus::InReview);
+        let approved = [review(HEAD, ReviewVerdict::Approved)];
+        for no_conflicts in [None, Some(false)] {
+            pr.has_conflicts = no_conflicts;
+            let summary = compute_review_summary(&pr, &approved);
+            assert_eq!(summary.review_status, "Ready to merge");
+        }
+
+        pr.has_conflicts = Some(true);
+        for (reviews, status) in [
+            (approved.to_vec(), "Conflicts"),
+            (Vec::new(), "Conflicts"),
+            (vec![review("0ld", ReviewVerdict::Approved)], "Conflicts"),
+            (
+                vec![review(HEAD, ReviewVerdict::ChangesRequested)],
+                "Changes requested",
+            ),
+        ] {
+            let summary = compute_review_summary(&pr, &reviews);
+            assert_eq!(summary.review_status, status);
+            assert_eq!(summary.review_bucket, ReviewBucket::NeedsAuthor);
+            assert_eq!(summary.next_actor.as_deref(), Some("Author"));
+            assert!(!summary.merge_gate_passed);
+            assert!(
+                summary
+                    .gate_blockers
+                    .contains(&"Conflicts with the base branch".to_string())
+            );
+        }
     }
 }

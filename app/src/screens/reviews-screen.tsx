@@ -546,6 +546,9 @@ export function ReviewsScreen() {
                   </View>
 
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {item.has_conflicts && summary.review_status !== 'Conflicts' ? (
+                      <Badge label="Conflicts" tone="danger" icon="alert" />
+                    ) : null}
                     {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
                     {sha8 ? (
                       <Pressable

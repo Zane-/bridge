@@ -25,9 +25,8 @@ pub use self::parse::{
 };
 pub use self::runner::{CommandOutput, CommandRunner, SystemGhRunner};
 
-const PR_LIST_JSON_FIELDS: &str =
-    "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews";
-const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,state,mergedAt";
+const PR_LIST_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,mergeable,isCrossRepository";
+const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,mergeable,isCrossRepository,state,mergedAt";
 const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
 const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
 const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraft,headRefName,body";
@@ -1471,8 +1470,12 @@ impl GitHubBridge {
             input.parent_id = self
                 .resolve_unique_parent_id(project_slug, &pr.head_ref_name, &pr.body, None)
                 .await?;
-            let created = self.store.create_item(input).await?;
+            let mut created = self.store.create_item(input).await?;
             report.created += 1;
+            let conflicts = conflicts_patch(&created, pr);
+            if has_update(&conflicts) {
+                created = self.store.update_item(&created.id, conflicts).await?;
+            }
             report.item_ids.push(created.id.clone());
             if pr.is_merged() {
                 self.close_referenced_tasks_on_merge(project_slug, pr.number, &pr.body, report)
@@ -1567,6 +1570,9 @@ impl GitHubBridge {
                 && item.head_sha.as_deref() != Some(sha.as_str())
             {
                 patch.head_sha = Some(sha);
+            }
+            if item.has_conflicts == Some(true) {
+                patch.has_conflicts = Some(false);
             }
 
             let updated = self.store.update_item(&item.id, patch).await?;
@@ -2022,6 +2028,26 @@ fn status_after_pr(item: &WorkItem, finished: ItemStatus) -> Option<ItemStatus> 
     (item.status != finished).then_some(finished)
 }
 
+/// A sync patch that only records whether `pr` conflicts with its base branch, if that changed.
+///
+/// While GitHub is still working it out, the last answer stands, so a push that doesn't resolve a
+/// conflict isn't mistaken for a new one. A finished PR has nothing left to resolve.
+fn conflicts_patch(existing: &WorkItem, pr: &GhPullRequest) -> UpdateItem {
+    let conflicts = if pr.is_merged() || pr.is_closed_unmerged() {
+        existing.has_conflicts.map(|_| false)
+    } else {
+        pr.has_conflicts()
+    };
+    UpdateItem {
+        has_conflicts: conflicts.filter(|c| existing.has_conflicts != Some(*c)),
+        // Anyone can open a PR from a fork, under a branch name that makes an agent its author, so
+        // those don't start agent turns.
+        wake_author_on_conflicts: pr.is_cross_repository == Some(false),
+        from_github_sync: true,
+        ..Default::default()
+    }
+}
+
 fn build_pr_update_patch(
     existing: &WorkItem,
     pr: &GhPullRequest,
@@ -2034,10 +2060,7 @@ fn build_pr_update_patch(
         _ => false,
     };
 
-    let mut patch = UpdateItem {
-        from_github_sync: true,
-        ..Default::default()
-    };
+    let mut patch = conflicts_patch(existing, pr);
     // A mirrored task's title comes from its file, and its description isn't the PR's either.
     if !existing.external_readonly {
         if existing.title != pr.title && !pr.title.is_empty() {
@@ -2157,6 +2180,7 @@ fn has_update(patch: &UpdateItem) -> bool {
         || patch.head_sha.is_some()
         || patch.checks_status.is_some()
         || patch.is_draft.is_some()
+        || patch.has_conflicts.is_some()
         || patch.parent_id.is_some()
         || patch.clear_parent
 }

@@ -202,6 +202,7 @@ impl MockStore {
             head_sha: input.head_sha,
             checks_status: input.checks_status,
             is_draft: input.is_draft,
+            has_conflicts: None,
             parent_id: input.parent_id,
             blocked_by: input.blocked_by,
             acceptance_criteria: input.acceptance_criteria,

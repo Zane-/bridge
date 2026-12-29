@@ -17,7 +17,9 @@ use crate::helpers::{
     require_non_empty, u64_to_i64, usize_to_i64,
 };
 use crate::messages::{PostedMessageOutcome, insert_caused_message_in_tx};
-use crate::wakeups::{just_resolved, resolves_blockers, wake_unblocked_dependents};
+use crate::wakeups::{
+    just_resolved, resolves_blockers, wake_conflicting_author, wake_unblocked_dependents,
+};
 
 /// Result of a work-item mutation that may also auto-complete its parent task and emit
 /// `[Auto-Completed]` / `[Unblocked]` system messages inside the same transaction.
@@ -37,7 +39,8 @@ pub(crate) const ITEM_COLUMNS: &str = "
     author_id, author_model, assignee_id, lease_expires_at, lease_note,
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-    created_at, updated_at, claimed_at, is_draft, milestone_id, archived_at
+    created_at, updated_at, claimed_at, is_draft, milestone_id, archived_at,
+    has_conflicts
 ";
 
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
@@ -120,6 +123,9 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
             .get(17)
             .map_err(|err| map_sqlite_err("read work_items.checks_status", &err))?,
         is_draft: is_draft_raw != 0,
+        has_conflicts: row
+            .get(28)
+            .map_err(|err| map_sqlite_err("read work_items.has_conflicts", &err))?,
         parent_id: row
             .get(18)
             .map_err(|err| map_sqlite_err("read work_items.parent_id", &err))?,
@@ -463,6 +469,7 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         head_sha: input.head_sha,
         checks_status: input.checks_status,
         is_draft: input.is_draft,
+        has_conflicts: None,
         parent_id,
         blocked_by,
         acceptance_criteria,
@@ -511,6 +518,9 @@ fn apply_update_fields(
         item.external_id = Some(external_id);
     }
     if let Some(pr_number) = patch.pr_number {
+        if item.pr_number != Some(pr_number) {
+            item.has_conflicts = None;
+        }
         item.pr_number = Some(pr_number);
     }
     if let Some(pr_url) = patch.pr_url {
@@ -533,6 +543,9 @@ fn apply_update_fields(
     }
     if let Some(is_draft) = patch.is_draft {
         item.is_draft = is_draft;
+    }
+    if let Some(has_conflicts) = patch.has_conflicts {
+        item.has_conflicts = Some(has_conflicts);
     }
     if patch.clear_parent {
         item.parent_id = None;
@@ -576,6 +589,7 @@ const fn is_archive_only_patch(patch: &UpdateItem) -> bool {
         && patch.head_sha.is_none()
         && patch.checks_status.is_none()
         && patch.is_draft.is_none()
+        && patch.has_conflicts.is_none()
         && patch.parent_id.is_none()
         && !patch.clear_parent
         && patch.blocked_by.is_none()
@@ -775,6 +789,8 @@ pub(crate) fn update_item(
 
     let previous_status = item.status;
     let previous_parent_id = item.parent_id.clone();
+    let had_conflicts = item.has_conflicts == Some(true);
+    let wake_author_on_conflicts = patch.wake_author_on_conflicts;
     let actor = actor_origin(&tx, patch.actor.as_ref())?;
     apply_update_fields(&tx, &mut item, patch)?;
 
@@ -795,7 +811,8 @@ pub(crate) fn update_item(
              external_id = ?6, pr_number = ?7, pr_url = ?8, branch = ?9,
              head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
              blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16,
-             milestone_id = ?18, author_model = ?19, author_id = ?20, archived_at = ?21
+             milestone_id = ?18, author_model = ?19, author_id = ?20, archived_at = ?21,
+             has_conflicts = ?22
          WHERE id = ?17",
         params![
             item.title,
@@ -819,6 +836,7 @@ pub(crate) fn update_item(
             item.author_model,
             item.author_id,
             item.archived_at,
+            item.has_conflicts,
         ],
     );
 
@@ -832,13 +850,16 @@ pub(crate) fn update_item(
         return Err(map_sqlite_err("update work item", &err));
     }
 
-    let (auto_completed, wakeups) = finalize_item_transitions(
+    let (auto_completed, mut wakeups) = finalize_item_transitions(
         &tx,
         &item,
         previous_status,
         previous_parent_id.as_deref(),
         actor.as_ref(),
     )?;
+    if wake_author_on_conflicts && !had_conflicts && item.has_conflicts == Some(true) {
+        wakeups.extend(wake_conflicting_author(&tx, &item)?);
+    }
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;

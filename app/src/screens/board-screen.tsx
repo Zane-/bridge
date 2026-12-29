@@ -224,6 +224,7 @@ export function BoardScreen() {
             ) : (
               <Badge label={item.kind} tone="muted" />
             )}
+            {item.has_conflicts ? <Badge label="Conflicts" tone="danger" icon="alert" /> : null}
             {itemMilestone ? (
               <Badge label={itemMilestone.title} tone="neutral" icon="sparkles" />
             ) : null}

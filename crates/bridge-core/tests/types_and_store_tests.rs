@@ -144,6 +144,7 @@ fn sample_item() -> WorkItem {
         head_sha: Some("deadbeef".to_string()),
         checks_status: Some("passing".to_string()),
         is_draft: false,
+        has_conflicts: None,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),

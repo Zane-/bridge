@@ -197,6 +197,7 @@ impl BridgeStore for InMemoryStore {
             head_sha: input.head_sha,
             checks_status: input.checks_status,
             is_draft: input.is_draft,
+            has_conflicts: None,
             parent_id: input.parent_id,
             blocked_by: input.blocked_by,
             acceptance_criteria: input.acceptance_criteria,
@@ -264,6 +265,9 @@ impl BridgeStore for InMemoryStore {
         }
         if let Some(v) = patch.is_draft {
             item.is_draft = v;
+        }
+        if let Some(v) = patch.has_conflicts {
+            item.has_conflicts = Some(v);
         }
         if patch.clear_parent {
             item.parent_id = None;

@@ -488,6 +488,9 @@ export function TasksView({
                   {milestone ? (
                     <Badge label={milestone.title} tone="muted" icon="sparkles" />
                   ) : null}
+                  {item.has_conflicts ? (
+                    <Badge label="Conflicts" tone="danger" icon="alert" />
+                  ) : null}
                   {liveRuns.map((run) => (
                     <ActiveRunPill
                       key={run.id}

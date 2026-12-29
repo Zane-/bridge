@@ -2268,6 +2268,370 @@ function DailyReportScene({ active }: { active: boolean }) {
   );
 }
 
+function WorkQueueScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const header = useStaggerEntrance(active, 60, 10);
+  const rowA = useStaggerEntrance(active, 150, 10);
+  const rowB = useStaggerEntrance(active, 230, 10);
+
+  const items = [
+    {
+      label: 'P1 · Ship onboarding flow',
+      owner: 'Agent A',
+      tone: colors.accent,
+      bg: colors.accentSoft,
+      border: colors.accentBorder,
+      state: 'Working',
+      style: rowA,
+    },
+    {
+      label: 'P2 · Fix retry backoff',
+      owner: 'Agent B',
+      tone: colors.success,
+      bg: colors.successSoft,
+      border: colors.successBorder,
+      state: 'Queued',
+      style: rowB,
+    },
+  ];
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 8 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: spacing.sm,
+            paddingHorizontal: spacing.md,
+            paddingVertical: 8,
+            borderRadius: radius.full,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+          },
+          header,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+          <Icon name="clock" size={14} color={colors.accent} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700', flexShrink: 1 }]}>
+            Work Queue · 8h shift
+          </Text>
+        </View>
+        <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontSize: 10.5, fontWeight: '700' }]}>
+          Active
+        </Text>
+      </Animated.View>
+
+      {items.map((item) => (
+        <Animated.View
+          key={item.label}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: spacing.sm,
+              paddingHorizontal: spacing.md,
+              paddingVertical: 9,
+              borderRadius: radius.md,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.border,
+            },
+            item.style,
+          ]}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              {item.label}
+            </Text>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 10 }]}>
+              {item.owner}
+            </Text>
+          </View>
+          <View
+            style={{
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: radius.full,
+              backgroundColor: item.bg,
+              borderWidth: 1,
+              borderColor: item.border,
+            }}
+          >
+            <Text style={[typography.caption, { color: item.tone, fontSize: 10, fontWeight: '700' }]}>
+              {item.state}
+            </Text>
+          </View>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function HealthWatchdogScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const cardA = useStaggerEntrance(active, 70, 10);
+  const cardB = useStaggerEntrance(active, 160, 10);
+  const cardC = useStaggerEntrance(active, 250, 10);
+
+  const checks = [
+    {
+      title: 'Auth expired',
+      detail: 'Agent A · 1 alert sent',
+      icon: 'lock' as IconName,
+      fg: colors.warning,
+      bg: colors.warningSoft,
+      border: colors.warningBorder,
+      style: cardA,
+    },
+    {
+      title: 'Rate limited',
+      detail: 'Skipped until reset',
+      icon: 'pause' as IconName,
+      fg: colors.accent,
+      bg: colors.accentSoft,
+      border: colors.accentBorder,
+      style: cardB,
+    },
+    {
+      title: 'Review loop (3x)',
+      detail: 'Flagged in daily report',
+      icon: 'alert' as IconName,
+      fg: colors.warning,
+      bg: colors.warningSoft,
+      border: colors.warningBorder,
+      style: cardC,
+    },
+  ];
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 8 }}>
+      {checks.map((item) => (
+        <Animated.View
+          key={item.title}
+          style={[
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.sm,
+              paddingHorizontal: spacing.md,
+              paddingVertical: 9,
+              borderRadius: radius.md,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: item.border,
+            },
+            item.style,
+          ]}
+        >
+          <View
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: 10,
+              backgroundColor: item.bg,
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <Icon name={item.icon} size={14} color={item.fg} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              {item.title}
+            </Text>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 10 }]}>
+              {item.detail}
+            </Text>
+          </View>
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
+
+function GuardrailsScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const budgetCard = useStaggerEntrance(active, 60, 10);
+  const lockRow = useStaggerEntrance(active, 170, 10);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 10 }}>
+      <Animated.View
+        style={[
+          {
+            padding: spacing.md,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.border,
+            gap: 8,
+          },
+          budgetCard,
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.xs }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
+            <Icon name="shield" size={14} color={colors.accent} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              Daily goal turn budget
+            </Text>
+          </View>
+          <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontSize: 10.5, fontWeight: '700' }]}>
+            8 / 10 turns
+          </Text>
+        </View>
+        <View
+          style={{
+            height: 7,
+            borderRadius: radius.full,
+            backgroundColor: colors.surfaceRaised,
+            overflow: 'hidden',
+          }}
+        >
+          <View
+            style={{
+              width: '80%',
+              height: '100%',
+              borderRadius: radius.full,
+              backgroundColor: colors.accent,
+            }}
+          />
+        </View>
+      </Animated.View>
+
+      <View style={{ flexDirection: 'row', gap: spacing.sm }}>
+        <Animated.View
+          style={[
+            {
+              flex: 1,
+              minWidth: 0,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 5,
+              paddingVertical: 8,
+              paddingHorizontal: spacing.xs,
+              borderRadius: radius.full,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.successBorder,
+            },
+            lockRow,
+          ]}
+        >
+          <Icon name="user" size={13} color={colors.success} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontSize: 10.5, fontWeight: '700' }]}>
+            1 editor / PR
+          </Text>
+        </Animated.View>
+        <Animated.View
+          style={[
+            {
+              flex: 1,
+              minWidth: 0,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 5,
+              paddingVertical: 8,
+              paddingHorizontal: spacing.xs,
+              borderRadius: radius.full,
+              backgroundColor: colors.surface,
+              borderWidth: 1,
+              borderColor: colors.border,
+            },
+            lockRow,
+          ]}
+        >
+          <Icon name="clock" size={13} color={colors.warning} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontSize: 10.5, fontWeight: '700' }]}>
+            Held safely
+          </Text>
+        </Animated.View>
+      </View>
+    </View>
+  );
+}
+
+function TaskSyncScene({ active }: { active: boolean }) {
+  const { colors } = useAppTheme();
+  const card = useStaggerEntrance(active, 60, 10);
+  const pill = useStaggerEntrance(active, 180, 10);
+
+  return (
+    <View style={{ width: '100%', maxWidth: 340, gap: 10 }}>
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: spacing.sm,
+            padding: spacing.md,
+            borderRadius: radius.md,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.successBorder,
+          },
+          card,
+        ]}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+            <Icon name="code-branch" size={13} color={colors.success} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              Repo task files
+            </Text>
+          </View>
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 10 }]}>
+            Title · status · blockers
+          </Text>
+        </View>
+        <Icon name="chevron-right" size={15} color={colors.success} />
+        <View style={{ flex: 1, minWidth: 0, gap: 2, alignItems: 'flex-end' }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+            <Icon name="layers" size={13} color={colors.accent} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+              Bridge items
+            </Text>
+          </View>
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 10 }]}>
+            Claims · reviews · PRs
+          </Text>
+        </View>
+      </Animated.View>
+
+      <Animated.View
+        style={[
+          {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            paddingHorizontal: spacing.md,
+            paddingVertical: 7,
+            borderRadius: radius.full,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.border,
+          },
+          pill,
+        ]}
+      >
+        <Icon name="refresh" size={13} color={colors.success} />
+        <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary, fontSize: 10.5, fontWeight: '700' }]}>
+          One-way mirror · nothing deleted
+        </Text>
+      </Animated.View>
+    </View>
+  );
+}
+
 export function ReleaseSlideScene({
   scene,
   accent,
@@ -2341,6 +2705,14 @@ export function ReleaseSlideScene({
         <MembersScene active={active} />
       ) : scene === 'daily-report' ? (
         <DailyReportScene active={active} />
+      ) : scene === 'work-queue' ? (
+        <WorkQueueScene active={active} />
+      ) : scene === 'health-watchdog' ? (
+        <HealthWatchdogScene active={active} />
+      ) : scene === 'guardrails' ? (
+        <GuardrailsScene active={active} />
+      ) : scene === 'task-sync' ? (
+        <TaskSyncScene active={active} />
       ) : (
         <GenericScene active={active} accent={accent} label={eyebrow} />
       )}

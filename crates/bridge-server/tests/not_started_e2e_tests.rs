@@ -330,7 +330,10 @@ async fn acknowledging_a_message_sent_on_updates_the_original_in_open_apps() -> 
     let rig = Rig::new().await?;
     let _stop = rig.start()?;
     let _listener = rig.server.store.register_waiter(AGENT, Some("penny"), None);
+    // The dispatcher has to see the original before it names the agent, or it takes both.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let original = rig.ask("general", "no agent named").await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let sent = rig
         .server
         .post_expect_json(

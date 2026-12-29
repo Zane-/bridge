@@ -11,8 +11,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bridge_core::{
     DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER,
-    DriverCapabilities, PermissionProfile, RunEventData, RunUsage, SessionCost, UsdCost,
+    DriverCapabilities, PermissionProfile, RunEventData, RunUsage, SessionCost, UsageLimit,
+    UsdCost, now_utc,
 };
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -215,6 +217,9 @@ pub enum DriverError {
         /// Redacted/bounded stderr excerpt.
         stderr: String,
     },
+    /// The provider refused the turn until a usage limit resets.
+    #[error("{0}")]
+    UsageLimited(UsageLimit),
 }
 
 /// Complete inputs for executing one routed turn via an [`AgentDriver`].
@@ -1606,6 +1611,9 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// The stream-json line that says how the account's usage limits stand.
+const LIMIT_EVENT: &str = "rate_limit_event";
+
 /// Longest single stdout line forwarded to the live event stream; longer lines are cut.
 const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
 
@@ -1618,6 +1626,8 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     let mut pending: Vec<u8> = Vec::new();
     // The result comes on the last line, which must survive when a long turn exceeds the cap.
     let mut last = String::new();
+    // So must the latest word on usage limits, which says why such a turn was refused.
+    let mut limits = String::new();
     let mut cut = false;
     let mut chunk = [0_u8; 4_096];
     while let Ok(n) = reader.read(&mut chunk).await {
@@ -1632,6 +1642,9 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
         for &b in &chunk[..n] {
             if b == b'\n' {
                 last = String::from_utf8_lossy(&pending).into_owned();
+                if last.contains(LIMIT_EVENT) {
+                    limits.clone_from(&last);
+                }
                 let _ = lines.send(last.clone());
                 pending.clear();
             } else if pending.len() < MAX_STREAM_LINE_BYTES {
@@ -1645,8 +1658,10 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
     }
     let mut out = String::from_utf8_lossy(&buf).into_owned();
     if cut {
-        out.push('\n');
-        out.push_str(&last);
+        for line in [&limits, &last] {
+            out.push('\n');
+            out.push_str(line);
+        }
     }
     out
 }
@@ -1848,6 +1863,9 @@ pub async fn execute_command_spec_with_hooks(
     };
 
     if !status.success() {
+        if let Some(limit) = refused_by_limit(&stdout, now_utc()) {
+            return Err(DriverError::UsageLimited(limit));
+        }
         return Err(DriverError::NonZeroExit {
             code: status.code(),
             stderr: failure_detail(&stdout, &stderr),
@@ -1867,6 +1885,62 @@ async fn write_prompt(mut stdin: ChildStdin, prompt: &[u8]) -> std::io::Result<(
     stdin.write_all(prompt).await?;
     let _ = stdin.shutdown().await;
     Ok(())
+}
+
+/// The longest usage limits are weekly. A reset further off than this is not believed.
+const LONGEST_LIMIT_SECS: i64 = 8 * 24 * 60 * 60;
+
+/// The usage limit a failed Claude turn was refused over, with a reset still to come. Claude Code
+/// prints a `rate_limit_event` whenever the state of the account's limits changes, so the last one
+/// says how they stood when the turn ended:
+///
+/// ```json
+/// {"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798534662,
+///  "rateLimitType":"five_hour","isUsingOverage":false}}
+/// ```
+///
+/// Without a reset time the failure is treated like any other.
+fn refused_by_limit(stdout: &str, now: Timestamp) -> Option<UsageLimit> {
+    let parse = |line: &str| serde_json::from_str::<Value>(line.trim()).ok();
+    let is_type = |val: &Value, kind: &str| val.get("type").and_then(Value::as_str) == Some(kind);
+    let result = stdout
+        .lines()
+        .rev()
+        .filter(|line| line.contains("\"result\""))
+        .filter_map(parse)
+        .find(|val| is_type(val, "result"))?;
+    if result.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let event = stdout
+        .lines()
+        .rev()
+        .filter(|line| line.contains(LIMIT_EVENT))
+        .filter_map(parse)
+        .find(|val| is_type(val, LIMIT_EVENT))?;
+    let info = event.get("rate_limit_info")?;
+    // Past the limit, a plan with extra usage turned on keeps going.
+    if info.get("status").and_then(Value::as_str) != Some("rejected")
+        || info.get("isUsingOverage").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let resets_at = info.get("resetsAt").and_then(Value::as_i64)?;
+    let wait = resets_at.checked_sub(now.as_second())?;
+    if !(1..=LONGEST_LIMIT_SECS).contains(&wait) {
+        return None;
+    }
+    let name = info
+        .get("rateLimitType")
+        .and_then(Value::as_str)
+        .filter(|name| {
+            name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .unwrap_or("unnamed");
+    Some(UsageLimit {
+        name: name.to_string(),
+        resets_at: Timestamp::from_second(resets_at).ok()?,
+    })
 }
 
 /// Longest failure text kept on a run.
@@ -2212,5 +2286,70 @@ mod claude_cost_tests {
     async fn a_turn_longer_than_the_capture_limit_still_reports_its_cost() {
         let usage = turn(Some("2.1.358"), false, "0.25", MAX_CAPTURE_BYTES).await;
         assert_eq!(usage.cost_usd, Some(UsdCost::from_usd(0.25)));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod usage_limit_tests {
+    use super::*;
+
+    /// Printed by Claude Code 2.1.358 when a stand-in API refused it with the headers of a spent
+    /// five-hour limit, less the fields that play no part.
+    const EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798534662,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":1798534662,"status":"rejected"}}},"session_id":"s1"}"#;
+    const RESULT: &str = r#"{"duration_api_ms":0,"session_id":"s1","is_error":true,"subtype":"success","api_error_status":429,"api_error":"usage_limit_reached","result":"You've hit your 5-hour limit · resets 8:57am (UTC)","type":"result"}"#;
+    const RESETS_AT: i64 = 1_798_534_662;
+    /// From the real service, for a turn it allowed.
+    const ALLOWED: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1799128800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.02,"resetsAt":1799128800,"status":"allowed"}}},"session_id":"s1"}"#;
+
+    fn limit_in(stdout: &str, secs_before_reset: i64) -> Option<UsageLimit> {
+        let now = Timestamp::from_second(RESETS_AT - secs_before_reset).unwrap();
+        refused_by_limit(stdout, now)
+    }
+
+    #[test]
+    fn a_refused_turn_names_its_limit_and_reset() {
+        let limit = limit_in(&format!("{EVENT}\n{RESULT}\n"), 3600).unwrap();
+        assert_eq!(limit.name, "five_hour");
+        assert_eq!(limit.resets_at.as_second(), RESETS_AT);
+    }
+
+    #[test]
+    fn only_a_refusal_with_a_reset_to_come_is_a_usage_limit() {
+        let with = |from: &str, to: &str| format!("{}\n{RESULT}\n", EVENT.replace(from, to));
+        let allowed = EVENT.replacen("rejected", "allowed", 1);
+        for (why, stdout, secs) in [
+            ("already reset", with("", ""), 0),
+            ("too far off", with("", ""), 9 * 24 * 60 * 60),
+            (
+                "no reset",
+                with(r#""resetsAt":1798534662,"rate"#, r#""rate"#),
+                60,
+            ),
+            ("extra usage", with("Overage\":false", "Overage\":true"), 60),
+            ("allowed since", format!("{EVENT}\n{allowed}\n{RESULT}"), 60),
+            ("allowed", format!("{ALLOWED}\n{RESULT}"), 60),
+            ("no event", RESULT.to_string(), 60),
+            ("no result", EVENT.to_string(), 60),
+            (
+                "another failure",
+                format!(
+                    "{EVENT}\n{}",
+                    RESULT.replace("\"is_error\":true", "\"is_error\":false")
+                ),
+                60,
+            ),
+        ] {
+            assert_eq!(limit_in(&stdout, secs), None, "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_longer_than_the_capture_limit_still_names_its_limit() {
+        let (lines, _seen) = tokio::sync::mpsc::unbounded_channel();
+        let long = "x".repeat(MAX_CAPTURE_BYTES + 1);
+        let out = format!("{long}\n{EVENT}\n{{\"type\":\"assistant\"}}\n{RESULT}\n");
+        let captured = read_bounded_streaming(out.as_bytes(), lines).await;
+        assert!(limit_in(&captured, 60).is_some());
     }
 }

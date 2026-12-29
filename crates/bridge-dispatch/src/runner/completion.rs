@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use bridge_core::{CompleteDispatchRun, RunEventInput};
+use bridge_core::{CompleteDispatchRun, DispatchRunState, RunEventInput};
 use tracing::{info, warn};
 
 use super::{CapHold, Stop};
@@ -96,35 +96,44 @@ async fn start(
 }
 
 /// Tells the hub how a turn ended, for as long as it takes the hub to answer. Until it does, the
-/// route stays `working` and refuses every later message.
+/// route stays `working` and refuses every later message. Returns the state the hub recorded, or
+/// `None` if it recorded nothing.
 pub(super) async fn report_completion(
     hub: &HubClient,
     completion: &CompleteDispatchRun,
     worker_id: &str,
     hold: &CapHold,
-) {
+) -> Option<DispatchRunState> {
     tokio::select! {
-        () = keep_reporting(hub, completion, worker_id) => {}
+        recorded = keep_reporting(hub, completion, worker_id) => recorded,
         () = out_of_time(hold) => {
             warn!(run_id = %completion.run_id, "shutting down without reporting run completion");
+            None
         }
     }
 }
 
-async fn keep_reporting(hub: &HubClient, completion: &CompleteDispatchRun, worker_id: &str) {
+async fn keep_reporting(
+    hub: &HubClient,
+    completion: &CompleteDispatchRun,
+    worker_id: &str,
+) -> Option<DispatchRunState> {
     let run_id = &completion.run_id;
     let mut delay = FIRST_DELAY;
     let mut failed = false;
     loop {
-        let Err(err) = report(hub, completion, worker_id).await else {
-            if failed {
-                info!(run_id = %run_id, "reported run completion after retrying");
+        let err = match report(hub, completion, worker_id).await {
+            Ok(state) => {
+                if failed {
+                    info!(run_id = %run_id, "reported run completion after retrying");
+                }
+                return Some(state);
             }
-            return;
+            Err(err) => err,
         };
         if is_refusal(&err) {
             warn!(run_id = %run_id, error = %err, "hub refused the run completion report");
-            return;
+            return None;
         }
         failed = true;
         warn!(run_id = %run_id, error = %err, "failed to report run completion; retrying");
@@ -137,13 +146,13 @@ async fn report(
     hub: &HubClient,
     completion: &CompleteDispatchRun,
     worker_id: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<DispatchRunState> {
     // Another dispatcher may have requeued the message, which reopens the same run.
     let run = hub.get_run(&completion.run_id).await?;
     if run.worker_id != worker_id {
         info!(run_id = %run.id, "another dispatcher took this run over; not reporting it");
-        return Ok(());
+        return Ok(run.state);
     }
-    hub.complete_dispatch_run(completion).await?;
-    Ok(())
+    let (run, _) = hub.complete_dispatch_run(completion).await?;
+    Ok(run.state)
 }

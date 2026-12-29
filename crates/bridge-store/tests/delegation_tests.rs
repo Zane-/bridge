@@ -715,6 +715,44 @@ async fn a_pr_is_delegated_when_a_member_is_behind_any_of_its_work() {
 }
 
 #[tokio::test]
+async fn a_downgraded_run_still_counts_for_its_scope() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+    store.set_delegation_grant(&sam, "bridge").await.unwrap();
+
+    pr(&store, 1, Some("bridge/opus-mac/one"), "opus-mac").await;
+    let second = pr(&store, 2, Some("bridge/opus-mac/two"), "opus-mac").await;
+    pr(&store, 3, Some("bridge/opus-mac/three"), "opus-mac").await;
+    pr(&store, 4, Some("bridge/opus-mac/four"), "opus-mac").await;
+    for (author, scope) in [
+        ("sam", "pr:1".to_string()),
+        ("sam", format!("item:{second}")),
+        // The owner's own run holds nothing back.
+        ("zane", "pr:3".to_string()),
+    ] {
+        let run_id = edit_run(&store, author, &scope, None).await;
+        store
+            .update_dispatch_run_workspace(UpdateDispatchRunWorkspace {
+                run_id,
+                cwd: "/tmp".to_string(),
+                worktree_branch: None,
+                permission_profile: PermissionProfile::ReadReviewReply,
+                clear_session_id: false,
+                session_id: None,
+                expected_agent_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    assert!(delegated(&store, 1, "one").await);
+    assert!(delegated(&store, 2, "two").await);
+    assert!(!delegated(&store, 3, "three").await);
+    // Neither does a member's run elsewhere.
+    assert!(!delegated(&store, 4, "four").await);
+}
+
+#[tokio::test]
 async fn a_members_run_on_a_parent_task_holds_its_prs() {
     let store = SqliteStore::open_in_memory().unwrap();
     project(&store).await;

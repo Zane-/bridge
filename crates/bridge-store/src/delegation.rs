@@ -155,9 +155,10 @@ fn insert_branch(conn: &Connection, project_slug: &str, branch: &str) -> BridgeR
     Ok(())
 }
 
-/// Remembers the branches of an edit run that a member started, when a report replaces the one on
-/// its record. `run` is the record before the report, `profile` and `branch` what it now says.
-pub(crate) fn note_run_branches(
+/// Remembers what an edit run that a member started worked on, when a report changes its record:
+/// its branches, and its scope if the record no longer says it may edit. `run` is the record before
+/// the report, `profile` and `branch` what it now says.
+pub(crate) fn note_run_change(
     conn: &Connection,
     run: &DispatchRun,
     profile: PermissionProfile,
@@ -168,6 +169,13 @@ pub(crate) fn note_run_branches(
     if edits && for_member {
         for branch in run.worktree_branch.as_deref().into_iter().chain(branch) {
             insert_branch(conn, &run.project_slug, branch)?;
+        }
+        if profile != PermissionProfile::WorktreeEdit {
+            conn.execute(
+                "INSERT OR IGNORE INTO delegated_scopes (project_slug, scope_key) VALUES (?1, ?2)",
+                params![run.project_slug, run.scope_key],
+            )
+            .map_err(|err| map_sqlite_err("record delegated scope", &err))?;
         }
     }
     Ok(())
@@ -217,8 +225,8 @@ pub(crate) fn disqualified_approvers(
 /// Whether any of a PR's work was done for someone other than the hub owner.
 ///
 /// That is: a member's handle authored it, a session acting for others handled its branch, or an
-/// edit run a member started worked on that branch (now or before its record changed), the PR, one
-/// of its tasks or a task's parent.
+/// edit run a member started worked on that branch, the PR, one of its tasks or a task's parent,
+/// now or before its record changed.
 /// `head_branch` is
 /// the PR's live branch, so renaming the branch on a work item hides nothing. Without it the PR
 /// can't be checked, so it counts.
@@ -252,6 +260,9 @@ pub(crate) fn delegated_pr(
              SELECT id FROM linked
              UNION SELECT parent_id FROM work_items
              WHERE id IN (SELECT id FROM linked) AND parent_id IS NOT NULL
+         ),
+         scopes AS (
+             SELECT 'pr:' || ?2 AS scope_key UNION SELECT 'item:' || id FROM tasks
          )
          SELECT 1 FROM own
          JOIN api_tokens t ON LOWER(t.agent_id) = LOWER(own.author_id)
@@ -260,12 +271,14 @@ pub(crate) fn delegated_pr(
          SELECT 1 FROM delegated_branches
          WHERE project_slug = ?1 AND branch IN (SELECT branch FROM branches)
          UNION ALL
+         SELECT 1 FROM delegated_scopes
+         WHERE project_slug = ?1 AND scope_key IN (SELECT scope_key FROM scopes)
+         UNION ALL
          SELECT 1 FROM dispatch_runs
          WHERE project_slug = ?1 AND permission_profile = 'worktree_edit'
            AND json_array_length(origin_json, '$.member_ids') > 0
            AND (worktree_branch IN (SELECT branch FROM branches)
-                OR scope_key = 'pr:' || ?2
-                OR scope_key IN (SELECT 'item:' || id FROM tasks))",
+                OR scope_key IN (SELECT scope_key FROM scopes))",
         params![project_slug, pr_number, head_branch],
     )
 }

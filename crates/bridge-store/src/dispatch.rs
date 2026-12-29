@@ -1417,7 +1417,7 @@ pub(crate) fn update_dispatch_run_workspace(
         params![input.permission_profile.as_str(), worktree_branch, run_id],
     )
     .map_err(|err| map_sqlite_err("update dispatch_run workspace", &err))?;
-    crate::delegation::note_run_branches(
+    crate::delegation::note_run_change(
         &tx,
         &existing_run,
         input.permission_profile,
@@ -1520,7 +1520,7 @@ pub(crate) fn complete_dispatch_run(
     )
     .map_err(|err| map_sqlite_err("update dispatch_run completion", &err))?;
     if final_branch.is_some() {
-        crate::delegation::note_run_branches(
+        crate::delegation::note_run_change(
             &tx,
             &existing_run,
             existing_run.permission_profile,

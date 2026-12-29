@@ -236,6 +236,13 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const [loadFailure, setLoadFailure] = useState<ItemLoadFailure | null>(null);
   const [threadLoadError, setThreadLoadError] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const noteDraftKey = itemNoteDraftKey(caller?.agent_id, itemId);
   const readNoteDraft = () => itemNoteDrafts.get(noteDraftKey);
   const commentText = useSyncExternalStore(itemNoteDrafts.subscribe, readNoteDraft, readNoteDraft);
@@ -378,11 +385,14 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     ]);
     // A newer load owns the screen now.
     if (seq !== loadSeqRef.current) return;
-    if (itemRes.status === 'fulfilled') {
+    if (itemRes.status === 'rejected') {
+      setLoadFailure(classifyItemLoadError(itemRes.reason));
+    } else if (!itemRes.value) {
+      // The API client returns null for a response cut off part way.
+      setLoadFailure({ kind: 'error', message: 'The hub sent an incomplete response.' });
+    } else {
       setFetchedItem(itemRes.value);
       setLoadFailure(null);
-    } else {
-      setLoadFailure(classifyItemLoadError(itemRes.reason));
     }
     if (reviewsRes.status === 'fulfilled') setFetchedReviews(reviewsRes.value);
     if (msgsRes.status === 'fulfilled') setFetchedMessages(msgsRes.value);
@@ -559,6 +569,10 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
 
   const isReadOnly = Boolean(item?.external_readonly) || caller?.role === 'read_only';
+  // Same rule as the board: no run is offered on items mirrored from elsewhere.
+  const canAssignRun = Boolean(
+    item && !isReadOnly && item.status !== 'merged' && item.status !== 'closed',
+  );
   const isClaimedByMe = Boolean(
     item?.assignee_id &&
       caller?.agent_id &&
@@ -764,11 +778,13 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     async (composedBody: string) => {
       const body = composedBody.trim();
       if (!body || !item || sendingComment) return false;
+      const sentDraft = itemNoteDrafts.get(noteDraftKey);
       setSendingComment(true);
       try {
         const msg = await postMessage(`item:${item.id}`, body, false);
         setFetchedMessages((prev) => [...prev, msg]);
-        setCommentText('');
+        // Text typed after leaving and reopening the item during the send is a new note.
+        setCommentText((prev) => (mountedRef.current || prev === sentDraft ? '' : prev));
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to post note', 'danger');
         return false;
@@ -776,7 +792,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
         setSendingComment(false);
       }
     },
-    [item, postMessage, sendingComment, setCommentText, showToast],
+    [item, noteDraftKey, postMessage, sendingComment, setCommentText, showToast],
   );
 
   const handleCommentOnDiffLine = useCallback(
@@ -2151,9 +2167,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                 </View>
 
                 {/* Agent Dispatch Quick Action Card */}
-                {caller?.role !== 'read_only' &&
-                item.status !== 'merged' &&
-                item.status !== 'closed' ? (
+                {canAssignRun ? (
                   <View
                     style={{
                       backgroundColor: colors.surface,
@@ -3063,9 +3077,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                 {/* Live & Scoped Agent Sessions + 1-Tap Assign & Run */}
                 {itemRuns.length > 0 ||
                 itemRoutes.length > 0 ||
-                (caller?.role !== 'read_only' &&
-                  item.status !== 'merged' &&
-                  item.status !== 'closed') ? (
+                canAssignRun ? (
                   <View
                     style={{
                       backgroundColor: colors.surface,
@@ -3095,9 +3107,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                               : 'Agent Sessions'}
                         </Text>
                       </View>
-                      {caller?.role !== 'read_only' &&
-                      item.status !== 'merged' &&
-                      item.status !== 'closed' ? (
+                      {canAssignRun ? (
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => setAssignRunOpen(true)}

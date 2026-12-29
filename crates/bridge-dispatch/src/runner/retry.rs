@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::time::Duration;
 
 use anyhow::Result;
-use bridge_core::{DispatchRun, RunEventData, RunEventInput};
+use bridge_core::{DispatchRun, Message, RunEventData, RunEventInput, SENDTO_EXTERNAL_REF_PREFIX};
 use tracing::{info, warn};
 
 use super::{AgentRuntimeHandle, CapHold, DynamicPermit, PendingTrigger, effective_agent_config};
@@ -212,13 +212,22 @@ async fn check(
 /// project. Neither names its run, so one from another of the agent's turns counts too.
 async fn posted_since(hub: &HubClient, agent_id: &str, run: &DispatchRun) -> Result<bool> {
     const PAGE: usize = 100;
+    // The hub writes a send-to's opening post under the thread author's name.
+    let from_hub = |m: &Message| {
+        m.external_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(SENDTO_EXTERNAL_REF_PREFIX))
+    };
     let ours = |author: &str, at: &str| {
         author.eq_ignore_ascii_case(agent_id) && at >= run.started_at.as_str()
     };
     let mut since = run.trigger_seq;
     loop {
         let page = hub.read_messages(None, None, Some(since), PAGE).await?;
-        if page.iter().any(|m| ours(&m.author_id, &m.created_at)) {
+        if page
+            .iter()
+            .any(|m| ours(&m.author_id, &m.created_at) && !from_hub(m))
+        {
             return Ok(true);
         }
         match page.last() {

@@ -9,6 +9,7 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use super::{CursorState, DispatcherRunner, drain_tasks};
+use crate::hub_client::is_refusal;
 
 /// How long turns get to finish by themselves. The whole shutdown has to fit in the 20 seconds
 /// launchd allows before it kills the process.
@@ -18,10 +19,30 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(9);
 /// How long the last cursor update may take.
 const CURSOR_GRACE: Duration = Duration::from_secs(2);
 
-/// How often a start tries to look up what the last stop cut off. Without it, a message the agent
-/// had acknowledged would be taken for handled.
-const LOOKUP_TRIES: u32 = 3;
-const LOOKUP_DELAY: Duration = Duration::from_secs(1);
+/// How often a start asks the hub about the turns the last stop cut off. Without the answers their
+/// messages would be taken for handled.
+const STARTUP_TRIES: u32 = 3;
+const STARTUP_DELAY: Duration = Duration::from_secs(1);
+
+/// Asks the hub a few times before it goes on without an answer.
+async fn keep_asking<T, F: Future<Output = anyhow::Result<T>>>(
+    what: &str,
+    ask: impl Fn() -> F,
+) -> Option<T> {
+    for tries_left in (0..STARTUP_TRIES).rev() {
+        match ask().await {
+            Ok(answer) => return Some(answer),
+            Err(err) => {
+                warn!(tries_left, error = %err, "could not {what}");
+                if tries_left == 0 || is_refusal(&err) {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(STARTUP_DELAY).await;
+    }
+    None
+}
 
 /// How far a shutdown has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -123,44 +144,30 @@ impl DispatcherRunner {
         if self.dry_run {
             return;
         }
-        let warn_failed = |err: anyhow::Error| {
-            warn!(error = %err, "retire_stale_runs failed at startup (continuing)");
-            0
-        };
         // Nothing of this dispatcher's is running yet, so a run under its own name is stale too.
-        let mut retired = self
-            .hub
-            .retire_stale_runs(None, None)
-            .await
-            .unwrap_or_else(warn_failed);
+        let mut retired = keep_asking("retire stale runs", || {
+            self.hub.retire_stale_runs(None, None)
+        })
+        .await
+        .unwrap_or_default();
         let mut interrupted = BTreeSet::new();
         // A member's token only retires its own agent's turns, so each agent asks for itself.
         for agent in &self.current_snapshot().agents {
-            let agent_id = &agent.config.agent_id;
-            retired += agent
-                .client
-                .retire_stale_runs(None, Some(agent_id))
-                .await
-                .unwrap_or_else(warn_failed);
-            for tries_left in (0..LOOKUP_TRIES).rev() {
-                match agent
-                    .client
-                    .list_runs(agent_id, DispatchRunState::Retired)
-                    .await
-                {
-                    Ok(runs) => {
-                        interrupted.extend(
-                            runs.into_iter()
-                                .map(|run| (run.agent_id.to_ascii_lowercase(), run.trigger_seq)),
-                        );
-                        break;
-                    }
-                    Err(err) => {
-                        warn!(agent = %agent_id, tries_left, error = %err, "could not look up turns a restart cut off");
-                    }
-                }
-                tokio::time::sleep(LOOKUP_DELAY).await;
-            }
+            let agent_id = agent.config.agent_id.as_str();
+            retired += keep_asking("retire stale runs", || {
+                agent.client.retire_stale_runs(None, Some(agent_id))
+            })
+            .await
+            .unwrap_or_default();
+            let runs = keep_asking("look up turns a restart cut off", || {
+                agent.client.list_runs(agent_id, DispatchRunState::Retired)
+            })
+            .await
+            .unwrap_or_default();
+            interrupted.extend(
+                runs.into_iter()
+                    .map(|run| (run.agent_id.to_ascii_lowercase(), run.trigger_seq)),
+            );
         }
         *self.interrupted_turns() = interrupted;
         if retired > 0 {

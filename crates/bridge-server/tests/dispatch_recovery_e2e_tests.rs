@@ -268,12 +268,15 @@ mv "args-$n.tmp" "args-$n"
     }
 }
 
+/// Drops every request that adds events to a run, such as the one that marks it running.
+const NO_EVENTS: (&str, &str) = ("/events ", "");
+
 /// A TCP link to the hub that can be cut.
 struct Link {
     url: String,
     cut: watch::Sender<bool>,
-    /// Requests whose first line contains this are dropped.
-    blocked: watch::Sender<Option<&'static str>>,
+    /// Requests whose first line contains the first string get the second as their whole answer.
+    blocked: watch::Sender<Option<(&'static str, &'static str)>>,
 }
 
 impl Link {
@@ -281,7 +284,7 @@ impl Link {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let (cut, cut_rx) = watch::channel(false);
-        let (blocked, blocked_rx) = watch::channel(None::<&'static str>);
+        let (blocked, blocked_rx) = watch::channel(None::<(&'static str, &'static str)>);
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
                 let mut cut = cut_rx.clone();
@@ -299,17 +302,23 @@ impl Link {
                             let n = from_client.read(&mut buf).await?;
                             let line = buf[..n].split(|b| *b == b'\r').next().unwrap();
                             let line = String::from_utf8_lossy(line);
-                            if n == 0 || blocked.borrow().is_some_and(|b| line.contains(b)) {
-                                return std::io::Result::Ok(());
+                            if n == 0 {
+                                return std::io::Result::Ok("");
+                            }
+                            if let Some((request, answer)) = *blocked.borrow()
+                                && line.contains(request)
+                            {
+                                return Ok(answer);
                             }
                             to_hub.write_all(&buf[..n]).await?;
                         }
                     };
-                    tokio::select! {
+                    let answer = tokio::select! {
                         res = requests => res,
-                        res = tokio::io::copy(&mut from_hub, &mut to_client) => res.map(|_| ()),
-                        _ = cut.wait_for(|cut| *cut) => Ok(()),
-                    }
+                        res = tokio::io::copy(&mut from_hub, &mut to_client) => res.map(|_| ""),
+                        _ = cut.wait_for(|cut| *cut) => Ok(""),
+                    }?;
+                    client.write_all(answer.as_bytes()).await
                 });
             }
         });
@@ -727,7 +736,7 @@ async fn an_agent_starts_only_once_the_hub_has_recorded_its_run_as_running() -> 
         let mut config = rig.config();
         let link = Link::open(rig.server.addr).await?;
         config.hub_url = link.url.clone();
-        link.blocked.send_replace(Some("/events "));
+        link.blocked.send_replace(Some(NO_EVENTS));
         let live = Rig::start(rig.runner(config)?);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(rig.runs().await?[0].state, DispatchRunState::Claimed);
@@ -750,6 +759,73 @@ async fn an_agent_starts_only_once_the_hub_has_recorded_its_run_as_running() -> 
         live.stop().await?;
         assert_eq!(runs[0].state, state);
         assert_eq!(rig.calls().len(), calls);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_recorded_as_running_is_requeued_by_a_stop() -> Result<()> {
+    // Whether or not the hub answers again once the stop has begun.
+    for back_in_time in [false, true] {
+        let rig = Rig::new(&[SUCCEED]).await?;
+        rig.ask().await?;
+        let mut config = rig.config();
+        let link = Link::open(rig.server.addr).await?;
+        config.hub_url = link.url.clone();
+        link.blocked.send_replace(Some(NO_EVENTS));
+        let runner = rig
+            .runner(config.clone())?
+            .with_drain_grace(Duration::from_secs(8));
+        let live = Rig::start(runner);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        live.stop.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if back_in_time {
+            link.blocked.send_replace(None);
+        }
+        live.stop().await?;
+        assert_eq!(rig.runs().await?[0].state, DispatchRunState::Retired);
+        assert_eq!(rig.route().await?.session_id, "");
+        assert_eq!(rig.calls().len(), 0);
+
+        link.blocked.send_replace(None);
+        let live = Rig::start_from(rig.runner(config)?, None);
+        rig.called(1).await?;
+        let runs = rig.ended(1).await?;
+        live.stop().await?;
+        assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+        assert_eq!(rig.calls()[0].0, "--session-id");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_does_not_start_on_a_run_the_hub_refuses_or_an_operator_cancelled() -> Result<()> {
+    const REFUSED: (&str, &str) = (
+        "/events ",
+        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    );
+    for (block, state) in [
+        (REFUSED, DispatchRunState::Failed),
+        (NO_EVENTS, DispatchRunState::Cancelled),
+    ] {
+        let rig = Rig::new(&[SUCCEED]).await?;
+        rig.ask().await?;
+        let mut config = rig.config();
+        let link = Link::open(rig.server.addr).await?;
+        config.hub_url = link.url.clone();
+        link.blocked.send_replace(Some(block));
+        let live = Rig::start(rig.runner(config)?);
+        if state == DispatchRunState::Cancelled {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let run = rig.runs().await?.remove(0);
+            rig.server.store.request_run_cancel(&run.id, "zane").await?;
+        }
+        let runs = rig.ended(1).await?;
+        live.stop().await?;
+        assert_eq!(runs[0].state, state);
+        assert_eq!(rig.calls().len(), 0);
+        assert_ne!(rig.route().await?.state, SessionState::Working);
     }
     Ok(())
 }

@@ -763,11 +763,13 @@ impl DispatcherRunner {
             );
         }
 
-        self.recover_at_startup().await;
         self.draining.send_replace(false);
         self.stopping.send_replace(Stop::No);
 
+        // Read before turns are ended: a dispatcher still running them holds the cursor behind
+        // their messages only until it notices.
         let mut cursor = CursorState::new(self.resolve_start_cursor(opts.since_seq).await?);
+        self.recover_at_startup().await;
         self.replay_through
             .store(self.fetch_latest_seq().await?, Ordering::Relaxed);
         let (requeue_tx, mut requeue_rx) = mpsc::unbounded_channel::<i64>();
@@ -2253,6 +2255,16 @@ async fn execute_single_trigger(
             info!(run_id = %run.id, "run was ended before its agent started; not starting it");
             return TriggerOutcome::Done;
         }
+        Start::Cancelled => {
+            info!(run_id = %run.id, "run was cancelled before its agent started; not starting it");
+            let cancelled = not_started(
+                DispatchRunState::Cancelled,
+                SessionState::Idle,
+                "cancelled by operator".to_string(),
+            );
+            report_completion(&agent.client, &cancelled, worker_id, hold).await;
+            return TriggerOutcome::Done;
+        }
         Start::Refused(err) => {
             warn!(run_id = %run.id, error = %err, "hub refused to mark run running; not starting its agent");
             let failed = not_started(
@@ -2400,6 +2412,11 @@ async fn execute_single_trigger(
     let mut interrupted = false;
     let mut lost_session = false;
     let (driver_res, streamed_lines) = loop {
+        // A stop may have begun since the turn was admitted.
+        if hold.stopping() {
+            interrupted = true;
+            break (Err(DriverError::Cancelled), 0);
+        }
         let Attempt {
             result,
             streamed_lines,

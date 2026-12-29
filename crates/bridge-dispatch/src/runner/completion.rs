@@ -38,6 +38,8 @@ pub(super) enum Start {
     Recorded,
     /// Something else ended the run or took it over.
     RunEnded,
+    /// An operator cancelled the run.
+    Cancelled,
     Refused(anyhow::Error),
     /// The dispatcher is ending and the hub has not answered.
     OutOfTime,
@@ -54,15 +56,11 @@ pub(super) async fn record_start(
     let keep_trying = async {
         let mut delay = FIRST_DELAY;
         loop {
-            let Err(err) = start(hub, run_id, worker_id, running).await else {
-                return Start::Recorded;
+            let err = match start(hub, run_id, worker_id, running).await {
+                Ok(started) => return started,
+                Err(err) if is_refusal(&err) => return Start::Refused(err),
+                Err(err) => err,
             };
-            if is_refusal(&err) {
-                return Start::Refused(err);
-            }
-            if err.is::<NotOurs>() {
-                return Start::RunEnded;
-            }
             warn!(run_id = %run_id, error = %err, "failed to mark run running; retrying");
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(LONGEST_DELAY);
@@ -74,26 +72,25 @@ pub(super) async fn record_start(
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("the run ended or belongs to another dispatcher")]
-struct NotOurs;
-
 async fn start(
     hub: &HubClient,
     run_id: &str,
     worker_id: &str,
     running: &[RunEventInput],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Start> {
     let run = hub.get_run(run_id).await?;
     if run.state.is_terminal() || run.worker_id != worker_id {
-        return Err(NotOurs.into());
+        return Ok(Start::RunEnded);
+    }
+    if run.cancel_requested_at.is_some() {
+        return Ok(Start::Cancelled);
     }
     let Err(err) = hub.append_run_events(run_id, running).await else {
-        return Ok(());
+        return Ok(Start::Recorded);
     };
     // It may have ended in between, which the hub answers with a refusal.
     if is_refusal(&err) && hub.get_run(run_id).await?.state.is_terminal() {
-        return Err(NotOurs.into());
+        return Ok(Start::RunEnded);
     }
     Err(err)
 }

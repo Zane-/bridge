@@ -468,6 +468,52 @@ async fn only_the_hub_names_a_message_as_a_threads_opening_post() -> Result<()> 
     Ok(())
 }
 
+/// A thread opened over MCP keeps its opening post however many replies follow it.
+#[tokio::test]
+async fn a_long_thread_opened_over_mcp_can_still_be_sent() -> Result<()> {
+    let hub = Hub::spawn(vec![]).await?;
+    let server = &hub.server;
+    let session = server.mcp_initialize(&hub.opus).await?;
+    let new = json!({ "project_slug": "penny", "title": "Plan", "body": "@neon-mac look" });
+    let thread = server
+        .mcp_tool_call(&hub.opus, &session, 2, "bridge_thread_create", new)
+        .await?;
+    let id = thread["id"].as_str().context("thread id")?;
+    let opening = server
+        .store
+        .message_by_external_ref(&format!("thread_op:{id}"))
+        .await?
+        .context("opening post")?;
+    assert_eq!(opening.source, MessageSource::Mcp);
+    // One more than the replies a thread view loads.
+    for n in 0..201 {
+        server
+            .store
+            .post_message(PostMessage {
+                project_slug: "penny".to_string(),
+                channel: thread_channel(id),
+                author_id: "opus-mac".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: format!("reply {n}"),
+                mentions: Vec::new(),
+                source: MessageSource::Mcp,
+                external_ref: None,
+            })
+            .await?;
+    }
+    let sent = server
+        .post_expect_json(
+            &format!("/api/threads/{id}/send-to"),
+            Some(&hub.admin),
+            json!({ "targets": ["neon-mac"] }),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(sent["message"]["seq"], opening.seq);
+    Ok(())
+}
+
 #[tokio::test]
 async fn approval_cards_and_merge_audits_keep_the_sessions_run() -> Result<()> {
     let live = json!({

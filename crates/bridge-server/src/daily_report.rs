@@ -445,6 +445,26 @@ fn item_lines(items: &[&WorkItem]) -> Vec<String> {
     items.iter().map(|i| item_line(i)).collect()
 }
 
+/// An agent's cost for the day, saying so when some or all turns reported none.
+fn cost_text(activity: &AgentActivity) -> String {
+    let covered = activity.cost_reported_turns;
+    let usd = activity.cost_usd.as_usd();
+    if covered == 0 || usd <= 0.0 {
+        return "cost not reported".to_string();
+    }
+    let amount = if usd < 0.01 {
+        "<$0.01".to_string()
+    } else {
+        format!("${usd:.2}")
+    };
+    let partial = if covered < activity.turns {
+        format!(" ({covered} of {} turns reported)", activity.turns)
+    } else {
+        String::new()
+    };
+    format!("{amount} API-equivalent est.{partial}")
+}
+
 fn agent_line(activity: &AgentActivity) -> String {
     let turns = usize::try_from(activity.turns).unwrap_or(usize::MAX);
     let mut line = format!(
@@ -453,9 +473,7 @@ fn agent_line(activity: &AgentActivity) -> String {
         count(turns, "turn"),
         activity.failed
     );
-    if activity.cost_usd.0 > 0 {
-        let _ = write!(line, ", ${:.2}", activity.cost_usd.as_usd());
-    }
+    let _ = write!(line, ", {}", cost_text(activity));
     if let Some(error) = &activity.last_error {
         let error: String = one_line(&redact_secrets(error))
             .chars()
@@ -483,6 +501,25 @@ fn section(md: &mut String, title: &str, lines: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_cost_is_a_labeled_estimate_or_not_reported() {
+        let text = |turns: u64, covered: u64, usd: f64| {
+            cost_text(&AgentActivity {
+                turns,
+                cost_reported_turns: covered,
+                cost_usd: bridge_core::UsdCost::from_usd(usd),
+                ..AgentActivity::default()
+            })
+        };
+        assert_eq!(text(3, 0, 0.0), "cost not reported");
+        assert_eq!(text(3, 3, 0.004), "<$0.01 API-equivalent est.");
+        assert_eq!(text(3, 3, 1.5), "$1.50 API-equivalent est.");
+        assert_eq!(
+            text(3, 2, 1.5),
+            "$1.50 API-equivalent est. (2 of 3 turns reported)"
+        );
+    }
 
     #[test]
     fn the_window_ends_at_the_latest_report_hour() {

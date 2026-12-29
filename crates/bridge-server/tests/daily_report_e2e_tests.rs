@@ -176,7 +176,7 @@ async fn each_project_with_news_gets_one_report_in_its_files() -> Result<()> {
         "## Waiting on review (1)",
         "Ship the login page",
         "## Blocked (1)",
-        "**opus-mac**: 1 turn, 1 failed. Last error: OAuth token has expired",
+        "**opus-mac**: 1 turn, 1 failed, cost not reported. Last error: OAuth token has expired",
     ] {
         assert!(texts[0].contains(expected), "{expected}:\n{}", texts[0]);
     }

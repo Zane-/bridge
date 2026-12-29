@@ -12,6 +12,7 @@ import {
   formatTokenCount,
 } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
+import { agentCostLabel } from '@/lib/cost';
 import { classifyModel, formatRelativeTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -378,6 +379,10 @@ function AgentStatsStrip({ stats }: { stats?: AgentRunStats }) {
           </Text>
         </>
       ) : null}
+      <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
+      <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+        {agentCostLabel(stats)}
+      </Text>
     </View>
   );
 }

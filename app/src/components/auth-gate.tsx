@@ -13,6 +13,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BridgeLoader } from '@/components/bridge-loader';
 import { JoinPanel } from '@/components/join-panel';
+import { ApiError } from '@/lib/api';
 import { launchInviteCode } from '@/lib/invite-link';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -20,6 +21,18 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import { Icon } from './icon';
 
 const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
+
+/** Says what to do next, instead of the raw HTTP or network error. */
+function signInErrorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 401) {
+      return 'That token did not work. Check that you copied all of it, or ask the person who runs this hub for a new one.';
+    }
+    return err.message;
+  }
+  const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+  return `Could not reach the hub. Check that it is running and that you are on its network, then try again.${detail}`;
+}
 
 export function AuthGate() {
   const { colors } = useAppTheme();
@@ -34,9 +47,19 @@ export function AuthGate() {
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const errorText = localError || authError;
+  const errorText =
+    localError || (authError ? `Could not connect to the hub: ${authError}` : null);
 
   const handleConnect = async () => {
+    if (submitting) return;
+    if (!isWeb && !urlInput.trim()) {
+      setLocalError('Enter the hub address first, for example https://your-mac.ts.net.');
+      return;
+    }
+    if (!tokenInput.trim()) {
+      setLocalError('Paste your sign-in token first. It starts with brg_.');
+      return;
+    }
     setLocalError(null);
     setSubmitting(true);
     try {
@@ -46,7 +69,7 @@ export function AuthGate() {
       });
       setTokenInput('');
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Sign-in failed');
+      setLocalError(signInErrorText(err));
     } finally {
       setSubmitting(false);
     }
@@ -94,8 +117,8 @@ export function AuthGate() {
                 {joining
                   ? 'You have been invited to build with a team on this hub.'
                   : isWeb
-                    ? 'Sign in with your bearer token. Stored strictly in an HttpOnly session cookie.'
-                    : 'Connect to your Bridge hub over Tailscale or LAN.'}
+                    ? 'Paste your sign-in token to open this hub.'
+                    : 'Enter your hub address and sign-in token.'}
               </Text>
             </View>
           </View>
@@ -104,7 +127,7 @@ export function AuthGate() {
             {!isWeb ? (
               <View style={{ gap: 6 }}>
                 <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                  HUB SERVER URL
+                  HUB ADDRESS
                 </Text>
                 <BridgeTextInput
                   value={urlInput}
@@ -148,7 +171,7 @@ export function AuthGate() {
                   numberOfLines={1}
                   style={[typography.caption, typography.mono, { color: colors.textSecondary, flex: 1 }]}
                 >
-                  {serverUrl || 'Same-origin Bridge Hub'}
+                  {serverUrl || 'This hub'}
                 </Text>
               </View>
             )}
@@ -159,12 +182,13 @@ export function AuthGate() {
               <>
             <View style={{ gap: 6 }}>
               <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                BEARER TOKEN
+                SIGN-IN TOKEN
               </Text>
               <BridgeTextInput
                 value={tokenInput}
                 onChangeText={setTokenInput}
                 placeholder="brg_..."
+                accessibilityLabel="Sign-in token"
                 placeholderTextColor={colors.textMuted}
                 secureTextEntry
                 autoCapitalize="none"
@@ -185,6 +209,10 @@ export function AuthGate() {
                   },
                 ]}
               />
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                You got this when you joined or set up the hub. Lost it? Ask the person who runs the
+                hub for a new one.
+              </Text>
             </View>
 
             {errorText ? (
@@ -209,7 +237,7 @@ export function AuthGate() {
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Connect to Bridge"
+              accessibilityLabel="Sign in to Bridge"
               disabled={submitting}
               onPress={() => void handleConnect()}
               style={({ pressed }) => ({
@@ -226,7 +254,7 @@ export function AuthGate() {
                 <BridgeLoader size="sm" color={colors.onAccent} accessibilityLabel="Signing in" />
               ) : (
                 <Text style={[typography.headline, { color: colors.onAccent }]}>
-                  Unlock Bridge
+                  Sign in
                 </Text>
               )}
             </Pressable>
@@ -244,7 +272,7 @@ export function AuthGate() {
                 }}
               >
                 <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
-                  {joining ? 'I already have a token' : 'Join with an invite'}
+                  {joining ? 'I already have a sign-in token' : 'I have an invite'}
                 </Text>
               </Pressable>
             )}

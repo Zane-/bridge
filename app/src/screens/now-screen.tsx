@@ -32,7 +32,7 @@ import {
   shortSha,
 } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
-import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
+import { DESKTOP_BREAKPOINT, MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   AgentTelemetry,
   DerivedAgentState,
@@ -157,6 +157,7 @@ export function NowScreen() {
   const [activeTab, setActiveTab] = useState<ActivityTab>('sessions');
   const [sessionFilters, setSessionFilters] = useState<string[]>(['all']);
   const [togglingPause, setTogglingPause] = useState(false);
+  const [confirmingPause, setConfirmingPause] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const settledProjectRef = useRef<string | null>(null);
   const userSelectedRef = useRef(false);
@@ -345,13 +346,26 @@ export function NowScreen() {
 
   const isAdmin = caller?.role === 'admin';
 
-  const handleTogglePause = async () => {
+  // Someone else may pause while the question is open; asking again later must start fresh.
+  useEffect(() => {
+    if (dispatchControl.paused) setConfirmingPause(false);
+  }, [dispatchControl.paused]);
+
+  const applyPaused = async (paused: boolean) => {
     if (togglingPause) return;
     setTogglingPause(true);
     try {
-      await setDispatchPaused(!dispatchControl.paused);
+      await setDispatchPaused(paused);
+      setConfirmingPause(false);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to toggle dispatcher', 'danger');
+      showToast(
+        err instanceof Error
+          ? err.message
+          : paused
+            ? 'Failed to pause agents'
+            : 'Failed to resume agents',
+        'danger',
+      );
     } finally {
       setTogglingPause(false);
     }
@@ -922,11 +936,18 @@ export function NowScreen() {
                   <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
                     {`${activeAgentCount} active${staleAgentCount > 0 ? ` · ${staleAgentCount} silent` : ''}`}
                   </Text>
-                  {isAdmin ? (
+                  {isAdmin && !confirmingPause ? (
                     <Pressable
                       accessibilityRole="button"
+                      accessibilityLabel={
+                        dispatchControl.paused ? 'Resume all agents' : 'Pause all agents'
+                      }
                       disabled={togglingPause}
-                      onPress={() => void handleTogglePause()}
+                      onPress={() => {
+                        // Resuming is harmless; pausing stops work for everyone, so ask first.
+                        if (dispatchControl.paused) void applyPaused(false);
+                        else setConfirmingPause(true);
+                      }}
                       style={({ pressed }) => ({
                         paddingHorizontal: spacing.sm,
                         paddingVertical: 4,
@@ -952,6 +973,76 @@ export function NowScreen() {
                   ) : null}
                 </View>
               </View>
+
+              {isAdmin && confirmingPause ? (
+                <View
+                  style={{
+                    padding: spacing.md,
+                    gap: spacing.sm,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.warningBorder,
+                    backgroundColor: colors.warningSoft,
+                  }}
+                >
+                  <Text style={[typography.headline, { color: colors.text }]}>
+                    Pause all agents?
+                  </Text>
+                  <Text style={[typography.subhead, { color: colors.textSecondary }]}>
+                    New messages will not start agents in any project until you resume. Work already
+                    running keeps going, and messages sent while paused are picked up when you
+                    resume.
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      justifyContent: 'flex-end',
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={togglingPause}
+                      onPress={() => setConfirmingPause(false)}
+                      style={({ pressed }) => ({
+                        minHeight: MIN_TOUCH_TARGET,
+                        justifyContent: 'center',
+                        paddingHorizontal: spacing.lg,
+                        borderRadius: radius.md,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                        opacity: togglingPause ? 0.5 : 1,
+                      })}
+                    >
+                      <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                        Keep running
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={togglingPause}
+                      onPress={() => void applyPaused(true)}
+                      style={({ pressed }) => ({
+                        minHeight: MIN_TOUCH_TARGET,
+                        justifyContent: 'center',
+                        paddingHorizontal: spacing.lg,
+                        borderRadius: radius.md,
+                        backgroundColor: colors.accent,
+                        opacity: togglingPause ? 0.5 : pressed ? 0.85 : 1,
+                      })}
+                    >
+                      <Text
+                        style={[typography.subhead, { color: colors.onAccent, fontWeight: '600' }]}
+                      >
+                        {togglingPause ? 'Pausing…' : 'Pause agents'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
 
               {liveTelemetry.length === 0 ? (
                 <View

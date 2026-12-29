@@ -361,16 +361,21 @@ async fn only_an_approval_submitted_in_bridge_takes_a_pr_off_the_review_queue() 
         input.kind = kind;
         input.status = Some(ItemStatus::InReview);
         let id = store.create_item(input).await.expect("create item").id;
-        let approval = |from_github_sync| {
-            let mut review = review_input(&id, "neon-1", "sha-1", ReviewVerdict::Approved);
+        let review = |verdict, from_github_sync| {
+            let mut review = review_input(&id, "neon-1", "sha-1", verdict);
             review.from_github_sync = from_github_sync;
             review
         };
+        let approval = |from_github_sync| review(ReviewVerdict::Approved, from_github_sync);
 
         store.submit_review(approval(true)).await.expect("synced");
         let stored = store.get_item(&id).await.expect("get").expect("some");
         assert_eq!(stored.status, ItemStatus::Approved);
         assert!(queued(&id).await, "{kind:?}: synced approval");
+
+        let comment = review(ReviewVerdict::Commented, true);
+        store.submit_review(comment).await.expect("synced comment");
+        assert!(queued(&id).await, "{kind:?}: synced comment");
 
         // Stored before Bridge recorded where reviews came from.
         rusqlite::Connection::open(&path)

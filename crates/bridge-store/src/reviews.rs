@@ -181,8 +181,9 @@ pub(crate) fn list_all_reviews(conn: &Connection) -> BridgeResult<Vec<ReviewReco
 /// Eligible items are:
 /// - any work item in `InReview` or `ChangesRequested`,
 /// - open PRs (`kind = 'pr'`) in `InProgress` (including GitHub draft PRs), and
-/// - open PRs, or other items tracking a PR, in `Approved` whose `head_sha` advanced past their prior approval, or whose approval
-///   was not submitted in Bridge (synced from GitHub, or stored before that was recorded).
+/// - open PRs, or other items tracking a PR, in `Approved` whose `head_sha` advanced past their
+///   prior approval, or whose approval was not submitted in Bridge (synced from GitHub, or stored
+///   before that was recorded).
 ///
 /// Excludes items already approved in Bridge at their current `head_sha` and orders
 /// `InReview`/`ChangesRequested` ahead of `InProgress` draft PRs.
@@ -242,7 +243,7 @@ pub(crate) fn review_queue(
                       SELECT 1 FROM reviews r
                       WHERE r.item_id = w.id
                         AND LOWER(r.reviewer_id) = LOWER(?)
-                        AND NOT (r.verdict = 'approved' AND r.from_github_sync IS NOT 0)
+                        AND (r.verdict = 'changes_requested' OR r.from_github_sync = 0)
                         AND r.head_sha = w.head_sha
                   )
               )",

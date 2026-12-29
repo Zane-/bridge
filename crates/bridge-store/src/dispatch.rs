@@ -30,7 +30,7 @@ pub(crate) const RUN_COLUMNS: &str = "
     started_at, finished_at, reply_channel, permission_profile, runtime, streams_events,
     reply_message_seq, input_tokens, output_tokens, cache_read_tokens, cost_micros,
     duration_ms, event_count, cancel_requested_at, cancel_requested_by, worktree_branch,
-    origin_json
+    origin_json, last_event_at
 ";
 
 fn row_to_route(row: &Row<'_>) -> BridgeResult<SessionRoute> {
@@ -124,6 +124,7 @@ pub(crate) fn row_to_run(row: &Row<'_>) -> BridgeResult<DispatchRun> {
         cancel_requested_by: row.get(27).map_err(|e| col("cancel_requested_by", &e))?,
         worktree_branch: row.get(28).map_err(|e| col("worktree_branch", &e))?,
         origin: crate::origin::decode(row.get(29).map_err(|e| col("origin_json", &e))?)?,
+        last_event_at: row.get(30).map_err(|e| col("last_event_at", &e))?,
         ..base
     })
 }
@@ -197,6 +198,7 @@ fn row_to_run_base(row: &Row<'_>) -> BridgeResult<DispatchRun> {
         cost_usd: None,
         duration_ms: None,
         event_count: 0,
+        last_event_at: None,
         cancel_requested_at: None,
         cancel_requested_by: None,
     })

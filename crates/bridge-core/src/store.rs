@@ -17,7 +17,9 @@ use crate::types::{
     ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
     TokenRecord, TypingIndicator, WorkItem,
 };
-use crate::work_queue::{CloseHandout, HandOutTask, WorkQueueHandout, WorkQueueShift};
+use crate::work_queue::{
+    CloseHandout, HandOutTask, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
+};
 
 /// Prefix for synthetic opening-post messages linked to a forum thread so `@mentions` in a
 /// thread's opening post trigger auto-routing, `bridge_wait`, and read receipts without
@@ -331,6 +333,9 @@ pub struct UpdateItem {
     /// When `true`, unschedules the item (clears `milestone_id`).
     #[serde(default)]
     pub clear_milestone: bool,
+    /// Soft-archive (`Some(true)`) or restore (`Some(false)`) the item.
+    #[serde(default)]
+    pub archived: Option<bool>,
     /// Server-side `author_id` reassignment when attaching a PR for the first time to a task/bug
     /// filed by someone else (e.g. human or another agent); never deserialized from external APIs.
     #[serde(skip)]
@@ -1263,6 +1268,15 @@ pub trait BridgeStore: Send + Sync {
     /// Applies partial updates to an existing work item and broadcasts [`HubEvent::ItemUpdated`].
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem>;
 
+    /// Permanently deletes a work item along with its discussion messages and broadcasts
+    /// [`HubEvent::ItemDeleted`].
+    async fn delete_item(&self, item_id: &str) -> BridgeResult<()> {
+        let _ = item_id;
+        Err(crate::BridgeError::Storage(
+            "delete_item is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Fetches a work item by ID, returning `Ok(None)` when absent.
     async fn get_item(&self, item_id: &str) -> BridgeResult<Option<WorkItem>>;
 
@@ -1489,6 +1503,28 @@ pub trait BridgeStore: Send + Sync {
         let _ = input;
         Err(crate::BridgeError::Storage(
             "close_work_queue_handout is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists per-agent work queue opt-in records.
+    async fn list_work_queue_agent_opt_ins(&self) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+        Ok(Vec::new())
+    }
+
+    /// Sets whether `agent_id` is opted in to receive work queue tasks.
+    ///
+    /// Enforces that `actor_member_id` matches the agent's human counterpart (`None` for the hub
+    /// owner's agents, `Some(member_id)` for a member's own agents).
+    async fn set_work_queue_agent_opt_in(
+        &self,
+        agent_id: &str,
+        opted_in: bool,
+        actor_id: &str,
+        actor_member_id: Option<&str>,
+    ) -> BridgeResult<WorkQueueAgentOptIn> {
+        let _ = (agent_id, opted_in, actor_id, actor_member_id);
+        Err(crate::BridgeError::Storage(
+            "set_work_queue_agent_opt_in is not implemented for this store".to_string(),
         ))
     }
 

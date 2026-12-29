@@ -234,6 +234,8 @@ interface BridgeStoreValue {
   getWorkQueue: () => Promise<WorkQueueStatus>;
   /** Starts a shift that stops at `stopAt`, or ends the running one when it is null. */
   setWorkQueueShift: (stopAt: string | null) => Promise<WorkQueueStatus>;
+  /** Opts an agent in or out of the work queue (enforced to the agent's human counterpart). */
+  setWorkQueueAgentOptIn: (agentId: string, optedIn: boolean) => Promise<WorkQueueStatus>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
   updateAgentDispatchSettings: (
     agentId: string,
@@ -280,8 +282,10 @@ interface BridgeStoreValue {
       acceptance_criteria?: AcceptanceCriterion[];
       milestone_id?: string;
       clear_milestone?: boolean;
+      archived?: boolean;
     },
   ) => Promise<WorkItem>;
+  deleteItem: (id: string) => Promise<void>;
   createMilestone: (payload: {
     title: string;
     description?: string;
@@ -1330,6 +1334,24 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           }
           break;
         }
+        case 'item_deleted': {
+          const { project_slug, item_id } = event.data;
+          if (!item_id) return;
+          if (!activeProjectRef.current || project_slug === activeProjectRef.current) {
+            const targetChannel = `item:${item_id}`;
+            setItems((prev) =>
+              prev
+                .filter((x) => x.id !== item_id)
+                .map((x) => (x.parent_id === item_id ? { ...x, parent_id: null } : x)),
+            );
+            setMessages((prev) => {
+              const next = prev.filter((m) => m.channel !== targetChannel);
+              return next.length === prev.length ? prev : next;
+            });
+            refreshReviewSummaries(activeProjectRef.current);
+          }
+          break;
+        }
         case 'review_submitted': {
           const review = event.data;
           if (!review?.id || !review.item_id) return;
@@ -2333,6 +2355,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         acceptance_criteria?: AcceptanceCriterion[];
         milestone_id?: string;
         clear_milestone?: boolean;
+        archived?: boolean;
       },
     ) => {
       const updated = await api.updateItem(id, patch);
@@ -2340,6 +2363,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       return updated;
     },
     [api, applyHubEvent],
+  );
+
+  const deleteItemAction = useCallback(
+    async (id: string) => {
+      const existing = items.find((x) => x.id === id);
+      await api.deleteItem(id);
+      applyHubEvent({
+        type: 'item_deleted',
+        data: {
+          project_slug: existing?.project_slug || activeProjectRef.current || '',
+          item_id: id,
+        },
+      });
+    },
+    [api, applyHubEvent, items],
   );
 
   const createMilestoneAction = useCallback(
@@ -2585,6 +2623,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const setWorkQueueShiftAction = useCallback(
     (stopAt: string | null) => (stopAt ? api.startWorkQueue(stopAt) : api.stopWorkQueue()),
+    [api],
+  );
+
+  const setWorkQueueAgentOptInAction = useCallback(
+    (agentId: string, optedIn: boolean) => api.setWorkQueueAgentOptIn(agentId, optedIn),
     [api],
   );
 
@@ -3223,11 +3266,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setDispatchPaused: setDispatchPausedAction,
       getWorkQueue: getWorkQueueAction,
       setWorkQueueShift: setWorkQueueShiftAction,
+      setWorkQueueAgentOptIn: setWorkQueueAgentOptInAction,
       resetSessionRoute: resetSessionRouteAction,
       updateAgentDispatchSettings: updateAgentDispatchSettingsAction,
       updateProjectDispatchSettings: updateProjectDispatchSettingsAction,
       createItem: createItemAction,
       updateItem: updateItemAction,
+      deleteItem: deleteItemAction,
       createMilestone: createMilestoneAction,
       updateMilestone: updateMilestoneAction,
       deleteMilestone: deleteMilestoneAction,
@@ -3357,11 +3402,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setDispatchPausedAction,
       getWorkQueueAction,
       setWorkQueueShiftAction,
+      setWorkQueueAgentOptInAction,
       resetSessionRouteAction,
       updateAgentDispatchSettingsAction,
       updateProjectDispatchSettingsAction,
       createItemAction,
       updateItemAction,
+      deleteItemAction,
       createMilestoneAction,
       updateMilestoneAction,
       deleteMilestoneAction,

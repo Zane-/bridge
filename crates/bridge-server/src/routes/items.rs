@@ -178,6 +178,18 @@ pub async fn update_item(
     Ok(Json(updated))
 }
 
+/// `DELETE /api/items/{id}` — permanently removes a work item (hub owner/admin only).
+pub async fn delete_item(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let caller = extract_caller(caller_ext)?;
+    crate::auth::require_admin(&caller)?;
+    state.store.delete_item(id.trim()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct ClaimItemRequest {
     #[serde(default)]

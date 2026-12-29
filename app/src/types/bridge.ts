@@ -203,6 +203,7 @@ export interface WorkItem {
   acceptance_criteria?: AcceptanceCriterion[];
   external_readonly?: boolean;
   milestone_id?: string | null;
+  archived_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -528,11 +529,28 @@ export interface DispatchControl {
   updated_by?: string | null;
 }
 
+export interface WorkQueueAgentEntry {
+  agent_id: string;
+  display_name?: string | null;
+  owner_id?: string | null;
+  owner_name?: string | null;
+  opted_in: boolean;
+  can_toggle: boolean;
+  eligible: boolean;
+  eligibility_note?: string | null;
+}
+
 export interface WorkQueueStatus {
   /** The running shift, or null once it has reached its stop time. */
   shift: { id: string; stop_at: string; started_at: string; started_by: string } | null;
   /** Why nothing can be handed out on this hub. */
   blocked: string | null;
+  /** Whether the signed-in caller can start, extend, or stop a shift (hub owner only). */
+  can_manage_shift?: boolean;
+  /** Whether this hub has any invited members. */
+  has_members?: boolean;
+  /** Selectable agent roster with per-agent opt-in and human-counterpart ownership flags. */
+  agents?: WorkQueueAgentEntry[];
   handouts: {
     id: string;
     shift_id: string;
@@ -1324,6 +1342,13 @@ export type HubEvent =
   | { type: 'message_posted'; data: Message }
   | { type: 'message_updated'; data: Message }
   | { type: 'item_updated'; data: WorkItem }
+  | {
+      type: 'item_deleted';
+      data: {
+        project_slug: string;
+        item_id: string;
+      };
+    }
   | { type: 'review_submitted'; data: ReviewRecord }
   | {
       type: 'lock_changed';

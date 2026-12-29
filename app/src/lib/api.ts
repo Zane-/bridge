@@ -558,8 +558,12 @@ export function createBridgeApi(config: ApiClientConfig) {
         acceptance_criteria?: AcceptanceCriterion[];
         milestone_id?: string;
         clear_milestone?: boolean;
+        archived?: boolean;
       },
     ) => request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
+
+    deleteItem: (id: string) =>
+      request<void>('DELETE', `/api/items/${encodeURIComponent(id)}`),
 
     listMilestones: (projectSlug: string) =>
       request<Milestone[]>(
@@ -728,6 +732,12 @@ export function createBridgeApi(config: ApiClientConfig) {
     startWorkQueue: (stopAt: string) =>
       request<WorkQueueStatus>('PUT', '/api/dispatch/queue', { stop_at: stopAt }),
     stopWorkQueue: () => request<WorkQueueStatus>('DELETE', '/api/dispatch/queue'),
+    setWorkQueueAgentOptIn: (agentId: string, optedIn: boolean) =>
+      request<WorkQueueStatus>(
+        'PUT',
+        `/api/dispatch/queue/agents/${encodeURIComponent(agentId)}`,
+        { opted_in: optedIn },
+      ),
 
     resetSessionRoute: (routeId: string) =>
       request<SessionRoute>('POST', `/api/dispatch/routes/${encodeURIComponent(routeId)}/reset`, {}),

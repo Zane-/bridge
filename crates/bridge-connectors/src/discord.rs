@@ -288,6 +288,7 @@ impl DiscordBridge {
                 Ok(Some(id))
             }
             HubEvent::MessageUpdated(_)
+            | HubEvent::ItemDeleted { .. }
             | HubEvent::ThreadDeleted { .. }
             | HubEvent::ItemUpdated(_)
             | HubEvent::LockChanged { .. }

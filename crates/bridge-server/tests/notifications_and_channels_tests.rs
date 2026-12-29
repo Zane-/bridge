@@ -168,6 +168,7 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
         acceptance_criteria: vec![],
         external_readonly: false,
         milestone_id: None,
+        archived_at: None,
         created_at: "2026-12-27T05:00:00Z".to_string(),
         updated_at: "2026-12-27T05:01:00Z".to_string(),
     };

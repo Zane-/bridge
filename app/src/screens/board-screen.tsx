@@ -106,31 +106,36 @@ export function BoardScreen() {
       });
   }, [items, activeProjectSlug]);
 
+  const activeBoardItems = useMemo(
+    () => projectItems.filter((i) => !i.archived_at),
+    [projectItems],
+  );
+
   const subtaskCountByParent = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const i of projectItems) {
+    for (const i of activeBoardItems) {
       if (i.parent_id) {
         counts[i.parent_id] = (counts[i.parent_id] ?? 0) + 1;
       }
     }
     return counts;
-  }, [projectItems]);
+  }, [activeBoardItems]);
 
   const defaultSegment = useMemo(() => {
     const firstNonEmpty = BOARD_SEGMENTS.find((seg) =>
-      projectItems.some((item) => seg.statuses.includes(item.status)),
+      activeBoardItems.some((item) => seg.statuses.includes(item.status)),
     );
     return firstNonEmpty?.key ?? BOARD_SEGMENTS[0].key;
-  }, [projectItems]);
+  }, [activeBoardItems]);
 
   const boardSegments = useMemo(
     () =>
       BOARD_SEGMENTS.map((seg) => ({
         key: seg.key,
         label: seg.label,
-        count: projectItems.filter((i) => seg.statuses.includes(i.status)).length,
+        count: activeBoardItems.filter((i) => seg.statuses.includes(i.status)).length,
       })),
-    [projectItems],
+    [activeBoardItems],
   );
 
   const selectedSegment = manualSegment ?? defaultSegment;
@@ -512,7 +517,7 @@ export function BoardScreen() {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
             {modeSwitcher}
             <Text style={[typography.subhead, { color: colors.textSecondary, fontWeight: '600' }]}>
-              {`${projectItems.length} item${projectItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
+              {`${activeBoardItems.length} item${activeBoardItems.length === 1 ? '' : 's'} in ${activeProjectSlug || 'workspace'}`}
             </Text>
           </View>
           {viewMode === 'board' ? newTaskButton : null}
@@ -553,7 +558,7 @@ export function BoardScreen() {
           }}
         >
           {DESKTOP_KANBAN_COLUMNS.map((col) => {
-            const colItems = projectItems.filter((i) => i.status === col.status);
+            const colItems = activeBoardItems.filter((i) => i.status === col.status);
             const isEmpty = colItems.length === 0;
             return (
               <View
@@ -608,7 +613,7 @@ export function BoardScreen() {
 
   // Mobile: Tasks | Board | Milestones switcher (full-width row; New Task lives in the row below on Tasks)
   const activeDef = BOARD_SEGMENTS.find((s) => s.key === selectedSegment) ?? BOARD_SEGMENTS[0];
-  const segmentItems = projectItems.filter((i) => activeDef.statuses.includes(i.status));
+  const segmentItems = activeBoardItems.filter((i) => activeDef.statuses.includes(i.status));
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>

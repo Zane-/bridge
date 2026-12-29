@@ -366,6 +366,9 @@ pub struct WorkItem {
     /// Optional roadmap milestone (same project) this item is scheduled under.
     #[serde(default)]
     pub milestone_id: Option<String>,
+    /// RFC 3339 UTC timestamp when the item was soft-archived, or `None` when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
     /// RFC 3339 UTC last-modified timestamp.
@@ -621,6 +624,13 @@ pub enum HubEvent {
     MessageUpdated(Message),
     /// A work item was created, edited, claimed, or released.
     ItemUpdated(WorkItem),
+    /// A work item was permanently deleted.
+    ItemDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted work item ID.
+        item_id: String,
+    },
     /// A review was submitted for a work item.
     ReviewSubmitted(ReviewRecord),
     /// A resource lock was acquired, renewed, or released.
@@ -736,6 +746,7 @@ impl HubEvent {
             Self::MessagePosted(_) => "message_posted",
             Self::MessageUpdated(_) => "message_updated",
             Self::ItemUpdated(_) => "item_updated",
+            Self::ItemDeleted { .. } => "item_deleted",
             Self::ReviewSubmitted(_) => "review_submitted",
             Self::LockChanged { .. } => "lock_changed",
             Self::AgentUpdated(_) => "agent_updated",
@@ -767,6 +778,7 @@ impl HubEvent {
             Self::ItemUpdated(item) => Some(item.project_slug.as_str()),
             Self::ThreadUpdated(thread) => Some(thread.project_slug.as_str()),
             Self::LockChanged { project_slug, .. }
+            | Self::ItemDeleted { project_slug, .. }
             | Self::ThreadDeleted { project_slug, .. }
             | Self::TypingUpdated { project_slug, .. }
             | Self::RunEvent { project_slug, .. }
@@ -1216,6 +1228,9 @@ pub struct DispatchRun {
     /// Number of stored events.
     #[serde(default)]
     pub event_count: i64,
+    /// RFC 3339 UTC timestamp of the newest stored run event, when any exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at: Option<String>,
     /// When an operator asked to cancel the run.
     #[serde(default)]
     pub cancel_requested_at: Option<String>,

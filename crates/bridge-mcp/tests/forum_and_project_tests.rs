@@ -779,7 +779,8 @@ async fn display_name_mentions_wake_bridge_wait_by_canonical_agent_id() {
         woke_msg["events"][0]["data"]["mentions"],
         json!(["neon-mac"])
     );
-    assert!(t0.elapsed() < Duration::from_millis(250));
+    // Clearly inside the wait's 5s timeout, so the event woke it, with room for a busy CI runner.
+    assert!(t0.elapsed() < Duration::from_secs(2));
 
     // 2. Typing @neon in a new forum thread body ALSO wakes bridge_wait(mention="neon-mac").
     let store_thr = Arc::clone(&store);

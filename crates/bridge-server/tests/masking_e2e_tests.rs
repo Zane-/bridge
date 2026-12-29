@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bridge_connectors::{CommandOutput, CommandRunner, GitHubBridge};
 use bridge_core::{
     AgentRole, BridgeResult, BridgeStore, CreateInvite, CreateToken, HubEvent, MemberRole,
-    RedeemInvite, RegisterAgent,
+    RedeemInvite, RegisterAgent, UpdateItem, typed_by_person,
 };
 use bridge_server::AuthConfig;
 use bridge_store::SqliteStore;
@@ -205,6 +205,28 @@ async fn github_gets_masked_text_and_a_masked_pr_is_not_rewritten_by_every_sync(
         (item.title.as_str(), item.description.as_str()),
         (MASKED, MASKED)
     );
+
+    // A person can press the sync button. The pull request still isn't their text.
+    let by_hand = Arc::new(SqliteStore::open_in_memory()?);
+    let pressed = GitHubBridge::new(by_hand.clone(), gh.clone());
+    typed_by_person("opus-mac".to_string(), async {
+        pressed.sync_open_prs("bridge", "o/r", None).await?;
+        let item = by_hand
+            .find_item_by_pr("bridge", 7)
+            .await?
+            .context("item synced by hand")?;
+        assert_eq!(item.description, MASKED);
+        let earlier = UpdateItem {
+            description: Some("before".into()),
+            ..UpdateItem::default()
+        };
+        by_hand.update_item(&item.id, earlier).await?;
+        pressed.sync_open_prs("bridge", "o/r", None).await?;
+        let item = by_hand.get_item(&item.id).await?.context("item")?;
+        assert_eq!(item.description, MASKED);
+        anyhow::Ok(())
+    })
+    .await?;
 
     let mut events = store.subscribe();
     bridge.sync_open_prs("bridge", "o/r", None).await?;

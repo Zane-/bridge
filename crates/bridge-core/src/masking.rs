@@ -37,9 +37,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "sk-ant-",
     "sk-proj-",
     "sk_live_",
-    "sk_test_",
     "rk_live_",
-    "rk_test_",
 ];
 
 /// Token prefixes that ordinary names start with too (`sk-loading-spinner`, `npm_config_cache`),
@@ -376,7 +374,14 @@ fn is_code_name(value: &str, is_password: bool) -> bool {
             && part.bytes().filter(u8::is_ascii_digit).count() <= 2
     };
     let says_secret = names_a_secret(value) || value.to_ascii_lowercase().contains("password");
-    parts.iter().all(is_name) && (says_secret || (parts.len() >= 2 && !is_password))
+    let is_path = parts.len() >= 2;
+    // `Password12` may well be the password itself.
+    parts.iter().all(is_name)
+        && if is_password {
+            is_path && says_secret
+        } else {
+            is_path || says_secret
+        }
 }
 
 fn has_letter_and_digit(s: &str) -> bool {

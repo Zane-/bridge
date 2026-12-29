@@ -16,9 +16,9 @@ use bridge_core::{
     CreateToken, CreatedInvite, CreatedToken, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
     DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
     DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask,
-    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, Member, MemberRole,
-    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
-    Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member,
+    MemberRole, MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone,
+    NotificationPreferences, Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
     ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
     RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
     ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
@@ -53,6 +53,16 @@ const MAX_ACTIVE_TYPING_INDICATORS: usize = 512;
 const MAX_ACTIVE_WAITERS: usize = 512;
 
 type TypingKey = (String, String, String);
+
+/// [`mask_agent_text`] for input that GitHub sync also writes. A person can start a sync, but the
+/// text it brings in isn't theirs.
+fn mask_unless_typed<T: MaskCredentials>(input: T, from_github: bool) -> T {
+    if from_github {
+        masked(input)
+    } else {
+        mask_agent_text(input)
+    }
+}
 
 fn sanitize_typing_status(raw: Option<&str>) -> Option<String> {
     let cleaned: String = raw?
@@ -356,7 +366,8 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
-        let input = mask_agent_text(input);
+        let from_github = input.from_github_sync;
+        let input = mask_unless_typed(input, from_github);
         let item = self
             .with_conn(move |conn| items::create_item(conn, input))
             .await?;
@@ -367,7 +378,8 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem> {
-        let patch = mask_agent_text(patch);
+        let from_github = patch.from_github_sync;
+        let patch = mask_unless_typed(patch, from_github);
         let item_id = item_id.to_string();
         let (outcome, previous_milestone) = self
             .with_conn(move |conn| {
@@ -697,7 +709,8 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn submit_review(&self, input: SubmitReview) -> BridgeResult<ReviewRecord> {
-        let input = mask_agent_text(input);
+        let from_github = input.from_github_sync;
+        let input = mask_unless_typed(input, from_github);
         let (review, updated_item) = self
             .with_conn(move |conn| reviews::submit_review(conn, input))
             .await?;

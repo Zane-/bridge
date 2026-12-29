@@ -1089,7 +1089,9 @@ export interface AgentRunStats {
   cancelled: number;
   active: number;
   success_rate?: number | null;
+  /** Summed over the `cost_reported_runs` runs that reported a cost. */
   cost_usd: number;
+  cost_reported_runs?: number;
   input_tokens: number;
   output_tokens: number;
   p50_duration_ms?: number | null;

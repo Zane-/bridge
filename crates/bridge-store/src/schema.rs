@@ -1045,6 +1045,7 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
 }
 
 /// Ensures `dispatch_runs` gains the run-events lifecycle, usage, and cancel columns.
+#[allow(clippy::too_many_lines)] // one entry per column
 fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "dispatch_runs")?;
     let migrations = [
@@ -1115,6 +1116,20 @@ fn ensure_dispatch_run_columns(conn: &Connection) -> BridgeResult<()> {
         (
             "last_event_at",
             "ALTER TABLE dispatch_runs ADD COLUMN last_event_at TEXT",
+        ),
+        // `cost_micros` holds what the CLI reported, which on resumed turns was the whole
+        // session's spend, so it is kept but no longer read.
+        (
+            "turn_cost_micros",
+            "ALTER TABLE dispatch_runs ADD COLUMN turn_cost_micros INTEGER",
+        ),
+        (
+            "cost_session_id",
+            "ALTER TABLE dispatch_runs ADD COLUMN cost_session_id TEXT",
+        ),
+        (
+            "session_cost_micros",
+            "ALTER TABLE dispatch_runs ADD COLUMN session_cost_micros INTEGER",
         ),
     ];
     for (column, ddl) in migrations {

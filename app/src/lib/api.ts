@@ -85,6 +85,7 @@ import type {
   SteerMode,
   TestPushReport,
   UpdateProjectSkillInput,
+  TaskSyncStatus,
   ThreadDetailResponse,
   ThreadFollow,
   TokenRecord,
@@ -746,6 +747,19 @@ export function createBridgeApi(config: ApiClientConfig) {
         'PATCH',
         `/api/dispatch/projects/${encodeURIComponent(slug)}`,
         patch,
+      ),
+
+    getTaskSync: (slug: string) =>
+      request<TaskSyncStatus>('GET', `/api/projects/${encodeURIComponent(slug)}/task-sync`),
+
+    syncTasksNow: (slug: string) =>
+      request<TaskSyncStatus>('POST', `/api/projects/${encodeURIComponent(slug)}/task-sync`, {}),
+
+    resetTaskSync: (slug: string) =>
+      request<TaskSyncStatus>(
+        'POST',
+        `/api/projects/${encodeURIComponent(slug)}/task-sync/reset`,
+        {},
       ),
 
     getConfigSnippets: (project?: string) =>

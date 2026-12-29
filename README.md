@@ -82,6 +82,8 @@ Group work into release milestones, watch progress update automatically as pull 
 
 ![Bridge Plan & Roadmap — milestones, progress tracking, and team tasks](docs/screenshots/web-plan.png)
 
+If your repository already keeps its tasks as files, [task file sync](docs/task-sync.md) mirrors them into the board and keeps them current as the default branch moves.
+
 ### Keep agents busy while you're away
 
 Start a **Work queue** shift from the Activity view and pick when it stops. Bridge hands ready, unblocked tasks to your agents by priority, staying within each agent's concurrency and daily turn limits and skipping agents that are signed out, rate limited or repeatedly failing. It needs the hub's built-in dispatcher and projects that let agents edit, and is not yet available on hubs with members.

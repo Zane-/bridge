@@ -145,6 +145,9 @@ pub async fn poll_task_syncs(state: &AppState) -> BridgeResult<()> {
             Ok(tip) => tip,
             Err(err) => {
                 record_failure(state, &slug, &err).await;
+                // Such as a failed fetch. Run again once the tip resolves, even if it hasn't
+                // moved, so the error doesn't outlast its cause.
+                state.task_sync.forget(&slug);
                 continue;
             }
         };
@@ -177,7 +180,7 @@ pub async fn run_task_sync_worker(state: AppState, mut shutdown_rx: watch::Recei
             }
             _ = tick.tick() => {}
         }
-        // Dropping the pass kills a running export, so shutdown doesn't wait for its timeout.
+        // Dropping the pass kills a running command, so shutdown doesn't wait for its timeout.
         tokio::select! {
             result = poll_task_syncs(&state) => {
                 if let Err(err) = result {

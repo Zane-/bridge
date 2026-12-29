@@ -24,6 +24,7 @@ import type {
 } from '@/types/bridge';
 
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
+import { TaskSyncCard } from './task-sync-card';
 import { VerifySuitesEditor } from './verify-suites-editor';
 
 function OptionPill({
@@ -969,6 +970,16 @@ export function ProjectDetailView({
         saving={savingPerms}
         onSaveSuites={(next) => patchPerms({ verify_suites: next })}
       />
+
+      {/* Task file sync runs a command on the Hub, so only the admin sees it */}
+      {isAdmin ? (
+        <TaskSyncCard
+          projectSlug={project.slug}
+          config={settings?.task_sync ?? null}
+          saving={savingPerms}
+          onSave={(next) => patchPerms({ task_sync: next })}
+        />
+      ) : null}
 
       {/* Project Metadata & Codepaths Editor */}
       <SettingsSectionCard>

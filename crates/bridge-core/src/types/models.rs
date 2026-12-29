@@ -619,6 +619,9 @@ pub struct Message {
     /// Read receipts from peers/humans who acknowledged this message, ordered by `read_at` ascending.
     #[serde(default)]
     pub reads: Vec<MessageRead>,
+    /// Agents this message names that have not started on it, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_started: Vec<crate::not_started::NotStarted>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }

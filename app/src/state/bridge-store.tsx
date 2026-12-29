@@ -30,6 +30,7 @@ import {
   type PushPermissionState,
 } from '@/lib/notifications';
 import { composerDrafts } from '@/lib/composer-drafts';
+import { sameNotStarted } from '@/lib/not-started';
 import { readPref, writePref } from '@/lib/prefs-storage';
 import { reconcileAuthoritativeRuns } from '@/lib/run-lifecycle';
 import { startWebSseStream } from '@/lib/sse';
@@ -610,6 +611,7 @@ function sameMessage(a: Message, b: Message): boolean {
     sameStringList(a.mentions, b.mentions) &&
     Boolean(a.pinned) === Boolean(b.pinned) &&
     sameReads(a.reads, b.reads) &&
+    sameNotStarted(a.not_started, b.not_started) &&
     a.source === b.source &&
     a.created_at === b.created_at
   );

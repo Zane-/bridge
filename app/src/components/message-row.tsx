@@ -7,6 +7,7 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
 import { buildSendToCandidates, MessageActions } from '@/components/message-actions';
+import { NotStartedNotes } from '@/components/not-started-notes';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
@@ -14,6 +15,7 @@ import { SelectTextIconButton } from '@/components/select-text-modal';
 import { formatMessageDeepLink } from '@/lib/bridge-links';
 import { formatSourceLabel, getAfterTheFactMentions } from '@/lib/format';
 import type { InlineApprovalMode } from '@/lib/inline-approvals';
+import { sameNotStarted } from '@/lib/not-started';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, ApprovalRequest, Message } from '@/types/bridge';
@@ -436,6 +438,7 @@ function MessageRowInner({
         </View>
         {bodyContent}
         {sentToPills}
+        <NotStartedNotes entries={item.not_started} agentsById={agentsById} />
         <View style={styles.footerRow}>
           <ReadReceiptsStack
             reads={item.reads}
@@ -515,6 +518,7 @@ function MessageRowInner({
 
         {bodyContent}
         {sentToPills}
+        <NotStartedNotes entries={item.not_started} agentsById={agentsById} />
 
         <View style={styles.footerRow}>
           <ReadReceiptsStack
@@ -547,6 +551,7 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
     sameMentions(prev.item.mentions, next.item.mentions) &&
     Boolean(prev.item.pinned) === Boolean(next.item.pinned) &&
     sameReads(prev.item.reads, next.item.reads) &&
+    sameNotStarted(prev.item.not_started, next.item.not_started) &&
     prev.item.author_display === next.item.author_display &&
     prev.item.author_role === next.item.author_role &&
     prev.item.source === next.item.source &&

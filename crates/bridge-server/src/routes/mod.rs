@@ -259,6 +259,10 @@ fn approval_and_dispatch_routes() -> Router<AppState> {
             post(dispatch::set_route_state),
         )
         .route("/api/dispatch/claim", post(dispatch::claim_dispatch))
+        .route(
+            "/api/dispatch/not-started",
+            post(dispatch::report_not_started),
+        )
         .route("/api/dispatch/runs", get(dispatch::list_runs))
         .route(
             "/api/dispatch/runs/retire-stale",

@@ -727,6 +727,7 @@ mod tests {
                 external_ref: None,
                 pinned: false,
                 reads: Vec::new(),
+                not_started: Vec::new(),
                 created_at: "2026-12-26T10:00:00.000Z".to_string(),
             };
             self.messages.lock().unwrap().push(msg.clone());

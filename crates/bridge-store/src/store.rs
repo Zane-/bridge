@@ -21,26 +21,26 @@ use bridge_core::{
     NotificationPreferences, Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
     ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
     RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput,
-    SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar,
-    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
-    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
+    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
+    StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow,
+    TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem,
+    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile,
+    UserProfile, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
     is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
-use tracing::debug;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::messages::Mentions;
 use crate::{
     approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, findings,
-    goal_checkins, goals, invites, items, locks, members, messages, milestones, notifications,
-    origin, profiles, projects, releases, reviews, runs, schema, search, skills, task_sync,
-    threads, tokens, verifications, work_queue,
+    goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
+    notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
+    task_sync, threads, tokens, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -857,10 +857,19 @@ impl BridgeStore for SqliteStore {
     async fn ack_messages(&self, reader_id: &str, seqs: &[i64]) -> BridgeResult<Vec<Message>> {
         let reader = reader_id.to_string();
         let seqs_owned = seqs.to_vec();
-        let updated = self
-            .with_conn(move |conn| messages::ack_messages(conn, &reader, &seqs_owned))
+        let (updated, shown_elsewhere) = self
+            .with_conn(move |conn| {
+                let updated = messages::ack_messages(conn, &reader, &seqs_owned)?;
+                let acked: Vec<i64> = updated.iter().map(|m| m.seq).collect();
+                let elsewhere = not_started::shown_elsewhere(conn, reader.trim(), &acked)
+                    .unwrap_or_else(|err| {
+                        warn!(error = %err, "failed to find messages sent on to an agent");
+                        Vec::new()
+                    });
+                Ok((updated, elsewhere))
+            })
             .await?;
-        for msg in &updated {
+        for msg in updated.iter().chain(&shown_elsewhere) {
             self.emit(HubEvent::MessageUpdated(msg.clone()));
         }
         Ok(updated)
@@ -1225,15 +1234,42 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn claim_dispatch(&self, input: ClaimDispatch) -> BridgeResult<ClaimDispatchOutcome> {
-        let outcome = self
-            .with_conn(move |conn| dispatch::claim_dispatch(conn, &input))
+        let (outcome, cleared) = self
+            .with_conn(move |conn| {
+                let outcome = dispatch::claim_dispatch(conn, &input)?;
+                let has_run =
+                    outcome.claimed || outcome.reason.as_deref() == Some("already_claimed");
+                let cleared = if has_run {
+                    // The claim stands whether or not this works.
+                    not_started::clear_batch(conn, input).unwrap_or_else(|err| {
+                        warn!(error = %err, "failed to clear why an agent had not started");
+                        Vec::new()
+                    })
+                } else {
+                    Vec::new()
+                };
+                Ok((outcome, cleared))
+            })
             .await?;
+        for msg in cleared {
+            self.emit(HubEvent::MessageUpdated(msg));
+        }
         if outcome.claimed
             && let Some(ref route) = outcome.route
         {
             self.emit(HubEvent::SessionUpdated(route.clone()));
         }
         Ok(outcome)
+    }
+
+    async fn report_not_started(&self, input: ReportNotStarted) -> BridgeResult<()> {
+        let changed = self
+            .with_conn(move |conn| not_started::report(conn, &input))
+            .await?;
+        for msg in changed {
+            self.emit(HubEvent::MessageUpdated(msg));
+        }
+        Ok(())
     }
 
     async fn update_dispatch_run_workspace(

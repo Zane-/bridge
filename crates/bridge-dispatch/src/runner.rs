@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
     DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
-    MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, PermissionProfile, Project, RunEventData,
-    RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
+    MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, NotStartedReason, PermissionProfile,
+    Project, RunEventData, RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
     THREAD_OP_EXTERNAL_REF_PREFIX, TypingIndicator, UpdateDispatchRunWorkspace,
     WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc, select_skills_for_mode,
 };
@@ -30,7 +30,7 @@ use crate::driver::{
 use crate::hub_client::{HubClient, is_refusal};
 use crate::prompt::{TurnPromptInput, build_turn_prompt, retry_prompt};
 use crate::router::{
-    LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
+    LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
     message_requests_read_only_mode, resolve_lead_routing, resolve_turn_model_selection,
     resolve_turn_permission_profile, resolve_turn_permission_profile_for_message,
@@ -43,11 +43,13 @@ use crate::worktree::{
 };
 
 mod completion;
+mod notes;
 mod retry;
 mod shutdown;
 mod usage_limit;
 
 use completion::{Start, record_start, report_completion};
+use notes::{note, note_dropped, note_trigger, note_trigger_until};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
 pub(crate) use shutdown::{Stop, reached};
@@ -188,6 +190,16 @@ impl DynamicConcurrencyGate {
             active: std::sync::Mutex::new(0),
             notify: Notify::const_new(),
         }
+    }
+
+    /// Whether a turn would have to wait for another to end.
+    fn is_full(&self, max_concurrent: usize) -> bool {
+        max_concurrent > 0
+            && *self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                >= max_concurrent
     }
 
     async fn acquire(self: &Arc<Self>, max_concurrent: usize) -> DynamicPermit {
@@ -549,12 +561,13 @@ impl CapHold {
         }
     }
 
-    /// The agent and project as `dispatch.toml` currently has them, unless either is gone.
+    /// The agent and project as `dispatch.toml` currently has them, or which of them is gone.
     fn configured(
         &self,
         agent_id: &str,
         project_slug: &str,
-    ) -> Option<(Arc<AgentRuntimeHandle>, ProjectDispatchConfig)> {
+    ) -> std::result::Result<(Arc<AgentRuntimeHandle>, ProjectDispatchConfig), NotStartedReason>
+    {
         let live = self
             .live
             .read()
@@ -562,13 +575,15 @@ impl CapHold {
         let agent = live
             .agents
             .iter()
-            .find(|a| a.config.agent_id.eq_ignore_ascii_case(agent_id))?;
+            .find(|a| a.config.agent_id.eq_ignore_ascii_case(agent_id))
+            .ok_or(NotStartedReason::AgentOff)?;
         let project = live
             .config
             .projects
             .get(project_slug)
-            .filter(|p| live.config.enabled && p.enabled)?;
-        Some((Arc::clone(agent), project.clone()))
+            .filter(|p| live.config.enabled && p.enabled)
+            .ok_or(NotStartedReason::ProjectOff)?;
+        Ok((Arc::clone(agent), project.clone()))
     }
 }
 
@@ -1155,6 +1170,9 @@ impl DispatcherRunner {
                 seq = msg.seq,
                 "dispatcher paused globally; deferring message until resumed"
             );
+            // Nothing starts while it is paused. This says which agents the message waits for.
+            self.handle_message_with_status(msg, &hub_snap, tasks, requeue_tx)
+                .await;
             return HandleMessageOutcome::deferred();
         }
         self.handle_message_with_status(msg, &hub_snap, tasks, requeue_tx)
@@ -1171,15 +1189,13 @@ impl DispatcherRunner {
     ) -> HandleMessageOutcome {
         let mut stats = DispatchStats::default();
         let snap = self.current_snapshot();
-        if !snap.config.enabled && !self.dry_run {
-            return HandleMessageOutcome::processed(stats);
-        }
-        let Some(proj_cfg) = snap.config.projects.get(&msg.project_slug) else {
+        let proj_cfg = snap.config.projects.get(&msg.project_slug);
+        let Some(proj_cfg) =
+            proj_cfg.filter(|project| self.dry_run || (snap.config.enabled && project.enabled))
+        else {
+            self.note_project_off(&snap, msg).await;
             return HandleMessageOutcome::processed(stats);
         };
-        if !proj_cfg.enabled && !self.dry_run {
-            return HandleMessageOutcome::processed(stats);
-        }
         let cwd = DispatchConfig::expand_tilde(&proj_cfg.cwd);
 
         let policy = EffectiveProjectPolicy::resolve(
@@ -1189,6 +1205,7 @@ impl DispatcherRunner {
         );
         if !policy.enabled && !self.dry_run {
             debug!(project = %msg.project_slug, seq = msg.seq, "project paused by live settings");
+            self.note_project_off(&snap, msg).await;
             return HandleMessageOutcome::processed(stats);
         }
 
@@ -1218,18 +1235,19 @@ impl DispatcherRunner {
             && (own_handle || hub_snap.teammates.contains(&author));
         let collaborator = member_handles.is_some();
 
-        let effective: Vec<_> = snap
-            .agents
-            .iter()
-            .map(|agent| {
-                (
-                    agent,
-                    effective_agent_config(&agent.config, &hub_snap.agent_settings),
-                )
-            })
-            .filter(|(_, cfg)| cfg.enabled || self.dry_run)
-            .filter(|(_, cfg)| policy.allows_agent(&cfg.agent_id))
-            .collect();
+        let mut effective = Vec::new();
+        for agent in &snap.agents {
+            let cfg = effective_agent_config(&agent.config, &hub_snap.agent_settings);
+            if !cfg.enabled && !self.dry_run {
+                note_dropped(agent, msg, NotStartedReason::AgentOff).await;
+            } else if !policy.allows_agent(&cfg.agent_id) {
+                if !self.dry_run {
+                    note_dropped(agent, msg, NotStartedReason::NotAllowed).await;
+                }
+            } else {
+                effective.push((agent, cfg));
+            }
+        }
         let roster: Vec<String> = effective
             .iter()
             .filter(|(_, cfg)| cfg.allows_project(&msg.project_slug))
@@ -1250,6 +1268,15 @@ impl DispatcherRunner {
                         "skipping message"
                     );
                     stats.skipped += 1;
+                    let why = match reason {
+                        SkipReason::UntrustedSource => NotStartedReason::UntrustedSource,
+                        SkipReason::UntrustedAuthorRole => NotStartedReason::UntrustedAuthor,
+                        SkipReason::ProjectNotAllowed => NotStartedReason::NotAllowed,
+                        SkipReason::SelfAuthored | SkipReason::NotAddressed => continue,
+                    };
+                    if !self.dry_run {
+                        note_dropped(agent, msg, why).await;
+                    }
                 }
                 TriggerDecision::Dispatch {
                     scope,
@@ -1275,6 +1302,10 @@ impl DispatcherRunner {
                                 "skipping @all message: project lead triages it"
                             );
                             stats.skipped += 1;
+                            // It may have been waiting since before there was a lead.
+                            if !self.dry_run {
+                                note(agent, &msg.project_slug, &[msg.seq], None, None).await;
+                            }
                             continue;
                         }
                         LeadRouting::LeadTriage => Some(
@@ -1286,6 +1317,12 @@ impl DispatcherRunner {
                         ),
                         LeadRouting::NotApplicable => None,
                     };
+                    if hub_snap.control.paused && !self.dry_run {
+                        let seqs = [msg.seq];
+                        let paused = Some(NotStartedReason::Paused);
+                        note(agent, &msg.project_slug, &seqs, paused, None).await;
+                        continue;
+                    }
                     self.dispatch_or_coalesce_agent(
                         agent,
                         msg,
@@ -1306,6 +1343,16 @@ impl DispatcherRunner {
         }
 
         HandleMessageOutcome::processed(stats)
+    }
+
+    /// Auto-routing is off for the project, which explains only agents that were named: nobody
+    /// expects `@all` to start one there.
+    async fn note_project_off(&self, snap: &RunnerConfigSnapshot, msg: &Message) {
+        if !self.dry_run {
+            for agent in &snap.agents {
+                note_dropped(agent, msg, NotStartedReason::ProjectOff).await;
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1374,6 +1421,17 @@ impl DispatcherRunner {
             collaborator,
             interrupted: self.was_interrupted(&agent.config.agent_id, msg.seq),
         };
+
+        // Said before the message is queued, so that whatever happens to it next has the last word.
+        let busy = self
+            .scopes
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|scope| scope.running && !scope.carries(msg.seq));
+        if busy {
+            note_trigger(agent, &trigger, Some(NotStartedReason::ScopeBusy)).await;
+        }
 
         let spawn_trigger = {
             let mut guard = self.scopes.lock().await;
@@ -1528,7 +1586,8 @@ enum TriggerOutcome {
 
 enum PermitWaitResult {
     Ready(crate::hub_client::DispatchSnapshot, DynamicPermit),
-    Skip,
+    /// The turn is dropped, for this reason unless the agent has the message already.
+    Skip(Option<NotStartedReason>),
     Requeue,
 }
 
@@ -1886,6 +1945,7 @@ struct Admitted {
 /// A turn over the daily cap (UTC day boundary; `0` = unlimited) is held rather than dropped: it
 /// runs once the day rolls over or the cap is raised. Its scope stays busy meanwhile, so later
 /// messages coalesce behind it and the persisted cursor stays before it for a restart to replay.
+#[allow(clippy::too_many_lines)]
 async fn admit_turn(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
@@ -1895,12 +1955,18 @@ async fn admit_turn(
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let mut warned = false;
+    // How long the reason that this put on the message stands.
+    let mut explained_until = None;
     loop {
         // A held turn may have outlived the config its task started with.
         let (agent, cwd, project) = if hold.held {
-            let Some((agent, project)) = hold.configured(agent_id, project_slug) else {
-                info!(agent = %agent_id, project = %project_slug, "no longer configured; dropping held turn");
-                return Err(TriggerOutcome::Done);
+            let (agent, project) = match hold.configured(agent_id, project_slug) {
+                Ok(found) => found,
+                Err(gone) => {
+                    info!(agent = %agent_id, project = %project_slug, "no longer configured; dropping held turn");
+                    note_trigger(agent, trigger, Some(gone)).await;
+                    return Err(TriggerOutcome::Done);
+                }
             };
             let cwd = DispatchConfig::expand_tilde(&project.cwd);
             (agent, cwd, Some(project))
@@ -1908,7 +1974,7 @@ async fn admit_turn(
             (Arc::clone(agent), cwd.to_path_buf(), None)
         };
         let late = hold.held || trigger.replayed;
-        match acquire_permit_after_waiters(&agent, trigger, late).await {
+        match acquire_permit_after_waiters(&agent, trigger, late, explained_until).await {
             PermitWaitResult::Ready(snapshot, permit) => {
                 let effective = effective_agent_config(&agent.config, &snapshot.agent_settings);
                 if !effective.enabled || !effective.allows_project(project_slug) {
@@ -1917,6 +1983,12 @@ async fn admit_turn(
                         project = %project_slug,
                         "agent disabled or project removed in live dispatch settings; skipping"
                     );
+                    let why = if effective.enabled {
+                        NotStartedReason::NotAllowed
+                    } else {
+                        NotStartedReason::AgentOff
+                    };
+                    note_trigger(&agent, trigger, Some(why)).await;
                     return Err(TriggerOutcome::Done);
                 }
                 let limit = hold.usage_limits.holding(
@@ -1947,6 +2019,9 @@ async fn admit_turn(
                         );
                         warned = true;
                     }
+                    let why = Some(NotStartedReason::UsageLimit);
+                    explained_until = Some(limit.resets_at);
+                    note_trigger_until(&agent, trigger, why, explained_until).await;
                     hold.held = true;
                 } else if let Some(used) = over_cap {
                     if !warned {
@@ -1959,6 +2034,8 @@ async fn admit_turn(
                         );
                         warned = true;
                     }
+                    note_trigger(&agent, trigger, Some(NotStartedReason::DailyCap)).await;
+                    explained_until = Some(jiff::Timestamp::MAX);
                     hold.held = true;
                 } else {
                     let mut trigger = trigger.clone();
@@ -1970,6 +2047,12 @@ async fn admit_turn(
                         );
                         if !policy.enabled || !policy.allows_agent(agent_id) {
                             info!(agent = %agent_id, project = %project_slug, "project settings no longer allow this held turn; dropping it");
+                            let why = if policy.enabled {
+                                NotStartedReason::NotAllowed
+                            } else {
+                                NotStartedReason::ProjectOff
+                            };
+                            note_trigger(&agent, &trigger, Some(why)).await;
                             return Err(TriggerOutcome::Done);
                         }
                         narrow_permissions(&hold.hub, &agent, &mut trigger, &policy).await;
@@ -1984,7 +2067,10 @@ async fn admit_turn(
                     });
                 }
             }
-            PermitWaitResult::Skip => return Err(TriggerOutcome::Done),
+            PermitWaitResult::Skip(why) => {
+                note_trigger(&agent, trigger, why).await;
+                return Err(TriggerOutcome::Done);
+            }
             PermitWaitResult::Requeue => return Err(TriggerOutcome::Requeue),
         }
         // The permit is released by here, so a held turn never blocks other scopes.
@@ -2088,6 +2174,7 @@ async fn execute_single_trigger(
                     )
                     .await;
             }
+            note_trigger(agent, trigger, Some(NotStartedReason::BounceCap)).await;
             return TriggerOutcome::Done;
         }
         RoutePolicyDecision::Proceed { force_rotate } => force_rotate,
@@ -2159,6 +2246,7 @@ async fn execute_single_trigger(
                     "holding dispatch until the hub allows it"
                 );
             }
+            note_trigger(agent, trigger, reason.parse().ok()).await;
             hold.held = true;
             return TriggerOutcome::Held;
         }
@@ -2171,6 +2259,12 @@ async fn execute_single_trigger(
             "dispatch claim declined by Hub"
         );
         return if should_requeue {
+            let why = if outcome.reason.as_deref() == Some("paused") {
+                NotStartedReason::Paused
+            } else {
+                NotStartedReason::ScopeBusy
+            };
+            note_trigger(agent, trigger, Some(why)).await;
             TriggerOutcome::Requeue
         } else {
             TriggerOutcome::Done
@@ -2934,11 +3028,16 @@ const MAX_GRACE_WINDOW_RETRIES: usize = 6;
 /// sleeping), standing down ONLY when a live `Active` waiter is connected or the agent has
 /// already acknowledged/replied to the triggering message. Returns `Requeue` when globally paused
 /// or on transient HTTP failures so the triggering message is never dropped.
+///
+/// A held turn keeps the reason it is held for while that stands, `explained_until`: neither a
+/// resume nor a free slot starts it.
 async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
     late: bool,
+    explained_until: Option<jiff::Timestamp>,
 ) -> PermitWaitResult {
+    let explained = || explained_until.is_some_and(|until| now_utc() < until);
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let channel = &trigger.message.channel;
@@ -2953,6 +3052,9 @@ async fn acquire_permit_after_waiters(
         };
         if snapshot.control.paused {
             info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; deferring for replay");
+            if !explained() {
+                note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
+            }
             return PermitWaitResult::Requeue;
         }
 
@@ -2968,16 +3070,16 @@ async fn acquire_permit_after_waiters(
                     channel = %channel,
                     "interactive bridge_wait listener actively connected; standing down"
                 );
-                return PermitWaitResult::Skip;
+                return PermitWaitResult::Skip(Some(NotStartedReason::Listening));
             }
             WaiterStandDown::GraceWindow { until } => {
                 if attempt == MAX_GRACE_WINDOW_RETRIES {
                     warn!(agent = %agent_id, seq = trigger.message.seq, "waiter grace retry cap reached; standing down");
-                    return PermitWaitResult::Skip;
+                    return PermitWaitResult::Skip(Some(NotStartedReason::Listening));
                 }
                 sleep_through_grace(agent_id, trigger.message.seq, now, until).await;
                 if message_already_handled_by_agent(agent, trigger, late).await {
-                    return PermitWaitResult::Skip;
+                    return PermitWaitResult::Skip(None);
                 }
                 continue;
             }
@@ -2985,7 +3087,8 @@ async fn acquire_permit_after_waiters(
         }
 
         let live_cfg = effective_agent_config(&agent.config, &snapshot.agent_settings);
-        let permit = agent.concurrency.acquire(live_cfg.max_concurrent).await;
+        let max = live_cfg.max_concurrent;
+        let permit = acquire_slot(agent, trigger, max, explained_until).await;
 
         // Re-check waiters & pause right after acquiring the concurrency permit.
         let mut fresh = match agent.client.get_dispatch_status(Some(agent_id)).await {
@@ -2997,6 +3100,9 @@ async fn acquire_permit_after_waiters(
         };
         if fresh.control.paused {
             info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused while queued; deferring for replay");
+            if !explained() {
+                note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
+            }
             return PermitWaitResult::Requeue;
         }
 
@@ -3007,29 +3113,54 @@ async fn acquire_permit_after_waiters(
         match evaluate_waiter_standdown(&fresh.waiters, agent_id, project_slug, channel, post_now) {
             WaiterStandDown::None => {
                 if attempt > 0 && message_already_handled_by_agent(agent, trigger, late).await {
-                    return PermitWaitResult::Skip;
+                    return PermitWaitResult::Skip(None);
                 }
                 return PermitWaitResult::Ready(fresh, permit);
             }
             WaiterStandDown::Active => {
                 info!(agent = %agent_id, seq = trigger.message.seq, "active interactive waiter appeared while queued; standing down");
-                return PermitWaitResult::Skip;
+                return PermitWaitResult::Skip(Some(NotStartedReason::Listening));
             }
             WaiterStandDown::GraceWindow { until } => {
                 // Release the concurrency permit BEFORE sleeping so other scopes are never blocked.
                 drop(permit);
                 if attempt == MAX_GRACE_WINDOW_RETRIES {
                     warn!(agent = %agent_id, seq = trigger.message.seq, "post-permit waiter grace retry cap reached; standing down");
-                    return PermitWaitResult::Skip;
+                    return PermitWaitResult::Skip(Some(NotStartedReason::Listening));
                 }
                 sleep_through_grace(agent_id, trigger.message.seq, post_now, until).await;
                 if message_already_handled_by_agent(agent, trigger, late).await {
-                    return PermitWaitResult::Skip;
+                    return PermitWaitResult::Skip(None);
                 }
             }
         }
     }
-    PermitWaitResult::Skip
+    PermitWaitResult::Skip(Some(NotStartedReason::Listening))
+}
+
+/// Waits for one of the agent's `max` slots, and says so on the message once the reason it already
+/// shows no longer stands.
+async fn acquire_slot(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+    max: usize,
+    explained_until: Option<jiff::Timestamp>,
+) -> DynamicPermit {
+    let slot = agent.concurrency.acquire(max);
+    if !agent.concurrency.is_full(max) {
+        return slot.await;
+    }
+    tokio::pin!(slot);
+    if let Some(until) = explained_until {
+        let left = Duration::try_from(until.duration_since(now_utc())).unwrap_or_default();
+        tokio::select! {
+            biased;
+            permit = &mut slot => return permit,
+            () = tokio::time::sleep(left) => {}
+        }
+    }
+    note_trigger(agent, trigger, Some(NotStartedReason::AtCapacity)).await;
+    slot.await
 }
 
 async fn sleep_through_grace(
@@ -3244,6 +3375,7 @@ mod scope_queue_tests {
                 external_ref: None,
                 pinned: false,
                 reads: Vec::new(),
+                not_started: Vec::new(),
                 created_at: now_utc().to_string(),
             },
             scope: ResolvedScope {

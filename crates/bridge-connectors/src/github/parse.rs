@@ -356,8 +356,14 @@ fn classify_check(check: &GhStatusCheck) -> CheckOutcome {
     }
 }
 
-/// The failed entries of a `statusCheckRollup`, without logs.
-pub(super) fn failed_checks(checks: &[GhStatusCheck]) -> Vec<FailedCheck> {
+/// The failed entries of a `statusCheckRollup`, without logs, each with the ID of its GitHub
+/// Actions job in `repo` if it is one.
+///
+/// Only a check run's own link names a job; a commit status can point anywhere its poster likes.
+pub(super) fn failed_checks(
+    repo: &str,
+    checks: &[GhStatusCheck],
+) -> Vec<(FailedCheck, Option<u64>)> {
     let text = |value: &Option<String>| {
         value
             .as_deref()
@@ -368,26 +374,31 @@ pub(super) fn failed_checks(checks: &[GhStatusCheck]) -> Vec<FailedCheck> {
     checks
         .iter()
         .filter(|check| matches!(classify_check(check), CheckOutcome::Failed))
-        .map(|check| FailedCheck {
-            name: text(&check.name)
-                .or_else(|| text(&check.context))
-                .unwrap_or_else(|| "unnamed check".to_string()),
-            conclusion: text(&check.conclusion)
-                .or_else(|| text(&check.state))
-                .unwrap_or_default(),
-            url: text(&check.details_url)
-                .or_else(|| text(&check.target_url))
-                .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
-            ..FailedCheck::default()
+        .map(|check| {
+            let job = text(&check.details_url).and_then(|url| actions_job_id(repo, &url));
+            let failed = FailedCheck {
+                name: text(&check.name)
+                    .or_else(|| text(&check.context))
+                    .unwrap_or_else(|| "unnamed check".to_string()),
+                conclusion: text(&check.conclusion)
+                    .or_else(|| text(&check.state))
+                    .unwrap_or_default(),
+                url: text(&check.details_url)
+                    .or_else(|| text(&check.target_url))
+                    .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+                ..FailedCheck::default()
+            };
+            (failed, job)
         })
         .collect()
 }
 
 /// The job ID in a GitHub Actions job link of `repo`, and nothing for any other link, so a
 /// check can't point log reads at another repository.
-pub(super) fn actions_job_id(repo: &str, url: &str) -> Option<u64> {
+fn actions_job_id(repo: &str, url: &str) -> Option<u64> {
     let path = url.strip_prefix("https://github.com/")?;
-    let mut parts = path.split(['/', '?', '#']);
+    // A query or fragment is not part of the path, whatever it looks like.
+    let mut parts = path.split(['?', '#']).next()?.split('/');
     let (owner, name) = (parts.next()?, parts.next()?);
     if !format!("{owner}/{name}").eq_ignore_ascii_case(repo)
         || parts.next()? != "actions"

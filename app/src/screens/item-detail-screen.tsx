@@ -2580,7 +2580,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
             {/* ======================== CHECKS TAB ======================== */}
             {activeTab === 'checks' ? (
               <View style={{ gap: spacing.lg }}>
-                {item.pr_number != null && item.checks_status === 'failed' && caller?.role !== 'read_only' ? (
+                {item.pr_number != null && item.checks_status === 'failed' ? (
                   <FailedChecksCard key={item.id} itemId={item.id} headSha={item.head_sha} />
                 ) : null}
 

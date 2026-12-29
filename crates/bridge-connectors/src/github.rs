@@ -8,15 +8,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, GitHubRepoInfo,
-    ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority, PullRequestChecks, ReviewRecord,
-    ReviewVerdict, SubmitReview, UpdateItem, WorkItem, checks::MAX_CHECK_LOGS, failure_log_tail,
-    parse_timestamp,
+    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, FailedCheck,
+    GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority, PullRequestChecks,
+    ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem, checks::MAX_CHECK_LOGS,
+    failure_log_tail, parse_timestamp,
 };
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use self::parse::{GhPrLifecycle, GhPullRequest, actions_job_id, failed_checks};
+use self::parse::{GhPrLifecycle, GhPullRequest, failed_checks};
 pub use self::parse::{
     GhStatusCheck, ParsedCrossReview, detect_author_model, extract_task_refs,
     format_cross_review_comment, normalize_reviewer_identity, parse_bridge_branch_agent,
@@ -549,7 +550,7 @@ impl GitHubBridge {
     }
 
     /// Reads the failed checks on `repo#pr_number`'s current head, with the end of the log of
-    /// each GitHub Actions job among the first [`MAX_CHECK_LOGS`].
+    /// the first [`MAX_CHECK_LOGS`] GitHub Actions jobs, fetched together.
     ///
     /// A log that can't be read leaves a note on its check instead of failing the call.
     ///
@@ -602,36 +603,50 @@ impl GitHubBridge {
             ))
         })?;
 
-        let mut failed = failed_checks(&view.status_check_rollup.unwrap_or_default());
-        for (index, check) in failed.iter_mut().enumerate() {
-            let Some(job) = check
-                .url
-                .as_deref()
-                .and_then(|url| actions_job_id(repo, url))
-            else {
-                check.log_note = Some("Not a GitHub Actions job of this repository.".to_string());
-                continue;
+        let mut jobs = 0;
+        let checks = failed_checks(repo, &view.status_check_rollup.unwrap_or_default());
+        let reads = checks.into_iter().map(|(mut check, job)| {
+            let job = match job {
+                None => {
+                    check.log_note =
+                        Some("Not a GitHub Actions job of this repository.".to_string());
+                    None
+                }
+                Some(_) if jobs >= MAX_CHECK_LOGS => {
+                    check.log_note = Some("Too many failed checks to fetch every log.".to_string());
+                    None
+                }
+                Some(job) => {
+                    jobs += 1;
+                    Some(job)
+                }
             };
-            if index >= MAX_CHECK_LOGS {
-                check.log_note = Some("Too many failed checks to fetch every log.".to_string());
-                continue;
-            }
-            let request = vec![format!("repos/{repo}/actions/jobs/{job}/logs")];
-            match self.gh_api(request, MAX_JOB_LOG_BYTES).await {
-                Ok(log) if log.len() >= MAX_JOB_LOG_BYTES => {
-                    check.log_note = Some("The log is too long to read here.".to_string());
+            async move {
+                if let Some(job) = job {
+                    self.read_job_log(repo, job, &mut check).await;
                 }
-                Ok(log) => check.log_tail = Some(failure_log_tail(&log)),
-                Err(err) => {
-                    debug!(repo, pr_number, job, error = %err, "failed to read a job log");
-                    check.log_note = Some("GitHub didn't return this log.".to_string());
-                }
+                check
             }
-        }
+        });
         Ok(PullRequestChecks {
             head_sha: view.head_ref_oid,
-            failed,
+            failed: join_all(reads).await,
         })
+    }
+
+    /// Puts the end of Actions job `job`'s log on `check`, or a note saying why it can't.
+    async fn read_job_log(&self, repo: &str, job: u64, check: &mut FailedCheck) {
+        let request = vec![format!("repos/{repo}/actions/jobs/{job}/logs")];
+        match self.gh_api(request, MAX_JOB_LOG_BYTES).await {
+            Ok(log) if log.len() >= MAX_JOB_LOG_BYTES => {
+                check.log_note = Some("The log is too long to read here.".to_string());
+            }
+            Ok(log) => check.log_tail = Some(failure_log_tail(&log)),
+            Err(err) => {
+                debug!(repo, job, error = %err, "failed to read a job log");
+                check.log_note = Some("GitHub didn't return this log.".to_string());
+            }
+        }
     }
 
     /// Runs a read-only `gh api` request and returns at most `max_bytes` of its stdout.

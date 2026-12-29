@@ -5,6 +5,8 @@ import { Pressable, ScrollView, Text, View } from 'react-native';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
+import { ApiError } from '@/lib/api';
+import { sanitizeHttpUrl } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { FailedCheck, ItemChecks } from '@/types/bridge';
@@ -16,6 +18,7 @@ function CheckRow({ check, initiallyOpen }: { check: FailedCheck; initiallyOpen:
   const { colors } = useAppTheme();
   const [open, setOpen] = useState(initiallyOpen);
   const scroller = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const url = sanitizeHttpUrl(check.url);
 
   return (
     <View style={{ gap: spacing.xs, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: spacing.sm }}>
@@ -24,12 +27,12 @@ function CheckRow({ check, initiallyOpen }: { check: FailedCheck; initiallyOpen:
         <Text selectable style={[typography.subhead, { color: colors.text, fontWeight: '600', flex: 1 }]}>
           {check.name}
         </Text>
-        {check.url ? (
+        {url ? (
           <Pressable
             accessibilityRole="link"
             accessibilityLabel={`Open ${check.name} on GitHub`}
             hitSlop={8}
-            onPress={() => void Linking.openURL(check.url ?? '')}
+            onPress={() => void Linking.openURL(url)}
           >
             <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>Open</Text>
           </Pressable>
@@ -88,18 +91,22 @@ export function FailedChecksCard({ itemId, headSha }: { itemId: string; headSha?
   const [checks, setChecks] = useState<ItemChecks | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [forbidden, setForbidden] = useState(false);
   const latest = useRef(0);
 
   const load = useCallback(async () => {
     const request = ++latest.current;
     setLoading(true);
     setError(null);
+    setForbidden(false);
     try {
       const next = await api.getItemChecks(itemId);
       if (latest.current === request) setChecks(next);
     } catch (err) {
       if (latest.current === request) {
-        setError(err instanceof Error ? err.message : 'Could not read the checks from GitHub.');
+        // Project viewers can't read CI logs, so they get no card rather than an error.
+        if (err instanceof ApiError && err.status === 403) setForbidden(true);
+        else setError(err instanceof Error ? err.message : 'Could not read the checks from GitHub.');
       }
     } finally {
       if (latest.current === request) setLoading(false);
@@ -109,6 +116,8 @@ export function FailedChecksCard({ itemId, headSha }: { itemId: string; headSha?
   useEffect(() => {
     void load();
   }, [load, headSha]);
+
+  if (forbidden) return null;
 
   return (
     <View
@@ -149,7 +158,7 @@ export function FailedChecksCard({ itemId, headSha }: { itemId: string; headSha?
         </Text>
       ) : null}
       {checks?.failed.map((check, index) => (
-        <CheckRow key={`${check.name}-${check.url ?? index}`} check={check} initiallyOpen={index === 0} />
+        <CheckRow key={`${check.name}-${check.url ?? ''}-${index}`} check={check} initiallyOpen={index === 0} />
       ))}
     </View>
   );

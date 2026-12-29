@@ -12,6 +12,8 @@ use crate::verify::tail_utf8;
 pub const MAX_CHECK_LOGS: usize = 5;
 /// Bytes of each log that are returned, counted from the end.
 pub const MAX_CHECK_LOG_BYTES: usize = 8 * 1024;
+/// Bytes of a log, in whole lines, that are redacted to produce its tail.
+const LOG_WINDOW_BYTES: usize = 4 * MAX_CHECK_LOG_BYTES;
 
 /// One failed check on a pull request's current head.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,16 +42,38 @@ pub struct PullRequestChecks {
 /// Cuts a GitHub Actions job log down to what explains a failure.
 ///
 /// Keeps the text up to the last `##[error]` line, because cleanup steps print after it. Drops
-/// timestamps and terminal colour codes, redacts, and returns the last
+/// timestamps and terminal escape sequences, redacts, and returns the last
 /// [`MAX_CHECK_LOG_BYTES`], after a marker line if anything was cut.
 #[must_use]
 pub fn failure_log_tail(log: &str) -> String {
-    let mut lines: Vec<String> = log.lines().map(clean_line).collect();
-    if let Some(last_error) = lines.iter().rposition(|line| line.contains("##[error]")) {
-        lines.truncate(last_error + 1);
+    let lines: Vec<&str> = log.lines().collect();
+    let end = lines
+        .iter()
+        .rposition(|line| clean_line(line).starts_with("##[error]"))
+        .map_or(lines.len(), |last_error| last_error + 1);
+
+    // Only whole lines near the end are redacted, so a long log isn't scanned in full for secrets.
+    let mut window = Vec::new();
+    let mut bytes = 0;
+    for line in lines[..end].iter().rev() {
+        if bytes >= LOG_WINDOW_BYTES {
+            break;
+        }
+        let line = clean_line(line);
+        bytes += line.len() + 1;
+        window.push(line);
     }
+    let lines_left_out = window.len() < end;
+    window.reverse();
+
     // Redact before cutting, so a cut can't split a secret into something unrecognised.
-    tail_utf8(&redact_secrets(&lines.join("\n")), MAX_CHECK_LOG_BYTES)
+    let text = redact_secrets(&window.join("\n"));
+    // Redaction can shrink the window under the limit, which `tail_utf8` would not mark.
+    if lines_left_out && text.len() <= MAX_CHECK_LOG_BYTES {
+        format!("…[truncated]\n{text}")
+    } else {
+        tail_utf8(&text, MAX_CHECK_LOG_BYTES)
+    }
 }
 
 fn clean_line(line: &str) -> String {
@@ -62,19 +86,30 @@ fn clean_line(line: &str) -> String {
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
-            // `ESC [ parameters letter`
-            if chars.next() == Some('[') {
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
+            skip_escape(&mut chars);
         } else if !c.is_control() || c == '\t' {
             out.push(c);
         }
     }
     out
+}
+
+/// Consumes the rest of a terminal escape sequence, after its `ESC`.
+fn skip_escape(chars: &mut std::str::Chars<'_>) {
+    match chars.next() {
+        // CSI: parameters, then one final character from `@` to `~`.
+        Some('[') => {
+            chars.find(|c| ('@'..='~').contains(c));
+        }
+        // OSC, such as a hyperlink: text up to `BEL` or `ESC \`.
+        Some(']') => {
+            let end = chars.find(|c| matches!(c, '\u{7}' | '\u{1b}'));
+            if end == Some('\u{1b}') {
+                chars.next();
+            }
+        }
+        _ => {}
+    }
 }
 
 fn is_timestamp(word: &str) -> bool {
@@ -110,6 +145,29 @@ mod tests {
         assert!(tail.starts_with("test failed\n"), "{tail}");
         assert!(tail.ends_with("exit code 101."), "{tail}");
         assert!(!tail.contains("ghp_abcdefghij"), "{tail}");
+    }
+
+    #[test]
+    fn a_quoted_error_marker_does_not_end_the_log() {
+        let log = "##[error]first\nassert_eq!(line, \"##[error]\")\nthe real failure\n";
+        assert_eq!(failure_log_tail(log), "##[error]first");
+        let log = "expected \"##[error]\" here\nthe real failure\n";
+        assert!(failure_log_tail(log).ends_with("the real failure"));
+    }
+
+    #[test]
+    fn whole_escape_sequences_are_dropped() {
+        let log =
+            "\u{1b}]8;;https://x.test\u{1b}\\link\u{1b}]8;;\u{7} \u{1b}[200~pasted\u{1b}[3@ done";
+        assert_eq!(failure_log_tail(log), "link pasted done");
+    }
+
+    #[test]
+    fn says_lines_were_left_out_when_redaction_shrinks_the_rest() {
+        let secret = format!("token={}\n", "a1".repeat(2_000));
+        let tail = failure_log_tail(&secret.repeat(40));
+        assert!(tail.starts_with("…[truncated]\n"), "{tail}");
+        assert!(!tail.contains("a1a1"), "{tail}");
     }
 
     #[test]

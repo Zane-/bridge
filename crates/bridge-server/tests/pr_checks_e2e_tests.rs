@@ -93,6 +93,54 @@ async fn failed_checks_carry_their_links_and_redacted_logs() -> Result<()> {
 }
 
 #[tokio::test]
+async fn only_actions_job_reads_count_against_the_log_limit() -> Result<()> {
+    let job_url = |job: u32| format!("https://github.com/acme/penny/actions/runs/7/job/{job}");
+    // Failed checks that name no job: statuses (even one linking to a job) and look-alike links.
+    let mut rollup = vec![
+        json!({"__typename": "StatusContext", "context": "status", "state": "FAILURE",
+               "targetUrl": job_url(1)}),
+        json!({"__typename": "CheckRun", "name": "query", "conclusion": "FAILURE",
+               "detailsUrl": "https://github.com/acme/penny?actions/runs/7/job/2"}),
+        json!({"__typename": "CheckRun", "name": "fragment", "conclusion": "FAILURE",
+               "detailsUrl": "https://github.com/acme/penny#actions/runs/7/job/3"}),
+    ];
+    for name in ["netlify", "vercel"] {
+        rollup.push(
+            json!({"__typename": "CheckRun", "name": name, "conclusion": "FAILURE",
+                           "detailsUrl": "https://example.test/build"}),
+        );
+    }
+    for job in 10..16 {
+        rollup.push(
+            json!({"__typename": "CheckRun", "name": format!("job {job}"),
+                           "conclusion": "FAILURE", "detailsUrl": job_url(job)}),
+        );
+    }
+    let view = json!({ "headRefOid": "a".repeat(40), "statusCheckRollup": rollup });
+    let mut outputs = vec![ok(view.to_string())];
+    outputs.extend((10..15).map(|job| ok(format!("##[error]job {job} broke\n"))));
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), outputs).await?;
+    let (_, agent) = srv.mint_token("claude-opus", AgentRole::Agent).await?;
+    srv.seed_penny_project_as_admin().await?;
+    let item = pr_item(&srv, &agent, &"a".repeat(40)).await?;
+
+    let body = srv
+        .get_json(&format!("/api/items/{item}/checks"), Some(&agent))
+        .await?;
+    let failed = body["failed"].as_array().context("failed checks")?;
+    assert_eq!(failed.len(), 11);
+    assert!(failed[..5].iter().all(|c| c["log_tail"].is_null()));
+    for (check, job) in failed[5..10].iter().zip(10..) {
+        assert_eq!(check["log_tail"], format!("##[error]job {job} broke"));
+    }
+    assert_eq!(
+        failed[10]["log_note"],
+        "Too many failed checks to fetch every log."
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn agents_read_the_same_checks_and_an_unreadable_log_is_noted() -> Result<()> {
     let view = json!({
         "headRefOid": "b".repeat(40),

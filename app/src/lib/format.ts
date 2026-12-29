@@ -762,3 +762,8 @@ export function parseFoldedPreviewBlocks(raw: string): {
   foldedPreviewCache.set(raw, result);
   return result;
 }
+
+/** Whether to flag `item`'s PR as conflicting. Finished work has nothing left to resolve. */
+export function hasOpenConflicts(item: Pick<WorkItem, 'status' | 'has_conflicts'>): boolean {
+  return item.has_conflicts === true && item.status !== 'merged' && item.status !== 'closed';
+}

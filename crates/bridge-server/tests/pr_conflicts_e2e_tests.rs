@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bridge_connectors::{CommandOutput, CommandRunner, GitHubBridge};
 use bridge_core::{
-    BridgeResult, BridgeStore, ItemStatus, Message, MessageSource, ReadMessagesFilter,
-    SYSTEM_AUTHOR_ID, UpdateItem, WorkItem,
+    BridgeResult, BridgeStore, ClaimItem, CreateItem, ItemKind, ItemStatus, Message, MessageSource,
+    Priority, ReadMessagesFilter, SYSTEM_AUTHOR_ID, UpdateItem, WorkItem,
 };
 use bridge_dispatch::is_bridge_system_work_wakeup;
 use bridge_store::SqliteStore;
@@ -153,4 +153,51 @@ async fn a_closed_item_wakes_nobody_and_another_pr_starts_clean() {
     .await
     .unwrap();
     assert_eq!(moved.has_conflicts, None);
+}
+
+#[tokio::test]
+async fn a_mirrored_tasks_pr_wakes_the_agent_that_opened_it_not_the_claim_holder() {
+    for (author, expected) in [("opus-mac", "opus-mac"), (SYSTEM_AUTHOR_ID, "neon-mac")] {
+        let hub = Hub::new();
+        let task = hub
+            .store
+            .create_item(CreateItem {
+                project_slug: "bridge".to_string(),
+                external_id: Some("T1".to_string()),
+                title: "Mirrored".to_string(),
+                kind: ItemKind::Task,
+                status: Some(ItemStatus::InReview),
+                priority: Priority::P1,
+                description: String::new(),
+                author_id: author.to_string(),
+                author_model: None,
+                pr_number: Some(7),
+                pr_url: None,
+                branch: None,
+                head_sha: None,
+                checks_status: None,
+                is_draft: false,
+                parent_id: None,
+                blocked_by: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                external_readonly: true,
+                milestone_id: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+        hub.store
+            .claim_item(ClaimItem {
+                item_id: task.id.clone(),
+                agent_id: "neon-mac".to_string(),
+                lease_secs: None,
+                note: None,
+                force: false,
+            })
+            .await
+            .unwrap();
+        let item = hub.sync("aaaa1111", "CONFLICTING", false).await;
+        assert_eq!(item.id, task.id);
+        assert_eq!(hub.wakes(&item).await[0].mentions, [expected]);
+    }
 }

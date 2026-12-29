@@ -10,7 +10,7 @@ import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view
 import { Icon, type IconName } from '@/components/icon';
 import { ListFilterHeader } from '@/components/list-filter-header';
 import { WorkQueueDropdown } from '@/components/work-queue-dropdown';
-import { formatRelativeTime, formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
+import { formatRelativeTime, formatStatusLabel, hasOpenConflicts, PRIORITY_ORDER } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -488,7 +488,7 @@ export function TasksView({
                   {milestone ? (
                     <Badge label={milestone.title} tone="muted" icon="sparkles" />
                   ) : null}
-                  {item.has_conflicts ? (
+                  {hasOpenConflicts(item) ? (
                     <Badge label="Conflicts" tone="danger" icon="alert" />
                   ) : null}
                   {liveRuns.map((run) => (

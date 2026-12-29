@@ -206,16 +206,13 @@ pub(crate) fn wake_conflicting_author(
     if resolves_blockers(item.status) || item.archived_at.is_some() {
         return Ok(None);
     }
-    // Whoever claims a PR may be reviewing it, so the author comes first. A mirrored item's author
-    // only imported it.
-    let author = if item.external_readonly {
-        item.assignee_id.as_deref()
-    } else {
-        Some(item.author_id.as_str())
-    };
-    let Some(author) = author
+    // Whoever claims a PR may be reviewing it, so the author comes first. A mirrored task's author
+    // is a placeholder until an agent opens a PR for it.
+    let Some(author) = [Some(item.author_id.as_str()), item.assignee_id.as_deref()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID))
+        .find(|a| !a.is_empty() && !a.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID))
     else {
         return Ok(None);
     };

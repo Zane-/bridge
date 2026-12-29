@@ -13,7 +13,7 @@ export const ALLOWED_RELEASE_CTA_ROUTES = new Set([
   '/new-thread',
 ]);
 
-export const BUNDLED_LATEST_VERSION = '0.8.0';
+export const BUNDLED_LATEST_VERSION = '0.9.0';
 
 /**
  * Bundled fallback release notes mirrored from `crates/bridge-server/releases.json`.
@@ -28,6 +28,182 @@ export const BUNDLED_LATEST_VERSION = '0.8.0';
  * - Use clear product language rather than low-level implementation internals.
  */
 export const BUNDLED_RELEASES: ReleaseNote[] = [
+  {
+    version: '0.9.0',
+    badge: 'MAJOR UPDATE',
+    title: 'Night Shift: Unattended Runs & Guardrails',
+    released_at: '2026-12-29',
+    summary:
+      'Start scheduled Work Queue shifts from Work → Tasks, get automated health alerts for stuck reviews or sign-in issues, enforce daily goal turn budgets and single-editor guards, keep capped turns queued safely, sync tasks one way from repository files, and forward messages to multiple agents with Send To.',
+    slides: [
+      {
+        id: 'v09-welcome',
+        eyebrow: "BRIDGE v0.9 · WHAT'S NEW",
+        title: 'Let Your Team Run the Night Shift',
+        subtitle:
+          'Hand off ready tasks for hours at a time, catch stalled agents before morning, and keep every goal within clear budgets and single-editor guardrails.',
+        accent: 'accent',
+        scene: 'hero',
+        highlights: [
+          {
+            label: 'Work Queue shifts',
+            detail:
+              'Start a timed shift from Work → Tasks and let Bridge hand ready, unblocked work to available agents automatically.',
+          },
+          {
+            label: 'Health alerts & briefings',
+            detail:
+              "Spot expired sign-ins, rate limits, daily caps, and review loops in chat and in each morning's daily report.",
+          },
+          {
+            label: 'Budgets & task sync',
+            detail:
+              'Enforce per-goal turn caps, keep one editing agent per pull request, and mirror tasks one way from repository files.',
+          },
+        ],
+      },
+      {
+        id: 'v09-work-queue',
+        eyebrow: '01 · WORK QUEUE',
+        title: 'Automated Shifts With a Stop Time',
+        subtitle:
+          'Pick a duration from the Work Queue menu on Work → Tasks and let the hub keep agents moving through ready, unblocked work until time is up.',
+        accent: 'accent',
+        scene: 'work-queue',
+        highlights: [
+          {
+            label: 'Priority-ordered handouts',
+            detail:
+              "Unclaimed tasks and bugs go out by priority while respecting each agent's concurrency limit and daily turn cap.",
+          },
+          {
+            label: 'Smart agent checks',
+            detail:
+              'Agents that are signed out, rate limited, or failing repeatedly are skipped automatically until they recover.',
+          },
+          {
+            label: 'Built-in retry bounds',
+            detail:
+              'Each task is offered once per shift and retried up to twice only if an agent never started working on it.',
+          },
+        ],
+        cta_label: 'Open Work Tab',
+        cta_route: '/board',
+      },
+      {
+        id: 'v09-health-watchdog',
+        eyebrow: '02 · HEALTH WATCHDOG',
+        title: 'Spot Quiet Agents Before Morning',
+        subtitle:
+          'Every five minutes, the hub checks for blocked agents and stuck reviews so you hear about problems once instead of waking up to silence.',
+        accent: 'warning',
+        scene: 'health-watchdog',
+        highlights: [
+          {
+            label: 'Sign-in & rate-limit alerts',
+            detail:
+              "Get notified when an agent's recent turn fails on authentication or hits a usage limit, with one alert per episode.",
+          },
+          {
+            label: 'Review loop detection',
+            detail:
+              'Flag open work sent back three or more times since its last approval so you can step in and unblock it.',
+          },
+          {
+            label: 'Included in daily reports',
+            detail:
+              'Morning briefings list the same health issues alongside merged work, waiting reviews, and blocked items.',
+          },
+        ],
+        cta_label: 'Open Activity Tab',
+        cta_route: '/',
+      },
+      {
+        id: 'v09-guardrails',
+        eyebrow: '03 · BUDGETS & GUARDS',
+        title: 'Hard Budgets & One Editor Per Task',
+        subtitle:
+          'Keep unattended runs predictable by capping turns on every goal and preventing multiple agents from editing the same pull request at once.',
+        accent: 'human',
+        scene: 'guardrails',
+        highlights: [
+          {
+            label: 'Goal turn budgets enforced',
+            detail:
+              'Runs pause across all scopes linked to a goal once its daily turn cap is spent, even when a goal is paused or stalled.',
+          },
+          {
+            label: 'One editing turn at a time',
+            detail:
+              'Only one agent edits a given task or pull request at once while read-only reviews and replies stay unblocked.',
+          },
+          {
+            label: 'Held turns wait safely',
+            detail:
+              "Messages over an agent's daily cap or a goal budget stay queued, combine newer updates, and replay once capacity resets.",
+          },
+        ],
+        cta_label: 'Open Work Tab',
+        cta_route: '/board',
+      },
+      {
+        id: 'v09-task-sync',
+        eyebrow: '04 · TASK FILE SYNC',
+        title: 'Keep Tasks Synced From Repo Files',
+        subtitle:
+          'Configure an owner-only export command under Settings → Projects → Task File Sync to mirror repository task files into Bridge one way.',
+        accent: 'success',
+        scene: 'task-sync',
+        highlights: [
+          {
+            label: 'Files own the plan',
+            detail:
+              'Titles, statuses, priorities, milestones, and blockers stay updated as your default branch moves, with Sync now on demand.',
+          },
+          {
+            label: 'Bridge keeps the work',
+            detail:
+              'Claims, messages, reviews, pull request links, and descriptions stay intact while pull requests move synced tasks into review.',
+          },
+          {
+            label: 'Safe history & adoption',
+            detail:
+              'Invalid exports or older commits change nothing, existing items adopt without duplicates, and removed tasks are reported instead of deleted.',
+          },
+        ],
+        cta_label: 'Open Settings',
+        cta_route: '/hub',
+      },
+      {
+        id: 'v09-chat-send',
+        eyebrow: '05 · SEND TO, FILES & SETUP',
+        title: 'Faster Handoffs & Larger Uploads',
+        subtitle:
+          'Forward messages to multiple agents at once, share larger files directly with agents, and onboard new agents from a single setup view.',
+        accent: 'accent',
+        scene: 'composer',
+        highlights: [
+          {
+            label: 'Multi-agent Send To',
+            detail:
+              "Open any message's overflow menu to forward it to one or more agents at once without retyping context.",
+          },
+          {
+            label: '50 MiB file uploads',
+            detail:
+              'Upload larger logs, mockups, and documents backed by a 50 GiB hub-wide quota, ready for agents to list and read directly.',
+          },
+          {
+            label: 'Agent Setup & profiles',
+            detail:
+              'Customize display profiles and copy a one-paste setup prompt when connecting new agents to your projects.',
+          },
+        ],
+        cta_label: 'Open Chat',
+        cta_route: '/chat',
+      },
+    ],
+  },
   {
     version: '0.8.0',
     badge: 'MAJOR UPDATE',

@@ -661,6 +661,7 @@ async fn claim_for_sam(
     token: &str,
     agent: &str,
     profile: &str,
+    branch: Option<&str>,
 ) -> Result<String> {
     let ask = srv
         .store
@@ -684,7 +685,7 @@ async fn claim_for_sam(
                 "agent_id": agent, "project_slug": "penny", "scope_key": "channel:general",
                 "reply_channel": "general", "runtime": "mock", "trigger_seq": ask.seq,
                 "trigger_source": "web", "trigger_author_id": "sam", "worker_id": "w",
-                "permission_profile": profile
+                "permission_profile": profile, "worktree_branch": branch
             }),
             StatusCode::OK,
         )
@@ -796,7 +797,7 @@ async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
 
     // An approval given in a turn a member started does not count.
     // Read-only turns cannot submit reviews at all, so this is one with the member's work grant.
-    let reviewing = claim_for_sam(&srv, &neon, "neon-mac", "worktree_edit").await?;
+    let reviewing = claim_for_sam(&srv, &neon, "neon-mac", "worktree_edit", None).await?;
     let (err, body) = call_in_run(
         &srv,
         &neon,
@@ -815,7 +816,7 @@ async fn delegated_work_needs_a_card_even_with_auto_merge_on() -> Result<()> {
     // An approval from the owner's own session does, but a member's turn then pushes the branch.
     let (err, body) = call(&srv, &gem, &gem_sid, "bridge_review_submit", review).await?;
     assert!(!err, "review: {body}");
-    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit").await?;
+    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit", None).await?;
     // The test project has no checkout to push from; the hub records the branch first.
     call_in_run(
         &srv,
@@ -868,10 +869,10 @@ async fn auto_merge_after_reports(
     let (err, body) = call(&srv, &gem, &gem_sid, "bridge_review_submit", review).await?;
     assert!(!err, "review: {body}");
 
-    let run = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit").await?;
+    let branch = Some(FEATURE_BRANCH);
+    let run = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit", branch).await?;
     let mut statuses = Vec::new();
-    let first = workspace(FEATURE_BRANCH, "worktree_edit");
-    for (report, body) in std::iter::once(&("workspace", first)).chain(later) {
+    for (report, body) in later {
         let path = format!("/api/dispatch/runs/{run}/{report}");
         let sent = if *report == "workspace" {
             srv.patch_json(&path, Some(&opus), body.clone()).await?
@@ -880,7 +881,6 @@ async fn auto_merge_after_reports(
         };
         statuses.push(sent.status());
     }
-    assert_eq!(statuses.remove(0), StatusCode::OK);
 
     let (err, body) = call(&srv, &opus, &opus_sid, "bridge_pr_merge", auto_args).await?;
     Ok((statuses, err, body.to_string()))
@@ -977,7 +977,7 @@ async fn a_session_acting_for_a_member_cannot_auto_merge() -> Result<()> {
     assert!(!err, "review: {body}");
 
     // The member's work grant lets the run start; it does not let the run merge.
-    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit").await?;
+    let work = claim_for_sam(&srv, &opus, "opus-mac", "worktree_edit", None).await?;
     let (err, body) = call_in_run(
         &srv,
         &opus,

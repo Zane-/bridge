@@ -177,6 +177,17 @@ impl McpState {
         }
     }
 
+    /// [`McpState::post_as`] for a message that mentions nobody.
+    pub(crate) async fn post_quietly_as(
+        &self,
+        caller: &McpCaller,
+        input: PostMessage,
+    ) -> BridgeResult<Message> {
+        self.store
+            .post_quiet_message(input, caller.dispatched_run_id.as_deref())
+            .await
+    }
+
     /// Overrides the periodic presence heartbeat interval used while `bridge_wait` is parked.
     ///
     /// Durations are clamped to `1ms..=24h` so timer creation and deadline arithmetic never panic.

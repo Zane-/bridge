@@ -35,6 +35,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
+use crate::messages::Mentions;
 use crate::{
     approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, notifications,
@@ -157,6 +158,7 @@ impl SqliteStore {
         &self,
         input: PostMessage,
         session_run_id: Option<String>,
+        mentions: Mentions,
     ) -> BridgeResult<Message> {
         // People post from the app. The dispatcher uses the same route and says so in `source`.
         let input = if input.source == MessageSource::Web {
@@ -165,7 +167,9 @@ impl SqliteStore {
             masked(input)
         };
         let outcome = self
-            .with_conn(move |conn| messages::post_message(conn, input, session_run_id.as_deref()))
+            .with_conn(move |conn| {
+                messages::post_message(conn, input, session_run_id.as_deref(), mentions)
+            })
             .await?;
         if outcome.is_new {
             if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
@@ -764,7 +768,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
-        self.post_and_emit(input, None).await
+        self.post_and_emit(input, None, Mentions::Named).await
     }
 
     async fn post_session_message(
@@ -772,7 +776,17 @@ impl BridgeStore for SqliteStore {
         input: PostMessage,
         run_id: &str,
     ) -> BridgeResult<Message> {
-        self.post_and_emit(input, Some(run_id.to_string())).await
+        self.post_and_emit(input, Some(run_id.to_string()), Mentions::Named)
+            .await
+    }
+
+    async fn post_quiet_message(
+        &self,
+        input: PostMessage,
+        run_id: Option<&str>,
+    ) -> BridgeResult<Message> {
+        self.post_and_emit(input, run_id.map(ToString::to_string), Mentions::Nobody)
+            .await
     }
 
     async fn message_origin(&self, seq: i64) -> BridgeResult<Option<Origin>> {

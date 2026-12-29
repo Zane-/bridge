@@ -1091,6 +1091,10 @@ pub struct DriverCapabilities {
     pub runtime: String,
     /// Whether this runtime supports resuming an existing session ID.
     pub supports_resume: bool,
+    /// Whether resuming a session that no longer exists fails, rather than quietly starting an
+    /// empty one.
+    #[serde(default)]
+    pub resume_needs_session: bool,
     /// Whether the caller may pre-assign a UUID before cold-starting the process.
     pub supports_preassigned_session_id: bool,
     /// Whether the driver enforces read/review/reply isolation via CLI flags.

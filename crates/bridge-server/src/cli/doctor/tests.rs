@@ -1,4 +1,5 @@
-use bridge_core::{CreateGoal, CreateThread, GoalKind, GoalStatus};
+use bridge_core::{CreateGoal, CreateThread, GoalKind, GoalStatus, UsageLimit, now_utc};
+use jiff::ToSpan as _;
 
 use super::testing::{FIXTURES, Night, assert_only_failure, assert_passes_with};
 use super::*;
@@ -255,6 +256,27 @@ async fn a_message_held_for_the_daily_cap_is_not_a_dead_dispatcher() {
         Level::Warn,
         "dispatcher",
         "opus has used all of today's turns",
+    );
+}
+
+#[tokio::test]
+async fn a_message_held_for_a_usage_limit_is_not_a_dead_dispatcher() {
+    let night = Night::ready().await;
+    let limit = UsageLimit {
+        name: "five_hour".to_string(),
+        resets_at: now_utc().checked_add(60.minutes()).unwrap(),
+    };
+    night.hold_turn(&limit).await;
+    assert_passes_with(
+        &night.diagnose_in(30).await,
+        Level::Warn,
+        "dispatcher",
+        "opus has reached its usage limit, which resets at",
+    );
+    assert_only_failure(
+        &night.diagnose_in(70).await,
+        "dispatcher",
+        "not picking up messages",
     );
 }
 

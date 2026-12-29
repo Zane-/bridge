@@ -9,8 +9,8 @@ use bridge_core::{
     AddGoalLink, AgentRole, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateGoal, CreateItem,
     DispatchRunState, GoalKind, GoalLinkKind, GoalStatus, HandoutState, ItemKind, ItemStatus,
     MessageSource, PermissionProfile, PostMessage, Priority, ProjectDispatchSettingsPatch,
-    ReadMessagesFilter, SessionState, TaskSyncConfig, UpdateItem, UpsertProject, WorkItem,
-    WorkQueueHandout, format_timestamp,
+    ReadMessagesFilter, SessionState, TaskSyncConfig, UpdateItem, UpsertProject, UsageLimit,
+    WorkItem, WorkQueueHandout, format_timestamp,
 };
 use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
 use bridge_server::AuthConfig;
@@ -120,37 +120,63 @@ async fn handouts(server: &TestServer) -> Result<Vec<WorkQueueHandout>> {
 
 /// Runs the turn a handout asks for, failing it when there is an `error`.
 async fn turn(server: &TestServer, handout: &WorkQueueHandout, error: Option<&str>) -> Result<()> {
+    let state = if error.is_some() {
+        DispatchRunState::Failed
+    } else {
+        DispatchRunState::Succeeded
+    };
+    end_turn(server, handout, state, error).await
+}
+
+/// Runs the turn for a handout and ends it in `run_state`.
+async fn end_turn(
+    server: &TestServer,
+    handout: &WorkQueueHandout,
+    run_state: DispatchRunState,
+    error: Option<&str>,
+) -> Result<()> {
     let claim = server
         .store
-        .claim_dispatch(ClaimDispatch {
-            agent_id: handout.agent_id.clone(),
-            project_slug: handout.project_slug.clone(),
-            scope_key: format!("item:{}", handout.item_id),
-            reply_channel: format!("item:{}", handout.item_id),
-            runtime: "mock".to_string(),
-            cwd: "/tmp/penny".to_string(),
-            worktree_branch: None,
-            permission_profile: PermissionProfile::WorktreeEdit,
-            preassigned_session_id: None,
-            trigger_seq: handout.message_seq,
-            trigger_source: MessageSource::System,
-            trigger_author_id: "bridge".to_string(),
-            trigger_author_role: Some(AgentRole::Agent),
-            coalesced_seqs: vec![],
-            worker_id: "test".to_string(),
-            force_rotate: false,
-            streams_events: false,
-        })
+        .claim_dispatch(claim_for(handout, handout.message_seq))
         .await?;
+    let run_id = claim.run.context("claimed")?.id;
+    complete(server, run_id, run_state, error).await
+}
+
+/// A claim for the handout's item and agent, by the message `seq`.
+fn claim_for(handout: &WorkQueueHandout, seq: i64) -> ClaimDispatch {
+    ClaimDispatch {
+        agent_id: handout.agent_id.clone(),
+        project_slug: handout.project_slug.clone(),
+        scope_key: format!("item:{}", handout.item_id),
+        reply_channel: format!("item:{}", handout.item_id),
+        runtime: "mock".to_string(),
+        cwd: "/tmp/penny".to_string(),
+        worktree_branch: None,
+        permission_profile: PermissionProfile::WorktreeEdit,
+        preassigned_session_id: None,
+        trigger_seq: seq,
+        trigger_source: MessageSource::System,
+        trigger_author_id: "bridge".to_string(),
+        trigger_author_role: Some(AgentRole::Agent),
+        coalesced_seqs: vec![],
+        worker_id: "test".to_string(),
+        force_rotate: false,
+        streams_events: false,
+    }
+}
+
+async fn complete(
+    server: &TestServer,
+    run_id: String,
+    run_state: DispatchRunState,
+    error: Option<&str>,
+) -> Result<()> {
     server
         .store
         .complete_dispatch_run(CompleteDispatchRun {
-            run_id: claim.run.context("claimed")?.id,
-            run_state: if error.is_some() {
-                DispatchRunState::Failed
-            } else {
-                DispatchRunState::Succeeded
-            },
+            run_id,
+            run_state,
             session_state: SessionState::Idle,
             session_id: None,
             clear_session_id: false,
@@ -596,6 +622,59 @@ async fn an_agent_rate_limited_several_times_gets_work_again_after_an_hour() -> 
     assert_eq!(pass(&server, &config).await?, 0);
     let later = Timestamp::now().checked_add(61.minutes())?;
     assert_eq!(pass_at(&server, &config, later).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_held_until_a_usage_limit_resets_stays_handed_out() -> Result<()> {
+    let server = on_shift().await?;
+    task(&server, "work", Priority::P1).await?;
+    task(&server, "more", Priority::P2).await?;
+    let mut config = config(true, 0);
+    config.agents.truncate(1);
+    config.agents[0].max_concurrent = 1;
+    assert_eq!(pass(&server, &config).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+    let limit = UsageLimit {
+        name: "five_hour".to_string(),
+        resets_at: Timestamp::now().checked_add(120.minutes())?,
+    };
+    end_turn(
+        &server,
+        &first,
+        DispatchRunState::Retired,
+        Some(&limit.to_string()),
+    )
+    .await?;
+
+    let during = Timestamp::now().checked_add(90.minutes())?;
+    assert_eq!(pass_at(&server, &config, during).await?, 0);
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+
+    // Past the reset, a pause or another turn can still be what it waits for.
+    let after = Timestamp::now().checked_add(160.minutes())?;
+    server.store.set_dispatch_paused(true, "zane").await?;
+    pass_at(&server, &config, after).await?;
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    server.store.set_dispatch_paused(false, "zane").await?;
+    let other = server
+        .store
+        .claim_dispatch(ClaimDispatch {
+            scope_key: "channel:general".to_string(),
+            ..claim_for(&first, first.message_seq + 100)
+        })
+        .await?;
+    pass_at(&server, &config, after).await?;
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    let run_id = other.run.context("claimed")?.id;
+    complete(&server, run_id, DispatchRunState::Cancelled, None).await?;
+
+    // The retry never came.
+    let after = Timestamp::now().checked_add(160.minutes())?;
+    pass_at(&server, &config, after).await?;
+    let first = &handouts(&server).await?[0];
+    assert_eq!(first.state, HandoutState::Returned);
+    assert_eq!(first.note.as_deref(), Some("the agent is rate limited"));
     Ok(())
 }
 

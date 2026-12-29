@@ -277,6 +277,7 @@ pub enum AuthorModelPatch {
 /// Partial update patch for [`BridgeStore::update_item`].
 ///
 /// Fields set to `None` are left unchanged.
+#[allow(clippy::struct_excessive_bools)] // Independent patch flags
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateItem {
     /// Updated title.
@@ -315,6 +316,14 @@ pub struct UpdateItem {
     /// Updated PR draft flag.
     #[serde(default)]
     pub is_draft: Option<bool>,
+    /// Whether the PR conflicts with its base branch, as GitHub reports it; never deserialized
+    /// from external API payloads.
+    #[serde(skip)]
+    pub has_conflicts: Option<bool>,
+    /// Whether to wake the PR's author if `has_conflicts` says it now conflicts; never
+    /// deserialized from external API payloads.
+    #[serde(skip)]
+    pub wake_author_on_conflicts: bool,
     /// Updated parent work item ID (strictly 1-level hierarchy). Ignored when `clear_parent == true`.
     #[serde(default)]
     pub parent_id: Option<String>,

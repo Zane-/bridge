@@ -175,6 +175,12 @@ pub(super) struct GhPullRequest {
     pub(super) comments: Vec<GhComment>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) reviews: Vec<GhReview>,
+    /// `MERGEABLE`, `CONFLICTING`, or `UNKNOWN` while GitHub is still working it out.
+    #[serde(default)]
+    pub(super) mergeable: Option<String>,
+    /// Whether the PR comes from a fork.
+    #[serde(default, rename = "isCrossRepository")]
+    pub(super) is_cross_repository: Option<bool>,
     #[serde(default)]
     pub(super) author: Option<GhActor>,
     #[serde(default)]
@@ -184,6 +190,15 @@ pub(super) struct GhPullRequest {
 }
 
 impl GhPullRequest {
+    /// Whether the PR conflicts with its base branch, or `None` if GitHub doesn't say.
+    pub(super) fn has_conflicts(&self) -> Option<bool> {
+        match self.mergeable.as_deref()?.trim() {
+            "CONFLICTING" => Some(true),
+            "MERGEABLE" => Some(false),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_merged(&self) -> bool {
         self.merged_at
             .as_deref()

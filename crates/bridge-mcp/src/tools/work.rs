@@ -472,6 +472,8 @@ pub(crate) async fn handle_item_update(
                 head_sha: args.head_sha,
                 checks_status: args.checks_status,
                 is_draft: None,
+                has_conflicts: None,
+                wake_author_on_conflicts: false,
                 parent_id: args.parent_id,
                 clear_parent: args.clear_parent,
                 blocked_by: args.blocked_by,

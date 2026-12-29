@@ -5,6 +5,9 @@
 //! dependent's claim holder (or its author when unclaimed). It is authored by the reserved
 //! [`SYSTEM_AUTHOR_ID`] with `source = system`, which the dispatcher routes as a read-only turn,
 //! and deduplicated by `wakeup:<dependent>:<blocker>` so re-closing a blocker never double-pings.
+//!
+//! The author of a pull request that starts to conflict with its base branch is pinged the same
+//! way, by [`wake_conflicting_author`].
 
 use bridge_core::{
     AgentRole, BridgeResult, ItemStatus, MessageSource, Origin, PostMessage, SYSTEM_AUTHOR_ID,
@@ -187,4 +190,58 @@ pub(crate) fn wake_dependent(
         unblocked.then_some(dependent),
         outcome.is_new.then_some(outcome),
     ))
+}
+
+/// Tells the author of `item`'s pull request that it now conflicts with its base branch. The caller
+/// checks that it didn't before, so this pings once however many syncs or pushes the conflict
+/// lasts. The reference also names the head, so a conflict that comes and goes without a push
+/// doesn't ping again.
+pub(crate) fn wake_conflicting_author(
+    tx: &Connection,
+    item: &WorkItem,
+) -> BridgeResult<Option<PostedMessageOutcome>> {
+    let Some(pr_number) = item.pr_number else {
+        return Ok(None);
+    };
+    if resolves_blockers(item.status) || item.archived_at.is_some() {
+        return Ok(None);
+    }
+    // Whoever claims a PR may be reviewing it, so the author comes first. A mirrored task's author
+    // is a placeholder until an agent opens a PR for it.
+    let Some(author) = [Some(item.author_id.as_str()), item.assignee_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|a| !a.is_empty() && !a.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID))
+    else {
+        return Ok(None);
+    };
+    let body = format!(
+        "@{author} [Conflicts] PR #{pr_number} {title}\nIt can't merge until its conflicts with the base branch are resolved.\nItem: {id} · Status: {status} · Priority: {priority}\nNext: merge the base branch into the PR's branch, resolve the conflicts and push.",
+        title = defang_mentions(&item.title),
+        id = item.id,
+        status = item.status.as_str(),
+        priority = item.priority.as_str(),
+    );
+    let outcome = insert_caused_message_in_tx(
+        tx,
+        PostMessage {
+            project_slug: item.project_slug.clone(),
+            channel: format!("item:{}", item.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body,
+            mentions: vec![author.to_string()],
+            source: MessageSource::System,
+            external_ref: Some(format!(
+                "{WAKEUP_EXTERNAL_REF_PREFIX}conflicts:{}:{pr_number}:{}",
+                item.id,
+                item.head_sha.as_deref().unwrap_or_default()
+            )),
+        },
+        // The base branch moved, or the PR did on GitHub; no session here caused it.
+        None,
+    )?;
+    Ok(outcome.is_new.then_some(outcome))
 }

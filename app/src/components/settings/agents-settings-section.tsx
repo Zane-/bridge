@@ -18,6 +18,7 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentDispatchSettings, AgentRunStats, DerivedAgentState } from '@/types/bridge';
 
+import { AgentTurnReasons } from './agent-turn-reasons';
 import { SettingsSectionCard } from './settings-primitives';
 
 const DAILY_CAP_OPTIONS: { label: string; value: number }[] = [
@@ -818,6 +819,7 @@ export function AgentsSettingsSection({
                 ) : null}
 
                 <AgentStatsStrip stats={statsByAgentId[agent.agent_id.toLowerCase()]} />
+                <AgentTurnReasons stats={statsByAgentId[agent.agent_id.toLowerCase()]} />
 
                 {findSettings(agent.agent_id) ? (
                   <AgentDispatchControls
@@ -892,6 +894,7 @@ export function AgentsSettingsSection({
                 </View>
 
                 <AgentStatsStrip stats={statsByAgentId[agent.agent_id.toLowerCase()]} />
+                <AgentTurnReasons stats={statsByAgentId[agent.agent_id.toLowerCase()]} />
 
                 {findSettings(agent.agent_id) ? (
                   <AgentDispatchControls

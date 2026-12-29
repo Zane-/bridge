@@ -240,6 +240,12 @@ CREATE TABLE IF NOT EXISTS delegated_branches (
     PRIMARY KEY (project_slug, branch)
 );
 
+CREATE TABLE IF NOT EXISTS delegated_scopes (
+    project_slug TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    PRIMARY KEY (project_slug, scope_key)
+);
+
 CREATE TABLE IF NOT EXISTS delegated_reviews (
     item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
     head_sha TEXT NOT NULL,
@@ -1341,6 +1347,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         (
             "is_draft",
             "ALTER TABLE work_items ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "has_conflicts",
+            "ALTER TABLE work_items ADD COLUMN has_conflicts INTEGER",
         ),
         (
             "milestone_id",

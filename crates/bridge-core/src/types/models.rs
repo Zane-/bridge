@@ -351,6 +351,10 @@ pub struct WorkItem {
     /// Whether an associated GitHub pull request is currently a draft.
     #[serde(default)]
     pub is_draft: bool,
+    /// Whether the associated GitHub pull request conflicts with its base branch: GitHub's last
+    /// definite answer, or `None` if it hasn't given one.
+    #[serde(default)]
+    pub has_conflicts: Option<bool>,
     /// Optional parent work item ID (strictly 1-level hierarchy within the same project).
     #[serde(default)]
     pub parent_id: Option<String>,

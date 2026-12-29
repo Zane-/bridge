@@ -2344,11 +2344,28 @@ async fn execute_single_trigger(
             debug!(run_id = %run.id, error = %err, "failed to record active skills event");
         }
     }
-    let channel_msgs = agent
-        .client
-        .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
-        .await
-        .unwrap_or_else(|_| vec![trigger.message.clone()]);
+    let read = || {
+        agent
+            .client
+            .read_messages(Some(project_slug), Some(&scope.reply_channel), None, 40)
+    };
+    let mut channel_msgs = read().await;
+    if channel_msgs.is_err() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        channel_msgs = read().await;
+    }
+    // Set when the agent is only shown its trigger. Its session must not be resumed then, or the
+    // next turn would take the messages missing from this one for seen.
+    let context_missing = channel_msgs.is_err();
+    let channel_msgs = channel_msgs.unwrap_or_else(|err| {
+        warn!(
+            agent = %agent_id,
+            run_id = %run.id,
+            error = %err,
+            "failed to read the conversation; running the turn on its trigger alone"
+        );
+        vec![trigger.message.clone()]
+    });
 
     let prev_seq = existing_route.map_or(0, |r| r.last_dispatched_seq);
     let (prior_context, new_messages): (Vec<Message>, Vec<Message>) = channel_msgs
@@ -2584,7 +2601,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::Succeeded,
                 session_state: SessionState::Idle,
                 session_id: output.session_id,
-                clear_session_id: false,
+                clear_session_id: context_missing,
                 last_dispatched_seq: Some(highest_seq),
                 human_triggered: trigger.human_triggered,
                 summary: output.summary,

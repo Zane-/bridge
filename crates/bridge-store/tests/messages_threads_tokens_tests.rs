@@ -309,6 +309,39 @@ async fn messages_mention_extraction_and_filtering() {
 }
 
 #[tokio::test]
+async fn a_quiet_post_mentions_nobody() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut input = msg_input(
+        "general",
+        "neon",
+        "@opus thanks, @all this is done",
+        MessageSource::Mcp,
+        Some("ack-1"),
+    );
+    input.mentions = vec!["opus".to_string()];
+    let quiet = store
+        .post_quiet_message(input.clone(), None)
+        .await
+        .expect("quiet post");
+    assert_eq!(quiet.mentions, [] as [String; 0]);
+    assert_eq!(quiet.body, input.body);
+
+    let read = |mention: Option<&str>| {
+        store.read_messages(ReadMessagesFilter {
+            mention: mention.map(ToString::to_string),
+            ..Default::default()
+        })
+    };
+    assert_eq!(read(None).await.expect("read").len(), 1);
+    assert_eq!(read(Some("opus")).await.expect("read").len(), 0);
+
+    // Posting it again under the same reference doesn't add the mentions.
+    let again = store.post_message(input).await.expect("post again");
+    assert_eq!(again.seq, quiet.seq);
+    assert_eq!(again.mentions, [] as [String; 0]);
+}
+
+#[tokio::test]
 async fn forum_threads_crud_ordering_and_filtering() {
     let store = SqliteStore::open_in_memory().expect("open store");
 

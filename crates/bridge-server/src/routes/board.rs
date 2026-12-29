@@ -178,6 +178,9 @@ pub struct PostMessageRequest {
     /// listening on `HubEvent::MessagePosted` so messages are never duplicated.
     #[serde(default)]
     pub mirror_to_discord: Option<bool>,
+    /// `false` posts a message that mentions nobody, so it starts no agent.
+    #[serde(default)]
+    pub wake: Option<bool>,
 }
 
 /// Validates and normalizes a REST message channel name (`general`, `reviews`, `item:<id>`, `thread:<id>`).
@@ -286,20 +289,22 @@ pub async fn post_message(
         None => None,
     };
 
-    let msg = state
-        .store
-        .post_message(PostMessage {
-            project_slug: body.project_slug,
-            channel,
-            author_id,
-            author_display,
-            author_role,
-            body: body.body,
-            mentions: body.mentions,
-            source,
-            external_ref: body.external_ref,
-        })
-        .await?;
+    let post = PostMessage {
+        project_slug: body.project_slug,
+        channel,
+        author_id,
+        author_display,
+        author_role,
+        body: body.body,
+        mentions: body.mentions,
+        source,
+        external_ref: body.external_ref,
+    };
+    let msg = if body.wake.unwrap_or(true) {
+        state.store.post_message(post).await?
+    } else {
+        state.store.post_quiet_message(post, None).await?
+    };
     Ok((StatusCode::CREATED, Json(msg)))
 }
 

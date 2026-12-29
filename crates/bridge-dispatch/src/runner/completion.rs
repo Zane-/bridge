@@ -28,7 +28,15 @@ pub(super) async fn report_completion(
     let mut give_up_at: Option<Instant> = None;
     let mut failed = false;
     loop {
-        let Err(err) = hub.complete_dispatch_run(completion).await else {
+        let report = hub.complete_dispatch_run(completion);
+        let reported = match give_up_at {
+            // A hub that accepts the connection and then hangs must not hold up the shutdown.
+            Some(at) => tokio::time::timeout_at(at, report)
+                .await
+                .unwrap_or_else(|late| Err(late.into())),
+            None => report.await,
+        };
+        let Err(err) = reported else {
             if failed {
                 info!(run_id = %run_id, "reported run completion after retrying");
             }

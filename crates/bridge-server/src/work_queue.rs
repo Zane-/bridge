@@ -166,7 +166,9 @@ async fn unstarted(
     now: Timestamp,
 ) -> BridgeResult<Option<Ending>> {
     let still_held = store.get_item(&handout.item_id).await?.is_some_and(|item| {
-        item.status == ItemStatus::InProgress
+        // A mirrored item stays `ready` while claimed.
+        (item.status == ItemStatus::InProgress
+            || (item.external_readonly && item.status == ItemStatus::Ready))
             && item.pr_number.is_none()
             && item
                 .assignee_id

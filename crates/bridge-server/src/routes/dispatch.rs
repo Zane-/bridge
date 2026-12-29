@@ -90,6 +90,20 @@ fn member_project_settings(
     }
 }
 
+/// The export command and its environment are the admin's alone. The owner's agent and read-only
+/// tokens read the other settings.
+pub(super) fn hide_admin_settings(
+    caller: &McpCaller,
+    mut rows: Vec<ProjectDispatchSettings>,
+) -> Vec<ProjectDispatchSettings> {
+    if !caller.role.is_admin() {
+        for row in &mut rows {
+            row.task_sync = None;
+        }
+    }
+    rows
+}
+
 /// `GET /api/dispatch/status`
 ///
 /// A member sees their own agents only, the settings that apply to them, and their own cursor.
@@ -162,7 +176,7 @@ pub async fn get_dispatch_status(
         "routes": routes,
         "recent_runs": recent_runs,
         "agent_settings": agent_settings,
-        "project_settings": project_settings,
+        "project_settings": hide_admin_settings(&caller, project_settings),
     })))
 }
 
@@ -180,9 +194,11 @@ pub async fn list_project_settings(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
 ) -> ApiResult<Json<Vec<ProjectDispatchSettings>>> {
-    let _caller = extract_caller(caller_ext)?;
-    Ok(Json(state.dispatch_baseline.annotate(
-        state.store.list_project_dispatch_settings().await?,
+    let caller = extract_caller(caller_ext)?;
+    let rows = state.store.list_project_dispatch_settings().await?;
+    Ok(Json(hide_admin_settings(
+        &caller,
+        state.dispatch_baseline.annotate(rows),
     )))
 }
 

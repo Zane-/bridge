@@ -109,11 +109,7 @@ export function TaskSyncCard({
     setCommand(savedCommand);
     setTimeoutText(savedTimeout);
     setFormError(null);
-  }, [projectSlug, savedCommand, savedTimeout]);
-
-  useEffect(() => {
-    setStatus(null);
-  }, [projectSlug]);
+  }, [savedCommand, savedTimeout]);
 
   const refresh = useCallback(async () => {
     try {

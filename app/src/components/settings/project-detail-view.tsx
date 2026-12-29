@@ -973,7 +973,9 @@ export function ProjectDetailView({
 
       {/* Task file sync runs a command on the Hub, so only the admin sees it */}
       {isAdmin ? (
+        // Keyed, so a late answer about the previous project never shows under this one.
         <TaskSyncCard
+          key={project.slug}
           projectSlug={project.slug}
           config={settings?.task_sync ?? null}
           saving={savingPerms}

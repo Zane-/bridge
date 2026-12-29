@@ -21,6 +21,7 @@ use bridge_core::{
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::state::AppState;
@@ -37,11 +38,11 @@ const STDERR_TAIL_BYTES: usize = 2 * 1024;
 /// Grace period for the output to arrive after the command exits.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
-/// Keeps one sync at a time per project, and remembers what the poll last tried.
+/// Keeps one sync at a time per project, and remembers what was last tried.
 #[derive(Debug, Default)]
 pub struct TaskSyncRunner {
     running: Mutex<BTreeSet<String>>,
-    /// The commit and command the poll last ran per project, so a failing export isn't rerun
+    /// The commit and command last run per project, so the poll doesn't rerun a failing export
     /// until one of them changes.
     attempted: Mutex<BTreeMap<String, (String, TaskSyncConfig)>>,
 }
@@ -120,7 +121,7 @@ pub(crate) async fn start_sync(state: &AppState, project_slug: &str) -> BridgeRe
         let slug = running.project_slug.as_str();
         match resolve_tip(&state, slug).await {
             Ok((repo, sha)) => sync_commit(&state, slug, &config, &repo, &sha).await,
-            Err(err) => record_failure(&state, slug, &err).await,
+            Err(err) => tip_failed(&state, slug, &err).await,
         }
         drop(running);
     });
@@ -144,10 +145,7 @@ pub async fn poll_task_syncs(state: &AppState) -> BridgeResult<()> {
         let (repo, sha) = match resolve_tip(state, &slug).await {
             Ok(tip) => tip,
             Err(err) => {
-                record_failure(state, &slug, &err).await;
-                // Such as a failed fetch. Run again once the tip resolves, even if it hasn't
-                // moved, so the error doesn't outlast its cause.
-                state.task_sync.forget(&slug);
+                tip_failed(state, &slug, &err).await;
                 continue;
             }
         };
@@ -160,7 +158,6 @@ pub async fn poll_task_syncs(state: &AppState) -> BridgeResult<()> {
         if synced || lock(&state.task_sync.attempted).get(&slug) == Some(&attempt) {
             continue;
         }
-        lock(&state.task_sync.attempted).insert(slug.clone(), attempt);
         sync_commit(state, &slug, &config, &repo, &sha).await;
     }
     Ok(())
@@ -210,6 +207,14 @@ async fn resolve_tip(state: &AppState, project_slug: &str) -> BridgeResult<(Path
     Ok((repo, sha))
 }
 
+/// Records that the branch's tip couldn't be found, such as after a failed fetch.
+async fn tip_failed(state: &AppState, project_slug: &str, err: &BridgeError) {
+    record_failure(state, project_slug, err).await;
+    // The poll runs again once the tip resolves, even if it hasn't moved, so the error doesn't
+    // outlast its cause.
+    state.task_sync.forget(project_slug);
+}
+
 async fn sync_commit(
     state: &AppState,
     project_slug: &str,
@@ -217,6 +222,9 @@ async fn sync_commit(
     repo: &Path,
     sha: &str,
 ) {
+    // Noted for "Sync now" too, so the poll doesn't run the same failing export again.
+    lock(&state.task_sync.attempted)
+        .insert(project_slug.to_string(), (sha.to_string(), config.clone()));
     match export_and_apply(state, project_slug, config, repo, sha).await {
         Ok(report) => info!(
             project = %project_slug,
@@ -322,22 +330,33 @@ async fn capture<R: AsyncRead + Unpin>(mut pipe: R, cap: usize, tail: bool) -> C
     loop {
         match pipe.read(&mut chunk).await {
             Ok(0) => return out,
-            Ok(n) => {
+            Ok(n) if tail => {
                 out.bytes.extend_from_slice(&chunk[..n]);
                 if out.bytes.len() > cap {
                     out.overflowed = true;
-                    if tail {
-                        out.bytes.drain(..out.bytes.len() - cap);
-                    } else {
-                        out.bytes.truncate(cap);
-                    }
+                    out.bytes.drain(..out.bytes.len() - cap);
                 }
+            }
+            // The rest is still read, so the command isn't left blocked on a full pipe.
+            Ok(n) => {
+                let room = cap - out.bytes.len();
+                out.overflowed |= n > room;
+                out.bytes.extend_from_slice(&chunk[..n.min(room)]);
             }
             Err(_) => {
                 out.overflowed = true;
                 return out;
             }
         }
+    }
+}
+
+/// A pipe reader that stops when the run ends, however it ends.
+struct Reader(JoinHandle<Capture>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -370,8 +389,8 @@ async fn run_export(dir: &Path, suite: &VerifySuite, cap: usize) -> BridgeResult
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(failed("the command has no output pipes".to_string()));
     };
-    let stdout = tokio::spawn(capture(stdout, cap, false));
-    let stderr = tokio::spawn(capture(stderr, STDERR_TAIL_BYTES, true));
+    let mut stdout = Reader(tokio::spawn(capture(stdout, cap, false)));
+    let mut stderr = Reader(tokio::spawn(capture(stderr, STDERR_TAIL_BYTES, true)));
 
     let timeout = Duration::from_secs(suite.effective_timeout_secs());
     let waited = tokio::time::timeout(timeout, child.wait()).await;
@@ -387,13 +406,13 @@ async fn run_export(dir: &Path, suite: &VerifySuite, cap: usize) -> BridgeResult
     };
     let status = status.map_err(|err| failed(format!("failed waiting for the command: {err}")))?;
     if !status.success() {
-        let tail = match tokio::time::timeout(DRAIN_GRACE, stderr).await {
+        let tail = match tokio::time::timeout(DRAIN_GRACE, &mut stderr.0).await {
             Ok(Ok(stderr)) => String::from_utf8_lossy(&stderr.bytes).trim().to_string(),
             _ => String::new(),
         };
         return Err(failed(format!("the command failed ({status}): {tail}")));
     }
-    let Ok(Ok(output)) = tokio::time::timeout(DRAIN_GRACE, stdout).await else {
+    let Ok(Ok(output)) = tokio::time::timeout(DRAIN_GRACE, &mut stdout.0).await else {
         return Err(failed("the output did not finish".to_string()));
     };
     if output.overflowed {
@@ -419,8 +438,9 @@ mod tests {
         .as_suite()
     }
 
+    /// Runs `script` with room to spare, so a loaded machine doesn't time it out.
     async fn run(script: &str, cap: usize) -> BridgeResult<String> {
-        run_export(&std::env::temp_dir(), &suite(script, 1), cap).await
+        run_export(&std::env::temp_dir(), &suite(script, 60), cap).await
     }
 
     #[tokio::test]
@@ -445,7 +465,9 @@ mod tests {
             .expect_err("non-zero exit");
         assert!(failed.to_string().contains("broken"), "{failed}");
 
-        let slow = run("sleep 30", 1024).await.expect_err("timeout");
+        let slow = run_export(&std::env::temp_dir(), &suite("sleep 30", 1), 1024)
+            .await
+            .expect_err("timeout");
         assert!(slow.to_string().contains("timed out after 1s"), "{slow}");
     }
 }

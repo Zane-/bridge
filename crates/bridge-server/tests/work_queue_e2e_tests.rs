@@ -383,19 +383,18 @@ async fn the_handout_message_starts_an_edit_turn_and_cannot_ping_others() -> Res
     Ok(())
 }
 
-#[tokio::test]
-async fn a_mirrored_task_goes_out_only_while_its_project_is_synced() -> Result<()> {
-    let server = on_shift().await?;
-    let mirrored = server
+/// A ready task mirrored from a task file.
+async fn mirrored_task(server: &TestServer) -> Result<WorkItem> {
+    Ok(server
         .store
         .create_item(CreateItem {
             external_readonly: true,
             ..new_task("from a task file", Priority::P1)
         })
-        .await?;
+        .await?)
+}
 
-    assert_eq!(pass(&server, &config(true, 0)).await?, 0);
-
+async fn turn_sync_on(server: &TestServer) -> Result<()> {
     let sync = TaskSyncConfig {
         command: vec!["export".to_string()],
         timeout_secs: None,
@@ -412,11 +411,24 @@ async fn a_mirrored_task_goes_out_only_while_its_project_is_synced() -> Result<(
             "zane",
         )
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mirrored_task_goes_out_only_while_its_project_is_synced() -> Result<()> {
+    let server = on_shift().await?;
+    let mirrored = mirrored_task(&server).await?;
+
+    assert_eq!(pass(&server, &config(true, 0)).await?, 0);
+
+    turn_sync_on(&server).await?;
     assert_eq!(pass(&server, &config(true, 0)).await?, 1);
-    assert_eq!(
-        item(&server, &mirrored.id).await?.status,
-        ItemStatus::InProgress
-    );
+    // Claimed, with the status left to the task file, and not taken for abandoned.
+    assert_eq!(pass(&server, &config(true, 0)).await?, 0);
+    let held = item(&server, &mirrored.id).await?;
+    assert_eq!(held.status, ItemStatus::Ready);
+    assert!(held.assignee_id.is_some());
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
     let message = server
         .store
         .read_messages(ReadMessagesFilter {
@@ -431,6 +443,23 @@ async fn a_mirrored_task_goes_out_only_while_its_project_is_synced() -> Result<(
         "{}",
         message.body
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mirrored_task_is_free_again_after_a_failed_turn() -> Result<()> {
+    let server = on_shift().await?;
+    turn_sync_on(&server).await?;
+    let mirrored = mirrored_task(&server).await?;
+
+    assert_eq!(pass(&server, &config(true, 0)).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+    turn(&server, &first, Some("boom")).await?;
+    pass(&server, &config(true, 0)).await?;
+
+    let released = item(&server, &mirrored.id).await?;
+    assert_eq!(released.status, ItemStatus::Ready);
+    assert_eq!(released.assignee_id, None);
     Ok(())
 }
 

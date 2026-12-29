@@ -226,6 +226,20 @@ async fn only_the_admin_can_set_read_or_start_a_sync() -> Result<()> {
 
     hub.configure().await?;
     assert_eq!(hub.status().await?["configured"], true);
+    // The owner's other tokens read the project's settings, but not the command or its env.
+    let (_, viewer) = hub.server.mint_token("viewer", AgentRole::ReadOnly).await?;
+    for (token, sees_it) in [(&hub.admin, true), (&agent, false), (&viewer, false)] {
+        for (path, pointer) in [
+            ("/api/dispatch/projects", "/0"),
+            ("/api/dispatch/status", "/project_settings/0"),
+            ("/api/bootstrap", "/dispatch/project_settings/0"),
+        ] {
+            let body = hub.server.get_json(path, Some(token)).await?;
+            let settings = body.pointer(pointer).context("project settings")?;
+            assert_eq!(settings["project_slug"], "penny", "{path}");
+            assert_eq!(!settings["task_sync"].is_null(), sees_it, "{path}: {body}");
+        }
+    }
     assert_eq!(
         hub.server
             .patch_status(SETTINGS, Some(&hub.admin), json!({ "task_sync": null }))
@@ -302,6 +316,34 @@ async fn the_poll_follows_the_default_branch_and_failures_change_nothing() -> Re
     assert_eq!(status["state"]["commit"], fixed.as_str(), "{status}");
     assert_eq!(status["state"]["last_error"], Value::Null);
     assert_eq!(hub.item("P1.1").await?.status, ItemStatus::Ready);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_now_and_the_poll_share_what_was_tried() -> Result<()> {
+    let hub = Hub::new().await?;
+    let tip = hub
+        .repo
+        .commit(&[("items.json", &tasks(&[("P1.1", "ready")]))])?;
+    hub.configure().await?;
+    poll_task_syncs(&hub.server.state).await?;
+
+    // The tip can't be found for a moment: the poll clears the error without a new commit.
+    git(&hub.repo.0, &["branch", "--move", "main", "away"])?;
+    let status = hub.sync_now().await?;
+    assert!(status["state"]["last_error"].is_string(), "{status}");
+    git(&hub.repo.0, &["branch", "--move", "away", "main"])?;
+    poll_task_syncs(&hub.server.state).await?;
+    let state = hub.status().await?["state"].clone();
+    assert_eq!(state["last_error"], Value::Null, "{state}");
+    assert_eq!(state["commit"], tip.as_str());
+
+    // An export "Sync now" saw fail isn't run a second time by the poll.
+    hub.repo.commit(&[("broken", "")])?;
+    let failed = hub.sync_now().await?["state"].clone();
+    assert!(failed["last_error"].is_string(), "{failed}");
+    poll_task_syncs(&hub.server.state).await?;
+    assert_eq!(hub.status().await?["state"], failed);
     Ok(())
 }
 

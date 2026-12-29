@@ -239,7 +239,11 @@ pub(crate) fn hand_out(
         return Ok(None);
     }
 
-    item.status = ItemStatus::InProgress;
+    // A mirrored item's status is the task file's, as for a claim. The lease alone holds it, so
+    // releasing it or letting it run out leaves the task free again.
+    if !item.external_readonly {
+        item.status = ItemStatus::InProgress;
+    }
     item.assignee_id = Some(agent.clone());
     item.claimed_at = Some(now_str.clone());
     item.lease_expires_at = Some(rfc3339_after_secs_from(now, input.lease_secs)?);
@@ -340,9 +344,11 @@ pub(crate) fn close_handout(
         let changed = tx
             .execute(
                 "UPDATE work_items
-                 SET status = 'ready', assignee_id = NULL, claimed_at = NULL,
-                     lease_expires_at = NULL, lease_note = NULL, updated_at = ?1
-                 WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE AND status = 'in_progress'
+                 SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
+                     assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+                     lease_note = NULL, updated_at = ?1
+                 WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE
+                   AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
                    AND pr_number IS NULL
                    AND NOT EXISTS (SELECT 1 FROM pr_task_refs WHERE item_id = ?2)
                    AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?2

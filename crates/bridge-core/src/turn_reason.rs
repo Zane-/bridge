@@ -24,6 +24,8 @@ pub enum TurnReason {
     PrUpdated,
     /// A review asked for changes.
     ChangesRequested,
+    /// The agent's pull request started to conflict with its base branch.
+    Conflicts,
     /// A verification run failed.
     VerificationFailed,
     /// Every required verification passed.
@@ -65,8 +67,13 @@ impl TurnReason {
             };
         }
         let reference = trigger.external_ref.unwrap_or_default().trim_start();
-        if reference.starts_with(WAKEUP_EXTERNAL_REF_PREFIX) {
-            return Self::Unblocked;
+        // `wakeup:conflicts:<item id>:…`, or `wakeup:<dependent id>:<blocker id>`.
+        if let Some(rest) = reference.strip_prefix(WAKEUP_EXTERNAL_REF_PREFIX) {
+            return if rest.starts_with("conflicts:") {
+                Self::Conflicts
+            } else {
+                Self::Unblocked
+            };
         }
         if reference.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX) {
             return Self::WorkQueue;
@@ -137,6 +144,7 @@ mod tests {
             ("autopilot-health:rule-1:sched:9", TurnReason::Schedule),
             ("autopilot-work:rule-1:manual:sam:9", TurnReason::Person),
             ("wakeup:item-2:item-1", TurnReason::Unblocked),
+            ("wakeup:conflicts:item-1:7:abc", TurnReason::Conflicts),
             ("work-queue:h", TurnReason::WorkQueue),
             ("goal-checkin:g:round-2", TurnReason::GoalCheckin),
             ("autopilot:rule-1:something-new:x", TurnReason::OtherHub),

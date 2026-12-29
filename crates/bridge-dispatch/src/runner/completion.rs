@@ -1,10 +1,11 @@
-//! Reporting how a turn ended.
+//! Reporting that a turn starts, and how it ended.
 
 use std::time::Duration;
 
-use bridge_core::CompleteDispatchRun;
-use tokio::sync::watch;
+use bridge_core::{CompleteDispatchRun, RunEventInput};
 use tracing::{info, warn};
+
+use super::{CapHold, Stop};
 
 use crate::hub_client::{HubClient, is_refusal};
 
@@ -15,26 +16,100 @@ const LONGEST_DELAY: Duration = Duration::from_secs(30);
 /// gone by then, and the next start frees the route.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
+/// How long a `--once` pass keeps trying, so that it ends even if the hub is gone.
+const PASS_GRACE: Duration = Duration::from_secs(60);
+
+/// Resolves once a dispatcher that is ending has given the hub long enough to answer.
+async fn out_of_time(hold: &CapHold) {
+    let mut draining = hold.draining.clone();
+    if draining.wait_for(|draining| *draining).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    let grace = if *hold.stopping.borrow() == Stop::No {
+        PASS_GRACE
+    } else {
+        SHUTDOWN_GRACE
+    };
+    tokio::time::sleep(grace).await;
+}
+
+/// Whether an agent may start on its run.
+pub(super) enum Start {
+    Recorded,
+    /// Something else ended the run or took it over.
+    RunEnded,
+    Refused(anyhow::Error),
+    /// The dispatcher is ending and the hub has not answered.
+    OutOfTime,
+}
+
+/// Tells the hub that a run is `running`, for as long as it takes the hub to answer.
+pub(super) async fn record_start(
+    hub: &HubClient,
+    run_id: &str,
+    worker_id: &str,
+    running: &[RunEventInput],
+    hold: &CapHold,
+) -> Start {
+    let keep_trying = async {
+        let mut delay = FIRST_DELAY;
+        loop {
+            let Err(err) = start(hub, run_id, worker_id, running).await else {
+                return Start::Recorded;
+            };
+            if is_refusal(&err) {
+                return Start::Refused(err);
+            }
+            if err.is::<NotOurs>() {
+                return Start::RunEnded;
+            }
+            warn!(run_id = %run_id, error = %err, "failed to mark run running; retrying");
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(LONGEST_DELAY);
+        }
+    };
+    tokio::select! {
+        started = keep_trying => started,
+        () = out_of_time(hold) => Start::OutOfTime,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the run ended or belongs to another dispatcher")]
+struct NotOurs;
+
+async fn start(
+    hub: &HubClient,
+    run_id: &str,
+    worker_id: &str,
+    running: &[RunEventInput],
+) -> anyhow::Result<()> {
+    let run = hub.get_run(run_id).await?;
+    if run.state.is_terminal() || run.worker_id != worker_id {
+        return Err(NotOurs.into());
+    }
+    let Err(err) = hub.append_run_events(run_id, running).await else {
+        return Ok(());
+    };
+    // It may have ended in between, which the hub answers with a refusal.
+    if is_refusal(&err) && hub.get_run(run_id).await?.state.is_terminal() {
+        return Err(NotOurs.into());
+    }
+    Err(err)
+}
+
 /// Tells the hub how a turn ended, for as long as it takes the hub to answer. Until it does, the
 /// route stays `working` and refuses every later message.
 pub(super) async fn report_completion(
     hub: &HubClient,
     completion: &CompleteDispatchRun,
     worker_id: &str,
-    mut draining: watch::Receiver<bool>,
+    hold: &CapHold,
 ) {
-    let run_id = &completion.run_id;
-    // A hub that accepts the connection and then hangs must not hold up a shutdown either.
-    let out_of_time = async {
-        if draining.wait_for(|draining| *draining).await.is_err() {
-            std::future::pending::<()>().await;
-        }
-        tokio::time::sleep(SHUTDOWN_GRACE).await;
-    };
     tokio::select! {
         () = keep_reporting(hub, completion, worker_id) => {}
-        () = out_of_time => {
-            warn!(run_id = %run_id, "shutting down without reporting run completion");
+        () = out_of_time(hold) => {
+            warn!(run_id = %completion.run_id, "shutting down without reporting run completion");
         }
     }
 }

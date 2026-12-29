@@ -46,7 +46,7 @@ mod completion;
 mod retry;
 mod shutdown;
 
-use completion::report_completion;
+use completion::{Start, record_start, report_completion};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, stop_signal};
 pub(crate) use shutdown::{Stop, reached};
@@ -502,6 +502,9 @@ const WORKTREE_PRUNE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 
 /// Minimum idle age an ephemeral worktree must have before automatic pruning removes it.
 const WORKTREE_PRUNE_MIN_IDLE_AGE: Duration = Duration::from_hours(6);
+
+/// The error on a run that a stopping dispatcher cut off.
+const CUT_OFF: &str = "cut off by a dispatcher restart";
 
 /// How often a turn held on the daily cap checks whether it may run.
 const DEFAULT_CAPPED_RETRY: Duration = Duration::from_secs(30);
@@ -2228,8 +2231,47 @@ async fn execute_single_trigger(
             reason: run_reason,
         },
     }];
-    if let Err(err) = agent.client.append_run_events(&run.id, &running).await {
-        debug!(run_id = %run.id, error = %err, "failed to mark run running");
+    // The agent starts only once the hub knows that it is running.
+    let not_started = |run_state, session_state, error: String| CompleteDispatchRun {
+        run_id: run.id.clone(),
+        run_state,
+        session_state,
+        session_id: None,
+        // A session that was only assigned has nothing to resume.
+        clear_session_id: needs_fresh_session,
+        last_dispatched_seq: None,
+        human_triggered: trigger.human_triggered,
+        summary: None,
+        error: Some(error),
+        expected_agent_id: None,
+        worktree_branch: worktree_branch.clone(),
+        usage: None,
+    };
+    match record_start(&agent.client, &run.id, worker_id, &running, hold).await {
+        Start::Recorded => {}
+        Start::RunEnded => {
+            info!(run_id = %run.id, "run was ended before its agent started; not starting it");
+            return TriggerOutcome::Done;
+        }
+        Start::Refused(err) => {
+            warn!(run_id = %run.id, error = %err, "hub refused to mark run running; not starting its agent");
+            let failed = not_started(
+                DispatchRunState::Failed,
+                SessionState::Failed,
+                format!("the hub did not let the run start: {err}"),
+            );
+            report_completion(&agent.client, &failed, worker_id, hold).await;
+            return TriggerOutcome::Done;
+        }
+        Start::OutOfTime => {
+            let cut_off = not_started(
+                DispatchRunState::Retired,
+                SessionState::Idle,
+                CUT_OFF.to_string(),
+            );
+            report_completion(&agent.client, &cut_off, worker_id, hold).await;
+            return TriggerOutcome::Interrupted;
+        }
     }
 
     // 6. Gather bounded context, select trusted project skills for this turn's phase, and build
@@ -2436,6 +2478,7 @@ async fn execute_single_trigger(
                 || (timed_out && streamed_lines > 0 && !turn_req.session_id.trim().is_empty()));
         if !turn_req.resume_existing {
             changed_session = true;
+            lost_session = false;
             if caps.supports_preassigned_session_id {
                 turn_req.session_id = Uuid::new_v4().to_string();
             }
@@ -2468,7 +2511,7 @@ async fn execute_single_trigger(
                 last_dispatched_seq: None,
                 human_triggered: trigger.human_triggered,
                 summary: None,
-                error: Some("cut off by a dispatcher restart".to_string()),
+                error: Some(CUT_OFF.to_string()),
                 expected_agent_id: None,
                 worktree_branch: worktree_branch.clone(),
                 usage: None,
@@ -2533,7 +2576,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::TimedOut,
                 session_state: SessionState::Failed,
                 session_id: None,
-                clear_session_id: !resume_existing || lost_session,
+                clear_session_id: !resume_existing || changed_session || lost_session,
                 last_dispatched_seq: None,
                 human_triggered: trigger.human_triggered,
                 summary: None,
@@ -2550,7 +2593,7 @@ async fn execute_single_trigger(
                 run_state: DispatchRunState::Failed,
                 session_state: SessionState::Failed,
                 session_id: None,
-                clear_session_id: !resume_existing || lost_session,
+                clear_session_id: !resume_existing || changed_session || lost_session,
                 last_dispatched_seq: None,
                 human_triggered: trigger.human_triggered,
                 summary: None,
@@ -2562,7 +2605,7 @@ async fn execute_single_trigger(
         }
     };
 
-    report_completion(&agent.client, &completion, worker_id, hold.draining.clone()).await;
+    report_completion(&agent.client, &completion, worker_id, hold).await;
     if interrupted {
         TriggerOutcome::Interrupted
     } else {
@@ -2579,8 +2622,9 @@ struct Attempt {
     cancelled_by: Option<CancelCause>,
 }
 
-/// Runs the driver once, streaming its events and honoring cancels. `permit` is given back when the attempt ends, so a turn waiting to be retried keeps
-/// its scope but not a slot other scopes could use.
+/// Runs the driver once, streaming its events and honoring cancels. `permit` is given back when
+/// the attempt ends, so a turn waiting to be retried keeps its scope but not a slot other scopes
+/// could use.
 async fn run_attempt(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,

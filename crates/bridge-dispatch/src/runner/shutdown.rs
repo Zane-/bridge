@@ -18,6 +18,11 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(9);
 /// How long the last cursor update may take.
 const CURSOR_GRACE: Duration = Duration::from_secs(2);
 
+/// How often a start tries to look up what the last stop cut off. Without it, a message the agent
+/// had acknowledged would be taken for handled.
+const LOOKUP_TRIES: u32 = 3;
+const LOOKUP_DELAY: Duration = Duration::from_secs(1);
+
 /// How far a shutdown has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Stop {
@@ -137,18 +142,24 @@ impl DispatcherRunner {
                 .retire_stale_runs(None, Some(agent_id))
                 .await
                 .unwrap_or_else(warn_failed);
-            match agent
-                .client
-                .list_runs(agent_id, DispatchRunState::Retired)
-                .await
-            {
-                Ok(runs) => interrupted.extend(
-                    runs.into_iter()
-                        .map(|run| (run.agent_id.to_ascii_lowercase(), run.trigger_seq)),
-                ),
-                Err(err) => {
-                    warn!(agent = %agent_id, error = %err, "could not look up turns a restart cut off");
+            for tries_left in (0..LOOKUP_TRIES).rev() {
+                match agent
+                    .client
+                    .list_runs(agent_id, DispatchRunState::Retired)
+                    .await
+                {
+                    Ok(runs) => {
+                        interrupted.extend(
+                            runs.into_iter()
+                                .map(|run| (run.agent_id.to_ascii_lowercase(), run.trigger_seq)),
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(agent = %agent_id, tries_left, error = %err, "could not look up turns a restart cut off");
+                    }
                 }
+                tokio::time::sleep(LOOKUP_DELAY).await;
             }
         }
         *self.interrupted_turns() = interrupted;

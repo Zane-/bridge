@@ -1240,15 +1240,17 @@ fn may_requeue(
     if !earlier.interrupted || overtaken(conn, &earlier.route_id, &earlier.run_id)? {
         return Ok(false);
     }
-    // A post in a channel that another of the agent's runs was replying in belongs to that run.
+    // A post elsewhere belongs to another of the agent's runs if that one was replying there. In
+    // this run's own channel nothing tells them apart, so it counts.
     let posted: bool = conn
         .query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM messages m
                  WHERE m.seq > ?2 AND LOWER(m.author_id) = LOWER(?1) AND m.created_at >= ?3
                    AND NOT EXISTS(
-                       SELECT 1 FROM dispatch_runs d
-                       WHERE LOWER(d.agent_id) = LOWER(?1) AND d.id != ?4
+                       SELECT 1 FROM dispatch_runs own, dispatch_runs d
+                       WHERE own.id = ?4 AND d.id != ?4 AND LOWER(d.agent_id) = LOWER(?1)
+                         AND (own.project_slug != m.project_slug OR own.reply_channel != m.channel)
                          AND d.project_slug = m.project_slug AND d.reply_channel = m.channel
                          AND d.started_at <= m.created_at
                          AND (d.finished_at IS NULL OR d.finished_at >= m.created_at)

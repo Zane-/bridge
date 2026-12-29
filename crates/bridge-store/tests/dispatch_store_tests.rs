@@ -610,4 +610,29 @@ async fn a_cut_off_turn_that_posted_is_not_claimed_again() {
         .await
         .expect("claim");
     assert!(quiet.claimed, "that post was the other turn's");
+
+    // Two reviews reply in one channel, so either could have posted.
+    let review = |seq: i64| {
+        let mut claim = sample_claim("opus-mac", &format!("pr:{seq}"), seq, "w1");
+        claim.reply_channel = "reviews".to_string();
+        claim
+    };
+    for seq in [3, 4] {
+        assert!(
+            store
+                .claim_dispatch(review(seq))
+                .await
+                .expect("claim")
+                .claimed
+        );
+    }
+    store.post_message(post("reviews")).await.expect("post");
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire");
+    for seq in [3, 4] {
+        let again = store.claim_dispatch(review(seq)).await.expect("claim");
+        assert_eq!(again.reason.as_deref(), Some("already_claimed"), "{seq}");
+    }
 }

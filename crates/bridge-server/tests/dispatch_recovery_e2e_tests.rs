@@ -21,6 +21,7 @@ use bridge_dispatch::{
     ProjectDispatchConfig, RunOptions,
 };
 use bridge_server::AuthConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -271,6 +272,8 @@ mv "args-$n.tmp" "args-$n"
 struct Link {
     url: String,
     cut: watch::Sender<bool>,
+    /// Requests whose first line contains this are dropped.
+    blocked: watch::Sender<Option<&'static str>>,
 }
 
 impl Link {
@@ -278,24 +281,39 @@ impl Link {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let (cut, cut_rx) = watch::channel(false);
+        let (blocked, blocked_rx) = watch::channel(None::<&'static str>);
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
                 let mut cut = cut_rx.clone();
+                let blocked = blocked_rx.clone();
                 if *cut.borrow() {
                     continue;
                 }
                 tokio::spawn(async move {
                     let mut upstream = TcpStream::connect(hub).await?;
-                    tokio::select! {
-                        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
-                            res.map(|_| ())
+                    let (mut from_client, mut to_client) = client.split();
+                    let (mut from_hub, mut to_hub) = upstream.split();
+                    let requests = async {
+                        let mut buf = vec![0; 64 * 1024];
+                        loop {
+                            let n = from_client.read(&mut buf).await?;
+                            let line = buf[..n].split(|b| *b == b'\r').next().unwrap();
+                            let line = String::from_utf8_lossy(line);
+                            if n == 0 || blocked.borrow().is_some_and(|b| line.contains(b)) {
+                                return std::io::Result::Ok(());
+                            }
+                            to_hub.write_all(&buf[..n]).await?;
                         }
+                    };
+                    tokio::select! {
+                        res = requests => res,
+                        res = tokio::io::copy(&mut from_hub, &mut to_client) => res.map(|_| ()),
                         _ = cut.wait_for(|cut| *cut) => Ok(()),
                     }
                 });
             }
         });
-        Ok(Self { url, cut })
+        Ok(Self { url, cut, blocked })
     }
 
     fn cut(&self, cut: bool) {
@@ -698,5 +716,40 @@ async fn a_turn_another_dispatcher_took_over_stops_without_touching_its_run() ->
     second.stop().await?;
     assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_starts_only_once_the_hub_has_recorded_its_run_as_running() -> Result<()> {
+    for retired_meanwhile in [false, true] {
+        let rig = Rig::new(&[SUCCEED]).await?;
+        rig.ask().await?;
+        let mut config = rig.config();
+        let link = Link::open(rig.server.addr).await?;
+        config.hub_url = link.url.clone();
+        link.blocked.send_replace(Some("/events "));
+        let live = Rig::start(rig.runner(config)?);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(rig.runs().await?[0].state, DispatchRunState::Claimed);
+        assert_eq!(rig.calls().len(), 0);
+
+        if retired_meanwhile {
+            rig.server
+                .store
+                .retire_stale_dispatch_runs(None, None)
+                .await?;
+        }
+        link.blocked.send_replace(None);
+        let (state, calls) = if retired_meanwhile {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            (DispatchRunState::Retired, 0)
+        } else {
+            (DispatchRunState::Succeeded, 1)
+        };
+        let runs = rig.ended(1).await?;
+        live.stop().await?;
+        assert_eq!(runs[0].state, state);
+        assert_eq!(rig.calls().len(), calls);
+    }
     Ok(())
 }

@@ -461,6 +461,48 @@ async fn a_turn_that_opened_a_thread_before_it_failed_is_not_retried() -> Result
 }
 
 #[tokio::test]
+async fn an_opening_post_the_hub_adds_is_not_taken_for_the_agents_reply() -> Result<()> {
+    let rig = Rig::new(&[CRASH_AFTER_POST, SUCCEED]).await?;
+    rig.server
+        .mint_token("sonnet-mac", AgentRole::Agent)
+        .await?;
+    let thread = rig
+        .server
+        .store
+        .create_thread(CreateThread {
+            project_slug: "penny".to_string(),
+            title: "Findings".to_string(),
+            body: "Here they are.".to_string(),
+            category: None,
+            author_id: AGENT.to_string(),
+            author_model: None,
+            tags: vec![],
+            pinned: false,
+        })
+        .await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    reqwest::Client::new()
+        .post(format!(
+            "{}/api/threads/{}/send-to",
+            rig.server.base_url, thread.id
+        ))
+        .bearer_auth(&rig.admin_token)
+        .json(&serde_json::json!({ "targets": ["sonnet-mac"] }))
+        .send()
+        .await?
+        .error_for_status()?;
+    std::fs::write(rig.dir.join("posted"), "")?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_retry_waits_out_a_pause_and_a_hub_outage() -> Result<()> {
     let rig = Rig::new(&[CRASH, SUCCEED]).await?;
     rig.ask().await?;
@@ -827,6 +869,28 @@ async fn an_agent_does_not_start_on_a_run_the_hub_refuses_or_an_operator_cancell
         assert_eq!(rig.calls().len(), 0);
         assert_ne!(rig.route().await?.state, SessionState::Working);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hub_that_is_still_starting_does_not_lose_a_cut_off_turn() -> Result<()> {
+    let rig = Rig::new(&[HANG, SUCCEED]).await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    live.stop().await?;
+
+    let mut config = rig.config();
+    let link = Link::open(rig.server.addr).await?;
+    config.hub_url = link.url.clone();
+    link.blocked.send_replace(Some(("GET /api/dispatch", "")));
+    let live = Rig::start_from(rig.runner(config)?, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    link.blocked.send_replace(None);
+    rig.called(2).await?;
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     Ok(())
 }
 

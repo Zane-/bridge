@@ -1,4 +1,5 @@
 use bridge_core::{CreateGoal, CreateThread, GoalKind, GoalStatus, UsageLimit, now_utc};
+use jiff::ToSpan as _;
 
 use super::testing::{FIXTURES, Night, assert_only_failure, assert_passes_with};
 use super::*;

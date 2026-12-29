@@ -4,12 +4,12 @@ use std::io::ErrorKind;
 use std::time::Duration;
 
 use anyhow::Result;
-use bridge_core::{DispatchRun, Message, RunEventData, RunEventInput, SENDTO_EXTERNAL_REF_PREFIX};
+use bridge_core::{DispatchRun, RunEventData, RunEventInput};
 use tracing::{info, warn};
 
 use super::{
-    AgentRuntimeHandle, BOUNCE_CAP_REF, CapHold, DynamicPermit, PendingTrigger,
-    effective_agent_config,
+    AgentRuntimeHandle, CapHold, DynamicPermit, PendingTrigger, effective_agent_config,
+    is_automatic,
 };
 use crate::driver::DriverError;
 use crate::hub_client::{HubClient, is_refusal};
@@ -221,13 +221,6 @@ pub(super) async fn posted_since(
     run: &DispatchRun,
 ) -> Result<bool> {
     const PAGE: usize = 100;
-    // The hub writes a send-to's opening post under the thread author's name, and the dispatcher
-    // its own notes under the agent's.
-    let from_agent = |m: &Message| {
-        !m.external_ref.as_deref().is_some_and(|r| {
-            r.starts_with(SENDTO_EXTERNAL_REF_PREFIX) || r.starts_with(BOUNCE_CAP_REF)
-        })
-    };
     let ours = |author: &str, at: &str| {
         author.eq_ignore_ascii_case(agent_id) && at >= run.started_at.as_str()
     };
@@ -236,7 +229,7 @@ pub(super) async fn posted_since(
         let page = hub.read_messages(None, None, Some(since), PAGE).await?;
         if page
             .iter()
-            .any(|m| ours(&m.author_id, &m.created_at) && from_agent(m))
+            .any(|m| ours(&m.author_id, &m.created_at) && !is_automatic(m))
         {
             return Ok(true);
         }

@@ -260,7 +260,10 @@ impl DiscordBridge {
                 Ok(Some(id))
             }
             HubEvent::ThreadUpdated(thread) => {
-                if thread.reply_count != 0 || self.is_thread_mirrored(&thread.id) {
+                if thread.reply_count != 0
+                    || thread.archived_at.is_some()
+                    || self.is_thread_mirrored(&thread.id)
+                {
                     return Ok(None);
                 }
                 let Some(target) = self
@@ -285,6 +288,7 @@ impl DiscordBridge {
                 Ok(Some(id))
             }
             HubEvent::MessageUpdated(_)
+            | HubEvent::ThreadDeleted { .. }
             | HubEvent::ItemUpdated(_)
             | HubEvent::LockChanged { .. }
             | HubEvent::AgentUpdated(_)

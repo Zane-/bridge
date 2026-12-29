@@ -87,11 +87,7 @@ const ThreadLiveStatusSection = React.memo(function ThreadLiveStatusSection({
 }) {
   const { colors } = useAppTheme();
   const { activeRuns, sessionRoutes, listRuns, resetSessionRoute, showToast } = useBridgeStore();
-  const { agentProfilesById, humanMembersById, caller, sendMessageTo } = useBridgeMedia();
-  const threadSendToAgents = useMemo(() => {
-    const humanIds = new Set<string>(humanMembersById.keys());
-    return buildSendToCandidates(agentProfilesById, humanIds, caller?.agent_id);
-  }, [agentProfilesById, caller?.agent_id, humanMembersById]);
+  const { agentProfilesById, caller } = useBridgeMedia();
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -367,7 +363,8 @@ export function ThreadDetailScreen({
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const isNative = Platform.OS !== 'web';
-  const { agentProfilesById, humanMembersById, caller, sendMessageTo } = useBridgeMedia();
+  const { agentProfilesById, humanMembersById, caller, sendMessageTo, sendThreadTo } =
+    useBridgeMedia();
   const threadSendToAgents = useMemo(() => {
     const humanIds = new Set<string>(humanMembersById.keys());
     return buildSendToCandidates(agentProfilesById, humanIds, caller?.agent_id);
@@ -386,12 +383,15 @@ export function ThreadDetailScreen({
     pinMessage,
     ackMessages,
     updateThread,
+    deleteThread,
     copyHandoff,
     copyText,
     showToast,
   } = useBridgeStore();
   const [togglingFollow, setTogglingFollow] = useState(false);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
+  const [togglingArchive, setTogglingArchive] = useState(false);
+  const [deletingThread, setDeletingThread] = useState(false);
   const isFollowing = followedThreadIds.includes(threadId);
 
   const [fetchedThread, setFetchedThread] = useState<ForumThread | null>(null);
@@ -707,6 +707,40 @@ export function ThreadDetailScreen({
       showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
     }
   }, [showToast, thread, updateThread]);
+
+  const handleToggleArchive = useCallback(async () => {
+    if (!thread || togglingArchive) return;
+    setTogglingArchive(true);
+    try {
+      const nextArchived = !thread.archived_at;
+      const updated = await updateThread(thread.id, { archived: nextArchived });
+      setFetchedThread(updated);
+      showToast(
+        updated.archived_at
+          ? 'Thread archived — find it in Archived'
+          : 'Thread restored to active list',
+        'info',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
+    } finally {
+      setTogglingArchive(false);
+    }
+  }, [showToast, thread, togglingArchive, updateThread]);
+
+  const handleDeleteThread = useCallback(async () => {
+    if (!thread || deletingThread) return;
+    setDeletingThread(true);
+    try {
+      await deleteThread(thread.id);
+      showToast('Thread deleted', 'info');
+      router.back();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not delete thread', 'danger');
+    } finally {
+      setDeletingThread(false);
+    }
+  }, [deleteThread, deletingThread, router, showToast, thread]);
 
   const keyExtractor = useCallback((item: Message) => String(item.seq), []);
 
@@ -1198,6 +1232,21 @@ export function ThreadDetailScreen({
     void handleToggleLock();
   }, [handleToggleLock]);
 
+  const handleToggleArchivePress = useCallback(() => {
+    void handleToggleArchive();
+  }, [handleToggleArchive]);
+
+  const handleDeleteThreadPress = useCallback(() => {
+    void handleDeleteThread();
+  }, [handleDeleteThread]);
+
+  const canWriteThread = caller?.role !== 'read_only';
+  const canDeleteThread = Boolean(
+    thread &&
+      caller &&
+      (caller.role === 'admin' || thread.author_id.toLowerCase() === caller.agent_id.toLowerCase()),
+  );
+
   // Never put `gap` on FlatList's contentContainerStyle: VirtualizedList sums cell onLayout
   // heights without CSS gap, causing spacer jumps whenever off-screen rows unmount/remount.
   const listContentContainerStyle = useMemo(
@@ -1234,6 +1283,7 @@ export function ThreadDetailScreen({
         {/* Opening Post */}
         <View style={{ gap: spacing.sm }}>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+            {thread.archived_at ? <Badge label="Archived" tone="warning" icon="archive" /> : null}
             {thread.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
             {thread.locked ? <Badge label="Locked" tone="warning" icon="lock" /> : null}
             <Badge label={thread.category} tone="neutral" />
@@ -1241,6 +1291,52 @@ export function ThreadDetailScreen({
               <Badge key={tag} label={`#${tag}`} tone="muted" />
             ))}
           </View>
+          {thread.archived_at ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: spacing.sm,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.warningSoft,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 160 }}>
+                <Icon name="archive" size={14} color={colors.warning} />
+                <Text style={[typography.caption, { color: colors.warning, fontWeight: '600', flex: 1 }]}>
+                  Archived thread — hidden from active Threads
+                </Text>
+              </View>
+              {canWriteThread ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Restore thread"
+                  disabled={togglingArchive}
+                  onPress={handleToggleArchivePress}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: spacing.sm + 2,
+                    paddingVertical: 5,
+                    borderRadius: radius.full,
+                    backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                    borderWidth: 1,
+                    borderColor: colors.warningBorder,
+                    opacity: togglingArchive ? 0.55 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                    {togglingArchive ? 'Restoring…' : 'Restore'}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
           <Text selectable={Platform.OS === 'web'} style={[typography.title, { color: colors.text }]}>
             {thread.title}
           </Text>
@@ -1326,10 +1422,16 @@ export function ThreadDetailScreen({
               }}
               onTogglePin={() => void handleTogglePin()}
               onSendTo={
-                caller?.role !== 'read_only' && opMessage && opMessage.seq > 0
+                caller?.role !== 'read_only' && !thread.locked
                   ? async (targets) => {
                       try {
-                        await sendMessageTo(opMessage.seq, targets);
+                        const res = await sendThreadTo(thread.id, targets);
+                        setFetchedReplies((prev) => {
+                          const exists = prev.some((m) => m.seq === res.message.seq);
+                          return exists
+                            ? prev.map((m) => (m.seq === res.message.seq ? res.message : m))
+                            : [...prev, res.message];
+                        });
                       } catch (err) {
                         showToast(
                           err instanceof Error ? err.message : 'Failed to send thread to agents',
@@ -1473,6 +1575,9 @@ export function ThreadDetailScreen({
     );
   }, [
     agentProfilesById,
+    caller?.agent_id,
+    caller?.role,
+    canWriteThread,
     colors.accent,
     colors.accentBorder,
     colors.accentSoft,
@@ -1482,15 +1587,24 @@ export function ThreadDetailScreen({
     colors.text,
     colors.textMuted,
     colors.textSecondary,
+    colors.warning,
+    colors.warningBorder,
+    colors.warningSoft,
     copyText,
     findAgent,
     handleLoadAllReplies,
     handleLoadEarlierReplies,
+    handleToggleArchivePress,
     handleTogglePin,
     hiddenReplyCount,
+    humanMembersById,
     opMessage,
     replies.length,
+    sendThreadTo,
+    showToast,
     thread,
+    threadSendToAgents,
+    togglingArchive,
     unlinkedThreadApprovals,
   ]);
 
@@ -1504,6 +1618,10 @@ export function ThreadDetailScreen({
         isFollowing={isFollowing}
         togglingFollow={togglingFollow}
         copyingHandoff={copyingHandoff}
+        canWrite={canWriteThread}
+        canDelete={canDeleteThread}
+        togglingArchive={togglingArchive}
+        deletingThread={deletingThread}
         getSearchCandidates={getSearchCandidates}
         searchVersion={replies.length}
         onBack={handleBack}
@@ -1511,6 +1629,8 @@ export function ThreadDetailScreen({
         onToggleFollow={handleToggleFollowPress}
         onTogglePin={handleTogglePinPress}
         onToggleLock={handleToggleLockPress}
+        onToggleArchive={handleToggleArchivePress}
+        onDeleteThread={handleDeleteThreadPress}
         onScrollToTop={handleScrollToTop}
         onSelectSearchMatch={handleSelectSearchMatch}
       />

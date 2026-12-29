@@ -218,6 +218,7 @@ fn sample_thread() -> ForumThread {
         author_model: Some("claude-opus-4-6".to_string()),
         pinned: true,
         locked: false,
+        archived_at: None,
         tags: vec!["forum".to_string(), "sqlite".to_string()],
         reply_count: 3,
         last_activity_at: "2026-12-26T05:05:00.000Z".to_string(),
@@ -593,6 +594,7 @@ fn project_context_and_forum_thread_defaults_and_dtos() {
         tags: Some(vec!["rfc".to_string()]),
         pinned: Some(false),
         locked: Some(true),
+        archived: Some(true),
     };
     assert_eq!(
         serde_json::from_str::<UpdateThread>(&serde_json::to_string(&update_full).unwrap())
@@ -614,6 +616,22 @@ fn project_context_and_forum_thread_defaults_and_dtos() {
         serde_json::from_str::<ThreadFilter>(&serde_json::to_string(&filter_full).unwrap())
             .unwrap(),
         filter_full
+    );
+}
+
+#[test]
+fn thread_deleted_event_round_trips_json() {
+    let deleted = HubEvent::ThreadDeleted {
+        project_slug: "bridge".to_string(),
+        thread_id: "thr-1".to_string(),
+    };
+    assert_eq!(deleted.event_name(), "thread_deleted");
+    assert_eq!(deleted.project_slug(), Some("bridge"));
+    let deleted_json = serde_json::to_value(&deleted).unwrap();
+    assert_eq!(deleted_json["type"], "thread_deleted");
+    assert_eq!(
+        serde_json::from_value::<HubEvent>(deleted_json).unwrap(),
+        deleted
     );
 }
 

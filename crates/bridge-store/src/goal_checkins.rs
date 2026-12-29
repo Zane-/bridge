@@ -390,6 +390,7 @@ pub(crate) fn ensure_goal_thread(
         author_model: req.author_model.clone(),
         pinned: req.pinned,
         locked: false,
+        archived_at: None,
         tags,
         reply_count: 0,
         last_activity_at: now.clone(),

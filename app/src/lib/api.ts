@@ -474,11 +474,26 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     updateThread: (
       id: string,
-      patch: { title?: string; body?: string; category?: string; pinned?: boolean; locked?: boolean },
+      patch: {
+        title?: string;
+        body?: string;
+        category?: string;
+        pinned?: boolean;
+        locked?: boolean;
+        archived?: boolean;
+      },
     ) => request<ForumThread>('PATCH', `/api/threads/${encodeURIComponent(id)}`, patch),
+
+    deleteThread: (id: string) =>
+      request<void>('DELETE', `/api/threads/${encodeURIComponent(id)}`),
 
     setThreadFollow: (id: string, following: boolean) =>
       request<ThreadFollow>('POST', `/api/threads/${encodeURIComponent(id)}/follow`, { following }),
+
+    sendThreadTo: (id: string, targets: string[]) =>
+      request<SendMessageToResponse>('POST', `/api/threads/${encodeURIComponent(id)}/send-to`, {
+        targets,
+      }),
 
     listApprovals: (params?: {
       project?: string;

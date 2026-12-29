@@ -240,6 +240,9 @@ pub struct ForumThread {
     /// Whether the thread is locked against new replies.
     #[serde(default)]
     pub locked: bool,
+    /// RFC 3339 UTC timestamp when the thread was soft-archived, or `None` when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     /// Categorization and search tags.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -633,6 +636,13 @@ pub enum HubEvent {
     AgentUpdated(AgentPresence),
     /// A project forum thread was created, edited, or updated with new activity.
     ThreadUpdated(ForumThread),
+    /// A project forum thread was permanently deleted.
+    ThreadDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted thread ID.
+        thread_id: String,
+    },
     /// An agent or human started, refreshed, or cleared a typing indicator in a channel or thread.
     TypingUpdated {
         /// Owning project slug.
@@ -730,6 +740,7 @@ impl HubEvent {
             Self::LockChanged { .. } => "lock_changed",
             Self::AgentUpdated(_) => "agent_updated",
             Self::ThreadUpdated(_) => "thread_updated",
+            Self::ThreadDeleted { .. } => "thread_deleted",
             Self::TypingUpdated { .. } => "typing_updated",
             Self::SessionUpdated(_) => "session_updated",
             Self::ApprovalUpdated(_) => "approval_updated",
@@ -756,6 +767,7 @@ impl HubEvent {
             Self::ItemUpdated(item) => Some(item.project_slug.as_str()),
             Self::ThreadUpdated(thread) => Some(thread.project_slug.as_str()),
             Self::LockChanged { project_slug, .. }
+            | Self::ThreadDeleted { project_slug, .. }
             | Self::TypingUpdated { project_slug, .. }
             | Self::RunEvent { project_slug, .. }
             | Self::MilestoneDeleted { project_slug, .. }

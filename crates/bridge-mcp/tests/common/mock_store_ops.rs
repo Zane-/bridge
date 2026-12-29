@@ -620,6 +620,7 @@ impl MockStore {
             author_model: req.author_model,
             pinned: req.pinned,
             locked: false,
+            archived_at: None,
             tags: req.tags,
             reply_count: 0,
             last_activity_at: now.clone(),

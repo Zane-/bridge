@@ -670,3 +670,115 @@ async fn typing_indicators_set_list_autoclear_and_expire() {
         }) if agent_id == "opus-mac"
     ));
 }
+
+#[tokio::test]
+async fn forum_thread_archive_restore_and_permanent_delete() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut rx = store.subscribe();
+
+    let thread = store
+        .create_thread(CreateThread {
+            project_slug: "bridge".to_string(),
+            title: "Archive and delete lifecycle".to_string(),
+            body: "Opening post".to_string(),
+            category: Some("general".to_string()),
+            author_id: "alice".to_string(),
+            author_model: None,
+            tags: vec!["cleanup".to_string()],
+            pinned: false,
+        })
+        .await
+        .expect("create thread");
+    assert!(thread.archived_at.is_none());
+    let _ = rx.try_recv();
+
+    store
+        .post_message(msg_input(
+            &thread_channel(&thread.id),
+            "bob",
+            "reply to clean up",
+            MessageSource::Web,
+            None,
+        ))
+        .await
+        .expect("post reply");
+    store
+        .set_thread_follow(&thread.id, "bob", true)
+        .await
+        .expect("follow thread");
+    while rx.try_recv().is_ok() {}
+
+    // Soft-archive records archived_at and emits ThreadUpdated.
+    let archived = store
+        .update_thread(
+            &thread.id,
+            UpdateThread {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("archive thread");
+    assert!(archived.archived_at.is_some());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::ThreadUpdated(t)) if t.id == thread.id && t.archived_at.is_some()
+    ));
+
+    // Restoring clears archived_at.
+    let restored = store
+        .update_thread(
+            &thread.id,
+            UpdateThread {
+                archived: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("restore thread");
+    assert!(restored.archived_at.is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::ThreadUpdated(t)) if t.id == thread.id && t.archived_at.is_none()
+    ));
+
+    // Permanent delete removes thread, its replies, and its followers, and emits ThreadDeleted.
+    store
+        .delete_thread(&thread.id)
+        .await
+        .expect("delete thread");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HubEvent::ThreadDeleted {
+            ref project_slug,
+            ref thread_id,
+        }) if project_slug == "bridge" && thread_id == &thread.id
+    ));
+    assert!(matches!(
+        store.get_thread(&thread.id).await,
+        Err(BridgeError::NotFound(_))
+    ));
+    assert_eq!(
+        store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(thread_channel(&thread.id)),
+                ..Default::default()
+            })
+            .await
+            .expect("read replies")
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .list_thread_followers(&thread.id)
+            .await
+            .expect("followers"),
+        Vec::<String>::new()
+    );
+    assert!(matches!(
+        store.delete_thread(&thread.id).await,
+        Err(BridgeError::NotFound(_))
+    ));
+}

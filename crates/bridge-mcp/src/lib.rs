@@ -14,13 +14,13 @@ pub use hooks::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
     NoopBridgeHooks, PullRequestDiff, PullRequestState,
 };
-pub use member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_member};
+pub use member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_held_turn, authorize_member};
 pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
     MCP_SESSION_HEADER, SERVER_NAME, SERVER_VERSION, ToolCallResult, ToolDefinition,
 };
 pub use reach::ProjectReach;
-pub use server::mcp_router;
+pub use server::{apply_dispatched_headers, mcp_router};
 pub use state::{McpCaller, McpState};
 pub use stdio::{run_stdio_bridge, run_stdio_bridge_with_io};
 pub use tools::{

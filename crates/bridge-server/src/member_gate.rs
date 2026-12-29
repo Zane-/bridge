@@ -1,17 +1,21 @@
-//! The one place a member's REST request is checked against [`crate::access::ROUTE_ACCESS`].
+//! The one place a member's REST request, or a dispatched turn the hub owner didn't start, is
+//! checked against [`crate::access::ROUTE_ACCESS`].
 //!
 //! It runs inside auth middleware, before any handler. MCP tool calls are checked at tool
 //! dispatch instead, against `bridge_mcp::access::TOOL_ACCESS`.
 
+use std::sync::Arc;
+
+use axum::Json;
 use axum::RequestExt;
 use axum::body::{Body, to_bytes};
 use axum::extract::{MatchedPath, Query, RawPathParams, Request};
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bridge_core::access::MemberAccess;
 use bridge_core::{BridgeError, BridgeStore};
-use bridge_mcp::{ITEM_GITHUB_FIELDS, McpCaller, MemberScope, authorize_member};
-use serde_json::Value;
+use bridge_mcp::{ITEM_GITHUB_FIELDS, McpCaller, authorize_held_turn, authorize_member};
+use serde_json::{Value, json};
 
 use crate::access::route_access;
 use crate::error::ApiError;
@@ -24,29 +28,44 @@ fn refuse(err: BridgeError) -> Response {
     ApiError(err).into_response()
 }
 
-/// Returns the request, with its body intact, if the member may make it.
-pub(crate) async fn authorize_request(
-    store: &dyn BridgeStore,
-    caller: &McpCaller,
-    scope: &MemberScope,
+fn refuse_held(err: BridgeError) -> Response {
+    match err {
+        BridgeError::Forbidden => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "the hub owner did not start this turn, so it reaches only its own project, or none when the hub can't tell which run it is",
+                "code": "forbidden",
+            })),
+        )
+            .into_response(),
+        other => refuse(other),
+    }
+}
+
+/// Dispatcher mutations that span all projects and cannot be scoped to a single held run.
+fn is_global_dispatch_mutation(method: &Method, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (
+            &Method::POST,
+            "/api/dispatch/cursor" | "/api/dispatch/runs/retire-stale"
+        )
+    )
+}
+
+/// Extracts `(path, query, body)` fields from `req` without losing the body bytes.
+async fn extract_request_fields(
+    method: &Method,
+    path: &str,
     mut req: Request,
-) -> Result<Request, Response> {
-    let method = req.method().clone();
-    let Some(matched) = req.extensions().get::<MatchedPath>() else {
-        return Err(refuse(BridgeError::Forbidden));
-    };
-    let path = matched.as_str().to_string();
-
-    // Tool calls are checked one by one, and the `GET /mcp` stream filters its own events.
-    if path == "/mcp" {
-        return Ok(req);
-    }
-
-    let access = route_access(&method, &path);
-    if access == MemberAccess::OwnerOnly {
-        return Err(refuse(BridgeError::Forbidden));
-    }
-
+) -> Result<
+    (
+        axum::http::request::Parts,
+        axum::body::Bytes,
+        Vec<(String, Value)>,
+    ),
+    Response,
+> {
     let params = req
         .extract_parts::<RawPathParams>()
         .await
@@ -66,8 +85,9 @@ pub(crate) async fn authorize_request(
     let Query(query) = Query::<Vec<(String, String)>>::try_from_uri(req.uri())
         .map_err(IntoResponse::into_response)?;
     // POST, PATCH and PUT handlers read the body, the others read the query. A value sent in the
-    // half a handler ignores could name a project it never sees, so a member may not send one.
-    let reads_body = matches!(method, Method::POST | Method::PATCH | Method::PUT);
+    // half a handler ignores could name a project it never sees, so restricted callers may not send
+    // one.
+    let reads_body = matches!(*method, Method::POST | Method::PATCH | Method::PUT);
     if reads_body && !query.is_empty() {
         return Err(refuse(BridgeError::InvalidInput(
             "this request takes no query string".into(),
@@ -104,23 +124,94 @@ pub(crate) async fn authorize_request(
         };
         fields.extend(map);
     }
+    Ok((parts, bytes, fields))
+}
 
-    let is_profile_update = matches!(
-        (&method, path.as_str()),
-        (&Method::PATCH, "/api/me/profile")
-    );
-    if is_profile_update {
-        // Human profile display names never touch the agent roster or mention routing.
-        fields.retain(|(key, _)| key != "display_name");
+/// Returns the request, with its body intact, if the caller may make it.
+///
+/// For a dispatched session serving a turn the hub owner didn't start, also narrows
+/// `caller.held_to` to that turn's project(s) so downstream list and stream handlers stay inside
+/// them.
+pub(crate) async fn authorize_request(
+    store: &dyn BridgeStore,
+    caller: &mut McpCaller,
+    req: Request,
+) -> Result<Request, Response> {
+    let method = req.method().clone();
+    let Some(matched) = req.extensions().get::<MatchedPath>() else {
+        return Err(refuse(BridgeError::Forbidden));
+    };
+    let path = matched.as_str().to_string();
+
+    // Tool calls are checked one by one, and the `GET /mcp` stream filters its own events.
+    if path == "/mcp" {
+        return Ok(req);
     }
-    let writes_item = matches!(
-        (&method, path.as_str()),
-        (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}")
-    );
-    let locked = if writes_item { ITEM_GITHUB_FIELDS } else { &[] };
-    authorize_member(store, &caller.agent_id, scope, access, &fields, locked)
+
+    let access = route_access(&method, &path);
+    if caller.member.is_some() && access == MemberAccess::OwnerOnly {
+        return Err(refuse(BridgeError::Forbidden));
+    }
+
+    let held_projects = if caller.dispatched {
+        store
+            .session_projects(caller.session())
+            .await
+            .map_err(refuse)?
+    } else {
+        None
+    };
+
+    if caller.member.is_none() && held_projects.is_none() {
+        return Ok(req);
+    }
+
+    if held_projects.is_some()
+        && (access == MemberAccess::OwnerOnly || is_global_dispatch_mutation(&method, &path))
+    {
+        return Err(refuse_held(BridgeError::Forbidden));
+    }
+
+    let (parts, bytes, fields) = extract_request_fields(&method, &path, req).await?;
+
+    if let Some(scope) = caller.member.as_deref() {
+        let is_profile_update = matches!(
+            (&method, path.as_str()),
+            (&Method::PATCH, "/api/me/profile")
+        );
+        let member_fields: Vec<(String, Value)> = if is_profile_update {
+            // Human profile display names never touch the agent roster or mention routing.
+            fields
+                .iter()
+                .filter(|(key, _)| key != "display_name")
+                .cloned()
+                .collect()
+        } else {
+            fields.clone()
+        };
+        let writes_item = matches!(
+            (&method, path.as_str()),
+            (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}")
+        );
+        let locked = if writes_item { ITEM_GITHUB_FIELDS } else { &[] };
+        authorize_member(
+            store,
+            &caller.agent_id,
+            scope,
+            access,
+            &member_fields,
+            locked,
+        )
         .await
         .map_err(refuse)?;
+    }
+
+    if let Some(projects) = held_projects {
+        authorize_held_turn(store, &projects, access, &fields)
+            .await
+            .map_err(refuse_held)?;
+        caller.held_to = Some(Arc::new(projects));
+    }
 
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }

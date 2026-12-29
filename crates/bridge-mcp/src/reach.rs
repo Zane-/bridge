@@ -392,6 +392,55 @@ pub async fn member_receives(
     }
 }
 
+/// Whether `handle` belongs to `self_member_id`, an active hub-owner admin token, or an active
+/// collaborator who shares at least one project inside `reach`.
+///
+/// # Errors
+/// Returns a store error.
+pub async fn reach_sees_handle(
+    store: &dyn BridgeStore,
+    reach: &ProjectReach,
+    self_member_id: Option<&str>,
+    handle: &str,
+) -> BridgeResult<bool> {
+    if reach.is_all() {
+        return Ok(true);
+    }
+    let target = handle.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let tokens = store.list_tokens().await?;
+    let mut visible_member_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(member_id) = self_member_id {
+        visible_member_ids.insert(member_id.to_string());
+    }
+    let memberships = store.list_project_memberships(None, None).await?;
+    for m in memberships {
+        if reach.includes(&m.project_slug) {
+            visible_member_ids.insert(m.member_id);
+        }
+    }
+    let members = store.list_members().await?;
+    for tok in tokens.iter().filter(|t| t.revoked_at.is_none()) {
+        if tok.agent_id.trim().to_ascii_lowercase() != target {
+            continue;
+        }
+        if tok.member_id.is_none() && tok.role == bridge_core::AgentRole::Admin {
+            return Ok(true);
+        }
+        if let Some(ref mid) = tok.member_id
+            && visible_member_ids.contains(mid)
+            && members
+                .iter()
+                .any(|m| m.id == *mid && m.revoked_at.is_none())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl MemberScope {
     /// Whether a live stream may send this member `event`.
     ///
@@ -428,37 +477,12 @@ impl MemberScope {
     /// # Errors
     /// Returns a store error.
     pub async fn sees_handle(&self, store: &dyn BridgeStore, handle: &str) -> BridgeResult<bool> {
-        let target = handle.trim().to_ascii_lowercase();
-        if target.is_empty() {
-            return Ok(false);
-        }
-        let tokens = store.list_tokens().await?;
-        let mut visible_member_ids: BTreeSet<String> = BTreeSet::new();
-        visible_member_ids.insert(self.member_id.clone());
-        let memberships = store.list_project_memberships(None, None).await?;
-        let reach = self.reach(MemberRole::Viewer);
-        for m in memberships {
-            if reach.includes(&m.project_slug) {
-                visible_member_ids.insert(m.member_id);
-            }
-        }
-        let members = store.list_members().await?;
-        for tok in tokens.iter().filter(|t| t.revoked_at.is_none()) {
-            if tok.agent_id.trim().to_ascii_lowercase() != target {
-                continue;
-            }
-            if tok.member_id.is_none() && tok.role == bridge_core::AgentRole::Admin {
-                return Ok(true);
-            }
-            if let Some(ref mid) = tok.member_id
-                && visible_member_ids.contains(mid)
-                && members
-                    .iter()
-                    .any(|m| m.id == *mid && m.revoked_at.is_none())
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        reach_sees_handle(
+            store,
+            &self.reach(MemberRole::Viewer),
+            Some(&self.member_id),
+            handle,
+        )
+        .await
     }
 }

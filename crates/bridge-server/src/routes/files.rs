@@ -53,7 +53,7 @@ async fn list_project_files(
             kind: params.kind,
             limit: params.limit,
             offset: params.offset,
-            same_project_only: caller.member.is_some(),
+            same_project_only: caller.member.is_some() || caller.held_to.is_some(),
             archived: params.archived,
         })
         .await?;

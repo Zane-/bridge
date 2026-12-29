@@ -260,12 +260,15 @@ async fn visible_member_ids(
     state: &AppState,
     caller: &McpCaller,
 ) -> ApiResult<Option<BTreeSet<String>>> {
-    let Some(scope) = caller.member.as_deref() else {
-        return Ok(None);
-    };
     let reach = caller.reach(MemberRole::Viewer);
+    if reach.is_all() {
+        return Ok(None);
+    }
     let memberships = state.store.list_project_memberships(None, None).await?;
-    let mut visible = BTreeSet::from([scope.member_id.clone()]);
+    let mut visible = BTreeSet::new();
+    if let Some(scope) = caller.member.as_deref() {
+        visible.insert(scope.member_id.clone());
+    }
     for m in memberships {
         if reach.includes(&m.project_slug) {
             visible.insert(m.member_id);

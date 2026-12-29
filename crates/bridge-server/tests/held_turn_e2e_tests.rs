@@ -428,3 +428,408 @@ async fn a_dispatched_sessions_event_stream_stays_silent() -> Result<()> {
     assert!(sent.is_err(), "{sent:?}");
     Ok(())
 }
+
+/// Sends a REST request as a dispatched session, naming its run if it has one.
+async fn rest_dispatched(
+    hub: &Hub,
+    method: reqwest::Method,
+    path: &str,
+    (run_id, profile): (Option<&str>, &str),
+    body: Option<Value>,
+) -> Result<(StatusCode, String)> {
+    let mut request = hub
+        .srv
+        .client
+        .request(method, hub.srv.url(path))
+        .bearer_auth(&hub.opus)
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .header(DISPATCHED_PROFILE_HEADER, profile);
+    if let Some(run_id) = run_id {
+        request = request.header(DISPATCHED_RUN_HEADER, run_id);
+    }
+    if let Some(json_body) = body {
+        request = request.json(&json_body);
+    }
+    let resp = request.send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    Ok((status, text))
+}
+
+async fn seed_secret_context(hub: &Hub) -> Result<i64> {
+    let secret_msg = hub
+        .srv
+        .store
+        .post_message(PostMessage {
+            project_slug: "secret".to_string(),
+            channel: "general".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "hidden secret note".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    let eve = hub.srv.store.create_member("Eve").await?;
+    hub.srv
+        .store
+        .set_project_membership(&eve.id, "secret", MemberRole::Viewer)
+        .await?;
+    hub.srv
+        .store
+        .create_member_token(
+            &eve.id,
+            CreateToken {
+                name: "Eve".to_string(),
+                agent_id: "eve".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+    let png = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    let sam_id = hub
+        .srv
+        .store
+        .list_members()
+        .await?
+        .into_iter()
+        .find(|m| m.display_name == "Sam")
+        .context("sam member")?
+        .id;
+    hub.srv
+        .store
+        .upsert_user_profile(
+            "sam",
+            Some(&sam_id),
+            bridge_core::UpsertUserProfile {
+                display_name: None,
+                avatar: Some(Some(png.clone())),
+            },
+        )
+        .await?;
+    hub.srv
+        .store
+        .upsert_user_profile(
+            "eve",
+            Some(&eve.id),
+            bridge_core::UpsertUserProfile {
+                display_name: None,
+                avatar: Some(Some(png)),
+            },
+        )
+        .await?;
+    let _w_penny = hub
+        .srv
+        .store
+        .register_waiter("other-agent", Some("penny"), Some("general"));
+    let _w_secret = hub
+        .srv
+        .store
+        .register_waiter("other-agent", Some("secret"), Some("general"));
+    let _w_global = hub.srv.store.register_waiter("other-agent", None, None);
+    Ok(secret_msg.seq)
+}
+
+fn rest_denied_calls(hub: &Hub, secret_seq: i64) -> Vec<(reqwest::Method, String, Option<Value>)> {
+    use reqwest::Method;
+    let item = &hub.secret_item;
+    let thread = &hub.secret_thread;
+    let mut calls: Vec<_> = [
+        "/api/projects/secret".into(),
+        format!("/api/items/{item}"),
+        "/api/items?project=secret".into(),
+        "/api/messages?project=secret".into(),
+        format!("/api/messages?channel=item:{item}"),
+        format!("/api/threads/{thread}"),
+        format!("/api/handoff?item_id={item}"),
+        "/api/approvals?project=secret".into(),
+        "/api/locks?project=secret".into(),
+        "/api/search?project=secret&q=hidden".into(),
+        "/api/projects/secret/files".into(),
+        "/api/projects/secret/skills".into(),
+        "/api/channels?project=secret".into(),
+        "/api/events?project=secret".into(),
+        // OwnerOnly routes stay closed even when an ignored or path project names `penny`.
+        "/api/projects/penny/invites".into(),
+        "/api/dispatch/routes?project=penny".into(),
+        "/api/members?project_slug=penny".into(),
+    ]
+    .into_iter()
+    .map(|path| (Method::GET, path, None))
+    .collect();
+    calls.extend([
+        (Method::DELETE, format!("/api/items/{item}?project_slug=penny"), None),
+        (Method::PATCH, format!("/api/items/{item}"), Some(json!({ "title": "tampered" }))),
+        (Method::POST, format!("/api/items/{item}/claim"), Some(json!({}))),
+        (Method::POST, "/api/messages".into(), Some(json!({ "project_slug": "secret", "channel": "general", "body": "out" }))),
+        (Method::POST, "/api/messages".into(), Some(json!({ "project_slug": "penny", "channel": format!("item:{item}"), "body": "out" }))),
+        (Method::POST, "/api/messages".into(), Some(json!({ "project_slug": "penny", "channel": "general", "body": "out", "external_ref": "wakeup:1" }))),
+        (Method::POST, "/api/items".into(), Some(json!({ "project_slug": "penny", "title": "child", "kind": "task", "parent_id": item }))),
+        (Method::POST, "/api/messages/ack".into(), Some(json!({ "seqs": [secret_seq] }))),
+        (Method::POST, "/api/runs/missing/cancel".into(), Some(json!({ "project_slug": "penny" }))),
+        (Method::POST, "/api/dispatch/cursor".into(), Some(json!({ "cursor_seq": 999 }))),
+        (Method::POST, "/api/dispatch/runs/retire-stale".into(), Some(json!({}))),
+    ]);
+    calls
+}
+
+async fn assert_rest_lists_and_profiles_scoped(
+    hub: &Hub,
+    session: (Option<&str>, &str),
+) -> Result<()> {
+    for path in [
+        "/api/projects",
+        "/api/items",
+        "/api/review-queue",
+        "/api/messages",
+        "/api/threads",
+        "/api/locks",
+        "/api/approvals",
+        "/api/bootstrap",
+        "/api/runs",
+    ] {
+        let (status, text) =
+            rest_dispatched(hub, reqwest::Method::GET, path, session, None).await?;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        assert!(
+            !text.contains("\"secret\"") && !text.contains("hidden"),
+            "{path}: {text}"
+        );
+    }
+
+    let (status, text) = rest_dispatched(
+        hub,
+        reqwest::Method::GET,
+        "/api/search?q=hidden",
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let search: Value = serde_json::from_str(&text)?;
+    assert_eq!(search["hits"], json!([]), "{search}");
+
+    let (status, text) = rest_dispatched(
+        hub,
+        reqwest::Method::GET,
+        "/api/dispatch/waiters",
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let waiters: Vec<Value> = serde_json::from_str(&text)?;
+    assert_eq!(waiters.len(), 1, "{waiters:?}");
+    assert_eq!(waiters[0]["project_slug"], "penny", "{waiters:?}");
+
+    let (status, text) = rest_dispatched(
+        hub,
+        reqwest::Method::GET,
+        "/api/dispatch/status",
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let ds: Value = serde_json::from_str(&text)?;
+    assert!(!text.contains("\"secret\""), "{text}");
+    assert_eq!(ds["teammates"], json!([]), "{ds}");
+    assert_eq!(ds["agent_settings"], json!([]), "{ds}");
+    assert_eq!(ds["control"]["updated_by"], Value::Null, "{ds}");
+    assert_eq!(ds["waiters"].as_array().map(Vec::len), Some(1), "{ds}");
+
+    let (status, text) = rest_dispatched(
+        hub,
+        reqwest::Method::GET,
+        "/api/config-snippets",
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains("\"tunnel\""), "{text}");
+
+    let (status, _) = rest_dispatched(
+        hub,
+        reqwest::Method::GET,
+        "/api/profiles/eve/avatar",
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = rest_dispatched(
+        hub,
+        reqwest::Method::GET,
+        "/api/profiles/sam/avatar",
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_members_turn_stays_in_its_project_over_rest() -> Result<()> {
+    let hub = hub().await?;
+    let secret_seq = seed_secret_context(&hub).await?;
+    let run = claim(&hub, "sam", "penny", "channel:general", EDIT).await?;
+    let session = (Some(run.as_str()), EDIT);
+
+    for (method, path, body) in rest_denied_calls(&hub, secret_seq) {
+        let (status, text) = rest_dispatched(&hub, method.clone(), &path, session, body).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {text}");
+    }
+
+    // Putting query parameters on a POST must be rejected so hidden params can't bypass checks.
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::POST,
+        "/api/messages?project_slug=penny",
+        session,
+        Some(json!({ "project_slug": "penny", "channel": "general", "body": "bad" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+
+    // In-project calls succeed, and a spoofed `source: "web"` is forced to `dispatched`.
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::GET,
+        "/api/projects/penny",
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::POST,
+        "/api/messages",
+        session,
+        Some(json!({
+            "project_slug": "penny", "channel": "general", "body": "from rest",
+            "source": "web"
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let posted: Value = serde_json::from_str(&text)?;
+    assert_eq!(posted["source"], "dispatched", "{posted}");
+
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::POST,
+        "/api/items",
+        session,
+        Some(json!({ "project_slug": "penny", "title": "rest task", "kind": "task" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+
+    assert_rest_lists_and_profiles_scoped(&hub, session).await
+}
+
+#[tokio::test]
+async fn a_dispatched_rest_event_stream_stays_silent() -> Result<()> {
+    let hub = hub().await?;
+    // Opened during the owner's turn, when the session could reach every project.
+    claim(&hub, "zane", "penny", "channel:owner", TALK).await?;
+    let mut dispatched = hub
+        .srv
+        .client
+        .get(hub.srv.url("/api/events?since=0"))
+        .bearer_auth(&hub.opus)
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .send()
+        .await?;
+    assert_eq!(dispatched.status(), StatusCode::OK);
+    let mut own = hub.srv.open_sse("/api/events?since=0", &hub.opus).await?;
+
+    claim(&hub, "sam", "penny", "channel:general", TALK).await?;
+    say(&hub, "secret", "hidden words").await?;
+    TestServer::read_sse_until(&mut own, &["hidden words"], Duration::from_secs(10)).await?;
+    let sent = tokio::time::timeout(Duration::from_millis(500), dispatched.chunk()).await;
+    assert!(sent.is_err(), "{sent:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn owners_and_ambiguous_dispatched_rest_calls() -> Result<()> {
+    let hub = hub().await?;
+    let secret_path = format!("/api/items/{}", hub.secret_item);
+
+    // A member's turn running beside it changes nothing for the owner's turn or non-dispatched REST.
+    claim(&hub, "sam", "penny", "channel:general", TALK).await?;
+    let owner_run = claim(&hub, "zane", "penny", "channel:owner", TALK).await?;
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::GET,
+        &secret_path,
+        (Some(&owner_run), TALK),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    let resp = hub
+        .srv
+        .client
+        .get(hub.srv.url(&secret_path))
+        .bearer_auth(&hub.opus)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Without a run ID during Sam's turn in `penny`, `penny` is open and `secret` is refused.
+    let (status, _) =
+        rest_dispatched(&hub, reqwest::Method::GET, &secret_path, (None, TALK), None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::GET,
+        "/api/projects/penny",
+        (None, TALK),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    // An unknown run ID reaches nothing, lists included.
+    for path in ["/api/projects/penny", "/api/projects", "/api/items"] {
+        let (status, _) = rest_dispatched(
+            &hub,
+            reqwest::Method::GET,
+            path,
+            (Some("not-a-run"), TALK),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // With members' turns in two projects, an unnamed session reaches neither, lists included.
+    claim(&hub, "sam", "secret", "channel:elsewhere", TALK).await?;
+    for path in [
+        "/api/projects/penny",
+        "/api/projects/secret",
+        "/api/projects",
+        "/api/items",
+    ] {
+        let (status, _) =
+            rest_dispatched(&hub, reqwest::Method::GET, path, (None, TALK), None).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    Ok(())
+}

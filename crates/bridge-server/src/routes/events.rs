@@ -45,13 +45,16 @@ pub async fn stream_events(
 ) -> ApiResult<Response> {
     let caller = extract_caller(caller_ext)?;
     let project_filter = clean_opt(query.project);
+    // Dispatched sessions read through tools, which check every call. The stream can outlive the
+    // turn it was opened in, so it tells them nothing, matching `GET /mcp`.
+    let silent = caller.dispatched;
     let member = caller.member.as_ref().map(|m| m.member_id.clone());
     let store = Arc::clone(&state.store);
 
     // Subscribe BEFORE reading backlog so zero live events are lost in the gap.
     let rx = state.store.subscribe();
 
-    let replayed = if let Some(since_seq) = query.since {
+    let replayed = if !silent && let Some(since_seq) = query.since {
         reach::read_messages(
             state.store.as_ref(),
             &caller.reach(MemberRole::Viewer),
@@ -83,6 +86,7 @@ pub async fn stream_events(
             let store = Arc::clone(&store);
             async move {
                 match item {
+                    _ if silent => Some(None),
                     Ok(event) => {
                         if let HubEvent::MessagePosted(ref msg) = event
                             && msg.seq <= max_replayed_seq

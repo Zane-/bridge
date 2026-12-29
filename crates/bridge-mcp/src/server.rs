@@ -202,9 +202,8 @@ fn notification(method: &str, params: &impl serde::Serialize) -> Event {
     Event::default().data(serde_json::to_string(&body).unwrap_or_default())
 }
 
-/// The caller behind a request, with what its headers say about a dispatched session.
-fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>) -> McpCaller {
-    let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+/// Copies dispatched-session metadata (`x-bridge-dispatched*`) from HTTP headers onto `caller`.
+pub fn apply_dispatched_headers(caller: &mut McpCaller, headers: &HeaderMap) {
     caller.dispatched = headers.contains_key(DISPATCHED_SESSION_HEADER);
     caller.dispatched_profile = if caller.dispatched {
         let parsed = headers
@@ -223,6 +222,12 @@ fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>)
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
+}
+
+/// The caller behind a request, with what its headers say about a dispatched session.
+fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>) -> McpCaller {
+    let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+    apply_dispatched_headers(&mut caller, headers);
     caller
 }
 

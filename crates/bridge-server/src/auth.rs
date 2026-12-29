@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, BridgeStore, DISPATCHED_SESSION_HEADER, typed_by_person,
 };
-use bridge_mcp::{McpCaller, MemberScope};
+use bridge_mcp::{McpCaller, MemberScope, apply_dispatched_headers};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::error;
@@ -269,14 +269,22 @@ pub async fn clear_session(headers: HeaderMap) -> Response {
 /// Axum middleware enforcing bearer or `HttpOnly` session-cookie authentication across `/api/*` and `/mcp`.
 ///
 /// Never logs raw bearer tokens or cookie values. On success attaches [`McpCaller`] as a request extension.
-/// A member's token also has to pass [`crate::member_gate`].
+/// A member's token and any dispatched turn the hub owner didn't start also have to pass
+/// [`crate::member_gate`].
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Response {
     if state.auth.dev_no_auth {
-        let caller = McpCaller::new(DEV_NO_AUTH_AGENT_ID, AgentRole::Admin);
+        let mut caller = McpCaller::new(DEV_NO_AUTH_AGENT_ID, AgentRole::Admin);
+        apply_dispatched_headers(&mut caller, req.headers());
+        if caller.dispatched {
+            req = match authorize_request(state.store.as_ref(), &mut caller, req).await {
+                Ok(req) => req,
+                Err(refused) => return refused,
+            };
+        }
         return run_as(&state, caller, None, req, next).await;
     }
 
@@ -290,17 +298,20 @@ pub async fn auth_middleware(
         Ok(Some(record)) => {
             let token_id = record.id;
             let mut caller = McpCaller::new(record.agent_id, record.role).with_model(record.model);
+            apply_dispatched_headers(&mut caller, req.headers());
             if let Some(member_id) = record.member_id {
                 let store = state.store.as_ref();
                 let scope = match MemberScope::load(store, &member_id).await {
                     Ok(scope) => scope,
                     Err(err) => return ApiError(err).into_response(),
                 };
-                req = match authorize_request(store, &caller, &scope, req).await {
+                caller = caller.with_member(scope);
+            }
+            if caller.member.is_some() || caller.dispatched {
+                req = match authorize_request(state.store.as_ref(), &mut caller, req).await {
                     Ok(req) => req,
                     Err(refused) => return refused,
                 };
-                caller = caller.with_member(scope);
             }
             run_as(&state, caller, Some(&token_id), req, next).await
         }

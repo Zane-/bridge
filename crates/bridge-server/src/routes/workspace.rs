@@ -206,7 +206,7 @@ async fn load_bootstrap_dispatch(
     signals: &TelemetrySignals,
     active_project: Option<&str>,
 ) -> ApiResult<Value> {
-    let owner = caller.member.is_none();
+    let owner = caller.member.is_none() && caller.held_to.is_none();
     let mut control = state.store.get_dispatch_control().await?;
     let (agent_settings, project_settings) = if owner {
         (
@@ -640,7 +640,7 @@ pub async fn get_config_snippets(
     let base_url = resolve_request_base_url(&headers, &state.hub_public_url);
     let project = clean_opt(query.project);
     let mut resp = build_config_snippets(&base_url, project.as_deref(), None);
-    if caller.member.is_some() {
+    if caller.member.is_some() || caller.held_to.is_some() {
         resp.snippets.retain(|s| s.id != "tunnel");
     }
     Ok(Json(resp))

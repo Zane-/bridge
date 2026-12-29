@@ -10,7 +10,8 @@ use bridge_core::{
     Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput,
     SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::header::HeaderValue;
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -395,14 +396,14 @@ impl HubClient {
         input: &UpdateDispatchRunWorkspace,
     ) -> Result<(DispatchRun, SessionRoute)> {
         let body = update_dispatch_run_workspace_payload(input);
-        let resp = self
+        let request = self
             .http
             .patch(format!(
                 "{}/api/dispatch/runs/{}/workspace",
                 self.base_url, input.run_id
             ))
-            .bearer_auth(&self.token)
-            .query(&reporter(input.expected_worker_id.as_deref()))
+            .bearer_auth(&self.token);
+        let resp = reported_by(request, input.expected_worker_id.as_deref())
             .json(&body)
             .timeout(Duration::from_secs(15))
             .send()
@@ -426,14 +427,14 @@ impl HubClient {
         input: &CompleteDispatchRun,
     ) -> Result<(DispatchRun, SessionRoute)> {
         let body = complete_dispatch_run_payload(input);
-        let resp = self
+        let request = self
             .http
             .post(format!(
                 "{}/api/dispatch/runs/{}/complete",
                 self.base_url, input.run_id
             ))
-            .bearer_auth(&self.token)
-            .query(&reporter(input.expected_worker_id.as_deref()))
+            .bearer_auth(&self.token);
+        let resp = reported_by(request, input.expected_worker_id.as_deref())
             .json(&body)
             .timeout(Duration::from_secs(15))
             .send()
@@ -458,14 +459,14 @@ impl HubClient {
         worker_id: &str,
         events: &[RunEventInput],
     ) -> Result<()> {
-        let resp = self
+        let request = self
             .http
             .post(format!(
                 "{}/api/dispatch/runs/{run_id}/events",
                 self.base_url
             ))
-            .bearer_auth(&self.token)
-            .query(&reporter(Some(worker_id)))
+            .bearer_auth(&self.token);
+        let resp = reported_by(request, Some(worker_id))
             .json(&json!({ "events": events }))
             .timeout(Duration::from_secs(15))
             .send()
@@ -768,9 +769,15 @@ async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Resp
     .into())
 }
 
-/// Tells the hub which dispatcher reports on a run.
-fn reporter(worker_id: Option<&str>) -> Vec<(&'static str, &str)> {
-    worker_id.map(|id| ("worker_id", id)).into_iter().collect()
+/// The header that tells the hub which dispatcher reports on a run.
+pub const WORKER_ID_HEADER: &str = "x-bridge-worker-id";
+
+/// Adds [`WORKER_ID_HEADER`]. Without an id that fits in one, the hub skips the check.
+fn reported_by(request: RequestBuilder, worker_id: Option<&str>) -> RequestBuilder {
+    match worker_id.and_then(|id| HeaderValue::from_str(id).ok()) {
+        Some(id) => request.header(WORKER_ID_HEADER, id),
+        None => request,
+    }
 }
 
 /// The hub answered with an error status.

@@ -2,7 +2,7 @@
 //! the dispatcher's batched event ingest.
 
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
-use crate::routes::dispatch::ReporterQuery;
+use crate::routes::dispatch::reporting_worker;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
 
@@ -299,13 +299,13 @@ pub struct IngestEventsResponse {
     pub last_seq: i64,
 }
 
-/// `POST /api/dispatch/runs/{id}/events?worker_id=`: batched dispatcher ingest. Non-admin callers may only
+/// `POST /api/dispatch/runs/{id}/events`: batched dispatcher ingest. Non-admin callers may only
 /// append to their own runs.
 pub async fn ingest_events(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
-    Query(query): Query<ReporterQuery>,
+    headers: HeaderMap,
     Json(body): Json<IngestEventsRequest>,
 ) -> ApiResult<Json<IngestEventsResponse>> {
     let caller = extract_caller(caller_ext)?;
@@ -317,7 +317,7 @@ pub async fn ingest_events(
             id.trim(),
             body.events,
             expected.as_deref(),
-            query.worker_id.as_deref(),
+            reporting_worker(&headers).as_deref(),
         )
         .await?;
     Ok(Json(IngestEventsResponse {

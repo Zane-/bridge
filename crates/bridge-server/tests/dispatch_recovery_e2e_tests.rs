@@ -270,7 +270,7 @@ mv "args-$n.tmp" "args-$n"
 }
 
 /// Drops every request that adds events to a run, such as the one that marks it running.
-const NO_EVENTS: (&str, &str) = ("/events?", "");
+const NO_EVENTS: (&str, &str) = ("/events ", "");
 
 /// A TCP link to the hub that can be cut.
 struct Link {
@@ -845,7 +845,7 @@ async fn a_run_that_cannot_be_recorded_as_running_is_requeued_by_a_stop() -> Res
 #[tokio::test]
 async fn an_agent_does_not_start_on_a_run_the_hub_refuses_or_an_operator_cancelled() -> Result<()> {
     const REFUSED: (&str, &str) = (
-        "/events?",
+        "/events ",
         "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
     );
     for (block, state) in [
@@ -1009,12 +1009,13 @@ async fn a_dispatcher_cannot_report_on_a_run_another_one_has_claimed_since() -> 
 
     let report = async |method: reqwest::Method, action: &str, worker: &str, body| {
         let url = format!(
-            "{}/api/dispatch/runs/{}/{action}{worker}",
+            "{}/api/dispatch/runs/{}/{action}",
             rig.server.base_url, run.id
         );
         let sent = reqwest::Client::new()
             .request(method, url)
             .bearer_auth(&rig.agent_token)
+            .header(bridge_dispatch::WORKER_ID_HEADER, worker)
             .json(&body)
             .send();
         Result::<_>::Ok(sent.await?.status().as_u16())
@@ -1036,10 +1037,10 @@ async fn a_dispatcher_cannot_report_on_a_run_another_one_has_claimed_since() -> 
         (reqwest::Method::POST, "complete", complete),
     ] {
         let before = rig.runs().await?;
-        let late = report(method.clone(), action, "?worker_id=first", body.clone()).await?;
+        let late = report(method.clone(), action, "first", body.clone()).await?;
         assert_eq!(late, 409, "{action}");
         assert_eq!(rig.runs().await?, before, "{action}");
-        let own = report(method, action, "?worker_id=second", body).await?;
+        let own = report(method, action, "second", body).await?;
         assert_eq!(own, 200, "{action}");
     }
     Ok(())

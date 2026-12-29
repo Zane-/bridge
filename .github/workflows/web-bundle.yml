@@ -9,7 +9,8 @@
 #     gh attestation verify <file> --repo <owner>/<repo> --source-ref refs/heads/main \
 #       --signer-workflow <owner>/<repo>/.github/workflows/web-bundle.yml
 # - Pull requests that change this file run the build job only.
-# - Runs are not grouped: GitHub drops queued runs in a group, which would skip a bundle.
+# - Runs are not grouped: by default GitHub keeps one queued run per group and drops the rest,
+#   which would skip a bundle.
 
 name: Web bundle
 
@@ -102,7 +103,7 @@ jobs:
         run: |
           # Two first runs can race to create the release, so a failed create is fine if it exists.
           gh release view web-bundles >/dev/null 2>&1 ||
-            gh release create web-bundles --target "$GITHUB_SHA" --prerelease --latest=false \
+            gh release create web-bundles --prerelease --latest=false \
               --title "Web app bundles" \
               --notes "Built web app files that the Bridge installer downloads. These are not Bridge versions." ||
             gh release view web-bundles >/dev/null

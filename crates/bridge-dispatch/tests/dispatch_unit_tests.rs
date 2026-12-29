@@ -70,6 +70,7 @@ fn sample_msg(
         pinned: false,
         created_at: "2026-12-26T18:00:00.000Z".to_string(),
         reads: vec![],
+        not_started: vec![],
     }
 }
 

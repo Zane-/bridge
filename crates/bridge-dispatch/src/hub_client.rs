@@ -7,9 +7,10 @@ use anyhow::{Context, Result};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
     DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, MessageSource,
-    Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput,
-    SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
+    NotStartedReason, Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse,
+    RunEventInput, SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
 };
+use jiff::Timestamp;
 use reqwest::header::HeaderValue;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
@@ -566,6 +567,38 @@ impl HubClient {
             .json()
             .await
             .context("decode POST /api/messages")
+    }
+
+    /// Says why `agent_id` has not started on the messages `seqs`, or, with no `reason`, that
+    /// nothing keeps it from them any more. `until` is when the reason ends, if that is known.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn report_not_started(
+        &self,
+        agent_id: &str,
+        project_slug: &str,
+        seqs: &[i64],
+        reason: Option<NotStartedReason>,
+        until: Option<Timestamp>,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/dispatch/not-started", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "agent_id": agent_id,
+                "project_slug": project_slug,
+                "seqs": seqs,
+                "reason": reason,
+                "until": until,
+            }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("POST /api/dispatch/not-started")?;
+        ensure_ok(resp, "POST /api/dispatch/not-started").await?;
+        Ok(())
     }
 
     /// Updates a route's server-owned state (e.g. `needs_input` when bounce cap triggers).

@@ -6,6 +6,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::redact_webhook_url;
 use crate::error::BridgeResult;
+use crate::not_started::ReportNotStarted;
 use crate::runs::{AgentRunStats, RunEvent, RunEventInput, RunUsage, SteerMode};
 use crate::types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
@@ -1682,6 +1683,15 @@ pub trait BridgeStore: Send + Sync {
         let _ = input;
         Err(crate::BridgeError::Storage(
             "claim_dispatch is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records or clears why an agent has not started on some messages, and broadcasts
+    /// [`HubEvent::MessageUpdated`] for each one that changed. A claim clears it as well.
+    async fn report_not_started(&self, input: ReportNotStarted) -> BridgeResult<()> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "report_not_started is not implemented for this store".to_string(),
         ))
     }
 

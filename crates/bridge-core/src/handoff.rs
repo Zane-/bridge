@@ -430,6 +430,7 @@ mod tests {
             external_ref: None,
             pinned: false,
             reads: Vec::new(),
+            not_started: Vec::new(),
             created_at: format!("2026-12-26T10:{seq:02}:00Z"),
         }
     }

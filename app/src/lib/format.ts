@@ -688,18 +688,20 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Paragraph (accumulate contiguous plain lines)
+    // Paragraph (accumulate contiguous plain lines). Always take the first line: no block above
+    // claimed it, so stopping on it would leave `i` unchanged and loop forever.
     const paraLines: string[] = [];
     while (i < lines.length) {
       const cur = lines[i].trim();
       if (
-        !cur ||
-        cur.startsWith('```') ||
-        cur.startsWith('>') ||
-        /^!\[[^\]\n]*\]\([^)\s]+\)$/.test(cur) ||
-        /^(#{1,3})\s+/.test(cur) ||
-        /^([-*+]|\d+\.)\s+/.test(cur) ||
-        (cur.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
+        paraLines.length > 0 &&
+        (!cur ||
+          cur.startsWith('```') ||
+          cur.startsWith('>') ||
+          /^!\[[^\]\n]*\]\([^)\s]+\)$/.test(cur) ||
+          /^(#{1,3})\s+/.test(cur) ||
+          /^([-*+]|\d+\.)\s+/.test(cur) ||
+          (cur.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])))
       ) {
         break;
       }

@@ -1503,8 +1503,10 @@ export function ChatScreen() {
                 Platform.OS === 'ios' ? { bottom: channelClosedBottomHeight } : undefined
               }
               style={{
-                flex: isDesktop ? 0 : 1,
-                width: isDesktop ? 370 : '100%',
+                // Not `flex: 0`: on web that sets a 0% basis, which beats the width and hides the list.
+                ...(isDesktop
+                  ? { flexGrow: 0, flexShrink: 0, width: 370 }
+                  : { flex: 1, width: '100%' }),
                 borderRightWidth: isDesktop ? 1 : 0,
                 borderRightColor: colors.border,
               }}

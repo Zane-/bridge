@@ -1,5 +1,6 @@
 //! Health watchdog: tells the owner when an agent has gone quiet because it cannot sign in, is
-//! rate limited or has used its daily turns, and when a change keeps being sent back by review.
+//! rate limited or has used its daily turns, when a turn ran out of time or never ended, when the
+//! dispatcher has stopped, and when a change keeps being sent back by review.
 //!
 //! It only reads the hub's own records, so it works when no agent can run. Alerts are `System`
 //! messages with a role the router ignores, so they start no agent turns.
@@ -9,10 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_core::{
-    AgentDispatchSettings, AgentRole, BridgeResult, BridgeStore, DispatchRun, DispatchRunState,
-    HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, ItemStatus, MemberRole, MessageSource,
-    PostMessage, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, format_timestamp,
+    AgentDispatchSettings, AgentRole, BridgeResult, BridgeStore, DispatchControl,
+    DispatchRouteFilter, DispatchRun, DispatchRunFilter, DispatchRunState,
+    HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, ItemStatus, MemberRole, Message, MessageSource,
+    PermissionProfile, PostMessage, ReadMessagesFilter, ReviewRecord, ReviewVerdict,
+    SYSTEM_AUTHOR_ID, SessionRoute, SessionState, format_timestamp, parse_timestamp,
 };
+use bridge_dispatch::resolve_scope;
 use jiff::{Timestamp, ToSpan};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -26,6 +30,15 @@ const FAILURE_FRESH_HOURS: i64 = 24;
 const STUCK_ROUNDS: usize = 3;
 /// Runs read per agent.
 const RECENT_RUNS: usize = 200;
+/// How long a message may go unread before the dispatcher counts as stopped. It polls every few
+/// seconds, and waits out an interactive listener for up to a quarter of an hour.
+const UNREAD_MINUTES: i64 = 20;
+/// Allowed on top of an attempt's own time limit, for preparing its workspace and reporting its end.
+const TURN_GRACE_MINUTES: i64 = 10;
+/// Longest time limit an agent can have, assumed when the hub has not been told the agent's own.
+const MAX_TURN_SECS: i64 = 7_200;
+/// Silence after which a turn without a time limit is reported.
+const UNLIMITED_QUIET_SECS: i64 = 3 * 60 * 60;
 
 /// Text a CLI prints when its credentials are missing, expired or refused, as [`plain_words`].
 const SIGN_IN_MARKERS: &[&str] = &[
@@ -132,7 +145,8 @@ pub(crate) struct Problem {
     audience: Audience,
 }
 
-/// Returns everything that is wrong as of `now`, each under a project where it may be read.
+/// Returns everything that is certainly wrong as of `now`, each under a project where it may be
+/// read. [`find_suspects`] has what a single look cannot settle.
 pub(crate) async fn find_problems(
     store: &dyn BridgeStore,
     now: Timestamp,
@@ -140,8 +154,57 @@ pub(crate) async fn find_problems(
     let settings = store.list_agent_dispatch_settings().await?;
     let runs = recent_runs(store, &settings).await?;
     let mut problems = failed_agents(&runs, now);
+    problems.extend(timed_out_routes(store, &runs, now).await?);
     problems.extend(capped_agents(store, &settings, &runs, now).await?);
     problems.extend(review_loops(store).await?);
+    route(store, problems).await
+}
+
+/// Returns what looks wrong as of `now` but also does for a moment after the hub restarts or its
+/// machine wakes from sleep, until the dispatcher has caught up.
+async fn find_suspects(store: &dyn BridgeStore, now: Timestamp) -> BridgeResult<Vec<Problem>> {
+    let settings = store.list_agent_dispatch_settings().await?;
+    let runs = recent_runs(store, &settings).await?;
+    let working: Vec<SessionRoute> = store
+        .list_session_routes(DispatchRouteFilter::default())
+        .await?
+        .into_iter()
+        .filter(|route| route.state == SessionState::Working)
+        .collect();
+    let member_agents = member_handles(store).await?;
+    let is_member = |r: &SessionRoute| member_agents.contains(&r.agent_id.to_ascii_lowercase());
+    let control = store.get_dispatch_control().await?;
+    // A failed turn waits in silence to be tried again while the dispatcher is paused.
+    let stuck = if control.paused {
+        Vec::new()
+    } else {
+        stuck_routes(&working, &runs, &settings, resumed_at(&control), now)
+    };
+    // Members' agents run under their own dispatchers, so they hold up the owner's only by working
+    // on the same thing.
+    let in_the_way: Vec<&SessionRoute> = working
+        .iter()
+        .filter(|r| !is_member(r) || r.permission_profile == PermissionProfile::WorktreeEdit)
+        .collect();
+    let dispatcher = dispatcher_state(
+        store,
+        &settings,
+        &runs,
+        &in_the_way,
+        &stuck,
+        &member_agents,
+        now,
+    )
+    .await?;
+    let mut problems: Vec<Problem> = stuck
+        .into_iter()
+        // A stopped dispatcher strands every turn it ran, so one alert covers them all.
+        .filter(|s| matches!(dispatcher, Dispatcher::NotStopped) || is_member(&s.route))
+        .map(Stuck::into_problem)
+        .collect();
+    if let Dispatcher::Stopped(problem) = dispatcher {
+        problems.push(problem);
+    }
     route(store, problems).await
 }
 
@@ -217,6 +280,388 @@ fn failed_agents(runs: &BTreeMap<String, Vec<DispatchRun>>, now: Timestamp) -> V
             })
         })
         .collect()
+}
+
+/// Conversations whose turns have run out of time since the last one that succeeded. Further
+/// timeouts within a day of each other, such as retries, belong to the same episode.
+async fn timed_out_routes(
+    store: &dyn BridgeStore,
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
+    now: Timestamp,
+) -> BridgeResult<Vec<Problem>> {
+    let day_before = |at: &str| {
+        let at = parse_timestamp(at).unwrap_or(now);
+        format_timestamp(at.checked_sub(FAILURE_FRESH_HOURS.hours()).unwrap_or(at))
+    };
+    let fresh_after = day_before(&format_timestamp(now));
+    let mut seen = BTreeSet::new();
+    let mut problems = Vec::new();
+    for latest in runs.values().flatten() {
+        if latest.state != DispatchRunState::TimedOut
+            || ended_at(latest) < fresh_after.as_str()
+            || !seen.insert(&latest.route_id)
+        {
+            continue;
+        }
+        // The conversation's own runs, so turns elsewhere can't push out where this began.
+        let history = store
+            .query_dispatch_runs(DispatchRunFilter {
+                project_slug: Some(latest.project_slug.clone()),
+                agent_id: Some(latest.agent_id.clone()),
+                scope_key: Some(latest.scope_key.clone()),
+                limit: Some(RECENT_RUNS),
+                ..DispatchRunFilter::default()
+            })
+            .await?;
+        let mut first: Option<&DispatchRun> = None;
+        // A conversation has one turn at a time, so these are in order, newest first.
+        for run in history
+            .iter()
+            .take_while(|r| r.state != DispatchRunState::Succeeded)
+            .filter(|r| r.state == DispatchRunState::TimedOut)
+        {
+            if first.is_some_and(|f| ended_at(run) < day_before(ended_at(f)).as_str()) {
+                break;
+            }
+            first = Some(run);
+        }
+        let Some(first) = first else {
+            continue;
+        };
+        problems.push(Problem {
+            project_slug: latest.project_slug.clone(),
+            channel: "general".to_string(),
+            episode: format!("timeout:{}", first.id),
+            text: format!(
+                "**{}** ran out of time in `{}` of {} and was stopped ({}). Its work there may \
+                 be unfinished.",
+                latest.agent_id,
+                latest.scope_key,
+                latest.project_slug,
+                latest.error.as_deref().unwrap_or("turn timed out"),
+            ),
+            audience: Audience::RunReaders,
+        });
+    }
+    Ok(problems)
+}
+
+/// A route that says a turn is running long after that turn should have ended.
+struct Stuck {
+    route: SessionRoute,
+    /// Whether the turn had a time limit and is past it, rather than only silent.
+    overdue: bool,
+}
+
+impl Stuck {
+    fn into_problem(self) -> Problem {
+        let Self { route, overdue } = self;
+        let why = if overdue {
+            "has gone past its time limit without a word"
+        } else {
+            "has shown no activity for hours"
+        };
+        Problem {
+            text: format!(
+                "**{}** may be stuck in `{}` of {}: its turn there, started {}, {why}. New \
+                 messages there wait until it ends; reset the session to free it.",
+                route.agent_id,
+                route.scope_key,
+                route.project_slug,
+                clock(&route.updated_at),
+            ),
+            episode: format!("stuck-route:{}:{}", route.id, route.updated_at),
+            project_slug: route.project_slug,
+            channel: "general".to_string(),
+            audience: Audience::RunReaders,
+        }
+    }
+}
+
+/// When dispatching was last paused or unpaused. `None` when it never was: a hub whose owner has
+/// not run a dispatcher has no record of it, and reports the current time instead.
+fn resumed_at(control: &DispatchControl) -> Option<&str> {
+    control
+        .updated_by
+        .is_some()
+        .then_some(control.updated_at.as_str())
+}
+
+/// The `working` routes whose turn should have ended by now. Every attempt at a turn has a time
+/// limit of its own and starts with an event, so time counts from the last sign of life, or from
+/// `resumed_at`, when dispatching was last unpaused.
+fn stuck_routes(
+    working: &[SessionRoute],
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
+    settings: &[AgentDispatchSettings],
+    resumed_at: Option<&str>,
+    now: Timestamp,
+) -> Vec<Stuck> {
+    working
+        .iter()
+        .filter_map(|route| {
+            let limit = time_limit(route, latest_run(route, runs), settings);
+            let allowed = limit.map_or(UNLIMITED_QUIET_SECS, |limit| {
+                limit + TURN_GRACE_MINUTES * 60
+            });
+            let resumed = resumed_at.and_then(|at| seconds_since(at, now));
+            let quiet = quiet_secs(route, runs, now)?.min(resumed.unwrap_or(i64::MAX));
+            (quiet > allowed).then(|| Stuck {
+                route: route.clone(),
+                overdue: limit.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// How long the turn on `route` may take in seconds, or `None` without a limit.
+fn time_limit(
+    route: &SessionRoute,
+    run: Option<&DispatchRun>,
+    settings: &[AgentDispatchSettings],
+) -> Option<i64> {
+    let limit = settings
+        .iter()
+        .find(|s| s.agent_id.eq_ignore_ascii_case(&route.agent_id))
+        .and_then(|s| {
+            let secs = i64::try_from(s.turn_timeout_secs?).ok()?;
+            // A turn keeps the limit it started with, which a later change hides.
+            let changed = s
+                .updated_at
+                .as_ref()
+                .is_some_and(|at| *at > route.updated_at);
+            (secs == 0 || !changed).then_some(secs)
+        })
+        .unwrap_or(MAX_TURN_SECS);
+    // The agy driver may follow a blocked command with a second attempt under a fresh limit.
+    let attempts = if run.is_some_and(|r| r.runtime == "agy") {
+        2
+    } else {
+        1
+    };
+    (limit > 0).then_some(limit * attempts)
+}
+
+/// Seconds since the turn on `route` last showed any activity.
+fn quiet_secs(
+    route: &SessionRoute,
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
+    now: Timestamp,
+) -> Option<i64> {
+    let run = latest_run(route, runs);
+    [
+        Some(route.updated_at.as_str()),
+        run.map(|r| r.started_at.as_str()),
+        run.and_then(|r| r.last_event_at.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|at| seconds_since(at, now))
+    .min()
+}
+
+fn latest_run<'a>(
+    route: &SessionRoute,
+    runs: &'a BTreeMap<String, Vec<DispatchRun>>,
+) -> Option<&'a DispatchRun> {
+    runs.get(&route.agent_id.to_ascii_lowercase())?
+        .iter()
+        .find(|run| run.route_id == route.id)
+}
+
+/// What the hub's records say about the owner's dispatcher.
+enum Dispatcher {
+    /// It is running, or nothing says otherwise.
+    NotStopped,
+    /// The turn it was last seen on is silent but still within its time limit.
+    Undecided,
+    Stopped(Problem),
+}
+
+/// Whether the owner's dispatcher has stopped reading messages. Its cursor passes every message
+/// except one whose turn has yet to end, so an old message past the cursor means it has stopped,
+/// unless there is a reason for that message to be waiting.
+async fn dispatcher_state(
+    store: &dyn BridgeStore,
+    settings: &[AgentDispatchSettings],
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
+    in_the_way: &[&SessionRoute],
+    stuck: &[Stuck],
+    member_agents: &BTreeSet<String>,
+    now: Timestamp,
+) -> BridgeResult<Dispatcher> {
+    let old = |at: &str| seconds_since(at, now).is_some_and(|secs| secs > UNREAD_MINUTES * 60);
+    let control = store.get_dispatch_control().await?;
+    // Messages from before a pause ended are read once it has.
+    let Some(cursor) = control
+        .cursor_seq
+        .filter(|_| !control.paused && old(&control.updated_at))
+    else {
+        return Ok(Dispatcher::NotStopped);
+    };
+    let unread = store
+        .read_messages(ReadMessagesFilter {
+            since: Some(cursor),
+            limit: Some(1),
+            ..ReadMessagesFilter::default()
+        })
+        .await?;
+    let Some(message) = unread.first().filter(|m| old(&m.created_at)) else {
+        return Ok(Dispatcher::NotStopped);
+    };
+    // A live dispatcher ends this message's own turn on time and moves on, even when it fails to
+    // tell the hub.
+    let own_turn = in_the_way
+        .iter()
+        .filter(|r| !member_agents.contains(&r.agent_id.to_ascii_lowercase()))
+        .find(|r| latest_run(r, runs).is_some_and(|run| run.trigger_seq == message.seq));
+    let own_turn_stuck = own_turn.and_then(|r| stuck.iter().find(|s| s.route.id == r.id));
+    if !own_turn_stuck.is_some_and(|s| s.overdue) {
+        if let Some(route) = own_turn
+            && own_turn_stuck.is_none()
+            && time_limit(route, latest_run(route, runs), settings).is_some()
+            && quiet_secs(route, runs, now).is_some_and(|secs| secs > TURN_GRACE_MINUTES * 60)
+        {
+            return Ok(Dispatcher::Undecided);
+        }
+        if waits_for_a_turn(message, in_the_way, stuck, member_agents)
+            || may_be_held(store, settings, runs, message, member_agents, now).await?
+        {
+            return Ok(Dispatcher::NotStopped);
+        }
+    }
+    Ok(Dispatcher::Stopped(Problem {
+        project_slug: message.project_slug.clone(),
+        channel: "general".to_string(),
+        episode: format!("dispatcher:{cursor}"),
+        text: format!(
+            "The dispatcher seems to have stopped: it has not dealt with any message since {}. \
+             Agents will not start turns until it runs again. Check it on the hub machine.",
+            clock(&message.created_at)
+        ),
+        audience: Audience::Owner,
+    }))
+}
+
+/// Whether a running dispatcher could be holding `message` back until some other turn ends. The
+/// owner's turns can each hold it up while they run. A stuck turn or a member's holds back only its
+/// own conversation and, if it edits, work it may share, which plain channel talk is not.
+fn waits_for_a_turn(
+    message: &Message,
+    in_the_way: &[&SessionRoute],
+    stuck: &[Stuck],
+    member_agents: &BTreeSet<String>,
+) -> bool {
+    let scope = resolve_scope(&message.channel, &message.body).scope_key;
+    let on_shared_work = !scope.starts_with("channel:");
+    in_the_way.iter().any(|route| {
+        let is_member = member_agents.contains(&route.agent_id.to_ascii_lowercase());
+        (!is_member && !stuck.iter().any(|s| s.route.id == route.id))
+            || (route.project_slug == message.project_slug
+                && ((!is_member && route.scope_key == scope)
+                    || (on_shared_work
+                        && route.permission_profile == PermissionProfile::WorktreeEdit)))
+    })
+}
+
+/// Whether a running dispatcher could be holding `message` back over a daily limit.
+async fn may_be_held(
+    store: &dyn BridgeStore,
+    settings: &[AgentDispatchSettings],
+    runs: &BTreeMap<String, Vec<DispatchRun>>,
+    message: &Message,
+    member_agents: &BTreeSet<String>,
+    now: Timestamp,
+) -> BridgeResult<bool> {
+    let now = format_timestamp(now);
+    let today = day(&now);
+    // Members' limits count whoever the work started from, and only turns on the owner's agents.
+    if let Some(origin) = store.message_origin(message.seq).await? {
+        for member in store.list_members().await? {
+            let Some(limit) = member
+                .daily_turn_limit
+                .filter(|_| origin.member_ids.contains(&member.id))
+            else {
+                continue;
+            };
+            let used = runs
+                .iter()
+                .filter(|(agent, _)| !member_agents.contains(*agent))
+                .flat_map(|(_, runs)| runs)
+                .filter(|r| r.state != DispatchRunState::Retired && day(&r.started_at) == today)
+                .filter(|r| {
+                    r.origin
+                        .as_ref()
+                        .is_some_and(|o| o.member_ids.contains(&member.id))
+                })
+                .count();
+            // Older turns of today's may be missing from a full list.
+            let uncounted = runs
+                .iter()
+                .filter(|(agent, _)| !member_agents.contains(*agent))
+                .any(|(_, runs)| {
+                    runs.len() >= RECENT_RUNS
+                        && runs.last().is_some_and(|r| day(&r.started_at) == today)
+                });
+            if uncounted || used >= usize::try_from(limit).unwrap_or(usize::MAX) {
+                return Ok(true);
+            }
+        }
+    }
+    let scope = resolve_scope(&message.channel, &message.body).scope_key;
+    if store
+        .goal_budget_spent(&message.project_slug, &scope, Vec::new())
+        .await?
+    {
+        return Ok(true);
+    }
+    let day_start = format!("{today}T00:00:00.000Z");
+    let presence = store.list_agents().await?;
+    for agent in settings {
+        let cap = agent.daily_turn_cap.unwrap_or(0);
+        let mut names = vec![agent.agent_id.as_str()];
+        names.extend(
+            presence
+                .iter()
+                .filter(|p| p.agent_id.eq_ignore_ascii_case(&agent.agent_id))
+                .map(|p| p.display_name.trim()),
+        );
+        if cap > 0
+            && names.iter().any(|name| {
+                message.mentions.iter().any(|m| {
+                    let handle = m.trim();
+                    handle.eq_ignore_ascii_case("all") || handle.eq_ignore_ascii_case(name)
+                })
+            })
+            && store
+                .count_daily_dispatch_runs(&agent.agent_id, &day_start)
+                .await?
+                >= cap
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Lowercase handles that belong to members rather than the hub owner.
+async fn member_handles(store: &dyn BridgeStore) -> BridgeResult<BTreeSet<String>> {
+    Ok(store
+        .list_tokens()
+        .await?
+        .into_iter()
+        .filter(|t| t.member_id.is_some())
+        .map(|t| t.agent_id.to_ascii_lowercase())
+        .collect())
+}
+
+fn seconds_since(at: &str, now: Timestamp) -> Option<i64> {
+    Some(now.as_second() - parse_timestamp(at).ok()?.as_second())
+}
+
+/// `2026-12-29 05:24 UTC`, from an RFC 3339 UTC timestamp.
+fn clock(at: &str) -> String {
+    format!("{} UTC", at.get(..16).unwrap_or(at).replace('T', " "))
 }
 
 /// Agents that have used today's turns, so the dispatcher holds any further ones.
@@ -363,11 +808,28 @@ async fn route(store: &dyn BridgeStore, problems: Vec<Problem>) -> BridgeResult<
 
 /// Announces each problem that has not been announced yet, returning how many were posted.
 ///
+/// `suspected` carries episodes from one check to the next: what a single look cannot settle is
+/// announced only when the check before saw it too.
+///
 /// # Errors
 /// Returns an error when the store cannot be read or written.
-pub async fn publish_health_alerts(store: &dyn BridgeStore, now: Timestamp) -> BridgeResult<usize> {
+pub async fn publish_health_alerts(
+    store: &dyn BridgeStore,
+    now: Timestamp,
+    suspected: &mut BTreeSet<String>,
+) -> BridgeResult<usize> {
+    let mut posted = announce(store, find_problems(store, now).await?).await?;
+    let before = std::mem::take(suspected);
+    let mut suspects = find_suspects(store, now).await?;
+    suspected.extend(suspects.iter().map(|p| p.episode.clone()));
+    suspects.retain(|p| before.contains(&p.episode));
+    posted += announce(store, suspects).await?;
+    Ok(posted)
+}
+
+async fn announce(store: &dyn BridgeStore, problems: Vec<Problem>) -> BridgeResult<usize> {
     let mut posted = 0;
-    for problem in find_problems(store, now).await? {
+    for problem in problems {
         let external_ref = format!("{HEALTH_ALERT_EXTERNAL_REF_PREFIX}{}", problem.episode);
         if store
             .message_exists_by_external_ref(MessageSource::System, &external_ref)
@@ -404,6 +866,7 @@ pub async fn run_health_watchdog(
 ) {
     let mut tick = tokio::time::interval(CHECK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut suspected = BTreeSet::new();
     loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -412,7 +875,10 @@ pub async fn run_health_watchdog(
                 }
             }
             _ = tick.tick() => {
-                if let Err(err) = publish_health_alerts(store.as_ref(), Timestamp::now()).await {
+                let now = Timestamp::now();
+                if let Err(err) =
+                    publish_health_alerts(store.as_ref(), now, &mut suspected).await
+                {
                     warn!(error = %err, "health watchdog check failed; will retry");
                 }
             }
@@ -421,6 +887,7 @@ pub async fn run_health_watchdog(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -459,5 +926,53 @@ mod tests {
         ] {
             assert_eq!(classify_failure(error), expected, "{error}");
         }
+    }
+
+    #[test]
+    fn each_attempt_at_a_turn_gets_the_time_limit_again() {
+        let route: SessionRoute = serde_json::from_value(serde_json::json!({
+            "id": "rt", "agent_id": "opus-mac", "project_slug": "penny", "scope_key": "thread:a",
+            "reply_channel": "thread:a", "runtime": "claude", "session_id": "", "cwd": "/tmp",
+            "state": "working", "permission_profile": "read_review_reply", "turn_count": 0,
+            "consecutive_agent_turns": 0, "last_dispatched_seq": 0,
+            "created_at": "2026-12-29T01:00:00.000Z", "updated_at": "2026-12-29T01:00:00.000Z"
+        }))
+        .unwrap();
+        // The first attempt ran out of time at 01:30, and the next started at 01:31.
+        let run: DispatchRun = serde_json::from_value(serde_json::json!({
+            "id": "run", "route_id": "rt", "agent_id": "opus-mac", "project_slug": "penny",
+            "scope_key": "thread:a", "trigger_seq": 1, "trigger_source": "web",
+            "trigger_author_id": "zane", "state": "running", "worker_id": "w",
+            "started_at": "2026-12-29T01:00:00.000Z", "last_event_at": "2026-12-29T01:31:00.000Z"
+        }))
+        .unwrap();
+        let settings = AgentDispatchSettings {
+            agent_id: "opus-mac".to_string(),
+            turn_timeout_secs: Some(1800),
+            ..AgentDispatchSettings::default()
+        };
+        let runs = BTreeMap::from([("opus-mac".to_string(), vec![run])]);
+        let stuck_at = |at: &str| {
+            let resumed_at = Some("2026-12-29T00:00:00.000Z");
+            let now = parse_timestamp(at).unwrap();
+            let working = std::slice::from_ref(&route);
+            let settings = std::slice::from_ref(&settings);
+            !stuck_routes(working, &runs, settings, resumed_at, now).is_empty()
+        };
+        assert!(!stuck_at("2026-12-29T02:05:00.000Z"));
+        assert!(stuck_at("2026-12-29T02:12:00.000Z"));
+    }
+
+    #[test]
+    fn a_hub_without_a_dispatcher_record_was_never_paused() {
+        let mut control = DispatchControl {
+            paused: false,
+            updated_at: "2026-12-29T01:00:00.000Z".to_string(),
+            updated_by: None,
+            cursor_seq: None,
+        };
+        assert_eq!(resumed_at(&control), None);
+        control.updated_by = Some("zane".to_string());
+        assert_eq!(resumed_at(&control), Some("2026-12-29T01:00:00.000Z"));
     }
 }

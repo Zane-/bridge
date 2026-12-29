@@ -325,8 +325,10 @@ async fn github_sync_imports_cross_reviews_for_review_summary_and_marks_merged_p
         .to_string();
 
     let sum1518 = &boot1["review_summaries"][&id1518];
-    assert_eq!(sum1518["review_status"], "Ready to merge");
-    assert_eq!(sum1518["review_marks"]["neon"]["label"], "Approved");
+    // An approval synced from GitHub does not count, so the PR still waits for a review in Bridge.
+    assert_eq!(sum1518["review_status"], "Waiting for Neon");
+    assert_eq!(sum1518["merge_gate_passed"], false);
+    assert_eq!(sum1518["review_marks"]["neon"]["label"], "Waiting");
     assert_eq!(sum1518["review_marks"]["neon"]["stale"], false);
 
     let sum1524 = &boot1["review_summaries"][&id1524];

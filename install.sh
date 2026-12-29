@@ -36,7 +36,10 @@ else
   fi
   if [[ -d "$DEFAULT_CLONE_DIR/.git" ]]; then
     say "Updating existing Bridge checkout at $DEFAULT_CLONE_DIR..."
-    git -C "$DEFAULT_CLONE_DIR" pull --ff-only origin main || true
+    if ! git -C "$DEFAULT_CLONE_DIR" pull --ff-only origin main; then
+      err "Could not update $DEFAULT_CLONE_DIR, so setup will use the older copy already there."
+      err "Fix the git error above (or move that folder aside) and re-run to install the latest version."
+    fi
   else
     say "Cloning Bridge into $DEFAULT_CLONE_DIR..."
     mkdir -p "$(dirname "$DEFAULT_CLONE_DIR")"

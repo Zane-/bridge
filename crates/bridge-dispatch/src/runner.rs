@@ -24,9 +24,11 @@ use uuid::Uuid;
 use crate::config::{
     AgentDispatchConfig, DispatchConfig, EffectiveProjectPolicy, ProjectDispatchConfig,
 };
-use crate::driver::{AgentDriver, DriverError, DriverTurnRequest, driver_for_agent};
+use crate::driver::{
+    AgentDriver, DriverError, DriverTurnOutput, DriverTurnRequest, TurnHooks, driver_for_agent,
+};
 use crate::hub_client::HubClient;
-use crate::prompt::{TurnPromptInput, build_turn_prompt};
+use crate::prompt::{TurnPromptInput, build_turn_prompt, retry_prompt};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
@@ -39,6 +41,10 @@ use crate::worktree::{
     default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
     existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
+
+mod retry;
+
+use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, wait_to_retry};
 
 /// Runtime options controlling [`DispatcherRunner`].
 #[derive(Debug, Clone, Default)]
@@ -465,6 +471,8 @@ pub struct DispatcherRunner {
     /// `true` once shutdown begins, so turns held on the daily cap stop waiting and requeue.
     draining: watch::Sender<bool>,
     capped_retry: Duration,
+    /// The wait before each further attempt at a failed or timed-out turn.
+    retry_delays: Arc<[Duration]>,
     /// The newest message that already existed when this run started.
     replay_through: AtomicI64,
     /// The handles of the member this dispatcher signs in as (`None` for the hub owner), fetched
@@ -488,6 +496,8 @@ const DEFAULT_CAPPED_RETRY: Duration = Duration::from_secs(30);
 /// What a scope task needs to hold a capped turn without blocking shutdown.
 struct CapHold {
     retry: Duration,
+    /// The wait before each further attempt at a turn that failed.
+    retry_delays: Arc<[Duration]>,
     draining: watch::Receiver<bool>,
     live: Arc<RwLock<Arc<RunnerConfigSnapshot>>>,
     hub: HubClient,
@@ -579,6 +589,7 @@ impl DispatcherRunner {
             dry_run,
             draining: watch::Sender::new(false),
             capped_retry: DEFAULT_CAPPED_RETRY,
+            retry_delays: Arc::new(DEFAULT_RETRY_DELAYS),
             replay_through: AtomicI64::new(0),
             member_handles: OnceCell::new(),
         })
@@ -611,6 +622,14 @@ impl DispatcherRunner {
     #[must_use]
     pub const fn with_capped_retry(mut self, retry: Duration) -> Self {
         self.capped_retry = retry;
+        self
+    }
+
+    /// Overrides the wait before each further attempt at a failed or timed-out turn, and with it
+    /// how many there are (primarily for tests).
+    #[must_use]
+    pub fn with_retry_delays(mut self, delays: &[Duration]) -> Self {
+        self.retry_delays = delays.into();
         self
     }
 
@@ -666,6 +685,7 @@ impl DispatcherRunner {
             dry_run,
             draining: watch::Sender::new(false),
             capped_retry: DEFAULT_CAPPED_RETRY,
+            retry_delays: Arc::new(DEFAULT_RETRY_DELAYS),
             replay_through: AtomicI64::new(0),
             member_handles: OnceCell::new(),
         })
@@ -1368,6 +1388,7 @@ impl DispatcherRunner {
         let requeue_clone = requeue_tx.clone();
         let hold = CapHold {
             retry: self.capped_retry,
+            retry_delays: Arc::clone(&self.retry_delays),
             draining: self.draining.subscribe(),
             live: Arc::clone(&self.snapshot),
             hub: self.hub.clone(),
@@ -1955,7 +1976,7 @@ async fn execute_single_trigger(
         trigger,
         cwd,
         snapshot,
-        permit: _permit,
+        mut permit,
         effective,
     } = match admit_turn(agent, trigger, cwd, hold).await {
         Ok(admitted) => admitted,
@@ -2292,57 +2313,8 @@ async fn execute_single_trigger(
         collaborator: trigger.collaborator,
     });
 
-    // 7. Keep an honest live typing heartbeat running for the entire turn:
-    //    - Before the agent calls `bridge_ack`: `"starting session"`.
-    //    - After `bridge_ack` (until the agent posts a reply or the turn exits):
-    //      `"working in worktree"` / `"working"`, preserving any fresh custom status
-    //      the agent itself set via `bridge_typing`.
-    let typing_agent = Arc::clone(agent);
-    let typing_trigger = trigger.clone();
-    let typing_proj = project_slug.clone();
-    let typing_ch = scope.reply_channel.clone();
-    let typing_working_status = post_ack_typing_status(turn_profile);
-    let typing_task = tokio::spawn(async move {
-        let mut acked = false;
-        loop {
-            if acked {
-                let preserve_custom = typing_agent
-                    .client
-                    .list_typing(&typing_proj, &typing_ch)
-                    .await
-                    .is_ok_and(|list| {
-                        has_fresh_custom_typing(&list, &typing_agent.config.agent_id, now_utc())
-                    });
-                if !preserve_custom {
-                    typing_agent
-                        .client
-                        .set_typing(&typing_proj, &typing_ch, true, Some(typing_working_status))
-                        .await;
-                }
-            } else {
-                typing_agent
-                    .client
-                    .set_typing(&typing_proj, &typing_ch, true, Some("starting session"))
-                    .await;
-            }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            match check_agent_message_progress(&typing_agent, &typing_trigger, false).await {
-                AgentMessageProgress::Replied => break,
-                AgentMessageProgress::Acked => acked = true,
-                AgentMessageProgress::Unhandled => {}
-            }
-        }
-    });
-
-    // 8. Execute the underlying runtime driver, streaming events and honoring cancels.
-    let (live, hooks) = LiveRun::start(
-        &agent.client,
-        &run.id,
-        effective_cwd.clone(),
-        caps.streams_events,
-        caps.supports_cancel,
-    );
-    let turn_req = DriverTurnRequest {
+    // 7-8. Run the turn, again if it fails in a way that may pass.
+    let mut turn_req = DriverTurnRequest {
         agent_id: agent_id.clone(),
         run_id: run.id.clone(),
         project_slug: project_slug.clone(),
@@ -2362,20 +2334,94 @@ async fn execute_single_trigger(
         allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
         extra_args: effective.extra_args.clone(),
         shared_cargo_target_dir,
-        hooks,
+        hooks: TurnHooks::default(),
     };
-    let driver_res = agent.driver.run_turn(turn_req).await;
-    let streamed_lines = live.finish().await;
-
-    typing_task.abort();
-    agent
-        .client
-        .set_typing(project_slug, &scope.reply_channel, false, None)
-        .await;
+    let first_prompt = turn_req.prompt.clone();
+    let mut delays = hold.retry_delays.iter();
+    let attempts = hold.retry_delays.len() + 1;
+    let mut attempt = 1;
+    let mut changed_session = false;
+    let (driver_res, streamed_lines) = loop {
+        let (result, streamed_lines) = run_attempt(agent, trigger, turn_req.clone(), permit).await;
+        let err = match result {
+            Err(err) if is_retryable(&err) => err,
+            result => break (result, streamed_lines),
+        };
+        let Some(&delay) = delays.next() else {
+            break (Err(err), streamed_lines);
+        };
+        attempt += 1;
+        warn!(
+            agent = %agent_id,
+            scope = %scope.scope_key,
+            run_id = %run.id,
+            error = %err,
+            attempt,
+            delay_secs = delay.as_secs(),
+            "routed turn failed; retrying"
+        );
+        let note = [RunEventInput {
+            ts: None,
+            data: RunEventData::Error {
+                // Only the first line of an error is kept.
+                message: format!(
+                    "Attempt {} of {attempts} failed, trying again in {}s: {err}",
+                    attempt - 1,
+                    delay.as_secs()
+                ),
+            },
+        }];
+        if let Err(err) = agent.client.append_run_events(&run.id, &note).await {
+            debug!(run_id = %run.id, error = %err, "failed to record retry event");
+        }
+        let timed_out = matches!(err, DriverError::TimedOut { .. });
+        match wait_to_retry(agent, trigger, &run, delay, hold).await {
+            RetryWait::Go(slot) => permit = slot,
+            // Whoever ended the run owns its record and the route now.
+            RetryWait::RunEnded => return TriggerOutcome::Done,
+            RetryWait::GiveUp => break (Err(err), streamed_lines),
+            // Only a session the clock cut off is known to be usable.
+            RetryWait::Cancelled => {
+                let kept = if timed_out { streamed_lines } else { 0 };
+                break (Err(DriverError::Cancelled), kept);
+            }
+        }
+        // A turn cut off by the clock carries on in the session it started. After any other
+        // failure that session may not exist, so a cold start is made cold again.
+        turn_req.resume_existing = resume_existing
+            || (timed_out && streamed_lines > 0 && !turn_req.session_id.trim().is_empty());
+        if !turn_req.resume_existing {
+            changed_session = true;
+            if caps.supports_preassigned_session_id {
+                turn_req.session_id = Uuid::new_v4().to_string();
+            }
+        }
+        let ended = if timed_out { "timed out" } else { "failed" };
+        turn_req.prompt = retry_prompt(&first_prompt, ended);
+        // Also tells whoever watches for overdue turns that this one has a fresh time limit.
+        let again = [RunEventInput {
+            ts: None,
+            data: RunEventData::Text {
+                text: format!("Starting attempt {attempt} of {attempts}."),
+            },
+        }];
+        if let Err(err) = agent.client.append_run_events(&run.id, &again).await {
+            debug!(run_id = %run.id, error = %err, "failed to record attempt event");
+        }
+    };
 
     // 9. Complete the dispatch run and update server-owned session state atomically.
     let completion = match driver_res {
-        Ok(output) => {
+        Ok(mut output) => {
+            // The last attempt's own figures leave out the earlier ones, unless it reports the
+            // total of a session they all shared. No cost is better than one that is too low.
+            if attempt > 1
+                && let Some(usage) = output.usage.as_mut()
+                && (changed_session || usage.session_cost.is_none())
+            {
+                usage.cost_usd = None;
+                usage.session_cost = None;
+            }
             info!(
                 agent = %agent_id,
                 scope = %scope.scope_key,
@@ -2402,12 +2448,12 @@ async fn execute_single_trigger(
             info!(agent = %agent_id, scope = %scope.scope_key, run_id = %run.id, "routed turn cancelled");
             // Keep the session so a queued steer can resume it, unless a cold start was stopped
             // before the CLI produced any output (the session may never have been created).
-            let session_started = resume_existing || streamed_lines > 0;
+            let session_started = turn_req.resume_existing || streamed_lines > 0;
             CompleteDispatchRun {
                 run_id: run.id,
                 run_state: DispatchRunState::Cancelled,
                 session_state: SessionState::Idle,
-                session_id: None,
+                session_id: session_started.then_some(turn_req.session_id),
                 clear_session_id: !session_started,
                 last_dispatched_seq: Some(highest_seq),
                 human_triggered: trigger.human_triggered,
@@ -2458,6 +2504,94 @@ async fn execute_single_trigger(
         warn!(agent = %agent_id, error = %err, "failed to report dispatch run completion to Hub");
     }
     TriggerOutcome::Done
+}
+
+/// Runs the driver once, streaming its events and honoring cancels. Also returns how many lines
+/// it printed. `permit` is given back when the attempt ends, so a turn waiting to be retried keeps
+/// its scope but not a slot other scopes could use.
+async fn run_attempt(
+    agent: &Arc<AgentRuntimeHandle>,
+    trigger: &PendingTrigger,
+    mut request: DriverTurnRequest,
+    _permit: DynamicPermit,
+) -> (std::result::Result<DriverTurnOutput, DriverError>, usize) {
+    let typing_task = tokio::spawn(keep_typing(
+        Arc::clone(agent),
+        trigger.clone(),
+        request.permission_profile,
+    ));
+    let caps = agent.driver.capabilities();
+    let (live, hooks) = LiveRun::start(
+        &agent.client,
+        &request.run_id,
+        request.cwd.clone(),
+        caps.streams_events,
+        caps.supports_cancel,
+    );
+    request.hooks = hooks;
+    let result = agent.driver.run_turn(request).await;
+    let streamed_lines = live.finish().await;
+
+    typing_task.abort();
+    agent
+        .client
+        .set_typing(
+            &trigger.message.project_slug,
+            &trigger.scope.reply_channel,
+            false,
+            None,
+        )
+        .await;
+    (result, streamed_lines)
+}
+
+/// Keeps an honest typing heartbeat running for the entire attempt:
+/// - Before the agent calls `bridge_ack`: `"starting session"`.
+/// - After `bridge_ack` (until the agent posts a reply or the attempt ends):
+///   `"working in worktree"` / `"working"`, preserving any fresh custom status the agent itself
+///   set via `bridge_typing`.
+async fn keep_typing(
+    agent: Arc<AgentRuntimeHandle>,
+    trigger: PendingTrigger,
+    profile: PermissionProfile,
+) {
+    let project = &trigger.message.project_slug;
+    let channel = &trigger.scope.reply_channel;
+    let mut acked = false;
+    loop {
+        if acked {
+            let preserve_custom =
+                agent
+                    .client
+                    .list_typing(project, channel)
+                    .await
+                    .is_ok_and(|list| {
+                        has_fresh_custom_typing(&list, &agent.config.agent_id, now_utc())
+                    });
+            if !preserve_custom {
+                agent
+                    .client
+                    .set_typing(
+                        project,
+                        channel,
+                        true,
+                        Some(post_ack_typing_status(profile)),
+                    )
+                    .await;
+            }
+        } else {
+            agent
+                .client
+                .set_typing(project, channel, true, Some("starting session"))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        match check_agent_message_progress(&agent, &trigger, false).await {
+            AgentMessageProgress::Replied => break,
+            AgentMessageProgress::Acked => acked = true,
+            AgentMessageProgress::Unhandled => {}
+        }
+    }
 }
 
 const MAX_GRACE_WINDOW_RETRIES: usize = 6;

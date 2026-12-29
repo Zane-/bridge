@@ -3,14 +3,14 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
     DispatchControl, DispatchRun, ForumThread, HubEvent, Message, Project, ProjectDispatchSettings,
     ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute, SessionState,
     TypingIndicator, UpdateDispatchRunWorkspace,
 };
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -136,7 +136,7 @@ impl HubClient {
             .await
             .context("GET /api/me")?;
         // A hub from before members has no such route, and no member tokens either.
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         let me: Me = ensure_ok(resp, "GET /api/me")
@@ -198,6 +198,26 @@ impl HubClient {
         Ok(detail.thread)
     }
 
+    /// Lists every forum thread this token can see.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn list_threads(&self) -> Result<Vec<ForumThread>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/threads", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/threads")?;
+        ensure_ok(resp, "GET /api/threads")
+            .await?
+            .json()
+            .await
+            .context("decode /api/threads")
+    }
+
     /// Reads messages matching optional project, channel, `since` seq, and limit.
     ///
     /// # Errors
@@ -253,7 +273,7 @@ impl HubClient {
             .send()
             .await
             .context("GET /api/projects/{slug}/skills")?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(Vec::new());
         }
         let parsed: ProjectSkillsResponse = ensure_ok(resp, "GET /api/projects/{slug}/skills")
@@ -664,8 +684,33 @@ async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Resp
         return Ok(resp);
     }
     let body = resp.text().await.unwrap_or_default();
-    let excerpt: String = body.trim().chars().take(300).collect();
-    bail!("{label} returned HTTP {status}: {excerpt}");
+    Err(HubRefusal {
+        label: label.to_string(),
+        status,
+        excerpt: body.trim().chars().take(300).collect(),
+    }
+    .into())
+}
+
+/// The hub answered with an error status.
+#[derive(Debug, thiserror::Error)]
+#[error("{label} returned HTTP {status}: {excerpt}")]
+struct HubRefusal {
+    label: String,
+    status: StatusCode,
+    excerpt: String,
+}
+
+/// Whether the hub understood the request and refused it, so asking again gets the same answer.
+/// Anything else, such as a hub that is down or restarting, may pass.
+pub(crate) fn is_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HubRefusal>().is_some_and(|refusal| {
+        refusal.status.is_client_error()
+            && !matches!(
+                refusal.status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            )
+    })
 }
 
 fn split_sse_frame(buf: &str) -> Option<(&str, &str)> {

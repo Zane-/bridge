@@ -379,11 +379,12 @@ async fn turn_in_progress(store: &SqliteStore, target: &Target<'_>) -> BridgeRes
             .iter()
             .find(|a| a.agent_id.eq_ignore_ascii_case(&run.agent_id))
             .map_or(0, |a| a.turn_timeout_secs);
+        // A turn that failed runs again under a fresh limit, and each attempt adds an event.
+        let active_at = run.last_event_at.as_ref().unwrap_or(&run.started_at);
         matches!(
             run.state,
             DispatchRunState::Claimed | DispatchRunState::Running
-        ) && (limit == 0
-            || age_secs(&run.started_at, target.now) <= limit.saturating_add(OVERRUN_SECS))
+        ) && (limit == 0 || age_secs(active_at, target.now) <= limit.saturating_add(OVERRUN_SECS))
     }))
 }
 

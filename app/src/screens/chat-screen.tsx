@@ -142,7 +142,7 @@ const IsolatedChannelComposer = React.memo(
     const handleSend = useCallback(
       async (composedBody: string) => {
         const body = composedBody.trim();
-        if (!body || sending) return;
+        if (!body || sending) return false;
         setSending(true);
         try {
           await postMessage(channel, body, false);
@@ -151,6 +151,7 @@ const IsolatedChannelComposer = React.memo(
           onSent?.();
         } catch (err) {
           showToast(err instanceof Error ? err.message : 'Failed to send message', 'danger');
+          return false;
         } finally {
           setSending(false);
         }

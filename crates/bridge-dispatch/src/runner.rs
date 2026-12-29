@@ -49,7 +49,7 @@ mod shutdown;
 mod usage_limit;
 
 use completion::{Start, record_start, report_completion};
-use notes::{note, note_dropped, note_trigger};
+use notes::{note, note_dropped, note_trigger, note_trigger_until};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
 pub(crate) use shutdown::{Stop, reached};
@@ -1300,7 +1300,7 @@ impl DispatcherRunner {
                             stats.skipped += 1;
                             // It may have been waiting since before there was a lead.
                             if !self.dry_run {
-                                note(agent, &msg.project_slug, &[msg.seq], None).await;
+                                note(agent, &msg.project_slug, &[msg.seq], None, None).await;
                             }
                             continue;
                         }
@@ -1316,7 +1316,7 @@ impl DispatcherRunner {
                     if hub_snap.control.paused && !self.dry_run {
                         let seqs = [msg.seq];
                         let paused = Some(NotStartedReason::Paused);
-                        note(agent, &msg.project_slug, &seqs, paused).await;
+                        note(agent, &msg.project_slug, &seqs, paused, None).await;
                         continue;
                     }
                     self.dispatch_or_coalesce_agent(
@@ -2013,6 +2013,8 @@ async fn admit_turn(
                         );
                         warned = true;
                     }
+                    let why = Some(NotStartedReason::UsageLimit);
+                    note_trigger_until(&agent, trigger, why, Some(limit.resets_at)).await;
                     hold.held = true;
                 } else if let Some(used) = over_cap {
                     if !warned {

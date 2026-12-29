@@ -16,6 +16,7 @@ use bridge_core::{
     validate_model_overrides_against_catalog,
 };
 use bridge_mcp::McpCaller;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -583,6 +584,8 @@ pub struct NotStartedRequest {
     pub seqs: Vec<i64>,
     #[serde(default)]
     pub reason: Option<NotStartedReason>,
+    #[serde(default)]
+    pub until: Option<Timestamp>,
 }
 
 /// Far more messages than one turn is ever for.
@@ -612,6 +615,7 @@ pub async fn report_not_started(
             project_slug: body.project_slug,
             seqs: body.seqs,
             reason: body.reason,
+            until: body.until,
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)

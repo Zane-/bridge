@@ -6,6 +6,7 @@ const REASONS: Record<NotStartedReason, string> = {
   scope_busy: 'an earlier message here comes first.',
   at_capacity: 'already running as many turns as allowed. This starts when one ends.',
   daily_cap: 'out of turns for today. This starts after midnight UTC, or once the limit is raised.',
+  usage_limit: 'the usage limit is reached. This starts after it resets.',
   goal_budget: 'the goal behind this is out of turns for today. This starts after midnight UTC.',
   member_limit: 'the person who asked is out of turns for today. This starts after midnight UTC.',
   work_busy: 'another agent is editing the same work. This starts when that is done.',
@@ -29,6 +30,16 @@ function joinNames(names: string[]): string {
   return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 }
 
+/** The day and minute in the reader's own time zone. */
+function resetTime(iso: string): string {
+  return new Date(iso).toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
 /** One line per reason. A reason this app doesn't know still says which agents it is about. */
 export function notStartedNotes(
   entries: NotStarted[] | undefined,
@@ -44,7 +55,11 @@ export function notStartedNotes(
     const names = joinNames(group.map((entry) => nameOf(entry.agent_id)));
     const { waiting } = group[0];
     const lead = waiting ? `${names} ${group.length > 1 ? 'are' : 'is'} waiting` : `${names} didn't start`;
-    const why = REASONS[reason as NotStartedReason];
+    const latest = group.reduce((a, b) => ((b.until ?? '') > (a.until ?? '') ? b : a)).until;
+    const why =
+      reason === 'usage_limit' && latest
+        ? `the usage limit is reached. This starts after it resets, ${resetTime(latest)}.`
+        : REASONS[reason as NotStartedReason];
     return { key: reason, waiting, text: why ? `${lead}: ${why}` : `${lead}.` };
   });
 }
@@ -58,7 +73,8 @@ export function sameNotStarted(a: Message['not_started'], b: Message['not_starte
       (entry, i) =>
         entry.agent_id === lb[i].agent_id &&
         entry.reason === lb[i].reason &&
-        entry.waiting === lb[i].waiting,
+        entry.waiting === lb[i].waiting &&
+        (entry.until ?? null) === (lb[i].until ?? null),
     )
   );
 }

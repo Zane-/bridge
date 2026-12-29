@@ -10,6 +10,7 @@ use bridge_core::{
     NotStartedReason, Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse,
     RunEventInput, SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
 };
+use jiff::Timestamp;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -559,7 +560,7 @@ impl HubClient {
     }
 
     /// Says why `agent_id` has not started on the messages `seqs`, or, with no `reason`, that
-    /// nothing keeps it from them any more.
+    /// nothing keeps it from them any more. `until` is when the reason ends, if that is known.
     ///
     /// # Errors
     /// Returns an error on HTTP failure or non-2xx status.
@@ -569,6 +570,7 @@ impl HubClient {
         project_slug: &str,
         seqs: &[i64],
         reason: Option<NotStartedReason>,
+        until: Option<Timestamp>,
     ) -> Result<()> {
         let resp = self
             .http
@@ -579,6 +581,7 @@ impl HubClient {
                 "project_slug": project_slug,
                 "seqs": seqs,
                 "reason": reason,
+                "until": until,
             }))
             .timeout(Duration::from_secs(5))
             .send()

@@ -307,6 +307,7 @@ export type NotStartedReason =
   | 'scope_busy'
   | 'at_capacity'
   | 'daily_cap'
+  | 'usage_limit'
   | 'goal_budget'
   | 'member_limit'
   | 'work_busy'
@@ -324,6 +325,8 @@ export interface NotStarted {
   reason: string;
   /** The agent starts by itself later. */
   waiting: boolean;
+  /** When the reason ends, if that is known. */
+  until?: string | null;
   since: string;
 }
 

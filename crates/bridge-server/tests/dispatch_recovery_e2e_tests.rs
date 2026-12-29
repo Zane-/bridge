@@ -14,7 +14,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use bridge_core::{
     AgentRole, CreateThread, DispatchRouteFilter, DispatchRun, DispatchRunState, Message,
-    MessageSource, PermissionProfile, PostMessage, SessionRoute, SessionState, UsageLimit,
+    MessageSource, NotStarted, PermissionProfile, PostMessage, ReadMessagesFilter, SessionRoute,
+    SessionState, UsageLimit, format_timestamp,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, DispatchConfig, DispatchStats, DispatcherRunner, DriverRuntime,
@@ -1125,7 +1126,7 @@ async fn a_usage_limit_holds_the_agents_turns_and_runs_each_once_after_the_reset
     let rig = Rig::new(&[&refused(3), SUCCEED, SUCCEED]).await?;
     rig.post("general", "zane", AgentRole::Admin, "The build is red.")
         .await?;
-    rig.ask().await?;
+    let refused = rig.ask().await?;
     let live = rig.start_checking(Some(0))?;
     let runs = rig.ended(1).await?;
     assert_eq!(runs[0].state, DispatchRunState::Retired);
@@ -1133,16 +1134,35 @@ async fn a_usage_limit_holds_the_agents_turns_and_runs_each_once_after_the_reset
     assert_eq!(rig.route().await?.state, SessionState::Idle);
 
     // Another conversation waits too, without its agent being started.
-    rig.post("ideas", "zane", AgentRole::Admin, "@opus-mac hi")
+    let held = rig
+        .post("ideas", "zane", AgentRole::Admin, "@opus-mac hi")
         .await?;
     // What the agent says from an interactive session is not this turn's.
     rig.post("elsewhere", AGENT, AgentRole::Agent, "Unrelated.")
         .await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(rig.calls().len(), 1);
+    let resets_at = UsageLimit::of_run(&runs[0]).unwrap().resets_at;
+    let why = async |message: &Message| -> Result<Vec<NotStarted>> {
+        let read = rig.server.store.read_messages(ReadMessagesFilter {
+            since: Some(message.seq - 1),
+            limit: Some(1),
+            ..Default::default()
+        });
+        Ok(read.await?.remove(0).not_started)
+    };
+    for message in [&refused, &held] {
+        let shown = why(message).await?;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].reason, "usage_limit");
+        assert_eq!(shown[0].until, Some(format_timestamp(resets_at)));
+    }
 
     rig.called(3).await?;
     let runs = rig.ended(2).await?;
+    for message in [&refused, &held] {
+        assert_eq!(why(message).await?, Vec::new());
+    }
     live.stop().await?;
     assert!(runs.iter().all(|r| r.state == DispatchRunState::Succeeded));
     let again = "was stopped by a usage limit";

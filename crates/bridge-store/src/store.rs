@@ -1216,6 +1216,7 @@ impl BridgeStore for SqliteStore {
                             project_slug: input.project_slug,
                             seqs,
                             reason: None,
+                            until: None,
                         },
                     )
                     .unwrap_or_else(|err| {

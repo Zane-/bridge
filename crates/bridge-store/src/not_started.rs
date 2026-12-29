@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     BridgeResult, Message, NotStarted, NotStartedReason, ReportNotStarted,
-    SENDTO_EXTERNAL_REF_PREFIX, now_rfc3339,
+    SENDTO_EXTERNAL_REF_PREFIX, format_timestamp, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
@@ -35,12 +35,12 @@ pub(crate) fn report(
             Some(_) if has_run(&tx, agent_id, seq)? => 0,
             Some(reason) => tx
                 .execute(
-                    "INSERT INTO messages_not_started (message_seq, agent_id, shown_on, reason, since)
-                     VALUES (?1, LOWER(?2), ?3, ?4, ?5)
+                    "INSERT INTO messages_not_started (message_seq, agent_id, shown_on, reason, until, since)
+                     VALUES (?1, LOWER(?2), ?3, ?4, ?5, ?6)
                      ON CONFLICT (message_seq, agent_id) DO UPDATE
-                     SET reason = excluded.reason, since = excluded.since
-                     WHERE reason != excluded.reason",
-                    params![seq, agent_id, shown_on, reason.as_str(), now_rfc3339()],
+                     SET reason = excluded.reason, until = excluded.until, since = excluded.since
+                     WHERE reason != excluded.reason OR until IS NOT excluded.until",
+                    params![seq, agent_id, shown_on, reason.as_str(), input.until.map(format_timestamp), now_rfc3339()],
                 )
                 .map_err(|err| map_sqlite_err("record not started", &err))?,
         };
@@ -136,7 +136,7 @@ pub(crate) fn attach(conn: &Connection, messages: &mut [Message]) -> BridgeResul
     let values = messages.iter().map(|m| Value::Integer(m.seq));
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT n.shown_on, n.agent_id, n.reason, n.since FROM messages_not_started n
+            "SELECT n.shown_on, n.agent_id, n.reason, n.until, n.since FROM messages_not_started n
              WHERE n.shown_on IN ({placeholders})
                AND NOT EXISTS(
                    SELECT 1 FROM message_reads r
@@ -150,14 +150,15 @@ pub(crate) fn attach(conn: &Connection, messages: &mut [Message]) -> BridgeResul
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })
         .map_err(|err| map_sqlite_err("query attach not started", &err))?;
     // By message, then agent. If a message was sent on to the same agent, the last time counts.
     let mut found: BTreeMap<i64, BTreeMap<String, NotStarted>> = BTreeMap::new();
     for row in rows {
-        let (seq, agent_id, reason, since) =
+        let (seq, agent_id, reason, until, since) =
             row.map_err(|err| map_sqlite_err("decode not started row", &err))?;
         // A newer hub may have written a reason this one doesn't know.
         let Ok(known) = reason.parse::<NotStartedReason>() else {
@@ -169,6 +170,7 @@ pub(crate) fn attach(conn: &Connection, messages: &mut [Message]) -> BridgeResul
                 agent_id,
                 reason,
                 waiting: known.is_waiting(),
+                until,
                 since,
             },
         );

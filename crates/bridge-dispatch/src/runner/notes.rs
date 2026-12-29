@@ -1,6 +1,7 @@
 //! Telling the hub why an agent has not started on a message.
 
 use bridge_core::{Message, NotStartedReason};
+use jiff::Timestamp;
 use tracing::debug;
 
 use super::{AgentRuntimeHandle, PendingTrigger};
@@ -13,9 +14,19 @@ pub(super) async fn note_trigger(
     trigger: &PendingTrigger,
     reason: Option<NotStartedReason>,
 ) {
+    note_trigger_until(agent, trigger, reason, None).await;
+}
+
+/// [`note_trigger`] for a reason that is known to end at `until`.
+pub(super) async fn note_trigger_until(
+    agent: &AgentRuntimeHandle,
+    trigger: &PendingTrigger,
+    reason: Option<NotStartedReason>,
+    until: Option<Timestamp>,
+) {
     let mut seqs = trigger.coalesced_seqs.clone();
     seqs.push(trigger.message.seq);
-    note(agent, &trigger.message.project_slug, &seqs, reason).await;
+    note(agent, &trigger.message.project_slug, &seqs, reason, until).await;
 }
 
 /// Records why `msg` does not start `agent`, if someone named it. `@all` explains nothing about
@@ -35,6 +46,7 @@ pub(super) async fn note_dropped(
             &msg.project_slug,
             &[msg.seq],
             named.then_some(reason),
+            None,
         )
         .await;
     }
@@ -46,11 +58,12 @@ pub(super) async fn note(
     project_slug: &str,
     seqs: &[i64],
     reason: Option<NotStartedReason>,
+    until: Option<Timestamp>,
 ) {
     let agent_id = agent.config.agent_id.trim();
     if let Err(err) = agent
         .client
-        .report_not_started(agent_id, project_slug, seqs, reason)
+        .report_not_started(agent_id, project_slug, seqs, reason, until)
         .await
     {
         debug!(agent = %agent_id, ?seqs, ?reason, error = %err, "failed to record why an agent has not started");

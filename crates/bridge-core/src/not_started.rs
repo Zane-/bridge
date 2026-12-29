@@ -3,6 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BridgeError;
@@ -23,6 +24,8 @@ pub enum NotStartedReason {
     AtCapacity,
     /// The agent has used all of today's turns.
     DailyCap,
+    /// The provider refuses the agent's turns until a usage limit resets.
+    UsageLimit,
     /// A goal behind the conversation has used all of today's turns.
     GoalBudget,
     /// Everyone who asked has used their own turns for today.
@@ -46,11 +49,12 @@ pub enum NotStartedReason {
 }
 
 impl NotStartedReason {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Paused,
         Self::ScopeBusy,
         Self::AtCapacity,
         Self::DailyCap,
+        Self::UsageLimit,
         Self::GoalBudget,
         Self::MemberLimit,
         Self::WorkBusy,
@@ -71,6 +75,7 @@ impl NotStartedReason {
             Self::ScopeBusy => "scope_busy",
             Self::AtCapacity => "at_capacity",
             Self::DailyCap => "daily_cap",
+            Self::UsageLimit => "usage_limit",
             Self::GoalBudget => GOAL_BUDGET_CLAIM_REASON,
             Self::MemberLimit => MEMBER_LIMIT_CLAIM_REASON,
             Self::WorkBusy => WORK_BUSY_CLAIM_REASON,
@@ -92,6 +97,7 @@ impl NotStartedReason {
             | Self::ScopeBusy
             | Self::AtCapacity
             | Self::DailyCap
+            | Self::UsageLimit
             | Self::GoalBudget
             | Self::MemberLimit
             | Self::WorkBusy => true,
@@ -133,6 +139,9 @@ pub struct NotStarted {
     pub reason: String,
     /// Whether it starts by itself later.
     pub waiting: bool,
+    /// RFC 3339 UTC time when the reason ends, if it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
     /// RFC 3339 UTC time since when this has been the reason.
     pub since: String,
 }
@@ -148,6 +157,8 @@ pub struct ReportNotStarted {
     pub seqs: Vec<i64>,
     /// `None` when nothing keeps the agent from the messages any more.
     pub reason: Option<NotStartedReason>,
+    /// When the reason ends, if that is known.
+    pub until: Option<Timestamp>,
 }
 
 #[cfg(test)]

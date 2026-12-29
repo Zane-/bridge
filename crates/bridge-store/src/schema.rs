@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS messages_not_started (
     agent_id TEXT NOT NULL,
     shown_on INTEGER NOT NULL,
     reason TEXT NOT NULL,
+    until TEXT,
     since TEXT NOT NULL,
     PRIMARY KEY (message_seq, agent_id)
 );

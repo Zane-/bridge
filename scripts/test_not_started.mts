@@ -38,6 +38,17 @@ test('a reason from a newer hub still names the agent', () => {
   assert.deepEqual(notStartedNotes(undefined, name), []);
 });
 
+test('a usage limit says when it resets, and the later time if two differ', () => {
+  const limited = (agent: string, until?: string) => ({ ...entry(agent, 'usage_limit'), until });
+  const [note] = notStartedNotes(
+    [limited('opus-mac', '2026-12-29T10:05:00.000Z'), limited('neon-mac', '2026-12-29T12:35:00.000Z')],
+    name,
+  );
+  assert.match(note.text, /^Opus and Neon are waiting: .* after it resets, \w+ \d+, \d+:35.[AP]M\.$/);
+  assert.match(notStartedNotes([limited('opus-mac')], name)[0].text, /starts after it resets\.$/);
+  assert.ok(!sameNotStarted([limited('opus-mac', 'a')], [limited('opus-mac', 'b')]));
+});
+
 test('a message is redrawn when a reason changes or goes away', () => {
   const held = [entry('opus-mac', 'daily_cap')];
   assert.ok(sameNotStarted(undefined, []));

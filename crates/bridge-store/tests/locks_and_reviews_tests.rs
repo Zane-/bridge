@@ -339,6 +339,54 @@ async fn late_review_is_recorded_without_reopening_finished_work() {
 }
 
 #[tokio::test]
+async fn only_an_approval_submitted_in_bridge_takes_a_pr_off_the_review_queue() {
+    let dir = std::env::temp_dir().join(format!("bridge-store-queue-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("bridge.db");
+    let store = SqliteStore::open(&path).expect("open store");
+    let queued = async |id: &str| {
+        let filter = ReviewQueueFilter {
+            project_slug: Some("penny".to_string()),
+            reviewer_id: Some("neon-1".to_string()),
+            reviewer_model: None,
+            prefer_cross_model: false,
+            limit: None,
+        };
+        let queue = store.review_queue(filter).await.expect("queue");
+        queue.iter().any(|i| i.id == id)
+    };
+
+    // A task can track a PR too.
+    for (kind, pr_number) in [(ItemKind::Pr, 40), (ItemKind::Task, 41)] {
+        let mut input = pr_item("PR", "opus-1", "claude-opus-4-6", pr_number, "sha-1");
+        input.kind = kind;
+        input.status = Some(ItemStatus::InReview);
+        let id = store.create_item(input).await.expect("create item").id;
+        let approval = |from_github_sync| {
+            let mut review = review_input(&id, "neon-1", "sha-1", ReviewVerdict::Approved);
+            review.from_github_sync = from_github_sync;
+            review
+        };
+
+        store.submit_review(approval(true)).await.expect("synced");
+        let stored = store.get_item(&id).await.expect("get").expect("some");
+        assert_eq!(stored.status, ItemStatus::Approved);
+        assert!(queued(&id).await, "{kind:?}: synced approval");
+
+        // Stored before Bridge recorded where reviews came from.
+        rusqlite::Connection::open(&path)
+            .expect("open raw")
+            .execute("UPDATE reviews SET from_github_sync = NULL", [])
+            .expect("clear origin");
+        assert!(queued(&id).await, "{kind:?}: approval of unknown origin");
+
+        store.submit_review(approval(false)).await.expect("bridge");
+        assert!(!queued(&id).await, "{kind:?}: Bridge approval");
+    }
+    drop(store);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
 async fn review_queue_cross_model_and_stale_sha_detection() {
     let store = SqliteStore::open_in_memory().expect("open store");
     let claude_pr = store

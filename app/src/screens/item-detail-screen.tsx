@@ -666,7 +666,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
   const handleSendComment = useCallback(
     async (composedBody: string) => {
       const body = composedBody.trim();
-      if (!body || !item || sendingComment) return;
+      if (!body || !item || sendingComment) return false;
       setSendingComment(true);
       try {
         const msg = await postMessage(`item:${item.id}`, body, false);
@@ -674,6 +674,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
         setCommentText('');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to post note', 'danger');
+        return false;
       } finally {
         setSendingComment(false);
       }

@@ -161,6 +161,34 @@ async fn github_sync_open_prs_upserts_and_reopens_on_sha_advance() {
 }
 
 #[tokio::test]
+async fn github_sync_keeps_a_matching_verdict_reported_for_a_new_head() {
+    let listing = |head: &str| {
+        format!(
+            r#"[{{"number": 7, "title": "T", "url": "https://github.com/org/penny/pull/7",
+                "headRefName": "task/x", "headRefOid": "{head}", "isDraft": false, "body": "B",
+                "statusCheckRollup": [{{"__typename": "StatusContext", "context": "ci",
+                "state": "SUCCESS"}}], "comments": [], "reviews": []}}]"#
+        )
+    };
+    let store = InMemoryStore::new();
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(listing("aaaa1111"))),
+        Ok(ok_out(listing("bbbb2222"))),
+    ]);
+    let bridge = GitHubBridge::new(store.clone(), runner);
+    for _ in 0..2 {
+        bridge
+            .sync_open_prs("penny", "org/penny", None)
+            .await
+            .unwrap();
+    }
+
+    let item = store.find_item_by_pr("penny", 7).await.unwrap().unwrap();
+    assert_eq!(item.head_sha.as_deref(), Some("bbbb2222"));
+    assert_eq!(item.checks_status.as_deref(), Some("green"));
+}
+
+#[tokio::test]
 async fn github_sync_specific_pr_imports_current_and_older_head_cross_reviews_without_duplicating()
 {
     let store = InMemoryStore::new();

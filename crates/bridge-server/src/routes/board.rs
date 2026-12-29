@@ -19,6 +19,7 @@ static SENDTO_NONCE: AtomicU64 = AtomicU64::new(1);
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::assign::defuse_mentions;
 use crate::routes::{clean_opt, extract_caller, resolve_actor, resolve_self_actor};
 use crate::state::AppState;
 
@@ -341,10 +342,13 @@ async fn send_message_to_seq(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&updated.author_id);
+    // Only the chosen targets may wake: handles in the quoted text must not mention again.
     let quoted_body: String = updated.body.chars().take(3_000).collect();
     let wakeup_body = format!(
-        "{mention_prefix} (sent message #{} from {orig_author}):\n{quoted_body}",
-        updated.seq
+        "{mention_prefix} (sent message #{} from {}):\n{}",
+        updated.seq,
+        defuse_mentions(orig_author),
+        defuse_mentions(&quoted_body)
     );
 
     let caller_display = state

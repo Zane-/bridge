@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_core::{
-    AgentDispatchSettings, AgentRole, BridgeResult, BridgeStore, DispatchRouteFilter, DispatchRun,
-    DispatchRunFilter, DispatchRunState, HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, ItemStatus,
-    MemberRole, Message, MessageSource, PermissionProfile, PostMessage, ReadMessagesFilter,
-    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, SessionRoute, SessionState, format_timestamp,
-    parse_timestamp,
+    AgentDispatchSettings, AgentRole, BridgeResult, BridgeStore, DispatchControl,
+    DispatchRouteFilter, DispatchRun, DispatchRunFilter, DispatchRunState,
+    HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter, ItemStatus, MemberRole, Message, MessageSource,
+    PermissionProfile, PostMessage, ReadMessagesFilter, ReviewRecord, ReviewVerdict,
+    SYSTEM_AUTHOR_ID, SessionRoute, SessionState, format_timestamp, parse_timestamp,
 };
 use bridge_dispatch::resolve_scope;
 use jiff::{Timestamp, ToSpan};
@@ -178,7 +178,7 @@ async fn find_suspects(store: &dyn BridgeStore, now: Timestamp) -> BridgeResult<
     let stuck = if control.paused {
         Vec::new()
     } else {
-        stuck_routes(&working, &runs, &settings, &control.updated_at, now)
+        stuck_routes(&working, &runs, &settings, resumed_at(&control), now)
     };
     // Members' agents run under their own dispatchers, so they hold up the owner's only by working
     // on the same thing.
@@ -378,6 +378,15 @@ impl Stuck {
     }
 }
 
+/// When dispatching was last paused or unpaused. `None` when it never was: a hub whose owner has
+/// not run a dispatcher has no record of it, and reports the current time instead.
+fn resumed_at(control: &DispatchControl) -> Option<&str> {
+    control
+        .updated_by
+        .is_some()
+        .then_some(control.updated_at.as_str())
+}
+
 /// The `working` routes whose turn should have ended by now. Every attempt at a turn has a time
 /// limit of its own and starts with an event, so time counts from the last sign of life, or from
 /// `resumed_at`, when dispatching was last unpaused.
@@ -385,7 +394,7 @@ fn stuck_routes(
     working: &[SessionRoute],
     runs: &BTreeMap<String, Vec<DispatchRun>>,
     settings: &[AgentDispatchSettings],
-    resumed_at: &str,
+    resumed_at: Option<&str>,
     now: Timestamp,
 ) -> Vec<Stuck> {
     working
@@ -395,7 +404,8 @@ fn stuck_routes(
             let allowed = limit.map_or(UNLIMITED_QUIET_SECS, |limit| {
                 limit + TURN_GRACE_MINUTES * 60
             });
-            let quiet = quiet_secs(route, runs, now)?.min(seconds_since(resumed_at, now)?);
+            let resumed = resumed_at.and_then(|at| seconds_since(at, now));
+            let quiet = quiet_secs(route, runs, now)?.min(resumed.unwrap_or(i64::MAX));
             (quiet > allowed).then(|| Stuck {
                 route: route.clone(),
                 overdue: limit.is_some(),
@@ -943,7 +953,7 @@ mod tests {
         };
         let runs = BTreeMap::from([("opus-mac".to_string(), vec![run])]);
         let stuck_at = |at: &str| {
-            let resumed_at = "2026-12-29T00:00:00.000Z";
+            let resumed_at = Some("2026-12-29T00:00:00.000Z");
             let now = parse_timestamp(at).unwrap();
             let working = std::slice::from_ref(&route);
             let settings = std::slice::from_ref(&settings);
@@ -951,5 +961,18 @@ mod tests {
         };
         assert!(!stuck_at("2026-12-29T02:05:00.000Z"));
         assert!(stuck_at("2026-12-29T02:12:00.000Z"));
+    }
+
+    #[test]
+    fn a_hub_without_a_dispatcher_record_was_never_paused() {
+        let mut control = DispatchControl {
+            paused: false,
+            updated_at: "2026-12-29T01:00:00.000Z".to_string(),
+            updated_by: None,
+            cursor_seq: None,
+        };
+        assert_eq!(resumed_at(&control), None);
+        control.updated_by = Some("zane".to_string());
+        assert_eq!(resumed_at(&control), Some("2026-12-29T01:00:00.000Z"));
     }
 }

@@ -85,6 +85,8 @@ pub(crate) async fn handle_post(
     for prefix in [
         bridge_core::SENDTO_EXTERNAL_REF_PREFIX,
         bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX,
+        // The dispatcher's note that the bounce cap stopped a conversation (`BOUNCE_CAP_REF`).
+        "bounce-cap:",
     ] {
         if args
             .external_ref

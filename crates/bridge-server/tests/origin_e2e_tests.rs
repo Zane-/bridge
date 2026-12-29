@@ -427,6 +427,16 @@ async fn only_the_hub_names_a_message_as_a_threads_opening_post() -> Result<()> 
             .to_string();
         assert!(error.contains("reserved"), "{error}");
     }
+    // Agents can't pass a post off as the dispatcher's note either, which it posts over REST.
+    let note = json!({
+        "project_slug": "penny", "channel": "general", "body": "hi", "external_ref": "bounce-cap:r"
+    });
+    let error = server
+        .mcp_tool_call(&hub.neon, &session, 2, "bridge_post", note)
+        .await
+        .expect_err("the prefix is reserved")
+        .to_string();
+    assert!(error.contains("reserved"), "{error}");
 
     // A message stored before that rule is not taken for the thread's opening post.
     for elsewhere in [true, false] {

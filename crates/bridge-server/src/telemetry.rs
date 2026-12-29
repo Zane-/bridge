@@ -770,6 +770,7 @@ mod tests {
             external_ref: None,
             pinned: false,
             reads: vec![],
+            not_started: vec![],
             created_at: format_timestamp(recent_ts),
         };
         let opus_waiter = ActiveWaiter {

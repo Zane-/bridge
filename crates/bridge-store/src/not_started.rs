@@ -1,0 +1,158 @@
+//! Why agents have not started on the messages that name them (see
+//! [`bridge_core::NotStartedReason`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bridge_core::{
+    BridgeResult, Message, NotStarted, NotStartedReason, ReportNotStarted,
+    SENDTO_EXTERNAL_REF_PREFIX, now_rfc3339,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+
+use crate::helpers::{map_sqlite_err, require_non_empty};
+use crate::messages::fetch_messages;
+
+/// Records or clears why `input.agent_id` has not started on some messages. Returns the messages
+/// that now read differently.
+pub(crate) fn report(
+    conn: &mut Connection,
+    input: &ReportNotStarted,
+) -> BridgeResult<Vec<Message>> {
+    let agent_id = require_non_empty("agent_id", &input.agent_id)?;
+    let project = require_non_empty("project_slug", &input.project_slug)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin report not started tx", &err))?;
+    let mut changed = BTreeSet::new();
+    for seq in input.seqs.iter().copied().collect::<BTreeSet<i64>>() {
+        let Some(shown_on) = shown_on(&tx, project, seq)? else {
+            continue;
+        };
+        let rows = match input.reason {
+            None => delete(&tx, agent_id, seq)?,
+            // A report can be overtaken by the claim that starts the agent.
+            Some(_) if has_run(&tx, agent_id, seq)? => 0,
+            Some(reason) => tx
+                .execute(
+                    "INSERT INTO messages_not_started (message_seq, agent_id, shown_on, reason, since)
+                     VALUES (?1, LOWER(?2), ?3, ?4, ?5)
+                     ON CONFLICT (message_seq, agent_id) DO UPDATE
+                     SET reason = excluded.reason, since = excluded.since
+                     WHERE reason != excluded.reason",
+                    params![seq, agent_id, shown_on, reason.as_str(), now_rfc3339()],
+                )
+                .map_err(|err| map_sqlite_err("record not started", &err))?,
+        };
+        if rows > 0 {
+            changed.insert(shown_on);
+        }
+    }
+    let messages = fetch_messages(&tx, &changed.into_iter().collect::<Vec<_>>())?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit report not started tx", &err))?;
+    Ok(messages)
+}
+
+/// The message people see `seq` as, if it is in `project`. Sending a message on to an agent posts
+/// a hidden copy, `sendto:<seq>:…`, and that copy is what the agent starts on.
+fn shown_on(conn: &Connection, project: &str, seq: i64) -> BridgeResult<Option<i64>> {
+    let found: Option<Option<String>> = conn
+        .query_row(
+            "SELECT external_ref FROM messages WHERE seq = ?1 AND project_slug = ?2",
+            params![seq, project],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("find message not started on", &err))?;
+    Ok(found.map(|external_ref| {
+        external_ref
+            .as_deref()
+            .and_then(|r| r.strip_prefix(SENDTO_EXTERNAL_REF_PREFIX))
+            .and_then(|r| r.split(':').next())
+            .and_then(|original| original.parse().ok())
+            .unwrap_or(seq)
+    }))
+}
+
+/// Whether `seq` is part of a turn that ran or is running. A turn that a restart cut off may be
+/// waiting to run again.
+fn has_run(conn: &Connection, agent_id: &str, seq: i64) -> BridgeResult<bool> {
+    conn.query_row(
+        // A turn is filed under the newest message in its batch.
+        "SELECT EXISTS(
+             SELECT 1 FROM dispatch_runs r
+             WHERE r.agent_id = ?1 AND r.trigger_seq > 0 AND r.trigger_seq >= ?2
+               AND r.state != 'retired'
+               AND (r.trigger_seq = ?2 OR EXISTS(
+                   SELECT 1 FROM json_each(COALESCE(r.coalesced_seqs_json, '[]')) c
+                   WHERE c.value = ?2))
+         )",
+        params![agent_id, seq],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("check whether a message has a run", &err))
+}
+
+fn delete(conn: &Connection, agent_id: &str, seq: i64) -> BridgeResult<usize> {
+    conn.execute(
+        "DELETE FROM messages_not_started WHERE message_seq = ?1 AND agent_id = LOWER(?2)",
+        params![seq, agent_id],
+    )
+    .map_err(|err| map_sqlite_err("clear not started", &err))
+}
+
+/// Populates `not_started` on every message in `messages`. An agent that has acknowledged a
+/// message has it, so nothing needs explaining.
+pub(crate) fn attach(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; messages.len()].join(", ");
+    let values = messages.iter().map(|m| Value::Integer(m.seq));
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT n.shown_on, n.agent_id, n.reason, n.since FROM messages_not_started n
+             WHERE n.shown_on IN ({placeholders})
+               AND NOT EXISTS(
+                   SELECT 1 FROM message_reads r
+                   WHERE r.message_seq = n.message_seq AND LOWER(r.reader_id) = n.agent_id)
+             ORDER BY n.message_seq ASC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare attach not started", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query attach not started", &err))?;
+    // By message, then agent. If a message was sent on to the same agent, the last time counts.
+    let mut found: BTreeMap<i64, BTreeMap<String, NotStarted>> = BTreeMap::new();
+    for row in rows {
+        let (seq, agent_id, reason, since) =
+            row.map_err(|err| map_sqlite_err("decode not started row", &err))?;
+        // A newer hub may have written a reason this one doesn't know.
+        let Ok(known) = reason.parse::<NotStartedReason>() else {
+            continue;
+        };
+        found.entry(seq).or_default().insert(
+            agent_id.clone(),
+            NotStarted {
+                agent_id,
+                reason,
+                waiting: known.is_waiting(),
+                since,
+            },
+        );
+    }
+    for msg in messages {
+        if let Some(agents) = found.remove(&msg.seq) {
+            msg.not_started = agents.into_values().collect();
+        }
+    }
+    Ok(())
+}

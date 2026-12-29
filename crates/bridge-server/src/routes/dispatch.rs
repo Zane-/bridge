@@ -5,13 +5,14 @@ use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, BridgeError, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchModelCatalogResponse,
     DispatchRouteFilter, DispatchRun, DispatchRunState, MemberRole, MessageSource,
-    PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ReadMessagesFilter,
-    RunUsage, SessionRoute, SessionState, UpdateDispatchRunWorkspace, normalize_model_overrides,
+    NotStartedReason, PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
+    ReadMessagesFilter, ReportNotStarted, RunUsage, SessionRoute, SessionState,
+    UpdateDispatchRunWorkspace, normalize_model_overrides,
     validate_model_overrides_against_catalog,
 };
 use bridge_mcp::McpCaller;
@@ -572,6 +573,40 @@ pub async fn claim_dispatch(
         })
         .await?;
     Ok(Json(outcome))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotStartedRequest {
+    pub agent_id: String,
+    #[serde(alias = "project")]
+    pub project_slug: String,
+    pub seqs: Vec<i64>,
+    #[serde(default)]
+    pub reason: Option<NotStartedReason>,
+}
+
+/// `POST /api/dispatch/not-started`: a dispatcher says why it has not started an agent on some
+/// messages, or that nothing keeps it from them any more.
+pub async fn report_not_started(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<NotStartedRequest>,
+) -> ApiResult<StatusCode> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    if !body.agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    state
+        .store
+        .report_not_started(ReportNotStarted {
+            agent_id: body.agent_id,
+            project_slug: body.project_slug,
+            seqs: body.seqs,
+            reason: body.reason,
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]

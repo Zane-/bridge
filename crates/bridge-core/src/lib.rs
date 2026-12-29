@@ -14,6 +14,7 @@ pub mod goal_checkin;
 pub mod handoff;
 pub mod model_catalog;
 pub mod model_family;
+pub mod not_started;
 pub mod origin;
 pub mod pr_refs;
 pub mod runs;
@@ -92,6 +93,7 @@ pub use model_catalog::{
 pub use model_family::{
     MAX_TOKEN_MODEL_CHARS, ModelFamily, known_model_family, model_family, normalize_token_model,
 };
+pub use not_started::{NotStarted, NotStartedReason, ReportNotStarted};
 pub use origin::Origin;
 pub use pr_refs::extract_pr_numbers;
 pub use runs::{

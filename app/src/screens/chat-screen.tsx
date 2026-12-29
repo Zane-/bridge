@@ -44,6 +44,7 @@ import {
   PinnedMessagesBar,
 } from '@/components/message-actions';
 import { MessageRow } from '@/components/message-row';
+import { NotStartedNotes } from '@/components/not-started-notes';
 import { RichText } from '@/components/rich-text';
 import { ChannelTypingDot, TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
@@ -1815,6 +1816,10 @@ export function ChatScreen() {
                               }
                               sendToAgents={desktopSendToAgents}
                               existingMentions={desktopOpMessage?.mentions}
+                            />
+                            <NotStartedNotes
+                              entries={desktopOpMessage?.not_started}
+                              agentsById={agentProfilesById}
                             />
                             {desktopOpMessage
                               ? (() => {

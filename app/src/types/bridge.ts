@@ -301,6 +301,32 @@ export interface TypingIndicator {
   expires_at: string;
 }
 
+/** Keep in step with `NotStartedReason` in bridge-core, and word new ones in `not-started.ts`. */
+export type NotStartedReason =
+  | 'paused'
+  | 'scope_busy'
+  | 'at_capacity'
+  | 'daily_cap'
+  | 'goal_budget'
+  | 'member_limit'
+  | 'work_busy'
+  | 'project_off'
+  | 'agent_off'
+  | 'not_allowed'
+  | 'untrusted_source'
+  | 'untrusted_author'
+  | 'bounce_cap'
+  | 'listening';
+
+export interface NotStarted {
+  agent_id: string;
+  /** A `NotStartedReason`, or one that only a newer hub knows. */
+  reason: string;
+  /** The agent starts by itself later. */
+  waiting: boolean;
+  since: string;
+}
+
 export interface Message {
   seq: number;
   project_slug: string;
@@ -314,6 +340,8 @@ export interface Message {
   external_ref?: string | null;
   pinned?: boolean;
   reads?: MessageRead[];
+  /** Agents this message names that have not started on it, and why. */
+  not_started?: NotStarted[];
   created_at: string;
 }
 

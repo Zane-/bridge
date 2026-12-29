@@ -79,6 +79,7 @@ fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
             .map_err(|err| map_sqlite_err("read messages.pinned", &err))?
             != 0,
         reads: Vec::new(),
+        not_started: Vec::new(),
         created_at: row
             .get(10)
             .map_err(|err| map_sqlite_err("read messages.created_at", &err))?,
@@ -86,6 +87,13 @@ fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
 }
 
 const MAX_ACK_BATCH: usize = 200;
+
+/// Populates what is stored beside `messages`: who read each one and which agents it has not
+/// started.
+fn attach_details(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()> {
+    attach_reads(conn, messages)?;
+    crate::not_started::attach(conn, messages)
+}
 
 /// Populates `reads` on every message in `messages` in a single batched SQL query.
 fn attach_reads(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()> {
@@ -133,6 +141,29 @@ fn attach_reads(conn: &Connection, messages: &mut [Message]) -> BridgeResult<()>
     Ok(())
 }
 
+/// The messages numbered `seqs`, oldest first.
+pub(crate) fn fetch_messages(conn: &Connection, seqs: &[i64]) -> BridgeResult<Vec<Message>> {
+    if seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; seqs.len()].join(", ");
+    let sql = format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE seq IN ({placeholders}) ORDER BY seq ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare fetch messages", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(seqs), |row| Ok(row_to_message(row)))
+        .map_err(|err| map_sqlite_err("query fetch messages", &err))?;
+    let mut messages = Vec::with_capacity(seqs.len());
+    for row in rows {
+        messages.push(row.map_err(|err| map_sqlite_err("decode message", &err))??);
+    }
+    attach_details(conn, &mut messages)?;
+    Ok(messages)
+}
+
 pub(crate) fn fetch_message_by_external_ref(
     conn: &Connection,
     external_ref: &str,
@@ -144,7 +175,7 @@ pub(crate) fn fetch_message_by_external_ref(
         .map_err(|err| map_sqlite_err("query message by external_ref", &err))?
         .transpose()?;
     if let Some(ref mut m) = msg {
-        attach_reads(conn, std::slice::from_mut(m))?;
+        attach_details(conn, std::slice::from_mut(m))?;
     }
     Ok(msg)
 }
@@ -339,6 +370,7 @@ fn insert_in_tx(
         external_ref,
         pinned: false,
         reads: Vec::new(),
+        not_started: Vec::new(),
         created_at,
     };
 
@@ -444,7 +476,7 @@ pub(crate) fn set_message_pinned(
     let mut message = tx
         .query_row(&sql, params![seq], |row| Ok(row_to_message(row)))
         .map_err(|err| map_sqlite_err("read updated message", &err))??;
-    attach_reads(&tx, std::slice::from_mut(&mut message))?;
+    attach_details(&tx, std::slice::from_mut(&mut message))?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_message_pinned tx", &err))?;
@@ -532,7 +564,7 @@ pub(crate) fn add_message_mentions(
     let mut updated = tx
         .query_row(&sql, params![seq], |row| Ok(row_to_message(row)))
         .map_err(|err| map_sqlite_err("read updated message mentions", &err))??;
-    attach_reads(&tx, std::slice::from_mut(&mut updated))?;
+    attach_details(&tx, std::slice::from_mut(&mut updated))?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit add_message_mentions tx", &err))?;
@@ -595,30 +627,7 @@ pub(crate) fn ack_messages(
         }
     }
 
-    let mut updated = Vec::with_capacity(changed_seqs.len());
-    if !changed_seqs.is_empty() {
-        let placeholders = std::iter::repeat_n("?", changed_seqs.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE seq IN ({placeholders}) ORDER BY seq ASC"
-        );
-        let values: Vec<Value> = changed_seqs.into_iter().map(Value::Integer).collect();
-        {
-            let mut stmt = tx
-                .prepare(&sql)
-                .map_err(|err| map_sqlite_err("prepare fetch acked messages", &err))?;
-            let rows = stmt
-                .query_map(params_from_iter(values), |row| Ok(row_to_message(row)))
-                .map_err(|err| map_sqlite_err("query fetch acked messages", &err))?;
-            for row in rows {
-                let parsed = row.map_err(|err| map_sqlite_err("decode acked message", &err))?;
-                updated.push(parsed?);
-            }
-        }
-        attach_reads(&tx, &mut updated)?;
-    }
-
+    let updated = fetch_messages(&tx, &changed_seqs)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit ack_messages tx", &err))?;
 
@@ -742,7 +751,7 @@ pub(crate) fn read_messages(
     if fetch_latest {
         messages.reverse();
     }
-    attach_reads(conn, &mut messages)?;
+    attach_details(conn, &mut messages)?;
     Ok(messages)
 }
 

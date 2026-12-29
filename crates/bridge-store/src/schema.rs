@@ -159,6 +159,18 @@ CREATE INDEX IF NOT EXISTS idx_message_reads_seq
 CREATE INDEX IF NOT EXISTS idx_message_reads_read_at
     ON message_reads (read_at ASC, message_seq ASC);
 
+CREATE TABLE IF NOT EXISTS messages_not_started (
+    message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    shown_on INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    since TEXT NOT NULL,
+    PRIMARY KEY (message_seq, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_not_started_shown_on
+    ON messages_not_started (shown_on);
+
 CREATE TABLE IF NOT EXISTS forum_threads (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

@@ -45,6 +45,7 @@ import {
   PinnedMessagesBar,
 } from '@/components/message-actions';
 import { MessageRow } from '@/components/message-row';
+import { NotStartedNotes } from '@/components/not-started-notes';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
@@ -63,6 +64,7 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
+import { sameNotStarted } from '@/lib/not-started';
 import {
   computeInitialVisibleStart,
   expandEarlierWindow,
@@ -357,7 +359,8 @@ function sameMessageSnapshot(a: Message, b: Message): boolean {
     a.source === b.source &&
     a.created_at === b.created_at &&
     a.external_ref === b.external_ref &&
-    sameReadsList(a.reads, b.reads)
+    sameReadsList(a.reads, b.reads) &&
+    sameNotStarted(a.not_started, b.not_started)
   );
 }
 
@@ -1392,6 +1395,7 @@ export function ThreadDetailScreen({
               <CopyIconButton text={thread.body || thread.title} label="Copy opening post" />
             </View>
           </View>
+          <NotStartedNotes entries={opMessage?.not_started} agentsById={agentProfilesById} />
           <View
             style={{
               flexDirection: 'row',

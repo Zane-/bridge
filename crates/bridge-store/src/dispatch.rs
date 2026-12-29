@@ -1185,11 +1185,97 @@ fn refusal(
     Ok(None)
 }
 
+/// The run that already claimed a message.
+struct EarlierClaim {
+    run_id: String,
+    route_id: String,
+    started_at: String,
+    coalesced_seqs: Vec<i64>,
+    /// Cut off by a restart, not cancelled, and not requeued before.
+    interrupted: bool,
+}
+
+fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Option<EarlierClaim>> {
+    if claim.trigger_seq <= 0 {
+        return Ok(None);
+    }
+    let found = conn
+        .query_row(
+            "SELECT id, route_id, started_at, coalesced_seqs_json,
+                    state = 'retired' AND requeue_count = 0 AND cancel_requested_at IS NULL
+             FROM dispatch_runs WHERE agent_id = ?1 AND trigger_seq = ?2",
+            params![claim.agent_id, claim.trigger_seq],
+            |row| {
+                Ok((
+                    EarlierClaim {
+                        run_id: row.get(0)?,
+                        route_id: row.get(1)?,
+                        started_at: row.get(2)?,
+                        coalesced_seqs: Vec::new(),
+                        interrupted: row.get(4)?,
+                    },
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("check existing dispatch claim", &err))?;
+    let Some((mut earlier, batch)) = found else {
+        return Ok(None);
+    };
+    if let Some(batch) = batch {
+        earlier.coalesced_seqs = serde_json::from_str(&batch)
+            .map_err(|err| BridgeError::Storage(format!("read a run's batched messages: {err}")))?;
+    }
+    Ok(Some(earlier))
+}
+
+/// Whether a message may run a second time, which is once and only for a turn a restart cut off.
+/// If the agent had already posted from it, running it again could post the same thing twice.
+fn may_requeue(
+    conn: &Connection,
+    claim: &NormalizedClaim,
+    earlier: &EarlierClaim,
+) -> BridgeResult<bool> {
+    if !earlier.interrupted || overtaken(conn, &earlier.route_id, &earlier.run_id)? {
+        return Ok(false);
+    }
+    // A post in a channel that another of the agent's runs was replying in belongs to that run.
+    let posted: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM messages m
+                 WHERE m.seq > ?2 AND LOWER(m.author_id) = LOWER(?1) AND m.created_at >= ?3
+                   AND NOT EXISTS(
+                       SELECT 1 FROM dispatch_runs d
+                       WHERE LOWER(d.agent_id) = LOWER(?1) AND d.id != ?4
+                         AND d.project_slug = m.project_slug AND d.reply_channel = m.channel
+                         AND d.started_at <= m.created_at
+                         AND (d.finished_at IS NULL OR d.finished_at >= m.created_at)
+                   )
+             ) OR EXISTS(
+                 SELECT 1 FROM forum_threads t
+                 WHERE LOWER(t.author_id) = LOWER(?1) AND t.created_at >= ?3
+             )",
+            params![
+                claim.agent_id,
+                claim.trigger_seq,
+                earlier.started_at,
+                earlier.run_id
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check whether an interrupted turn posted", &err))?;
+    Ok(!posted)
+}
+
 /// Record-first atomic dispatch claim:
 /// 1. Rejects if global dispatcher is paused.
 /// 2. Upserts or loads the route for `(agent_id, project_slug, scope_key)` and refuses if already `working`.
 /// 3. Inserts the `dispatch_runs` claim row (protected by `UNIQUE(agent_id, trigger_seq)` when `trigger_seq > 0`).
 /// 4. Transitions the route to `working` (storing pre-assigned `session_id` if cold-starting or rotating).
+///
+/// A message whose turn a restart cut off may be claimed once more, which reopens its run.
 ///
 /// Before touching the route it also refuses a turn that may not edit, whose goal has spent its
 /// daily turns, or whose PR or item another editing turn is on.
@@ -1215,15 +1301,18 @@ pub(crate) fn claim_dispatch(
         });
     }
 
-    if claim.trigger_seq > 0 {
-        let already: i64 = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM dispatch_runs WHERE agent_id = ?1 AND trigger_seq = ?2)",
-                params![claim.agent_id, claim.trigger_seq],
-                |row| row.get(0),
-            )
-            .map_err(|err| map_sqlite_err("check existing dispatch claim", &err))?;
-        if already != 0 {
+    let mut coalesced_seqs = input.coalesced_seqs.clone();
+    let mut requeued: Option<String> = None;
+    if let Some(earlier) = earlier_claim(&tx, &claim)? {
+        if may_requeue(&tx, &claim, &earlier)? {
+            // The batch it was claimed with still decides who the turn is for.
+            for seq in &earlier.coalesced_seqs {
+                if !coalesced_seqs.contains(seq) {
+                    coalesced_seqs.push(*seq);
+                }
+            }
+            requeued = Some(earlier.run_id);
+        } else {
             let existing_route =
                 fetch_route_by_key(&tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
             tx.commit()
@@ -1242,9 +1331,9 @@ pub(crate) fn claim_dispatch(
         &claim.agent_id,
         &claim.project_slug,
         claim.trigger_seq,
-        &input.coalesced_seqs,
+        &coalesced_seqs,
     )?;
-    if let Some(reason) = refusal(&tx, &claim, &input.coalesced_seqs, origin.as_ref())? {
+    if let Some(reason) = refusal(&tx, &claim, &coalesced_seqs, origin.as_ref())? {
         tx.commit()
             .map_err(|err| map_sqlite_err("commit refused claim_dispatch tx", &err))?;
         return Ok(ClaimDispatchOutcome {
@@ -1272,12 +1361,38 @@ pub(crate) fn claim_dispatch(
     };
 
     let origin_json = crate::origin::encode(origin.as_ref())?;
-    let coalesced_seqs_json = serde_json::to_string(&input.coalesced_seqs)
+    let coalesced_seqs_json = serde_json::to_string(&coalesced_seqs)
         .map_err(|err| BridgeError::Storage(format!("encode batched messages: {err}")))?;
 
-    let run_id = format!("drun-{}", Uuid::new_v4());
-    tx.execute(
-        "INSERT INTO dispatch_runs (
+    let run_id = if let Some(run_id) = requeued {
+        tx.execute(
+            "UPDATE dispatch_runs
+             SET state = 'claimed', requeue_count = requeue_count + 1, worker_id = ?1,
+                 summary = NULL, error = NULL, started_at = ?2, finished_at = NULL,
+                 duration_ms = NULL, reply_channel = ?3, permission_profile = ?4, runtime = ?5,
+                 streams_events = ?6, worktree_branch = ?7, origin_json = ?8,
+                 coalesced_seqs_json = ?9
+             WHERE id = ?10",
+            params![
+                claim.worker_id,
+                now,
+                claim.reply_channel,
+                claim.permission_profile.as_str(),
+                claim.runtime,
+                i64::from(claim.streams_events),
+                claim.worktree_branch,
+                origin_json,
+                coalesced_seqs_json,
+                run_id,
+            ],
+        )
+        .map_err(|err| map_sqlite_err("requeue dispatch_run", &err))?;
+        crate::runs::record_requeue_event(&tx, &run_id)?;
+        run_id
+    } else {
+        let run_id = format!("drun-{}", Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO dispatch_runs (
             id, route_id, agent_id, project_slug, scope_key, trigger_seq,
             trigger_source, trigger_author_id, trigger_author_role, state,
             worker_id, summary, error, started_at, finished_at,
@@ -1285,28 +1400,30 @@ pub(crate) fn claim_dispatch(
             origin_json, coalesced_seqs_json
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed', ?10, NULL, NULL, ?11, NULL,
                    ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-        params![
-            run_id,
-            route_id,
-            claim.agent_id,
-            claim.project_slug,
-            claim.scope_key,
-            claim.trigger_seq,
-            claim.trigger_source.as_str(),
-            claim.trigger_author_id,
-            claim.trigger_author_role.map(AgentRole::as_str),
-            claim.worker_id,
-            now,
-            claim.reply_channel,
-            claim.permission_profile.as_str(),
-            claim.runtime,
-            i64::from(claim.streams_events),
-            claim.worktree_branch,
-            origin_json,
-            coalesced_seqs_json,
-        ],
-    )
-    .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;
+            params![
+                run_id,
+                route_id,
+                claim.agent_id,
+                claim.project_slug,
+                claim.scope_key,
+                claim.trigger_seq,
+                claim.trigger_source.as_str(),
+                claim.trigger_author_id,
+                claim.trigger_author_role.map(AgentRole::as_str),
+                claim.worker_id,
+                now,
+                claim.reply_channel,
+                claim.permission_profile.as_str(),
+                claim.runtime,
+                i64::from(claim.streams_events),
+                claim.worktree_branch,
+                origin_json,
+                coalesced_seqs_json,
+            ],
+        )
+        .map_err(|err| map_sqlite_err("insert dispatch_run claim", &err))?;
+        run_id
+    };
 
     let route = fetch_route_by_id(&tx, &route_id)?
         .ok_or_else(|| BridgeError::Storage("claimed session_route disappeared".to_string()))?;
@@ -1640,8 +1757,8 @@ pub(crate) fn count_daily_dispatch_runs(
     Ok(u64::try_from(count.max(0)).unwrap_or(0))
 }
 
-/// Retires orphaned in-flight `claimed`/`running` dispatch runs without replaying side effects,
-/// returning affected `working` routes to `idle` and returning `(retired_count, updated_routes)`.
+/// Retires orphaned in-flight `claimed`/`running` dispatch runs, whose messages may then be claimed
+/// once more, returning affected `working` routes to `idle` and returning `(retired_count, updated_routes)`.
 pub(crate) fn retire_stale_dispatch_runs(
     conn: &mut Connection,
     exclude_worker_id: Option<&str>,

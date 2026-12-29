@@ -2,9 +2,10 @@
 //! batches, and watches the hub for an operator cancel request.
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bridge_core::{RunEventData, RunEventInput};
+use bridge_core::{DispatchRunState, RunEventData, RunEventInput};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::debug;
@@ -12,6 +13,7 @@ use tracing::debug;
 use crate::driver::TurnHooks;
 use crate::hub_client::HubClient;
 use crate::run_stream::claude_stream_events;
+use crate::runner::{Stop, reached};
 
 /// How often buffered events are flushed to the hub.
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
@@ -22,9 +24,20 @@ const CANCEL_POLL: Duration = Duration::from_secs(2);
 /// Upper bound on waiting for the forwarder to drain after the turn ends.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Why a turn was told to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelCause {
+    Operator,
+    /// The dispatcher is shutting down.
+    Shutdown,
+    /// Another dispatcher ended the run or claimed it again.
+    TakenOver,
+}
+
 /// Background tasks attached to one run.
 pub(crate) struct LiveRun {
     cancel_task: Option<JoinHandle<()>>,
+    cancelled_by: Arc<OnceLock<CancelCause>>,
     forward_task: Option<JoinHandle<usize>>,
     /// Tells the forwarder the turn is over: drain what is queued, flush, and exit. Needed
     /// because clones of the line sender (e.g. a recorded request) may outlive the turn.
@@ -39,30 +52,28 @@ impl LiveRun {
         cwd: PathBuf,
         streams_events: bool,
         supports_cancel: bool,
+        worker_id: &str,
+        mut stopping: watch::Receiver<Stop>,
     ) -> (Self, TurnHooks) {
         let mut hooks = TurnHooks::default();
+        let cancelled_by = Arc::new(OnceLock::new());
 
         let cancel_task = supports_cancel.then(|| {
             let (tx, rx) = watch::channel(false);
             hooks.cancel = Some(rx);
             let client = client.clone();
             let run_id = run_id.to_string();
+            let worker_id = worker_id.to_string();
+            let cancelled_by = Arc::clone(&cancelled_by);
             tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(CANCEL_POLL).await;
-                    match client.get_run(&run_id).await {
-                        Ok(run) if run.cancel_requested_at.is_some() => {
-                            let _ = tx.send(true);
-                            return;
-                        }
-                        Ok(run) if run.state.is_terminal() => return,
-                        Ok(_) => {}
-                        Err(err) => debug!(run_id = %run_id, error = %err, "cancel poll failed"),
-                    }
-                    if tx.is_closed() {
-                        return;
-                    }
-                }
+                let cause = tokio::select! {
+                    biased;
+                    () = reached(&mut stopping, Stop::Now) => CancelCause::Shutdown,
+                    cause = watch_run(&client, &run_id, &worker_id) => cause,
+                    () = tx.closed() => return,
+                };
+                let _ = cancelled_by.set(cause);
+                let _ = tx.send(true);
             })
         });
 
@@ -83,6 +94,7 @@ impl LiveRun {
         (
             Self {
                 cancel_task,
+                cancelled_by,
                 forward_task,
                 forward_done,
             },
@@ -91,21 +103,38 @@ impl LiveRun {
     }
 
     /// Stops the cancel watcher and waits (bounded) for buffered events to reach the hub.
-    /// Returns how many stdout lines were seen (0 when not streaming).
-    pub(crate) async fn finish(self) -> usize {
+    /// Returns how many stdout lines were seen (0 when not streaming), and why the turn was told
+    /// to stop, if it was.
+    pub(crate) async fn finish(self) -> (usize, Option<CancelCause>) {
         if let Some(task) = self.cancel_task {
             task.abort();
         }
         if let Some(done) = self.forward_done {
             let _ = done.send(());
         }
-        match self.forward_task {
+        let lines = match self.forward_task {
             Some(task) => tokio::time::timeout(DRAIN_TIMEOUT, task)
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or(0),
             None => 0,
+        };
+        (lines, self.cancelled_by.get().copied())
+    }
+}
+
+/// Polls the hub until the run is cancelled or no longer this dispatcher's.
+async fn watch_run(client: &HubClient, run_id: &str, worker_id: &str) -> CancelCause {
+    loop {
+        tokio::time::sleep(CANCEL_POLL).await;
+        match client.get_run(run_id).await {
+            Ok(run) if run.worker_id != worker_id || run.state == DispatchRunState::Retired => {
+                return CancelCause::TakenOver;
+            }
+            Ok(run) if run.cancel_requested_at.is_some() => return CancelCause::Operator,
+            Ok(_) => {}
+            Err(err) => debug!(run_id = %run_id, error = %err, "cancel poll failed"),
         }
     }
 }

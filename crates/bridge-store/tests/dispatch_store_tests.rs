@@ -5,7 +5,7 @@
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeStore, ClaimDispatch, CompleteDispatchRun, DispatchRouteFilter,
-    DispatchRunState, HubEvent, MessageSource, PermissionProfile, SessionState,
+    DispatchRunState, HubEvent, MessageSource, PermissionProfile, PostMessage, SessionState,
     UpdateDispatchRunWorkspace,
 };
 use bridge_store::SqliteStore;
@@ -490,4 +490,124 @@ async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_
     );
     assert_eq!(fb_route.worktree_branch, None);
     assert_eq!(fb_route.session_id, "sess-fallback-fresh");
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_a_restart_can_be_claimed_once_more() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let claim = |worker: &str| sample_claim("opus-mac", "pr:7", 10, worker);
+    let first = store.claim_dispatch(claim("w1")).await.expect("claim");
+    let first = first.run.expect("run");
+    let refused = store.claim_dispatch(claim("w2")).await.expect("claim");
+    assert!(!refused.claimed, "its turn is still running");
+
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire");
+    let again = store.claim_dispatch(claim("w2")).await.expect("claim");
+    assert!(again.claimed);
+    let run = again.run.expect("run");
+    assert_eq!(run.id, first.id, "the same run is reopened");
+    assert_eq!(run.state, DispatchRunState::Claimed);
+    assert_eq!(run.worker_id, "w2");
+    assert_eq!((run.error, run.finished_at), (None, None));
+    assert_eq!(again.route.expect("route").state, SessionState::Working);
+
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire");
+    let third = store.claim_dispatch(claim("w3")).await.expect("claim");
+    assert!(!third.claimed);
+    assert_eq!(third.reason.as_deref(), Some("already_claimed"));
+}
+
+#[tokio::test]
+async fn a_cut_off_turn_that_failed_was_cancelled_or_was_overtaken_is_not_claimed_again() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let claim = |scope: &str, seq| sample_claim("opus-mac", scope, seq, "w1");
+
+    let run = store.claim_dispatch(claim("pr:1", 1)).await.expect("claim");
+    store
+        .request_run_cancel(&run.run.expect("run").id, "zane")
+        .await
+        .expect("cancel");
+    store.claim_dispatch(claim("pr:2", 2)).await.expect("claim");
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire");
+    let newer = store.claim_dispatch(claim("pr:2", 3)).await.expect("claim");
+    assert!(newer.claimed);
+    store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: newer.run.expect("run").id,
+            run_state: DispatchRunState::Failed,
+            session_state: SessionState::Failed,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: None,
+            human_triggered: true,
+            summary: None,
+            error: Some("boom".to_string()),
+            expected_agent_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await
+        .expect("complete");
+
+    for (scope, seq) in [("pr:1", 1), ("pr:2", 2), ("pr:2", 3)] {
+        let again = store
+            .claim_dispatch(claim(scope, seq))
+            .await
+            .expect("claim");
+        assert_eq!(again.reason.as_deref(), Some("already_claimed"), "{seq}");
+    }
+}
+
+#[tokio::test]
+async fn a_cut_off_turn_that_posted_is_not_claimed_again() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let post = |channel: &str| PostMessage {
+        project_slug: "bridge".to_string(),
+        channel: channel.to_string(),
+        author_id: "opus-mac".to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Agent),
+        body: "Here is my answer.".to_string(),
+        mentions: vec![],
+        source: MessageSource::Mcp,
+        external_ref: None,
+    };
+    let mut elsewhere = sample_claim("opus-mac", "pr:2", 2, "w1");
+    elsewhere.reply_channel = "reviews".to_string();
+    // Each message's sequence is above both triggers.
+    for _ in 0..3 {
+        let mut filler = post("general");
+        filler.author_id = "zane".to_string();
+        store.post_message(filler).await.expect("post");
+    }
+    store
+        .claim_dispatch(sample_claim("opus-mac", "pr:1", 1, "w1"))
+        .await
+        .expect("claim");
+    store
+        .claim_dispatch(elsewhere.clone())
+        .await
+        .expect("claim");
+    store.post_message(post("reviews")).await.expect("post");
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire");
+
+    let posted = store.claim_dispatch(elsewhere).await.expect("claim");
+    assert_eq!(posted.reason.as_deref(), Some("already_claimed"));
+    let quiet = store
+        .claim_dispatch(sample_claim("opus-mac", "pr:1", 1, "w2"))
+        .await
+        .expect("claim");
+    assert!(quiet.claimed, "that post was the other turn's");
 }

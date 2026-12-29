@@ -289,6 +289,18 @@ pub(crate) fn record_completion_events(
     append_events_tx(conn, run_id, inputs, true)
 }
 
+/// Notes on a run cut off by a restart that it is starting over.
+pub(crate) fn record_requeue_event(conn: &Connection, run_id: &str) -> BridgeResult<()> {
+    let event = RunEventInput {
+        ts: None,
+        data: RunEventData::State {
+            state: DispatchRunState::Claimed,
+            reason: Some("requeued after a restart".to_string()),
+        },
+    };
+    append_events_tx(conn, run_id, vec![event], true).map(|_| ())
+}
+
 /// Dispatcher ingest: validates ownership and batch size, then appends atomically.
 pub(crate) fn append_run_events(
     conn: &mut Connection,

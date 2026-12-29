@@ -33,6 +33,7 @@ const AGENT: &str = "opus-mac";
 const SUCCEED: &str = r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"'"$sid"'"}'"#;
 const CRASH: &str = "echo 'API Error: 529 overloaded' >&2; exit 1";
 const NOT_SIGNED_IN: &str = "echo 'Not logged in. Please run /login' >&2; exit 1";
+const NO_SUCH_SESSION: &str = "echo \"No conversation found with session ID: $sid\" >&2; exit 1";
 /// Prints a line, as a session that has started does, then hangs.
 const HANG: &str = r#"echo '{"type":"system","subtype":"init"}'; exec sleep 60"#;
 /// Waits for the test to give the word, then finishes.
@@ -68,6 +69,8 @@ impl Rig {
     /// `script` is what the CLI does on its first call, its second and so on.
     async fn new(script: &[&str]) -> Result<Self> {
         let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+        // A dispatcher's first start saves where it began.
+        server.store.set_dispatch_cursor(0).await?;
         let (_, admin_token) = server.mint_token("zane", AgentRole::Admin).await?;
         let (_, agent_token) = server.mint_token(AGENT, AgentRole::Agent).await?;
         // The hub's ephemeral port sets apart rigs in one process.
@@ -158,14 +161,20 @@ mv "args-$n.tmp" "args-$n"
             false,
         )?
         .with_worktree_root(self.dir.join("worktrees"))
-        .with_retry_delays(&[Duration::from_millis(50), Duration::from_millis(100)]))
+        .with_retry_delays(&[Duration::from_millis(50), Duration::from_millis(100)])
+        .with_drain_grace(Duration::from_millis(500)))
     }
 
     /// Runs a dispatcher that picks up every message from the first.
     fn start(runner: DispatcherRunner) -> Live {
+        Self::start_from(runner, Some(0))
+    }
+
+    /// Starts where the hub says the last dispatcher left off, unless `since_seq` says otherwise.
+    fn start_from(runner: DispatcherRunner, since_seq: Option<i64>) -> Live {
         let (stop, stop_rx) = watch::channel(false);
         let options = RunOptions {
-            since_seq: Some(0),
+            since_seq,
             ..RunOptions::default()
         };
         let handle = tokio::spawn(async move { runner.run_until_shutdown(options, stop_rx).await });
@@ -533,9 +542,10 @@ async fn a_waiting_retry_gives_its_slot_to_other_work_and_does_not_hold_up_a_sto
 
     let mut states: Vec<_> = rig.runs().await?.into_iter().map(|r| r.state).collect();
     states.sort_by_key(|s| s.as_str());
+    // The next start may run the waiting one again.
     assert_eq!(
         states,
-        [DispatchRunState::Failed, DispatchRunState::Succeeded]
+        [DispatchRunState::Retired, DispatchRunState::Succeeded]
     );
     Ok(())
 }
@@ -557,5 +567,136 @@ async fn a_turn_cancelled_while_it_waits_to_be_retried_stays_cancelled() -> Resu
     assert_eq!(runs[0].state, DispatchRunState::Cancelled);
     assert_eq!(rig.calls().len(), 1);
     assert_eq!(rig.route().await?.session_id, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_a_stop_is_run_again_once_by_the_next_dispatcher() -> Result<()> {
+    let rig = Rig::new(&[HANG, HANG, SUCCEED]).await?;
+    let asked = rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    // Agents acknowledge a message as they start on it.
+    rig.server.store.ack_messages(AGENT, &[asked.seq]).await?;
+    // Long enough for the CLI's first line to be read.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(18), live.stop()).await??;
+    let runs = rig.runs().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Retired);
+    assert_eq!(rig.route().await?.state, SessionState::Idle);
+
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    rig.called(2).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls = rig.calls();
+    assert_eq!(calls[1], ("--resume".to_string(), calls[0].1.clone()));
+    assert!(rig.prompt(2).contains("was cut off by a restart"));
+    live.stop().await?;
+
+    // Cut off a second time, it stays down, and the next message still runs.
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.calls().len(), 2);
+    rig.ask().await?;
+    let runs = rig.ended(2).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(runs[1].state, DispatchRunState::Retired);
+    assert_eq!(rig.calls().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_may_finish_while_the_dispatcher_drains_but_no_other_starts() -> Result<()> {
+    let rig = Rig::new(&[SUCCEED_WHEN_TOLD, SUCCEED]).await?;
+    rig.ask().await?;
+    let runner = rig
+        .runner(rig.config())?
+        .with_drain_grace(Duration::from_secs(20));
+    let live = Rig::start(runner);
+    rig.called(1).await?;
+    rig.ask().await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    live.stop.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(rig.dir.join("finish"), "")?;
+    live.stop().await?;
+    let runs = rig.runs().await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    let runs = rig.ended(2).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(rig.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_left_running_by_a_crash_is_run_again_in_a_new_session() -> Result<()> {
+    let rig = Rig::new(&[HANG, NO_SUCH_SESSION, SUCCEED]).await?;
+    rig.ask().await?;
+    let mut config = rig.config();
+    // The same name both times, as a dispatcher set up with one has.
+    config.worker_id = Some("mac".to_string());
+    let live = Rig::start(rig.runner(config.clone())?);
+    rig.called(1).await?;
+    live.handle.abort();
+    assert!(live.handle.await.is_err());
+    assert!(!rig.runs().await?[0].state.is_terminal());
+
+    let live = Rig::start_from(rig.runner(config)?, Some(0));
+    let runs = rig.ended(1).await?;
+    // It was retired for a moment first.
+    let runs = if runs[0].state == DispatchRunState::Retired {
+        rig.called(3).await?;
+        rig.ended(1).await?
+    } else {
+        runs
+    };
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    let calls = rig.calls();
+    assert_eq!(calls[1], ("--resume".to_string(), calls[0].1.clone()));
+    assert_eq!(calls[2].0, "--session-id");
+    assert_eq!(rig.route().await?.session_id, calls[2].1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_off_turn_that_posted_is_not_run_again() -> Result<()> {
+    let rig = Rig::new(&[HANG, SUCCEED]).await?;
+    rig.ask().await?;
+    let live = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    rig.post("general", AGENT, AgentRole::Agent, "Here is my answer.")
+        .await?;
+    live.stop().await?;
+    let live = Rig::start_from(rig.runner(rig.config())?, None);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    live.stop().await?;
+    assert_eq!(rig.runs().await?[0].state, DispatchRunState::Retired);
+    assert_eq!(rig.calls().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_another_dispatcher_took_over_stops_without_touching_its_run() -> Result<()> {
+    let rig = Rig::new(&[HANG, SUCCEED_WHEN_TOLD]).await?;
+    rig.ask().await?;
+    let first = Rig::start(rig.runner(rig.config())?);
+    rig.called(1).await?;
+    let second = Rig::start_from(rig.runner(rig.config())?, Some(0));
+    rig.called(2).await?;
+    // Long enough for the first to notice and stop its CLI.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    first.stop().await?;
+    assert_eq!(rig.runs().await?[0].state, DispatchRunState::Running);
+    std::fs::write(rig.dir.join("finish"), "")?;
+    let runs = rig.ended(1).await?;
+    second.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    assert_eq!(rig.calls().len(), 2);
     Ok(())
 }

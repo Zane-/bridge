@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use bridge_core::CompleteDispatchRun;
 use tokio::sync::watch;
-use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::hub_client::{HubClient, is_refusal};
@@ -14,29 +13,38 @@ const FIRST_DELAY: Duration = Duration::from_millis(500);
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
 /// How long a dispatcher that is shutting down keeps trying. The hub it runs beside is usually
 /// gone by then, and the next start frees the route.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// Tells the hub how a turn ended, for as long as it takes the hub to answer. Until it does, the
 /// route stays `working` and refuses every later message.
 pub(super) async fn report_completion(
     hub: &HubClient,
     completion: &CompleteDispatchRun,
+    worker_id: &str,
     mut draining: watch::Receiver<bool>,
 ) {
     let run_id = &completion.run_id;
+    // A hub that accepts the connection and then hangs must not hold up a shutdown either.
+    let out_of_time = async {
+        if draining.wait_for(|draining| *draining).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(SHUTDOWN_GRACE).await;
+    };
+    tokio::select! {
+        () = keep_reporting(hub, completion, worker_id) => {}
+        () = out_of_time => {
+            warn!(run_id = %run_id, "shutting down without reporting run completion");
+        }
+    }
+}
+
+async fn keep_reporting(hub: &HubClient, completion: &CompleteDispatchRun, worker_id: &str) {
+    let run_id = &completion.run_id;
     let mut delay = FIRST_DELAY;
-    let mut give_up_at: Option<Instant> = None;
     let mut failed = false;
     loop {
-        let report = hub.complete_dispatch_run(completion);
-        let reported = match give_up_at {
-            // A hub that accepts the connection and then hangs must not hold up the shutdown.
-            Some(at) => tokio::time::timeout_at(at, report)
-                .await
-                .unwrap_or_else(|late| Err(late.into())),
-            None => report.await,
-        };
-        let Err(err) = reported else {
+        let Err(err) = report(hub, completion, worker_id).await else {
             if failed {
                 info!(run_id = %run_id, "reported run completion after retrying");
             }
@@ -48,22 +56,22 @@ pub(super) async fn report_completion(
         }
         failed = true;
         warn!(run_id = %run_id, error = %err, "failed to report run completion; retrying");
-        if give_up_at.is_none() {
-            tokio::select! {
-                biased;
-                _ = draining.wait_for(|draining| *draining) => {
-                    give_up_at = Some(Instant::now() + SHUTDOWN_GRACE);
-                    delay = FIRST_DELAY;
-                }
-                () = tokio::time::sleep(delay) => {}
-            }
-        } else {
-            tokio::time::sleep(delay).await;
-        }
-        if give_up_at.is_some_and(|at| Instant::now() >= at) {
-            warn!(run_id = %run_id, "shutting down without reporting run completion");
-            return;
-        }
+        tokio::time::sleep(delay).await;
         delay = (delay * 2).min(LONGEST_DELAY);
     }
+}
+
+async fn report(
+    hub: &HubClient,
+    completion: &CompleteDispatchRun,
+    worker_id: &str,
+) -> anyhow::Result<()> {
+    // Another dispatcher may have requeued the message, which reopens the same run.
+    let run = hub.get_run(&completion.run_id).await?;
+    if run.worker_id != worker_id {
+        info!(run_id = %run.id, "another dispatcher took this run over; not reporting it");
+        return Ok(());
+    }
+    hub.complete_dispatch_run(completion).await?;
+    Ok(())
 }

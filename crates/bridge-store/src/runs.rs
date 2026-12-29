@@ -573,7 +573,7 @@ struct RawTrigger {
 }
 
 impl RawTrigger {
-    /// `member_handles` are the lowercase handles members sign in with.
+    /// `member_handles` are the lowercase handles members sign in with, or did before removal.
     fn reason(&self, member_handles: &[String]) -> BridgeResult<TurnReason> {
         Ok(TurnReason::of(&TurnTrigger {
             source: parse_stored_enum("dispatch_runs.trigger_source", &self.source)?,
@@ -622,7 +622,7 @@ pub(crate) fn agent_run_stats(
             ))
         })
         .map_err(|err| map_sqlite_err("query agent_run_stats", &err))?;
-    let member_handles = crate::members::sign_in_handles(conn)?;
+    let member_handles = crate::members::sign_in_handles_ever(conn)?;
 
     let mut stats = AgentRunStats {
         agent_id: agent,

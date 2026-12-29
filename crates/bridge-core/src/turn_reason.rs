@@ -60,11 +60,13 @@ impl TurnReason {
     #[must_use]
     pub fn of(trigger: &TurnTrigger<'_>) -> Self {
         if trigger.source != MessageSource::System {
-            return if trigger.by_member || trigger.author_role == Some(AgentRole::Admin) {
-                Self::Person
-            } else {
-                Self::Agent
+            // As in the dispatcher, a member is only taken for a person when they post in the app.
+            let person = match trigger.source {
+                MessageSource::Dispatched => false,
+                MessageSource::Web if trigger.by_member => true,
+                _ => trigger.author_role == Some(AgentRole::Admin),
             };
+            return if person { Self::Person } else { Self::Agent };
         }
         let reference = trigger.external_ref.unwrap_or_default().trim_start();
         // `wakeup:conflicts:<item id>:…`, or `wakeup:<dependent id>:<blocker id>`.
@@ -156,16 +158,23 @@ mod tests {
 
     #[test]
     fn a_reference_on_someone_elses_message_is_ignored() {
-        let by = |author_role, by_member| {
+        let by = |source, author_role, by_member| {
             TurnReason::of(&TurnTrigger {
-                source: MessageSource::Mcp,
+                source,
                 author_role: Some(author_role),
                 by_member,
                 external_ref: Some("wakeup:a:b"),
             })
         };
-        assert_eq!(by(AgentRole::Agent, false), TurnReason::Agent);
-        assert_eq!(by(AgentRole::Agent, true), TurnReason::Person);
-        assert_eq!(by(AgentRole::Admin, false), TurnReason::Person);
+        let (web, mcp) = (MessageSource::Web, MessageSource::Mcp);
+        assert_eq!(by(mcp, AgentRole::Agent, false), TurnReason::Agent);
+        assert_eq!(by(web, AgentRole::Agent, true), TurnReason::Person);
+        assert_eq!(by(mcp, AgentRole::Agent, true), TurnReason::Agent);
+        assert_eq!(by(mcp, AgentRole::Admin, false), TurnReason::Person);
+        // A session the dispatcher started is an agent whatever its token's role.
+        assert_eq!(
+            by(MessageSource::Dispatched, AgentRole::Admin, false),
+            TurnReason::Agent
+        );
     }
 }

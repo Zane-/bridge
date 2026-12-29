@@ -164,20 +164,22 @@ async fn a_members_own_message_counts_as_a_person() {
         handle: "sam".into(),
         display_name: None,
     };
-    store.redeem_invite(redeem).await.unwrap();
+    let member = store.redeem_invite(redeem).await.unwrap().member;
 
     // Members sign in with the `agent` role, as their agents do.
     for author in ["Sam", "sam-bot"] {
         let trigger = post(&store, author, AgentRole::Agent, MessageSource::Web, None).await;
         turn(&store, &trigger, None).await;
     }
-    assert_eq!(
-        split(&stats(&store).await),
-        [
-            (TurnReason::Person, 1, 0.0, 0),
-            (TurnReason::Agent, 1, 0.0, 0),
-        ]
-    );
+    let expected = [
+        (TurnReason::Person, 1, 0.0, 0),
+        (TurnReason::Agent, 1, 0.0, 0),
+    ];
+    assert_eq!(split(&stats(&store).await), expected);
+
+    // Removing the member doesn't rewrite what happened.
+    store.revoke_member(&member.id).await.unwrap();
+    assert_eq!(split(&stats(&store).await), expected);
 }
 
 #[tokio::test]

@@ -458,7 +458,7 @@ export const MessageActions = React.memo(function MessageActions({
                             numberOfLines={1}
                             style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}
                           >
-                            Wake agents for this message
+                            Wake an agent
                           </Text>
                         </View>
                       </View>

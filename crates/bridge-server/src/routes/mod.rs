@@ -148,12 +148,15 @@ fn message_thread_and_attachment_routes() -> Router<AppState> {
         )
         .route(
             "/api/threads/{id}",
-            get(board::get_thread).patch(board::update_thread),
+            get(board::get_thread)
+                .patch(board::update_thread)
+                .delete(board::delete_thread),
         )
         .route(
             "/api/threads/{id}/follow",
             post(approvals::set_thread_follow),
         )
+        .route("/api/threads/{id}/send-to", post(board::send_thread_to))
 }
 
 fn channels_search_and_notifications_routes() -> Router<AppState> {

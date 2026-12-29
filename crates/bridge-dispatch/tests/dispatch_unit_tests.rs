@@ -847,6 +847,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         author_model: None,
         pinned: false,
         locked: false,
+        archived_at: None,
         tags: vec![],
         reply_count: 1,
         last_activity_at: "2026-12-26T00:00:00.000Z".to_string(),

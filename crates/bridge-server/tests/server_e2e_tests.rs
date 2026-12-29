@@ -1297,3 +1297,184 @@ async fn typing_rest_and_mcp_endpoints_autoclear_and_never_wake_bridge_wait() {
         .unwrap();
     assert_eq!(after.as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn thread_archive_restore_and_delete_enforces_rbac_and_cleans_up() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, author_tok) = srv.mint_token("alice", AgentRole::Agent).await.unwrap();
+    let (_, other_tok) = srv.mint_token("bob", AgentRole::Agent).await.unwrap();
+    let (_, reader_tok) = srv.mint_token("viewer", AgentRole::ReadOnly).await.unwrap();
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+    let created = srv
+        .post_expect_json(
+            "/api/threads",
+            Some(&author_tok),
+            json!({ "project_slug": "demo", "title": "Temp thread", "body": "Notes" }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let tid = created["id"].as_str().unwrap().to_string();
+
+    // Archive and restore via PATCH /api/threads/{id}.
+    let arch = srv
+        .client
+        .patch(srv.url(&format!("/api/threads/{tid}")))
+        .bearer_auth(&author_tok)
+        .json(&json!({ "archived": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arch.status(), StatusCode::OK);
+    assert!(arch.json::<Value>().await.unwrap()["archived_at"].is_string());
+
+    let unarchived = srv
+        .client
+        .patch(srv.url(&format!("/api/threads/{tid}")))
+        .bearer_auth(&author_tok)
+        .json(&json!({ "archived": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unarchived.status(), StatusCode::OK);
+    assert!(
+        unarchived
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("archived_at")
+            .is_none()
+    );
+
+    // Read-only caller and non-author agent cannot delete another user's thread.
+    for tok in [&reader_tok, &other_tok] {
+        let resp = srv
+            .client
+            .delete(srv.url(&format!("/api/threads/{tid}")))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Author can permanently delete their own thread.
+    let del = srv
+        .client
+        .delete(srv.url(&format!("/api/threads/{tid}")))
+        .bearer_auth(&author_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::NO_CONTENT);
+    let gone = srv
+        .client
+        .get(srv.url(&format!("/api/threads/{tid}")))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    // Admin can delete another author's thread.
+    let second = srv
+        .post_expect_json(
+            "/api/threads",
+            Some(&author_tok),
+            json!({ "project_slug": "demo", "title": "Admin cleanup", "body": "Notes" }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let tid2 = second["id"].as_str().unwrap();
+    let admin_del = srv
+        .client
+        .delete(srv.url(&format!("/api/threads/{tid2}")))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_del.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn send_thread_to_wakes_agents_even_without_initial_mention() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, worker_tok) = srv
+        .mint_token("worker-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+    srv.post_expect_json(
+        "/api/agents",
+        Some(&worker_tok),
+        json!({ "agent_id": "worker-bot", "display_name": "Worker" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // Create a thread with NO @mentions -> no thread_op message exists yet.
+    let created = srv
+        .post_expect_json(
+            "/api/threads",
+            Some(&admin_tok),
+            json!({ "project_slug": "demo", "title": "Test", "body": "Forgot to mention" }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let tid = created["id"].as_str().unwrap();
+    let before = srv
+        .get_json(&format!("/api/threads/{tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(before["replies"].as_array().unwrap().len(), 0);
+
+    // POST /api/threads/{id}/send-to lazily creates thread_op:<id>, adds mention, and posts wakeup.
+    let sent = srv
+        .post_expect_json(
+            &format!("/api/threads/{tid}/send-to"),
+            Some(&admin_tok),
+            json!({ "targets": ["worker-bot"] }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["targets"], json!(["worker-bot"]));
+    assert_eq!(sent["message"]["mentions"], json!(["worker-bot"]));
+    assert!(sent["wakeup_seq"].as_i64().unwrap() > 0);
+
+    // reply_count must remain 0 because thread_op and sendto are synthetic non-replies.
+    let after = srv
+        .get_json(&format!("/api/threads/{tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(after["thread"]["reply_count"], 0);
+}

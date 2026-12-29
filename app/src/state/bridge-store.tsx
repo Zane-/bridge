@@ -178,6 +178,7 @@ interface BridgeStoreValue {
   postMessage: (channel: string, body: string, mirrorToDiscord?: boolean) => Promise<Message>;
   pinMessage: (seq: number, pinned: boolean) => Promise<Message>;
   sendMessageTo: (seq: number, targets: string[]) => Promise<SendMessageToResponse>;
+  sendThreadTo: (threadId: string, targets: string[]) => Promise<SendMessageToResponse>;
   ackMessages: (seqs: number[]) => Promise<void>;
   setTyping: (channel: string, typing: boolean, status?: string, ttlSecs?: number) => void;
   uploadAttachment: (payload: {
@@ -211,8 +212,9 @@ interface BridgeStoreValue {
   sendTestPush: () => Promise<TestPushReport>;
   updateThread: (
     id: string,
-    patch: { pinned?: boolean; locked?: boolean },
+    patch: { pinned?: boolean; locked?: boolean; archived?: boolean },
   ) => Promise<ForumThread>;
+  deleteThread: (id: string) => Promise<void>;
   setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
   loadChannelApprovals: (channel: string, projectOverride?: string) => Promise<ApprovalRequest[]>;
   loadApprovalById: (id: string) => Promise<ApprovalRequest | null>;
@@ -417,6 +419,7 @@ interface BridgeMediaValue {
   ) => Promise<ApprovalRequest>;
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
   sendMessageTo: (seq: number, targets: string[]) => Promise<SendMessageToResponse>;
+  sendThreadTo: (threadId: string, targets: string[]) => Promise<SendMessageToResponse>;
 }
 
 interface BridgeTypingValue {
@@ -1292,7 +1295,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
                 }));
               }
             }
-            if (msg.channel.startsWith('thread:')) {
+            if (
+              msg.channel.startsWith('thread:') &&
+              !msg.external_ref?.startsWith('thread_op:')
+            ) {
               const threadId = msg.channel.slice('thread:'.length);
               setThreads((prev) =>
                 prev.map((t) =>
@@ -1359,6 +1365,22 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!thread?.id) return;
           if (!activeProjectRef.current || thread.project_slug === activeProjectRef.current) {
             setThreads((prev) => upsertByKey(prev, thread, (x) => x.id));
+          }
+          break;
+        }
+        case 'thread_deleted': {
+          const { project_slug, thread_id } = event.data;
+          if (!thread_id) return;
+          if (!activeProjectRef.current || project_slug === activeProjectRef.current) {
+            const targetChannel = `thread:${thread_id}`;
+            setThreads((prev) => prev.filter((x) => x.id !== thread_id));
+            setMessages((prev) => {
+              const next = prev.filter((m) => m.channel !== targetChannel);
+              return next.length === prev.length ? prev : next;
+            });
+            setFollowedThreadIds((prev) =>
+              prev.includes(thread_id) ? prev.filter((id) => id !== thread_id) : prev,
+            );
           }
           break;
         }
@@ -1950,6 +1972,27 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [agents, api, applyHubEvent, showToast],
   );
 
+  const sendThreadTo = useCallback(
+    async (threadId: string, targets: string[]) => {
+      const res = await api.sendThreadTo(threadId, targets);
+      applyHubEvent({ type: 'message_updated', data: res.message });
+      if (Platform.OS === 'ios') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
+      const labels = res.targets.map((handle) => {
+        if (handle.toLowerCase() === 'all') return 'everyone';
+        const match = agents.find((a) => a.agent_id.toLowerCase() === handle.toLowerCase());
+        return match?.display_name || `@${handle}`;
+      });
+      showToast(
+        labels.length > 0 ? `Sent to ${labels.join(', ')}` : 'Sent to agents',
+        'success',
+      );
+      return res;
+    },
+    [agents, api, applyHubEvent, showToast],
+  );
+
   const ackMessages = useCallback(
     async (seqs: number[]) => {
       const me = callerRef.current?.agent_id?.toLowerCase();
@@ -2174,10 +2217,25 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   }, [authPhase, pendingApprovalsTotal]);
 
   const updateThread = useCallback(
-    async (id: string, patch: { pinned?: boolean; locked?: boolean }) => {
+    async (id: string, patch: { pinned?: boolean; locked?: boolean; archived?: boolean }) => {
       const updated = await api.updateThread(id, patch);
       applyHubEvent({ type: 'thread_updated', data: updated });
       return updated;
+    },
+    [api, applyHubEvent],
+  );
+
+  const deleteThread = useCallback(
+    async (id: string) => {
+      const existing = threadsRef.current.find((t) => t.id === id);
+      await api.deleteThread(id);
+      applyHubEvent({
+        type: 'thread_deleted',
+        data: {
+          project_slug: existing?.project_slug || activeProjectRef.current || '',
+          thread_id: id,
+        },
+      });
     },
     [api, applyHubEvent],
   );
@@ -3140,6 +3198,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       postMessage,
       pinMessage,
       sendMessageTo,
+      sendThreadTo,
       ackMessages,
       setTyping,
       uploadAttachment,
@@ -3151,6 +3210,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       enableDevicePushNotifications,
       sendTestPush: sendTestPushAction,
       updateThread,
+      deleteThread,
       setThreadFollow: setThreadFollowAction,
       loadChannelApprovals: loadChannelApprovalsAction,
       loadApprovalById: loadApprovalByIdAction,
@@ -3272,6 +3332,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       postMessage,
       pinMessage,
       sendMessageTo,
+      sendThreadTo,
       ackMessages,
       setTyping,
       uploadAttachment,
@@ -3283,6 +3344,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       enableDevicePushNotifications,
       sendTestPushAction,
       updateThread,
+      deleteThread,
       setThreadFollowAction,
       loadChannelApprovalsAction,
       loadApprovalByIdAction,
@@ -3445,6 +3507,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       decideApproval: decideApprovalAction,
       cancelApproval: cancelApprovalAction,
       sendMessageTo,
+      sendThreadTo,
     }),
     [
       agentProfilesById,
@@ -3456,6 +3519,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openFileAttachment,
       resolveBridgeTarget,
       sendMessageTo,
+      sendThreadTo,
       serverUrl,
       setActiveChannel,
       showToast,

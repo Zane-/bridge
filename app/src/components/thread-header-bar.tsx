@@ -36,11 +36,17 @@ export interface ThreadHeaderBarProps {
   /** Optional lazy builder invoked only while search is open to avoid indexing closed threads. */
   getSearchCandidates?: () => ThreadSearchCandidate[];
   searchVersion?: number;
+  canWrite?: boolean;
+  canDelete?: boolean;
+  togglingArchive?: boolean;
+  deletingThread?: boolean;
   onBack: () => void;
   onCopyHandoff: () => void;
   onToggleFollow: () => void;
   onTogglePin: () => void;
   onToggleLock: () => void;
+  onToggleArchive?: () => void;
+  onDeleteThread?: () => void;
   onScrollToTop: () => void;
   onSelectSearchMatch: (match: ThreadSearchMatch) => void;
 }
@@ -51,7 +57,7 @@ interface OverflowMenuRowProps {
   label: string;
   subtitle?: string;
   active?: boolean;
-  tone?: 'default' | 'accent' | 'warning';
+  tone?: 'default' | 'accent' | 'warning' | 'danger';
   busy?: boolean;
   onPress: () => void;
 }
@@ -68,17 +74,21 @@ function OverflowMenuRow({
 }: OverflowMenuRowProps) {
   const { colors } = useAppTheme();
   const iconColor =
-    tone === 'warning'
-      ? colors.warning
-      : tone === 'accent' || active
-        ? colors.accent
-        : colors.textSecondary;
+    tone === 'danger'
+      ? colors.danger
+      : tone === 'warning'
+        ? colors.warning
+        : tone === 'accent' || active
+          ? colors.accent
+          : colors.textSecondary;
   const labelColor =
-    tone === 'warning'
-      ? colors.warning
-      : tone === 'accent' || active
-        ? colors.accent
-        : colors.text;
+    tone === 'danger'
+      ? colors.danger
+      : tone === 'warning'
+        ? colors.warning
+        : tone === 'accent' || active
+          ? colors.accent
+          : colors.text;
 
   return (
     <Pressable
@@ -105,11 +115,13 @@ function OverflowMenuRow({
             height: 28,
             borderRadius: radius.sm,
             backgroundColor:
-              tone === 'warning'
-                ? colors.warningSoft
-                : active
-                  ? colors.accentSoft
-                  : colors.surfaceMuted,
+              tone === 'danger'
+                ? colors.dangerSoft
+                : tone === 'warning'
+                  ? colors.warningSoft
+                  : active
+                    ? colors.accentSoft
+                    : colors.surfaceMuted,
             alignItems: 'center',
             justifyContent: 'center',
           }}
@@ -146,11 +158,17 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
   searchCandidates,
   getSearchCandidates,
   searchVersion = 0,
+  canWrite = true,
+  canDelete = false,
+  togglingArchive = false,
+  deletingThread = false,
   onBack,
   onCopyHandoff,
   onToggleFollow,
   onTogglePin,
   onToggleLock,
+  onToggleArchive,
+  onDeleteThread,
   onScrollToTop,
   onSelectSearchMatch,
 }: ThreadHeaderBarProps) {
@@ -159,7 +177,18 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
   const [searchQuery, setSearchQuery] = useState('');
   const [filesOpen, setFilesOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      setConfirmDelete(false);
+    }
+  }, [menuOpen]);
+
+  useEffect(() => {
+    setConfirmDelete(false);
+  }, [thread?.id]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -207,7 +236,9 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
     fn();
   };
 
-  const hasActiveFlags = Boolean(isFollowing || thread?.pinned || thread?.locked);
+  const hasActiveFlags = Boolean(
+    isFollowing || thread?.pinned || thread?.locked || thread?.archived_at,
+  );
 
   return (
     <View
@@ -602,63 +633,221 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
                 position: 'absolute',
                 top: topInset + 52,
                 right: spacing.md,
-                width: 248,
+                width: 264,
                 backgroundColor: colors.surface,
                 borderRadius: radius.md,
                 borderCurve: 'continuous',
                 borderWidth: 1,
                 borderColor: colors.border,
                 boxShadow: colors.shadowCard,
-                paddingVertical: 4,
+                paddingVertical: confirmDelete ? spacing.md : 4,
+                paddingHorizontal: confirmDelete ? spacing.md : 0,
                 overflow: 'hidden',
               }}
             >
-              <OverflowMenuRow
-                icon="bell"
-                iconFilled={isFollowing}
-                label={isFollowing ? 'Following thread' : 'Follow thread'}
-                subtitle={isFollowing ? 'Tap to stop notifications' : 'Notify on new replies'}
-                active={isFollowing}
-                busy={togglingFollow}
-                onPress={() => runMenuAction(onToggleFollow)}
-              />
-              <OverflowMenuRow
-                icon="clipboard"
-                label={copyingHandoff ? 'Copying handoff…' : 'Copy handoff'}
-                subtitle="Portable Markdown summary"
-                busy={copyingHandoff}
-                onPress={() => runMenuAction(onCopyHandoff)}
-              />
-              <OverflowMenuRow
-                icon="pin"
-                iconFilled={Boolean(thread.pinned)}
-                label={thread.pinned ? 'Unpin thread' : 'Pin thread'}
-                subtitle={thread.pinned ? 'Pinned in Forum list' : 'Keep at top of Forum'}
-                active={Boolean(thread.pinned)}
-                onPress={() => runMenuAction(onTogglePin)}
-              />
-              <OverflowMenuRow
-                icon="lock"
-                label={thread.locked ? 'Unlock thread' : 'Lock thread'}
-                subtitle={thread.locked ? 'Replies currently closed' : 'Prevent new replies'}
-                tone={thread.locked ? 'warning' : 'default'}
-                active={Boolean(thread.locked)}
-                onPress={() => runMenuAction(onToggleLock)}
-              />
+              {confirmDelete ? (
+                <View style={{ gap: spacing.sm }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                    <View
+                      style={{
+                        width: 30,
+                        height: 30,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.dangerSoft,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Icon name="trash" size={15} color={colors.danger} />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[typography.headline, { color: colors.text }]}>
+                        Delete thread?
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.caption, { color: colors.textMuted }]}
+                      >
+                        {thread.title}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: colors.textSecondary, lineHeight: 17 },
+                    ]}
+                  >
+                    Permanently deletes this thread and all of its replies. This cannot be undone.
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'flex-end',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                      marginTop: 2,
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancel delete thread"
+                      disabled={deletingThread}
+                      onPress={() => setConfirmDelete(false)}
+                      style={({ pressed }) => ({
+                        minHeight: 36,
+                        paddingHorizontal: spacing.md,
+                        borderRadius: radius.sm,
+                        borderCurve: 'continuous',
+                        backgroundColor: pressed ? colors.surfaceRaised : colors.surfaceMuted,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        opacity: deletingThread ? 0.5 : 1,
+                      })}
+                    >
+                      <Text
+                        style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}
+                      >
+                        Cancel
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Confirm delete thread"
+                      disabled={deletingThread}
+                      onPress={() => {
+                        if (Platform.OS === 'ios') {
+                          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+                        }
+                        setMenuOpen(false);
+                        setConfirmDelete(false);
+                        onDeleteThread?.();
+                      }}
+                      style={({ pressed }) => ({
+                        minHeight: 36,
+                        paddingHorizontal: spacing.md,
+                        borderRadius: radius.sm,
+                        borderCurve: 'continuous',
+                        backgroundColor: colors.danger,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        opacity: pressed || deletingThread ? 0.78 : 1,
+                      })}
+                    >
+                      {deletingThread ? (
+                        <BridgeLoader size="xs" color="#ffffff" accessibilityLabel="Deleting" />
+                      ) : (
+                        <Icon name="trash" size={13} color="#ffffff" />
+                      )}
+                      <Text style={[typography.caption, { color: '#ffffff', fontWeight: '700' }]}>
+                        {deletingThread ? 'Deleting…' : 'Delete'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : (
+                <>
+                  <OverflowMenuRow
+                    icon="bell"
+                    iconFilled={isFollowing}
+                    label={isFollowing ? 'Following thread' : 'Follow thread'}
+                    subtitle={isFollowing ? 'Tap to stop notifications' : 'Notify on new replies'}
+                    active={isFollowing}
+                    busy={togglingFollow}
+                    onPress={() => runMenuAction(onToggleFollow)}
+                  />
+                  <OverflowMenuRow
+                    icon="clipboard"
+                    label={copyingHandoff ? 'Copying handoff…' : 'Copy handoff'}
+                    subtitle="Portable Markdown summary"
+                    busy={copyingHandoff}
+                    onPress={() => runMenuAction(onCopyHandoff)}
+                  />
+                  {canWrite ? (
+                    <>
+                      <OverflowMenuRow
+                        icon="pin"
+                        iconFilled={Boolean(thread.pinned)}
+                        label={thread.pinned ? 'Unpin thread' : 'Pin thread'}
+                        subtitle={thread.pinned ? 'Pinned in Forum list' : 'Keep at top of Forum'}
+                        active={Boolean(thread.pinned)}
+                        onPress={() => runMenuAction(onTogglePin)}
+                      />
+                      <OverflowMenuRow
+                        icon="lock"
+                        label={thread.locked ? 'Unlock thread' : 'Lock thread'}
+                        subtitle={
+                          thread.locked ? 'Replies currently closed' : 'Prevent new replies'
+                        }
+                        tone={thread.locked ? 'warning' : 'default'}
+                        active={Boolean(thread.locked)}
+                        onPress={() => runMenuAction(onToggleLock)}
+                      />
+                    </>
+                  ) : null}
 
-              <View
-                style={{
-                  height: 1,
-                  backgroundColor: colors.borderSubtle,
-                  marginVertical: 4,
-                }}
-              />
+                  <View
+                    style={{
+                      height: 1,
+                      backgroundColor: colors.borderSubtle,
+                      marginVertical: 4,
+                    }}
+                  />
 
-              <OverflowMenuRow
-                icon="chevron-up"
-                label="Jump to opening post"
-                onPress={() => runMenuAction(onScrollToTop)}
-              />
+                  <OverflowMenuRow
+                    icon="chevron-up"
+                    label="Jump to opening post"
+                    onPress={() => runMenuAction(onScrollToTop)}
+                  />
+
+                  {canWrite && (onToggleArchive || (canDelete && onDeleteThread)) ? (
+                    <>
+                      <View
+                        style={{
+                          height: 1,
+                          backgroundColor: colors.borderSubtle,
+                          marginVertical: 4,
+                        }}
+                      />
+                      {onToggleArchive ? (
+                        <OverflowMenuRow
+                          icon={thread.archived_at ? 'refresh' : 'archive'}
+                          label={thread.archived_at ? 'Restore thread' : 'Archive thread'}
+                          subtitle={
+                            thread.archived_at
+                              ? 'Move back to active Threads'
+                              : 'Hide from active Threads list'
+                          }
+                          tone={thread.archived_at ? 'accent' : 'warning'}
+                          active={Boolean(thread.archived_at)}
+                          busy={togglingArchive}
+                          onPress={() => runMenuAction(onToggleArchive)}
+                        />
+                      ) : null}
+                      {canDelete && onDeleteThread ? (
+                        <OverflowMenuRow
+                          icon="trash"
+                          label="Delete thread"
+                          subtitle="Permanently remove thread & replies"
+                          tone="danger"
+                          busy={deletingThread}
+                          onPress={() => {
+                            if (Platform.OS === 'ios') {
+                              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                            }
+                            setConfirmDelete(true);
+                          }}
+                        />
+                      ) : null}
+                    </>
+                  ) : null}
+                </>
+              )}
             </Pressable>
           </Pressable>
         </Modal>

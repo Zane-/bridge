@@ -355,9 +355,10 @@ impl WaitMatcher {
                         .any(|m| m.eq_ignore_ascii_case(target) || m.eq_ignore_ascii_case("all"));
                     return Ok(has_match);
                 }
-                // Brand-new forum threads (reply_count == 0) always wake listeners even when
-                // include_item_events is false; edits/pins still respect include_item_events.
-                Ok(self.include_item_events || thread.reply_count == 0)
+                // Brand-new active forum threads (reply_count == 0) always wake listeners even
+                // when include_item_events is false; edits/pins/archives still respect include_item_events.
+                Ok(self.include_item_events
+                    || (thread.reply_count == 0 && thread.archived_at.is_none()))
             }
             HubEvent::ApprovalUpdated(approval) => {
                 if let Some(ref project) = self.project_slug
@@ -386,6 +387,7 @@ impl WaitMatcher {
                     .as_ref()
                     .is_none_or(|p| *p == run.project_slug)),
             HubEvent::MessageUpdated(_)
+            | HubEvent::ThreadDeleted { .. }
             | HubEvent::LockChanged { .. }
             | HubEvent::AgentUpdated(_)
             | HubEvent::TypingUpdated { .. }

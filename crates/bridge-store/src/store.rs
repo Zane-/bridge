@@ -1494,6 +1494,18 @@ impl BridgeStore for SqliteStore {
         Ok(thread)
     }
 
+    async fn delete_thread(&self, thread_id: &str) -> BridgeResult<()> {
+        let thread_id = thread_id.to_string();
+        let deleted = self
+            .with_conn(move |conn| threads::delete_thread(conn, &thread_id))
+            .await?;
+        self.emit(HubEvent::ThreadDeleted {
+            project_slug: deleted.project_slug,
+            thread_id: deleted.id,
+        });
+        Ok(())
+    }
+
     async fn set_thread_follow(
         &self,
         thread_id: &str,

@@ -336,6 +336,14 @@ async fn every_project_route_opens_in_the_members_own_project_up_to_their_role()
         json!({ "project_slug": "alpha", "filename": "mine.txt", "data_base64": "aGk=" }),
     )
     .await?;
+    // A forum thread can only be permanently deleted by an admin or its author.
+    hub.alpha.thread = created_id(
+        &hub.server,
+        &hub.sam,
+        "/api/threads",
+        json!({ "project_slug": "alpha", "title": "mine", "body": "hello" }),
+    )
+    .await?;
 
     for (method, path, access) in ROUTE_ACCESS {
         let Project(from, needed) = *access else {

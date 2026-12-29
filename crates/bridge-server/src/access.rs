@@ -116,6 +116,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/threads/{id}", Project(Thread, Viewer)),
     (Method::PATCH, "/api/threads/{id}", Project(Thread, Contributor)),
     (Method::POST, "/api/threads/{id}/follow", Project(Thread, Viewer)),
+    (Method::POST, "/api/threads/{id}/send-to", Project(Thread, Contributor)),
+    (Method::DELETE, "/api/threads/{id}", Project(Thread, Contributor)),
     // Without a project the upload goes to "default", so a member has to name theirs.
     (Method::POST, "/api/attachments", Project(Named, Contributor)),
     (Method::GET, "/api/attachments/{id}", Project(Attachment, Viewer)),

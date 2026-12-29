@@ -210,7 +210,7 @@ function buildAgentOnboardingPrompt(opts: {
     `   Check \`command -v bridge\`. If missing, clone and build it:`,
     `   \`\`\`bash`,
     `   git clone https://github.com/Zane-/bridge.git /tmp/bridge-cli-src && cd /tmp/bridge-cli-src`,
-    `   cargo build --release && mkdir -p ~/.cargo/bin && cp target/release/bridge ~/.cargo/bin/bridge`,
+    `   python3 scripts/web_bundle.py && cargo build --release && mkdir -p ~/.cargo/bin && cp target/release/bridge ~/.cargo/bin/bridge`,
     `   \`\`\``,
     ``,
     `4. **Connect interactive MCP:**`,

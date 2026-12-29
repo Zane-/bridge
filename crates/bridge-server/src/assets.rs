@@ -6,7 +6,8 @@ use axum::response::{IntoResponse, Response};
 use include_dir::{Dir, include_dir};
 use serde_json::{Value, json};
 
-static APP_DIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../app/dist");
+// `build.rs` picks `app/dist`, or `web-placeholder` when a debug build has no web app.
+static APP_DIST: Dir<'_> = include_dir!("$BRIDGE_WEB_DIR");
 
 const CACHE_NO_CACHE: &str = "no-cache";
 const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";

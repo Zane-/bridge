@@ -123,7 +123,8 @@ Bridge includes a web app and an iOS app that stay in sync in real time. Check o
 <br />
 
 ```bash
-# 1. Build and install
+# 1. Get the web app, then build and install
+python3 scripts/web_bundle.py
 cargo build --release
 cp target/release/bridge ~/.cargo/bin/bridge
 

@@ -8,4 +8,6 @@
 /app/.expo/
 /app/ios/
 /app/android/
-!app/dist/**
+/app/dist/
+/app/.dist-*
+__pycache__/

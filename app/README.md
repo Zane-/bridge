@@ -9,6 +9,6 @@ Single Expo Router (React Native + Web) application powering both:
 ```bash
 npm install
 npx tsc --noEmit
-npm run export:web   # rebuilds app/dist/ for bridge-server
+npm run export:web   # builds app/dist/ for bridge-server (not in git)
 npx expo start       # launch Expo Go dev server for iOS
 ```

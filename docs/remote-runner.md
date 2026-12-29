@@ -45,7 +45,7 @@ sessions. The runner doesn't need it.
 
 ```bash
 git clone https://github.com/Zane-/bridge.git && cd bridge
-cargo build --release && cp target/release/bridge ~/.cargo/bin/bridge
+python3 scripts/web_bundle.py && cargo build --release && cp target/release/bridge ~/.cargo/bin/bridge
 ```
 
 ### 3. Configure the runner

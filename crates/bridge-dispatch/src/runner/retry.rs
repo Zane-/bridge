@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::time::Duration;
 
 use anyhow::Result;
-use bridge_core::DispatchRun;
+use bridge_core::{DispatchRun, RunEventData, RunEventInput};
 use tracing::{info, warn};
 
 use super::{AgentRuntimeHandle, CapHold, DynamicPermit, PendingTrigger, effective_agent_config};
@@ -79,6 +79,8 @@ pub(super) enum RetryWait {
 
 /// How often a turn waiting to be retried looks at the hub again.
 const RETRY_POLL: Duration = Duration::from_secs(5);
+/// How often a turn that is due but still held says so on its run, so that it doesn't look stuck.
+const STILL_WAITING_EVERY: Duration = Duration::from_secs(300);
 
 /// Waits out `delay` and then for a concurrency slot, and decides whether the failed turn may run
 /// again. It may not once the agent has posted, or the retry could post the same thing twice.
@@ -94,7 +96,19 @@ pub(super) async fn wait_to_retry(
     let mut draining = hold.draining.clone();
     let due = tokio::time::Instant::now() + delay;
     let mut slot: Option<DynamicPermit> = None;
+    let mut said_waiting = due;
     loop {
+        if said_waiting.elapsed() >= STILL_WAITING_EVERY {
+            let note = [RunEventInput {
+                ts: None,
+                data: RunEventData::Text {
+                    text: "Still waiting to try again.".to_string(),
+                },
+            }];
+            if agent.client.append_run_events(&run.id, &note).await.is_ok() {
+                said_waiting = tokio::time::Instant::now();
+            }
+        }
         let left = due.saturating_duration_since(tokio::time::Instant::now());
         let mut pause = left.min(RETRY_POLL);
         match check(agent, trigger, run, left.is_zero()).await {

@@ -240,6 +240,7 @@ fn cross_review_lifecycle_outputs() -> Vec<CommandOutput> {
         "comments": [],
         "reviews": [{
             "author": {"login": "Zane-"},
+            "authorAssociation": "OWNER",
             "body": "CROSS-REVIEW: APPROVED (reviewer: Claude (Opus 5.6), head: 0000111)\n\nEarlier head ok.",
             "state": "APPROVED",
             "submittedAt": "2026-12-26T00:30:00Z"
@@ -259,6 +260,7 @@ fn cross_review_lifecycle_outputs() -> Vec<CommandOutput> {
                 "statusCheckRollup": [{"__typename": "StatusContext", "context": "presubmit/local", "state": "SUCCESS"}],
                 "comments": [{
                     "author": {"login": "Zane-"},
+                    "authorAssociation": "OWNER",
                     "body": "CROSS-REVIEW: APPROVED @ 1111aaa by Antigravity (Gemini Neon)\n\nLGTM",
                     "createdAt": "2026-12-26T01:00:00Z"
                 }],

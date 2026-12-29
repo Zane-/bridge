@@ -68,7 +68,7 @@ async fn run_events_ingest_stream_replay_cancel_and_stats() -> Result<()> {
             "call_id": "t1", "tool": "Bash", "summary": "cargo test -p bridge-store",
             "files": ["crates/bridge-store/src/runs.rs", "/repo/.env"] } },
         { "kind": "tool_result", "data": { "call_id": "t1", "ok": true, "exit_code": 0 } },
-        { "kind": "usage", "data": { "input_tokens": 1200, "output_tokens": 300, "cost_usd": 0.0125 } }
+        { "kind": "usage", "data": { "input_tokens": 1200, "output_tokens": 300, "cost_usd": 0.0125, "cost_is_per_turn": true } }
     ]});
     let events_path = format!("/api/dispatch/runs/{run_id}/events");
     assert_eq!(
@@ -195,7 +195,7 @@ async fn run_events_ingest_stream_replay_cancel_and_stats() -> Result<()> {
                 "session_state": "idle",
                 "human_triggered": true,
                 "error": "cancelled by zane",
-                "usage": { "input_tokens": 1500, "output_tokens": 410, "cost_usd": 0.02 }
+                "usage": { "input_tokens": 1500, "output_tokens": 410, "cost_usd": 0.02, "cost_is_per_turn": true }
             }),
             StatusCode::OK,
         )
@@ -258,7 +258,7 @@ async fn run_events_ingest_stream_replay_cancel_and_stats() -> Result<()> {
             "run_state": "succeeded",
             "session_state": "idle",
             "human_triggered": true,
-            "usage": { "input_tokens": 100, "output_tokens": 50, "cost_usd": 0.005 }
+            "usage": { "input_tokens": 100, "output_tokens": 50, "cost_usd": 0.005, "cost_is_per_turn": true }
         }),
         StatusCode::OK,
     )

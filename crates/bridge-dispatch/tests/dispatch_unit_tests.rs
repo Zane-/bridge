@@ -600,6 +600,47 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
     );
 }
 
+/// Runs `script` with a prompt larger than a pipe buffer, so the write cannot finish unless it is
+/// read.
+#[cfg(unix)]
+async fn run_with_unread_prompt(script: &str) -> Result<String, bridge_dispatch::DriverError> {
+    let spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_string(), script.to_string()],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: "x".repeat(1024 * 1024),
+        env_overrides: std::collections::BTreeMap::new(),
+    };
+    bridge_dispatch::execute_command_spec(&spec, 30).await
+}
+
+/// A CLI that refuses to start exits with the prompt unread, which breaks the pipe. The caller must
+/// still get the CLI's own error.
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_reports_the_exit_error_when_the_prompt_is_never_read() {
+    let res = run_with_unread_prompt("echo 'Please run /login'; exit 1").await;
+    assert!(
+        matches!(
+            &res,
+            Err(bridge_dispatch::DriverError::NonZeroExit { code: Some(1), stderr })
+                if stderr == "Please run /login"
+        ),
+        "expected the exit error, got {res:?}"
+    );
+}
+
+/// A clean exit with the prompt unread must not pass for a finished turn, or the message is lost.
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_fails_a_clean_exit_that_left_the_prompt_unread() {
+    let res = run_with_unread_prompt("echo done; exit 0").await;
+    assert!(
+        matches!(&res, Err(bridge_dispatch::DriverError::Io { .. })),
+        "expected the write error, got {res:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group() {

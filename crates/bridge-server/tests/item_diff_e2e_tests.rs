@@ -6,6 +6,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, ensure};
 use bridge_connectors::CommandOutput;
@@ -46,9 +47,12 @@ impl Drop for TempRepo {
 /// Builds `main` plus a `feature` branch that modifies, adds, renames and deletes files.
 /// Returns `(repo, main_sha, feature_sha)`.
 fn fixture_repo() -> Result<(TempRepo, String, String)> {
+    // The clock alone isn't unique between tests running side by side.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "bridge-diff-e2e-{}-{}",
+        "bridge-diff-e2e-{}-{}-{}",
         std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()

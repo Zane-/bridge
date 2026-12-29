@@ -168,11 +168,12 @@ fn same_handle(a: &str, b: &str) -> bool {
 /// auto-merge policy, returning the qualifying cross-model approval.
 ///
 /// Rules: the item is not draft/blocked/closed/merged and (when recorded) sits at `head_sha`;
-/// **any** non-GitHub-synced `changes_requested` review at exact `head_sha` blocks card-less
-/// auto-merge (even if a parallel session sharing the same `reviewer_id` later posted `approved`
-/// on that unchanged SHA — push a new commit or use an explicit human approval card); and at least
-/// one `approved` at exact `head_sha` must come from a reviewer who is neither the author nor the
-/// caller, on a known model whose family (vendor) differs from the author's.
+/// **any** `changes_requested` review at exact `head_sha` blocks card-less auto-merge (even if a
+/// parallel session sharing the same `reviewer_id` later posted `approved` on that unchanged SHA —
+/// push a new commit or use an explicit human approval card); and at least one `approved` at exact
+/// `head_sha`, submitted in Bridge and not synced from GitHub, must come from a reviewer who is
+/// neither the author nor the caller, on a known model whose family (vendor) differs from the
+/// author's.
 pub(crate) fn check_auto_merge_policy(
     item: &WorkItem,
     reviews: &[ReviewRecord],
@@ -218,11 +219,9 @@ pub(crate) fn check_auto_merge_policy(
         )));
     };
 
-    // GitHub-synced reviews carry a GitHub login, not a token-bound Bridge identity, so they
-    // never count toward (or against) the card-less policy.
     let head_reviews: Vec<&ReviewRecord> = reviews
         .iter()
-        .filter(|r| !r.from_github_sync && r.head_sha.trim().eq_ignore_ascii_case(head_sha))
+        .filter(|r| r.head_sha.trim().eq_ignore_ascii_case(head_sha))
         .collect();
 
     // Fail closed on conflicting reviews at the exact same `head_sha`: two parallel sessions of
@@ -240,9 +239,11 @@ pub(crate) fn check_auto_merge_policy(
         )));
     }
 
-    // Latest verdict per reviewer at exactly this head (reviews arrive chronologically).
+    // Latest verdict per reviewer at exactly this head (reviews arrive chronologically). A
+    // GitHub-synced review names its reviewer in free text, not through a token-bound Bridge
+    // identity, so it can block a merge but never approve one.
     let mut latest: BTreeMap<String, &ReviewRecord> = BTreeMap::new();
-    for review in head_reviews {
+    for review in head_reviews.into_iter().filter(|r| !r.from_github_sync) {
         latest.insert(review.reviewer_id.trim().to_ascii_lowercase(), review);
     }
     latest
@@ -256,7 +257,7 @@ pub(crate) fn check_auto_merge_policy(
         .map(|r| (*r).clone())
         .ok_or_else(|| {
             BridgeError::Conflict(format!(
-                "auto-merge: PR #{pr} has no cross-model approval at {head_sha} from an agent other than the author and caller"
+                "auto-merge: PR #{pr} has no cross-model approval at {head_sha} from an agent other than the author and caller (approvals synced from GitHub, or recorded before Bridge stored where reviews came from, don't count; submit one with bridge_review_submit)"
             ))
         })
 }
@@ -1035,6 +1036,29 @@ mod tests {
                 "{name} must not auto-merge"
             );
         }
+    }
+
+    #[test]
+    fn github_synced_reviews_can_block_an_auto_merge_but_never_approve_one() {
+        let bridge = |verdict| review("r1", "opus-mac", Some("claude-opus-5-5"), verdict);
+        let synced = |verdict| ReviewRecord {
+            id: "r2".to_string(),
+            from_github_sync: true,
+            ..bridge(verdict)
+        };
+        let approved = ReviewVerdict::Approved;
+
+        assert!(policy(&pr_item(), &[synced(approved)], "neon-mac").is_err());
+        // It neither stands in for nor hides the approval submitted in Bridge.
+        let got = policy(
+            &pr_item(),
+            &[bridge(approved), synced(approved)],
+            "neon-mac",
+        )
+        .expect("Bridge approval counts");
+        assert_eq!(got.id, "r1");
+        let changes = synced(ReviewVerdict::ChangesRequested);
+        assert!(policy(&pr_item(), &[bridge(approved), changes], "neon-mac").is_err());
     }
 
     #[test]

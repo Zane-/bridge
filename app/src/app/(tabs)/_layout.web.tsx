@@ -17,6 +17,7 @@ import { ProjectPickerModal } from '@/components/project-picker-modal';
 import { TopBar } from '@/components/top-bar';
 import { formatClockTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
+import { useNeedsYouCounts } from '@/state/use-needs-you-counts';
 import {
   DESKTOP_BREAKPOINT,
   MIN_TOUCH_TARGET,
@@ -30,7 +31,9 @@ const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
 
 type PrimaryHref = '/' | '/chat' | '/reviews' | '/board';
 
-const PRIMARY_TABS: { key: string; href: PrimaryHref; label: string; icon: IconName }[] = [
+type PrimaryTabKey = 'now' | 'chat' | 'reviews' | 'board';
+
+const PRIMARY_TABS: { key: PrimaryTabKey; href: PrimaryHref; label: string; icon: IconName }[] = [
   { key: 'now', href: '/', label: 'Activity', icon: 'now' },
   { key: 'chat', href: '/chat', label: 'Chat', icon: 'chat' },
   { key: 'reviews', href: '/reviews', label: 'Reviews', icon: 'reviews' },
@@ -49,6 +52,8 @@ interface NavTabButtonProps {
   icon: IconName;
   label: string;
   badgeCount?: number;
+  /** What the badge counts, for screen readers (e.g. `unread`). */
+  badgeNoun?: string;
   variant: 'rail' | 'bottom';
   isActive: boolean;
   onPress: () => void;
@@ -58,18 +63,20 @@ function NavTabButton({
   icon,
   label,
   badgeCount = 0,
+  badgeNoun = 'waiting on you',
   variant,
   isActive,
   onPress,
 }: NavTabButtonProps) {
   const { colors } = useAppTheme();
+  const accessibilityLabel = badgeCount > 0 ? `${label}, ${badgeCount} ${badgeNoun}` : label;
 
   if (variant === 'rail') {
     return (
       <Pressable
         accessibilityRole="tab"
         accessibilityState={{ selected: isActive }}
-        accessibilityLabel={label}
+        accessibilityLabel={accessibilityLabel}
         onPress={onPress}
         style={({ pressed }) => ({
           width: '100%',
@@ -137,7 +144,7 @@ function NavTabButton({
     <Pressable
       accessibilityRole="tab"
       accessibilityState={{ selected: isActive }}
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel}
       onPress={onPress}
       style={({ pressed }) => ({
         flex: 1,
@@ -216,6 +223,13 @@ export default function WebTabLayout() {
     lastSyncedAt,
     totalUnread,
   } = useBridgeStore();
+  const needsYou = useNeedsYouCounts();
+  const badgeCounts: Record<PrimaryTabKey, number> = {
+    now: needsYou.activity,
+    chat: totalUnread,
+    reviews: needsYou.reviews,
+    board: 0,
+  };
   const [pickerOpen, setPickerOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -432,7 +446,8 @@ export default function WebTabLayout() {
                   key={tab.key}
                   icon={tab.icon}
                   label={tab.label}
-                  badgeCount={tab.key === 'chat' ? totalUnread : 0}
+                  badgeCount={badgeCounts[tab.key]}
+                  badgeNoun={tab.key === 'chat' ? 'unread' : undefined}
                   variant="rail"
                   isActive={isTabActive(pathname, tab.href)}
                   onPress={() => navigateTab(tab.href)}
@@ -559,7 +574,8 @@ export default function WebTabLayout() {
               key={tab.key}
               icon={tab.icon}
               label={tab.label}
-              badgeCount={tab.key === 'chat' ? totalUnread : 0}
+              badgeCount={badgeCounts[tab.key]}
+              badgeNoun={tab.key === 'chat' ? 'unread' : undefined}
               variant="bottom"
               isActive={isTabActive(pathname, tab.href)}
               onPress={() => navigateTab(tab.href)}

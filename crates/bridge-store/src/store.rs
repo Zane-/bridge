@@ -26,8 +26,8 @@ use bridge_core::{
     SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
     TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
     UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
-    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired, mask_agent_text,
-    masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -158,7 +158,12 @@ impl SqliteStore {
         input: PostMessage,
         session_run_id: Option<String>,
     ) -> BridgeResult<Message> {
-        let input = mask_agent_text(input);
+        // People post from the app. The dispatcher uses the same route and says so in `source`.
+        let input = if input.source == MessageSource::Web {
+            mask_agent_text(input)
+        } else {
+            masked(input)
+        };
         let outcome = self
             .with_conn(move |conn| messages::post_message(conn, input, session_run_id.as_deref()))
             .await?;
@@ -547,6 +552,7 @@ impl BridgeStore for SqliteStore {
         &self,
         input: bridge_core::CreateAutopilotRule,
     ) -> BridgeResult<bridge_core::AutopilotRule> {
+        let input = mask_agent_text(input);
         let rule = self
             .with_conn(move |conn| autopilots::create_autopilot_rule(conn, &input))
             .await?;
@@ -559,6 +565,7 @@ impl BridgeStore for SqliteStore {
         rule_id: &str,
         patch: bridge_core::UpdateAutopilotRule,
     ) -> BridgeResult<bridge_core::AutopilotRule> {
+        let patch = mask_agent_text(patch);
         let id = rule_id.to_string();
         let rule = self
             .with_conn(move |conn| autopilots::update_autopilot_rule(conn, &id, &patch))
@@ -1421,7 +1428,14 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {
-        let input = mask_agent_text(input);
+        let input = if is_typed_by_person(&input) {
+            input
+        } else {
+            // Scanning a large file takes a while.
+            tokio::task::spawn_blocking(move || masked(input))
+                .await
+                .map_err(|err| storage_err("join attachment masking", err))?
+        };
         let prepared = attachments::prepare_attachment(&input)?;
         let max_total = self.max_attachment_storage_bytes();
         let adding = prepared.meta.size_bytes;
@@ -2003,6 +2017,7 @@ impl BridgeStore for SqliteStore {
         &self,
         input: bridge_core::CreateProjectSkill,
     ) -> BridgeResult<bridge_core::ProjectSkill> {
+        let input = mask_agent_text(input);
         self.with_conn(move |conn| skills::create_project_skill(conn, &input))
             .await
     }
@@ -2012,6 +2027,7 @@ impl BridgeStore for SqliteStore {
         skill_id: &str,
         patch: bridge_core::UpdateProjectSkill,
     ) -> BridgeResult<bridge_core::ProjectSkill> {
+        let patch = mask_agent_text(patch);
         let id = skill_id.to_string();
         self.with_conn(move |conn| skills::update_project_skill(conn, &id, &patch))
             .await

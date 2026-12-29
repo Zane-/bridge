@@ -5,11 +5,12 @@ use std::future::Future;
 use super::{redact_known_credentials, redact_secrets};
 use crate::{
     AcceptanceCriterion, AcquireLock, ApprovalOptionInput, ApprovalOptionSpec, ClaimItem,
-    CloseHandout, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateGoal,
-    CreateGoalCheckin, CreateItem, CreateMilestone, CreateThread, DecideApproval,
-    FinalizeGoalCheckin, GoalChecklistItem, PostMessage, RecordAutopilotRun, RecordGoalEvidence,
-    RegisterAgent, ReviewFinding, SetTyping, SubmitReview, UpdateFinding, UpdateGoal, UpdateItem,
-    UpdateMilestone, UpdateThread, UpsertProject,
+    CloseHandout, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateAutopilotRule,
+    CreateGoal, CreateGoalCheckin, CreateItem, CreateMilestone, CreateProjectSkill, CreateThread,
+    DecideApproval, FinalizeGoalCheckin, GoalChecklistItem, PostMessage, RecordAutopilotRun,
+    RecordGoalEvidence, RegisterAgent, ReviewFinding, SetTyping, SubmitReview, UpdateAutopilotRule,
+    UpdateFinding, UpdateGoal, UpdateItem, UpdateMilestone, UpdateProjectSkill, UpdateThread,
+    UpsertProject,
 };
 
 tokio::task_local! {
@@ -23,20 +24,29 @@ pub async fn typed_by_person<F: Future>(handle: String, request: F) -> F::Output
     PERSON.scope(handle, request).await
 }
 
-/// Masks the free text of `input`, unless a person is writing it (see [`typed_by_person`]).
+/// Whether a person is writing `input` under their own handle (see [`typed_by_person`]).
 ///
 /// A person's request that records something under another handle, as the dispatcher's can, is
-/// masked.
+/// not theirs.
 #[must_use]
-pub fn mask_agent_text<T: MaskCredentials>(input: T) -> T {
-    let by_person = PERSON
+pub fn is_typed_by_person<T: MaskCredentials>(input: &T) -> bool {
+    PERSON
         .try_with(|person| {
             input
                 .recorded_under()
                 .is_none_or(|author| author.trim().eq_ignore_ascii_case(person))
         })
-        .unwrap_or(false);
-    if by_person { input } else { masked(input) }
+        .unwrap_or(false)
+}
+
+/// Masks the free text of `input`, unless a person is writing it (see [`is_typed_by_person`]).
+#[must_use]
+pub fn mask_agent_text<T: MaskCredentials>(input: T) -> T {
+    if is_typed_by_person(&input) {
+        input
+    } else {
+        masked(input)
+    }
 }
 
 /// Masks the free text of `input`, whoever wrote it.
@@ -180,6 +190,21 @@ mask_fields! {
         keep: [checkin_id, parsed_metric, verification_run_id, expected_sha, recorded_by,
                turns_used_today, cancel, allow_flat_increment]
     }
+    CreateAutopilotRule by created_by {
+        mask: [description, prompt_template],
+        keep: [project_slug, name, enabled, trigger, schedule_interval_mins, action, target_agent,
+               channel, cooldown_secs, created_by]
+    }
+    UpdateAutopilotRule {
+        mask: [description, prompt_template],
+        keep: [name, enabled, trigger, schedule_interval_mins, action, target_agent, channel,
+               cooldown_secs]
+    }
+    CreateProjectSkill by created_by {
+        mask: [description, body],
+        keep: [project_slug, name, modes, enabled, created_by]
+    }
+    UpdateProjectSkill { mask: [description, body], keep: [name, modes, enabled] }
     RecordAutopilotRun {
         mask: [summary],
         keep: [rule_id, project_slug, trigger_ref, scope_key, outcome]

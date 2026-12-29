@@ -84,8 +84,8 @@ pub use handoff::{
     build_handoff_packet,
 };
 pub use masking::{
-    MaskCredentials, mask_agent_text, masked, redact_known_credentials, redact_secrets,
-    typed_by_person,
+    MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,
+    redact_secrets, typed_by_person,
 };
 pub use model_catalog::{
     AgentHarnessInfo, AgentPhaseModelOverrides, DispatchModelCatalogResponse, HarnessCatalog,

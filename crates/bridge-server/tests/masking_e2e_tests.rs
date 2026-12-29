@@ -64,6 +64,20 @@ async fn a_person_keeps_their_text_and_an_agent_does_not() -> Result<()> {
     assert!(text.contains(MASKED), "{text}");
     assert!(!text.contains("hunter2"), "{text}");
 
+    // The dispatcher posts over REST without the header, and names its source.
+    let note = server
+        .post_json(
+            "/api/messages",
+            Some(&owner),
+            json!({
+                "project_slug": "penny", "channel": "general", "body": TYPED, "source": "mcp",
+                "external_ref": "dispatch:note"
+            }),
+        )
+        .await?;
+    let note: Value = note.json().await?;
+    assert_eq!(note["body"], MASKED);
+
     // An admin token of a registered agent isn't a person's.
     let (_, lead) = server.mint_token("lead-bot", AgentRole::Admin).await?;
     server
@@ -78,6 +92,22 @@ async fn a_person_keeps_their_text_and_an_agent_does_not() -> Result<()> {
         })
         .await?;
     assert_eq!(post(&server, &lead, false).await?, MASKED);
+    for (token, name, body) in [(&lead, "by-agent", MASKED), (&owner, "by-owner", TYPED)] {
+        let skill = server
+            .post_json(
+                "/api/projects/penny/skills",
+                Some(token),
+                json!({ "name": name, "description": "d", "modes": ["build"], "body": TYPED }),
+            )
+            .await?;
+        ensure!(skill.status().is_success(), "{}", skill.text().await?);
+        let id = skill.json::<Value>().await?["id"]
+            .as_str()
+            .context("skill id")?
+            .to_string();
+        let stored = server.store.get_project_skill(&id).await?;
+        assert_eq!(stored.context("skill")?.body, body);
+    }
     Ok(())
 }
 

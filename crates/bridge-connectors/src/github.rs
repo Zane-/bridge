@@ -2064,13 +2064,12 @@ fn build_pr_update_patch(
     let mut patch = conflicts_patch(existing, pr);
     // A mirrored task's title comes from its file, and its description isn't the PR's either.
     if !existing.external_readonly {
-        // The store masks credentials, so compare what it would keep.
-        let (title, body) = (redact_secrets(&pr.title), redact_secrets(&pr.body));
-        if existing.title != title && !title.is_empty() {
-            patch.title = Some(title);
+        // The store masks credentials, so compare with what it would keep.
+        if existing.title != redact_secrets(&pr.title) && !pr.title.is_empty() {
+            patch.title = Some(pr.title.clone());
         }
-        if existing.description != body {
-            patch.description = Some(body);
+        if existing.description != redact_secrets(&pr.body) {
+            patch.description = Some(pr.body.clone());
         }
     }
     if let Some(url) = non_empty(&pr.url)

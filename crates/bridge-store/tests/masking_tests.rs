@@ -229,9 +229,13 @@ async fn a_text_file_is_masked_and_its_size_matches() {
 async fn a_person_can_still_hand_over_a_key() {
     let store = store_with_project().await;
     typed_by_person("sam".to_string(), async {
-        let own = store.post_message(post("sam")).await.unwrap();
+        let typed = |author| PostMessage {
+            source: MessageSource::Web,
+            ..post(author)
+        };
+        let own = store.post_message(typed("sam")).await.unwrap();
         assert!(own.body.contains(LEAK));
-        let as_agent = store.post_message(post("agent")).await.unwrap();
+        let as_agent = store.post_message(typed("agent")).await.unwrap();
         assert!(!as_agent.body.contains(LEAK));
     })
     .await;

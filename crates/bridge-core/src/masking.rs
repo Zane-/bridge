@@ -14,7 +14,7 @@ mod inputs;
 #[cfg(test)]
 mod tests;
 
-pub use inputs::{MaskCredentials, mask_agent_text, masked, typed_by_person};
+pub use inputs::{MaskCredentials, is_typed_by_person, mask_agent_text, masked, typed_by_person};
 
 const REDACTED: &str = "***";
 
@@ -34,6 +34,12 @@ const TOKEN_PREFIXES: &[&str] = &[
     "xoxs-",
     "xapp-",
     "brg_",
+    "sk-ant-",
+    "sk-proj-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
 ];
 
 /// Token prefixes that ordinary names start with too (`sk-loading-spinner`, `npm_config_cache`),
@@ -202,7 +208,20 @@ fn mask_url_passwords(input: &str) -> String {
                 c.is_whitespace()
                     || matches!(
                         c,
-                        '/' | '?' | '#' | '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '\\'
+                        // No username has a comma, bar or semicolon; tables and lists do.
+                        ',' | '|'
+                            | ';'
+                            | '/'
+                            | '?'
+                            | '#'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                            | '\\'
                     )
             })
             .map_or(rest, |end| &rest[..end]);
@@ -302,7 +321,7 @@ fn labelled_value(input: &str, key: &str, at: usize) -> Option<(usize, usize)> {
             c.is_whitespace()
                 || matches!(
                     c,
-                    ',' | ';' | ')' | '}' | ']' | '"' | '\'' | '`' | '<' | '>' | '&'
+                    ',' | ';' | ')' | '}' | ']' | '"' | '\'' | '`' | '<' | '>'
                 )
         }
     };
@@ -310,7 +329,12 @@ fn labelled_value(input: &str, key: &str, at: usize) -> Option<(usize, usize)> {
     let value_from = |from: usize| {
         let window = &input[from..floor_boundary(input, from + MAX_VALUE_BYTES)];
         let end = window.find(ends_value).unwrap_or(window.len());
-        window[..end].trim_end_matches('.')
+        let value = window[..end].trim_end_matches('.');
+        // In a query string the next parameter follows; elsewhere `&` belongs to the value.
+        match value.split_once('&') {
+            Some((first, next)) if quote.is_none() && next.contains('=') => first,
+            _ => value,
+        }
     };
     let range = |from: usize, value: &str| {
         let mut to = from + value.len();
@@ -334,7 +358,25 @@ fn labelled_value(input: &str, key: &str, at: usize) -> Option<(usize, usize)> {
         }
     }
     let is_password = normalized.contains("passw") || normalized.contains("passphrase");
-    looks_like_secret_value(value, is_password).then(|| range(from, value))
+    let is_name = quote.is_none() && is_code_name(value, is_password);
+    let is_plain_word =
+        quote.is_some() && value.len() >= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric());
+    (!is_name && (is_plain_word || looks_like_secret_value(value, is_password)))
+        .then(|| range(from, value))
+}
+
+/// Code that fetches the value from elsewhere: `config.apiKeyV2`, `TokenType2::Bearer`,
+/// `user1Token`.
+fn is_code_name(value: &str, is_password: bool) -> bool {
+    let parts: Vec<&str> = value.split("::").flat_map(|p| p.split('.')).collect();
+    let is_name = |part: &&str| {
+        part.len() < 24
+            && part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && part.bytes().filter(u8::is_ascii_digit).count() <= 2
+    };
+    let says_secret = names_a_secret(value) || value.to_ascii_lowercase().contains("password");
+    parts.iter().all(is_name) && (says_secret || (parts.len() >= 2 && !is_password))
 }
 
 fn has_letter_and_digit(s: &str) -> bool {
@@ -515,6 +557,10 @@ fn redact_pair(part: &str, rules: Rules, random_is_secret: bool) -> String {
     let Some((key, value)) = part.split_once('=') else {
         return segments(part);
     };
+    // `token==x` compares; there is nothing to hide in the operator.
+    if value.starts_with('=') {
+        return segments(part);
+    }
     let core = value.trim_end_matches(['&', '?']);
     let is_plain = PLAIN_VALUES.iter().any(|v| core.eq_ignore_ascii_case(v))
         // Code passes `token=token` along.
@@ -593,12 +639,9 @@ fn is_random(seg: &str) -> bool {
         seg.bytes()
             .all(|b| b.is_ascii_digit() || alphabet.contains(&b))
     };
-    token_chars
-        && separators <= 2
-        && !is_hex(b'a'..=b'f')
-        && !is_hex(b'A'..=b'F')
-        && !is_prefixed_id(seg)
-        && !is_camel_case_name(seg)
+    // Uppercase hex is a hash at a hash's length, and may be a key at any other.
+    let is_hash = is_hex(b'a'..=b'f') || (is_hex(b'A'..=b'F') && matches!(seg.len(), 40 | 64));
+    token_chars && separators <= 2 && !is_hash && !is_prefixed_id(seg) && !is_camel_case_name(seg)
 }
 
 /// IDs such as `session_01…` and `msg_01…`, which name a thing and open nothing.

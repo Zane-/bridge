@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
 
 use super::*;
 use crate::{AgentRole, CreateAttachment, MessageSource, PostMessage, UpdateItem};
@@ -71,6 +76,10 @@ fn credentials() -> Vec<(&'static str, String)> {
         ("password={}", "correcthorse".to_string()),
         ("DB_PASSWORD=\"{}\"", "p@ss%w0rd!x".to_string()),
         ("password: {}", "hunter2".to_string()),
+        ("password: {}", "Tr0ub4dor&3xyz".to_string()),
+        ("API_KEY=\"{}\"", "supersecretvalue".to_string()),
+        ("stripe {}", made_up("sk_", "live_qwertyuiopasdfghjklzxcvb")),
+        ("key {}", "0123456789ABCDEF0123456789ABCDEF".to_string()),
         ("**Password**: {}", "hunter2hunter2".to_string()),
         ("{\"api_key\": \"{}\"}", "q7Zt2LmX9v".to_string()),
         (
@@ -137,6 +146,11 @@ const ORDINARY: &[&str] = &[
     "postgres://bridge:<password1>@db.test/hub",
     ".sk-loading-spinner-2 { } npm_config_user_agent2 hf_hub_download2",
     "ASIAPACIFICREGIONS",
+    "if token==\"\" { } if token==None: pass; password==\"hunter22\" secret===x1y2z3w4",
+    "let api_key = config.apiKeyV2; password = user.password_v2; token = user1Token",
+    "token: TokenType2::Bearer",
+    "https://example.com,12:30,bob@example.com",
+    "| http://localhost:3000|alice@x.com |",
     "ping @neon-mac about PR #165 at 2026-12-29T06:54:44Z",
     "naïve café 日本語 — “quotes” ✓",
 ];

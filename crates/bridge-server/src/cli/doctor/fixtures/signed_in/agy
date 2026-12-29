@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stands in for Antigravity, which lists its models.
+[ "$*" = "models" ] || exit 2
+echo 'gemini-4-neon-high'

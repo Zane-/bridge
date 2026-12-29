@@ -688,14 +688,14 @@ async fn send_message_to_adds_mentions_posts_wakeup_and_excludes_from_search() -
             json!({
                 "project_slug": "bridge",
                 "channel": "general",
-                "body": "Can you check the architecture question?",
+                "body": "Can you check the architecture question? cc @bystander",
             }),
         )
         .await?;
     assert_eq!(posted_resp.status(), StatusCode::CREATED);
     let posted: Value = posted_resp.json().await?;
     let orig_seq = posted["seq"].as_i64().unwrap();
-    assert_eq!(posted["mentions"], json!([]));
+    assert_eq!(posted["mentions"], json!(["bystander"]));
 
     // Spoofing reserved sendto: external_ref via POST /api/messages is rejected.
     let spoof_status = server
@@ -725,7 +725,10 @@ async fn send_message_to_adds_mentions_posts_wakeup_and_excludes_from_search() -
     let sent: Value = sent_resp.json().await?;
     assert_eq!(sent["targets"], json!(["neon-mac", "opus-mac"]));
     assert_eq!(sent["message"]["seq"], orig_seq);
-    assert_eq!(sent["message"]["mentions"], json!(["neon-mac", "opus-mac"]));
+    assert_eq!(
+        sent["message"]["mentions"],
+        json!(["bystander", "neon-mac", "opus-mac"])
+    );
     let wakeup_seq = sent["wakeup_seq"].as_i64().unwrap();
     assert!(wakeup_seq > orig_seq);
 

@@ -79,7 +79,8 @@ export interface MentionComposerProps {
   channel?: string;
   value: string;
   onChangeText: (text: string) => void;
-  onSend: (composedBody: string) => void | Promise<void>;
+  /** Return `false` when nothing was sent, so the draft, attachments and mode are kept. */
+  onSend: (composedBody: string) => void | boolean | Promise<void | boolean>;
   sending: boolean;
   placeholder: string;
   sendLabel?: string;
@@ -960,7 +961,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       if (!finalBody) return;
 
       clearTypingState(false);
-      await onSend(finalBody);
+      if ((await onSend(finalBody)) === false) return;
       const empty = emptyRichDoc();
       richDocRef.current = empty;
       activeMarksRef.current = new Set();

@@ -15,7 +15,7 @@ use crate::items::{ITEM_COLUMNS, fetch_item_by_id, row_to_item};
 
 const REVIEW_SELECT: &str = "
     SELECT id, item_id, reviewer_id, reviewer_model, head_sha, verdict,
-           summary, findings_json, github_comment_url, created_at
+           summary, findings_json, github_comment_url, created_at, from_github_sync
     FROM reviews
 ";
 
@@ -52,7 +52,11 @@ fn row_to_review(row: &Row<'_>) -> BridgeResult<ReviewRecord> {
         github_comment_url: row
             .get(8)
             .map_err(|err| map_sqlite_err("read reviews.github_comment_url", &err))?,
-        from_github_sync: false,
+        // Reviews stored before this column existed can't prove they were authored in Bridge.
+        from_github_sync: row
+            .get::<_, Option<bool>>(10)
+            .map_err(|err| map_sqlite_err("read reviews.from_github_sync", &err))?
+            .unwrap_or(true),
         created_at: row
             .get(9)
             .map_err(|err| map_sqlite_err("read reviews.created_at", &err))?,
@@ -82,8 +86,8 @@ pub(crate) fn submit_review(
     tx.execute(
         "INSERT INTO reviews (
             id, item_id, reviewer_id, reviewer_model, head_sha, verdict,
-            summary, findings_json, github_comment_url, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            summary, findings_json, github_comment_url, created_at, from_github_sync
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             id,
             item_id,
@@ -95,6 +99,7 @@ pub(crate) fn submit_review(
             findings_json,
             input.github_comment_url,
             created_at,
+            input.from_github_sync,
         ],
     )
     .map_err(|err| map_sqlite_err("insert review", &err))?;

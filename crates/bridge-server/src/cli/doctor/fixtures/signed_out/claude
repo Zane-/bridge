@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stands in for a signed-out Claude Code, which prints its status and exits 1.
+[ "$*" = "auth status" ] || exit 2
+echo '{
+  "loggedIn": false,
+  "authMethod": "none"
+}'
+exit 1

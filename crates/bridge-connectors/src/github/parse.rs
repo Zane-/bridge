@@ -65,6 +65,17 @@ pub(super) struct GhComment {
     pub(super) url: Option<String>,
     #[serde(default, rename = "createdAt")]
     pub(super) created_at: Option<String>,
+    #[serde(default, rename = "authorAssociation")]
+    pub(super) author_association: Option<String>,
+}
+
+/// Whether GitHub vouches that the comment's author belongs to the repository. Anyone can comment
+/// on a public pull request, so a verdict from anyone else, or with no association, is not one.
+pub(super) fn is_trusted_association(association: Option<&str>) -> bool {
+    matches!(
+        association.map(str::trim),
+        Some("OWNER" | "MEMBER" | "COLLABORATOR")
+    )
 }
 
 /// Pull request review returned by `gh pr list/view --json reviews`.
@@ -78,6 +89,8 @@ pub(super) struct GhReview {
     pub(super) state: Option<String>,
     #[serde(default, rename = "submittedAt")]
     pub(super) submitted_at: Option<String>,
+    #[serde(default, rename = "authorAssociation")]
+    pub(super) author_association: Option<String>,
     #[serde(default)]
     pub(super) url: Option<String>,
 }

@@ -140,8 +140,10 @@ bridge project upsert \
   --goal "Real-time analytics and billing workspace"
 
 # 4. Start Bridge locally
-bridge doctor
 bridge serve --host 127.0.0.1 --port 7777
+
+# In another terminal: will agents run unattended? Exits non-zero and says why if not
+bridge doctor
 
 # 5. Print ready-to-paste client configs anytime
 bridge config-snippet --hub-url http://127.0.0.1:7777 --project orbit

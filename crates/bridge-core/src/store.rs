@@ -24,6 +24,10 @@ use crate::work_queue::{CloseHandout, HandOutTask, WorkQueueHandout, WorkQueueSh
 /// duplicating the body in replies or incrementing `reply_count`.
 pub const THREAD_OP_EXTERNAL_REF_PREFIX: &str = "thread_op:";
 
+/// Prefix for synthetic after-the-fact "Send To..." mention wakeup messages so forgetting a
+/// mention can wake selected agents reliably without duplicating the message in chat timelines.
+pub const SENDTO_EXTERNAL_REF_PREFIX: &str = "sendto:";
+
 /// Reserved author handle for messages Bridge itself generates (e.g. blocker wakeups).
 pub const SYSTEM_AUTHOR_ID: &str = "bridge";
 
@@ -1345,6 +1349,19 @@ pub trait BridgeStore: Send + Sync {
         let _ = (seq, pinned);
         Err(crate::BridgeError::Storage(
             "set_message_pinned is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Merges additional `@mentions` onto an existing message `seq` (resolving agent aliases) and
+    /// broadcasts [`HubEvent::MessageUpdated`].
+    async fn add_message_mentions(
+        &self,
+        seq: i64,
+        targets: Vec<String>,
+    ) -> BridgeResult<(Message, Vec<String>)> {
+        let _ = (seq, targets);
+        Err(crate::BridgeError::Storage(
+            "add_message_mentions is not implemented for this store".to_string(),
         ))
     }
 

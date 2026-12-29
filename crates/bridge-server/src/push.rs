@@ -13,8 +13,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
     ApprovalRequest, ApprovalState, BridgeResult, BridgeStore, HubEvent, ItemFilter, ItemStatus,
-    Message, NotificationPreferences, PushDevice, SessionRoute, SessionState,
-    THREAD_OP_EXTERNAL_REF_PREFIX, WorkItem,
+    Message, NotificationPreferences, PushDevice, SENDTO_EXTERNAL_REF_PREFIX, SessionRoute,
+    SessionState, THREAD_OP_EXTERNAL_REF_PREFIX, WorkItem,
 };
 use bridge_mcp::{ProjectReach, reach};
 use p256::ecdsa::signature::Signer;
@@ -652,6 +652,13 @@ pub fn classify_message_push(
     badge: Option<u32>,
 ) -> Option<PushPayload> {
     if !prefs.enabled || msg.author_id.eq_ignore_ascii_case(recipient) {
+        return None;
+    }
+    if msg
+        .external_ref
+        .as_deref()
+        .is_some_and(|r| r.starts_with(SENDTO_EXTERNAL_REF_PREFIX))
+    {
         return None;
     }
 

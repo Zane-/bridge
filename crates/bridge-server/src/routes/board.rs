@@ -1,17 +1,21 @@
 //! REST handlers for resource locks, channel messages, and forum threads.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
     AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, MemberRole, Message,
     MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock,
-    SYSTEM_AUTHOR_ID, SetTyping, ThreadFilter, TypingIndicator, UpdateThread, extract_mentions,
-    thread_channel, thread_op_external_ref,
+    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, ThreadFilter, TypingIndicator,
+    UpdateThread, extract_mentions, now_rfc3339, thread_channel, thread_op_external_ref,
 };
 use bridge_mcp::{McpCaller, reach};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+static SENDTO_NONCE: AtomicU64 = AtomicU64::new(1);
 
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
@@ -254,6 +258,15 @@ pub async fn post_message(
             "source 'system' and author 'bridge' are reserved for messages Bridge generates",
         ));
     }
+    if body
+        .external_ref
+        .as_deref()
+        .is_some_and(|r| r.trim().starts_with(SENDTO_EXTERNAL_REF_PREFIX))
+    {
+        return Err(ApiError::bad_request(
+            "external_ref prefix 'sendto:' is reserved for Bridge send-to wakeups",
+        ));
+    }
 
     let source = body.source.unwrap_or(MessageSource::Web);
     let author_display = match body.author_display {
@@ -303,6 +316,74 @@ pub async fn pin_message(
 
     let updated = state.store.set_message_pinned(seq, body.pinned).await?;
     Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMessageToRequest {
+    pub targets: Vec<String>,
+}
+
+/// `POST /api/messages/{seq}/send-to` — adds after-the-fact mentions onto an existing message and
+/// posts a durable, caller-attributed wakeup trigger so selected agents respond cleanly without
+/// requiring the user to resend or quote their message.
+pub async fn send_message_to(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(seq): Path<i64>,
+    Json(body): Json<SendMessageToRequest>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+
+    let (updated, resolved_targets) = state.store.add_message_mentions(seq, body.targets).await?;
+
+    let mention_prefix = resolved_targets
+        .iter()
+        .map(|h| format!("@{h}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let orig_author = updated
+        .author_display
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&updated.author_id);
+    let quoted_body: String = updated.body.chars().take(3_000).collect();
+    let wakeup_body = format!(
+        "{mention_prefix} (sent message #{} from {orig_author}):\n{quoted_body}",
+        updated.seq
+    );
+
+    let caller_display = state
+        .store
+        .get_user_profile(&caller.agent_id)
+        .await?
+        .and_then(|p| p.display_name)
+        .or_else(|| caller.member.as_deref().map(|m| m.display_name.clone()));
+
+    let nonce = SENDTO_NONCE.fetch_add(1, Ordering::Relaxed);
+    let wakeup = state
+        .store
+        .post_message(PostMessage {
+            project_slug: updated.project_slug.clone(),
+            channel: updated.channel.clone(),
+            author_id: caller.agent_id.clone(),
+            author_display: caller_display,
+            author_role: Some(caller.role),
+            body: wakeup_body,
+            mentions: resolved_targets.clone(),
+            source: MessageSource::Web,
+            external_ref: Some(format!(
+                "{SENDTO_EXTERNAL_REF_PREFIX}{seq}:{}:{nonce}",
+                now_rfc3339()
+            )),
+        })
+        .await?;
+
+    Ok(Json(json!({
+        "message": updated,
+        "targets": resolved_targets,
+        "wakeup_seq": wakeup.seq,
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]

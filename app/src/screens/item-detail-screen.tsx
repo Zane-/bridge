@@ -34,6 +34,7 @@ import { DiffViewSettingsModal } from '@/components/diff-view-settings-modal';
 import { Icon } from '@/components/icon';
 import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
+import { buildSendToCandidates, MessageActions } from '@/components/message-actions';
 import { InlineApprovalAuditChip } from '@/components/message-row';
 import { PrDiffViewer } from '@/components/pr-diff-viewer';
 import {
@@ -48,7 +49,7 @@ import {
   summarizeVerificationsForSha,
   VerificationPanel,
 } from '@/components/verification-panel';
-import { formatItemDeepLink } from '@/lib/bridge-links';
+import { formatItemDeepLink, formatMessageDeepLink } from '@/lib/bridge-links';
 import { type ItemHeadContext, reconcileItemHeadContext } from '@/lib/diff-anchors';
 import {
   countActiveDiffViewOverrides,
@@ -63,6 +64,8 @@ import {
   formatRelativeTime,
   formatStatusLabel,
   formatVerdictLabel,
+  getAfterTheFactMentions,
+  isHiddenSendToMessage,
   sanitizeHttpUrl,
   shortSha,
 } from '@/lib/format';
@@ -144,6 +147,7 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     updateItem,
     copyHandoff,
     postMessage,
+    sendMessageTo,
     copyText,
     showToast,
   } = useBridgeStore();
@@ -384,12 +388,25 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
     return Array.from(byId.values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
   }, [fetchedReviews, reviewsByItem, itemId]);
 
+  const agentMapById = useMemo(() => {
+    const map = new Map<string, (typeof agents)[number]>();
+    for (const a of agents) map.set(a.agent_id.toLowerCase(), a);
+    return map;
+  }, [agents]);
+
+  const itemSendToAgents = useMemo(() => {
+    const humanIds = new Set<string>(humanMembersById.keys());
+    return buildSendToCandidates(agentMapById, humanIds, caller?.agent_id);
+  }, [agentMapById, caller?.agent_id, humanMembersById]);
+
   const itemMessages = useMemo(() => {
     const targetCh = `item:${itemId}`;
     const bySeq = new Map<number, Message>();
-    for (const m of fetchedMessages) bySeq.set(m.seq, m);
+    for (const m of fetchedMessages) {
+      if (!isHiddenSendToMessage(m)) bySeq.set(m.seq, m);
+    }
     for (const m of messages) {
-      if (m.channel === targetCh) bySeq.set(m.seq, m);
+      if (m.channel === targetCh && !isHiddenSendToMessage(m)) bySeq.set(m.seq, m);
     }
     return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }, [fetchedMessages, messages, itemId]);
@@ -2442,6 +2459,95 @@ export function ItemDetailScreen({ itemId }: { itemId: string }) {
                           ) : (
                             <RichText content={m.body} />
                           )}
+                          {(() => {
+                            const extra = getAfterTheFactMentions(
+                              m.body,
+                              m.mentions,
+                              agentMapById,
+                            );
+                            if (extra.length === 0) return null;
+                            return (
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  flexWrap: 'wrap',
+                                  gap: 4,
+                                  marginTop: 2,
+                                }}
+                              >
+                                <View
+                                  style={{
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    flexWrap: 'wrap',
+                                    gap: 4,
+                                    paddingHorizontal: 7,
+                                    paddingVertical: 2,
+                                    borderRadius: radius.full,
+                                    backgroundColor: colors.accentSoft,
+                                    borderWidth: 1,
+                                    borderColor: colors.accentBorder,
+                                  }}
+                                >
+                                  <Icon name="paperplane" size={10} color={colors.accent} />
+                                  <Text
+                                    style={[
+                                      typography.caption,
+                                      { color: colors.accent, fontSize: 11, fontWeight: '600' },
+                                    ]}
+                                  >
+                                    Sent to{' '}
+                                    {extra
+                                      .map((h) =>
+                                        h.toLowerCase() === 'all'
+                                          ? 'Everyone'
+                                          : agentMapById.get(h.toLowerCase())?.display_name || `@${h}`,
+                                      )
+                                      .join(', ')}
+                                  </Text>
+                                </View>
+                              </View>
+                            );
+                          })()}
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'flex-end',
+                              marginTop: 2,
+                            }}
+                          >
+                            <MessageActions
+                              onCopyLink={() => {
+                                void copyText(formatMessageDeepLink(m), `Copied link to #${m.seq}`);
+                              }}
+                              onSendTo={
+                                caller?.role !== 'read_only'
+                                  ? async (targets) => {
+                                      try {
+                                        const res = await sendMessageTo(m.seq, targets);
+                                        setFetchedMessages((prev) =>
+                                          prev.map((row) =>
+                                            row.seq === res.message.seq ? res.message : row,
+                                          ),
+                                        );
+                                      } catch (err) {
+                                        showToast(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Failed to send message to agents',
+                                          'danger',
+                                        );
+                                        throw err;
+                                      }
+                                    }
+                                  : undefined
+                              }
+                              sendToAgents={itemSendToAgents}
+                              existingMentions={m.mentions}
+                            />
+                          </View>
                         </View>
                       );
                     })

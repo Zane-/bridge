@@ -322,6 +322,21 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           <path d="M18.4 5.6a9 9 0 0 1 0 12.8" />
         </>
       );
+    case 'paperplane':
+      return (
+        <>
+          <path
+            d="M21 3 10 14"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M21 3 14.2 21l-4.2-7-7-4.2L21 3Z"
+            fill={filled ? 'currentColor' : 'none'}
+            strokeLinejoin="round"
+          />
+        </>
+      );
   }
 }
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { ApprovalCard } from '@/components/approval-card';
@@ -6,13 +6,13 @@ import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
 import { Icon } from '@/components/icon';
-import { MessageActions } from '@/components/message-actions';
+import { buildSendToCandidates, MessageActions } from '@/components/message-actions';
 import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
 import { SelectTextIconButton } from '@/components/select-text-modal';
 import { formatMessageDeepLink } from '@/lib/bridge-links';
-import { formatSourceLabel } from '@/lib/format';
+import { formatSourceLabel, getAfterTheFactMentions } from '@/lib/format';
 import type { InlineApprovalMode } from '@/lib/inline-approvals';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -103,6 +103,16 @@ function sameReads(a?: Message['reads'], b?: Message['reads']): boolean {
     if (la[i].reader_id !== lb[i].reader_id || la[i].read_at !== lb[i].read_at) {
       return false;
     }
+  }
+  return true;
+}
+
+function sameMentions(a?: string[], b?: string[]): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i] !== lb[i]) return false;
   }
   return true;
 }
@@ -273,7 +283,7 @@ function MessageRowInner({
   onTogglePin,
 }: MessageRowProps) {
   const { colors } = useAppTheme();
-  const { caller, copyText, humanMembersById } = useBridgeMedia();
+  const { caller, copyText, humanMembersById, sendMessageTo, showToast } = useBridgeMedia();
   const authorLower = item.author_id.toLowerCase();
   const humanMember = humanMembersById.get(authorLower);
   const isVerifiedHuman =
@@ -284,6 +294,7 @@ function MessageRowInner({
   const isOwnMessage = Boolean(
     caller?.agent_id && authorLower === caller.agent_id.toLowerCase(),
   );
+  const canWrite = caller?.role !== 'read_only';
   const resolvedDisplayName =
     humanMember?.display_name ||
     (isOwnMessage && caller?.display_name ? caller.display_name : displayName);
@@ -293,12 +304,72 @@ function MessageRowInner({
     (isOwnMessage ? caller?.avatar_url : null) ||
     null;
 
+  const sendToAgents = useMemo(() => {
+    const humanIds = new Set<string>(humanMembersById.keys());
+    return buildSendToCandidates(agentsById, humanIds, caller?.agent_id);
+  }, [agentsById, caller?.agent_id, humanMembersById]);
+
+  const afterTheFactMentions = useMemo(
+    () => getAfterTheFactMentions(item.body, item.mentions, agentsById),
+    [agentsById, item.body, item.mentions],
+  );
+
   const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
   const handleReply = useCallback(() => onReply?.(item), [onReply, item]);
   const handleTogglePin = useCallback(() => onTogglePin(item), [onTogglePin, item]);
   const handleCopyLink = useCallback(() => {
     void copyText(formatMessageDeepLink(item), `Copied link to #${item.seq}`);
   }, [copyText, item]);
+  const handleSendTo = useCallback(
+    async (targets: string[]) => {
+      try {
+        await sendMessageTo(item.seq, targets);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to send message to agents', 'danger');
+        throw err;
+      }
+    },
+    [item.seq, sendMessageTo, showToast],
+  );
+
+  const sentToPills =
+    afterTheFactMentions.length > 0 ? (
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 4,
+          marginTop: 2,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 4,
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: radius.full,
+            backgroundColor: colors.accentSoft,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+          }}
+        >
+          <Icon name="paperplane" size={10} color={colors.accent} />
+          <Text style={[typography.caption, { color: colors.accent, fontSize: 11, fontWeight: '600' }]}>
+            Sent to{' '}
+            {afterTheFactMentions
+              .map((h) => {
+                if (h.toLowerCase() === 'all') return 'Everyone';
+                return agentsById.get(h.toLowerCase())?.display_name || `@${h}`;
+              })
+              .join(', ')}
+          </Text>
+        </View>
+      </View>
+    ) : null;
 
   const bodyContent =
     inlineApproval && inlineApprovalMode === 'card' ? (
@@ -364,6 +435,7 @@ function MessageRowInner({
           </View>
         </View>
         {bodyContent}
+        {sentToPills}
         <View style={styles.footerRow}>
           <ReadReceiptsStack
             reads={item.reads}
@@ -378,6 +450,9 @@ function MessageRowInner({
             onReply={!isOwnMessage && onReply ? handleReply : undefined}
             onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
+            onSendTo={canWrite && item.seq > 0 ? handleSendTo : undefined}
+            sendToAgents={sendToAgents}
+            existingMentions={item.mentions}
           />
         </View>
       </View>
@@ -439,6 +514,7 @@ function MessageRowInner({
         </View>
 
         {bodyContent}
+        {sentToPills}
 
         <View style={styles.footerRow}>
           <ReadReceiptsStack
@@ -454,6 +530,9 @@ function MessageRowInner({
             onReply={!isOwnMessage && onReply ? handleReply : undefined}
             onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
+            onSendTo={canWrite && item.seq > 0 ? handleSendTo : undefined}
+            sendToAgents={sendToAgents}
+            existingMentions={item.mentions}
           />
         </View>
       </View>
@@ -465,6 +544,7 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
   return (
     prev.item.seq === next.item.seq &&
     prev.item.body === next.item.body &&
+    sameMentions(prev.item.mentions, next.item.mentions) &&
     Boolean(prev.item.pinned) === Boolean(next.item.pinned) &&
     sameReads(prev.item.reads, next.item.reads) &&
     prev.item.author_display === next.item.author_display &&

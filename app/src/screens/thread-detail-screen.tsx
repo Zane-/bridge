@@ -39,6 +39,7 @@ import {
 import {
   buildMessageExcerpt,
   buildQuoteMarkdown,
+  buildSendToCandidates,
   MessageActions,
   PinnedMessagesBar,
 } from '@/components/message-actions';
@@ -50,7 +51,11 @@ import { SelectTextIconButton } from '@/components/select-text-modal';
 import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
-import { formatMentionHint } from '@/lib/format';
+import {
+  formatMentionHint,
+  getAfterTheFactMentions,
+  isHiddenSendToMessage,
+} from '@/lib/format';
 import type { ThreadSearchCandidate, ThreadSearchMatch } from '@/lib/fuzzy-search';
 import {
   buildChannelApprovalIndex,
@@ -82,7 +87,11 @@ const ThreadLiveStatusSection = React.memo(function ThreadLiveStatusSection({
 }) {
   const { colors } = useAppTheme();
   const { activeRuns, sessionRoutes, listRuns, resetSessionRoute, showToast } = useBridgeStore();
-  const { agentProfilesById, humanMembersById, caller } = useBridgeMedia();
+  const { agentProfilesById, humanMembersById, caller, sendMessageTo } = useBridgeMedia();
+  const threadSendToAgents = useMemo(() => {
+    const humanIds = new Set<string>(humanMembersById.keys());
+    return buildSendToCandidates(agentProfilesById, humanIds, caller?.agent_id);
+  }, [agentProfilesById, caller?.agent_id, humanMembersById]);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -322,10 +331,21 @@ function sameReadsList(a?: Message['reads'], b?: Message['reads']): boolean {
   return true;
 }
 
+function sameMentionsList(a?: string[], b?: string[]): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i] !== lb[i]) return false;
+  }
+  return true;
+}
+
 function sameMessageSnapshot(a: Message, b: Message): boolean {
   return (
     a.seq === b.seq &&
     a.body === b.body &&
+    sameMentionsList(a.mentions, b.mentions) &&
     Boolean(a.pinned) === Boolean(b.pinned) &&
     a.author_display === b.author_display &&
     a.author_role === b.author_role &&
@@ -347,7 +367,11 @@ export function ThreadDetailScreen({
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const isNative = Platform.OS !== 'web';
-  const { agentProfilesById, humanMembersById, caller } = useBridgeMedia();
+  const { agentProfilesById, humanMembersById, caller, sendMessageTo } = useBridgeMedia();
+  const threadSendToAgents = useMemo(() => {
+    const humanIds = new Set<string>(humanMembersById.keys());
+    return buildSendToCandidates(agentProfilesById, humanIds, caller?.agent_id);
+  }, [agentProfilesById, caller?.agent_id, humanMembersById]);
   const {
     api,
     approvals,
@@ -440,7 +464,7 @@ export function ThreadDetailScreen({
       }
       try {
         const detail = await api.getThread(threadId);
-        const rawReplies = detail.replies ?? [];
+        const rawReplies = (detail.replies ?? []).filter((m) => !isHiddenSendToMessage(m));
         setFetchedThread(detail.thread);
         setFetchedReplies(rawReplies);
         if (!visibleStartInitializedRef.current) {
@@ -544,7 +568,9 @@ export function ThreadDetailScreen({
     const op = rawOp && prevOp && rawOp === prevOp ? prevOp : rawOp;
     prevOpMessageRef.current = op;
 
-    const rawFiltered = stabilized.filter((m) => m.external_ref !== opRef);
+    const rawFiltered = stabilized.filter(
+      (m) => m.external_ref !== opRef && !isHiddenSendToMessage(m),
+    );
     const prevReplies = prevRepliesRef.current;
     const identicalReplies =
       prevReplies.length === rawFiltered.length &&
@@ -1299,8 +1325,68 @@ export function ThreadDetailScreen({
                 void copyText(formatThreadDeepLink(thread), 'Copied thread link');
               }}
               onTogglePin={() => void handleTogglePin()}
+              onSendTo={
+                caller?.role !== 'read_only' && opMessage && opMessage.seq > 0
+                  ? async (targets) => {
+                      try {
+                        await sendMessageTo(opMessage.seq, targets);
+                      } catch (err) {
+                        showToast(
+                          err instanceof Error ? err.message : 'Failed to send thread to agents',
+                          'danger',
+                        );
+                        throw err;
+                      }
+                    }
+                  : undefined
+              }
+              sendToAgents={threadSendToAgents}
+              existingMentions={opMessage?.mentions}
             />
           </View>
+          {opMessage ? (() => {
+            const extra = getAfterTheFactMentions(
+              opMessage.body,
+              opMessage.mentions,
+              agentProfilesById,
+            );
+            if (extra.length === 0) return null;
+            return (
+              <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 4,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: radius.full,
+                    backgroundColor: colors.accentSoft,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                  }}
+                >
+                  <Icon name="paperplane" size={10} color={colors.accent} />
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: colors.accent, fontSize: 11, fontWeight: '600' },
+                    ]}
+                  >
+                    Sent to{' '}
+                    {extra
+                      .map((h) =>
+                        h.toLowerCase() === 'all'
+                          ? 'Everyone'
+                          : agentProfilesById.get(h.toLowerCase())?.display_name || `@${h}`,
+                      )
+                      .join(', ')}
+                  </Text>
+                </View>
+              </View>
+            );
+          })() : null}
         </View>
 
         {/* Live Runs & Bound Scoped Sessions — isolated so 2.5s polling never re-renders the list */}

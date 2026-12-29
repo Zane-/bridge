@@ -79,6 +79,7 @@ import type {
   RunDetailResponse,
   SaveDispatchConfigResponse,
   SearchScope,
+  SendMessageToResponse,
   SessionResponse,
   SessionRoute,
   SessionState,
@@ -387,6 +388,13 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     pinMessage: (seq: number, pinned: boolean) =>
       request<Message>('PATCH', `/api/messages/${encodeURIComponent(String(seq))}/pin`, { pinned }),
+
+    sendMessageTo: (seq: number, targets: string[]) =>
+      request<SendMessageToResponse>(
+        'POST',
+        `/api/messages/${encodeURIComponent(String(seq))}/send-to`,
+        { targets },
+      ),
 
     ackMessages: (seqs: number[]) =>
       request<{ reader_id: string; acked: number; messages: Message[] }>(

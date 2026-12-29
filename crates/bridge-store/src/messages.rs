@@ -315,11 +315,12 @@ fn insert_in_tx(
 
     let seq = tx.last_insert_rowid();
 
-    let is_thread_op = external_ref
-        .as_deref()
-        .is_some_and(|r| r.starts_with(bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX));
+    let is_synthetic_non_reply = external_ref.as_deref().is_some_and(|r| {
+        r.starts_with(bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX)
+            || r.starts_with(bridge_core::SENDTO_EXTERNAL_REF_PREFIX)
+    });
     let updated_thread = if let Some(ref tid) = thread_id {
-        if is_thread_op {
+        if is_synthetic_non_reply {
             tx.execute(
                 "UPDATE forum_threads SET last_activity_at = ?1 WHERE id = ?2",
                 params![created_at, tid],
@@ -463,6 +464,94 @@ pub(crate) fn set_message_pinned(
         .map_err(|err| map_sqlite_err("commit set_message_pinned tx", &err))?;
 
     Ok(message)
+}
+
+/// Merges additional `@mentions` onto an existing message `seq` (resolving aliases against known
+/// agents while preserving `"all"` and valid handles), returning the updated message and the
+/// deduplicated resolved target handles.
+pub(crate) fn add_message_mentions(
+    conn: &mut Connection,
+    seq: i64,
+    targets: &[String],
+) -> BridgeResult<(Message, Vec<String>)> {
+    if seq <= 0 {
+        return Err(BridgeError::InvalidInput(
+            "message seq must be positive".to_string(),
+        ));
+    }
+
+    let mut normalized_inputs: Vec<String> = Vec::new();
+    let mut seen_inputs: BTreeSet<String> = BTreeSet::new();
+    for raw in targets {
+        let handle = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+        if handle.is_empty()
+            || handle.len() > 64
+            || !handle
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "invalid target handle '{raw}'"
+            )));
+        }
+        if seen_inputs.insert(handle.clone()) {
+            normalized_inputs.push(handle);
+        }
+    }
+    if normalized_inputs.is_empty() {
+        return Err(BridgeError::InvalidInput(
+            "targets must include at least one agent handle".to_string(),
+        ));
+    }
+    if normalized_inputs.len() > 20 {
+        return Err(BridgeError::InvalidInput(
+            "targets must not exceed 20 handles".to_string(),
+        ));
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin add_message_mentions tx", &err))?;
+
+    let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE seq = ?1");
+    let existing = tx
+        .query_row(&sql, params![seq], |row| Ok(row_to_message(row)))
+        .optional()
+        .map_err(|err| map_sqlite_err("read message for add_message_mentions", &err))?
+        .transpose()?
+        .ok_or_else(|| BridgeError::NotFound(format!("message {seq}")))?;
+
+    // Reject locked forum threads before mutating mentions or posting a wakeup.
+    let _ = validate_thread_reply_target(&tx, &existing.project_slug, &existing.channel)?;
+
+    let agents = crate::projects::list_agents(&tx)?;
+    let resolved_targets = resolve_mentions_against_agents(&normalized_inputs, &agents);
+
+    let mut merged: Vec<String> = existing.mentions.clone();
+    let mut existing_lower: BTreeSet<String> =
+        merged.iter().map(|m| m.to_ascii_lowercase()).collect();
+    for target in &resolved_targets {
+        if existing_lower.insert(target.to_ascii_lowercase()) {
+            merged.push(target.clone());
+        }
+    }
+
+    let mentions_json = encode_json("messages.mentions", &merged)?;
+    tx.execute(
+        "UPDATE messages SET mentions_json = ?1 WHERE seq = ?2",
+        params![mentions_json, seq],
+    )
+    .map_err(|err| map_sqlite_err("update messages.mentions_json", &err))?;
+
+    let mut updated = tx
+        .query_row(&sql, params![seq], |row| Ok(row_to_message(row)))
+        .map_err(|err| map_sqlite_err("read updated message mentions", &err))??;
+    attach_reads(&tx, std::slice::from_mut(&mut updated))?;
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit add_message_mentions tx", &err))?;
+
+    Ok((updated, resolved_targets))
 }
 
 /// Records idempotent read receipts for `reader_id` on `seqs` (skipping unknown or self-authored

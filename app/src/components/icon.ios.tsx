@@ -55,7 +55,8 @@ export type IconName =
   | 'sort'
   | 'pause'
   | 'bug'
-  | 'layers';
+  | 'layers'
+  | 'paperplane';
 
 export interface IconProps {
   name: IconName;
@@ -119,6 +120,7 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   pause: { default: 'pause.circle.fill' },
   bug: { default: 'ant.fill' },
   layers: { default: 'square.stack.3d.up', filled: 'square.stack.3d.up.fill' },
+  paperplane: { default: 'paperplane', filled: 'paperplane.fill' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

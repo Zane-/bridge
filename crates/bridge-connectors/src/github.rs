@@ -604,7 +604,11 @@ impl GitHubBridge {
 
         let mut failed = failed_checks(&view.status_check_rollup.unwrap_or_default());
         for (index, check) in failed.iter_mut().enumerate() {
-            let Some(job) = check.url.as_deref().and_then(|url| actions_job_id(repo, url)) else {
+            let Some(job) = check
+                .url
+                .as_deref()
+                .and_then(|url| actions_job_id(repo, url))
+            else {
                 check.log_note = Some("Not a GitHub Actions job of this repository.".to_string());
                 continue;
             };

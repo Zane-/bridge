@@ -1468,6 +1468,23 @@ export interface DiffFile {
   hunks: DiffHunk[];
 }
 
+export interface FailedCheck {
+  name: string;
+  conclusion: string;
+  url?: string | null;
+  log_tail?: string | null;
+  log_note?: string | null;
+}
+
+/** `GET /api/items/{id}/checks` */
+export interface ItemChecks {
+  item_id: string;
+  pr_number: number;
+  stale: boolean;
+  head_sha: string;
+  failed: FailedCheck[];
+}
+
 export interface ItemDiffResponse {
   item_id: string;
   pr_number?: number | null;

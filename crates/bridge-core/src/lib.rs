@@ -25,7 +25,6 @@ pub mod types;
 pub mod verify;
 pub mod work_queue;
 
-pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use auth::{
     INVITE_PREFIX, TOKEN_PREFIX, extract_mentions, generate_invite_code, generate_token,
     hash_token, redact_webhook_url, resolve_mentions_against_agents, validate_discord_webhook_url,
@@ -41,6 +40,7 @@ pub use autopilot::{
     RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
     all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
 };
+pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
 pub use diff::{
     DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,

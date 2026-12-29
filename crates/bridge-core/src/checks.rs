@@ -40,8 +40,8 @@ pub struct PullRequestChecks {
 /// Cuts a GitHub Actions job log down to what explains a failure.
 ///
 /// Keeps the text up to the last `##[error]` line, because cleanup steps print after it. Drops
-/// timestamps and terminal colour codes, redacts, and returns at most
-/// [`MAX_CHECK_LOG_BYTES`] from the end.
+/// timestamps and terminal colour codes, redacts, and returns the last
+/// [`MAX_CHECK_LOG_BYTES`], after a marker line if anything was cut.
 #[must_use]
 pub fn failure_log_tail(log: &str) -> String {
     let mut lines: Vec<String> = log.lines().map(clean_line).collect();
@@ -116,7 +116,9 @@ mod tests {
     fn a_long_log_keeps_its_end() {
         let log = format!("{}the end", "noise line\n".repeat(5_000));
         let tail = failure_log_tail(&log);
-        assert!(tail.len() <= MAX_CHECK_LOG_BYTES);
-        assert!(tail.ends_with("the end"));
+        let (marker, kept) = tail.split_once('\n').expect("a truncation marker");
+        assert_eq!(marker, "…[truncated]");
+        assert!(kept.len() <= MAX_CHECK_LOG_BYTES);
+        assert!(kept.ends_with("the end"));
     }
 }

@@ -74,10 +74,7 @@ async fn failed_checks_carry_their_links_and_redacted_logs() -> Result<()> {
     assert_eq!(body["stale"], false);
     let failed = body["failed"].as_array().context("failed checks")?;
     let names: Vec<_> = failed.iter().map(|c| c["name"].as_str()).collect();
-    assert_eq!(
-        names,
-        [Some("tests"), Some("elsewhere"), Some("presubmit")]
-    );
+    assert_eq!(names, [Some("tests"), Some("elsewhere"), Some("presubmit")]);
     let tail = failed[0]["log_tail"].as_str().context("log tail")?;
     assert!(tail.starts_with("assertion failed\n"), "{tail}");
     assert!(!tail.contains("ghp_abcdefghij"), "{tail}");
@@ -109,7 +106,8 @@ async fn agents_read_the_same_checks_and_an_unreadable_log_is_noted() -> Result<
         stdout: String::new(),
         stderr: "HTTP 410: Gone".to_string(),
     };
-    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![ok(view.to_string()), gone]).await?;
+    let srv =
+        TestServer::spawn(AuthConfig::fail_closed(), vec![ok(view.to_string()), gone]).await?;
     let (_, agent) = srv.mint_token("claude-opus", AgentRole::Agent).await?;
     srv.seed_penny_project_as_admin().await?;
     // Bridge's head is behind GitHub's.
@@ -117,7 +115,13 @@ async fn agents_read_the_same_checks_and_an_unreadable_log_is_noted() -> Result<
 
     let session = srv.mcp_initialize(&agent).await?;
     let result = srv
-        .mcp_tool_call(&agent, &session, 2, "bridge_pr_checks", json!({ "item_id": item }))
+        .mcp_tool_call(
+            &agent,
+            &session,
+            2,
+            "bridge_pr_checks",
+            json!({ "item_id": item }),
+        )
         .await?;
     let text = result.to_string();
     assert!(text.contains("TIMED_OUT"), "{text}");

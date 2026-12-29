@@ -2914,6 +2914,8 @@ const MAX_GRACE_WINDOW_RETRIES: usize = 6;
 /// sleeping), standing down ONLY when a live `Active` waiter is connected or the agent has
 /// already acknowledged/replied to the triggering message. Returns `Requeue` when globally paused
 /// or on transient HTTP failures so the triggering message is never dropped.
+///
+/// A turn that is `held` keeps the reason it is held for: neither a resume nor a free slot starts it.
 async fn acquire_permit_after_waiters(
     agent: &Arc<AgentRuntimeHandle>,
     trigger: &PendingTrigger,
@@ -2934,7 +2936,9 @@ async fn acquire_permit_after_waiters(
         };
         if snapshot.control.paused {
             info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused globally; deferring for replay");
-            note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
+            if !held {
+                note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
+            }
             return PermitWaitResult::Requeue;
         }
 
@@ -2967,7 +2971,6 @@ async fn acquire_permit_after_waiters(
         }
 
         let live_cfg = effective_agent_config(&agent.config, &snapshot.agent_settings);
-        // A held turn has a better reason already, which a free slot would not change.
         if !held && agent.concurrency.is_full(live_cfg.max_concurrent) {
             note_trigger(agent, trigger, Some(NotStartedReason::AtCapacity)).await;
         }
@@ -2983,7 +2986,9 @@ async fn acquire_permit_after_waiters(
         };
         if fresh.control.paused {
             info!(agent = %agent_id, seq = trigger.message.seq, "dispatcher paused while queued; deferring for replay");
-            note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
+            if !held {
+                note_trigger(agent, trigger, Some(NotStartedReason::Paused)).await;
+            }
             return PermitWaitResult::Requeue;
         }
 

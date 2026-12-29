@@ -289,6 +289,7 @@ async fn an_agent_switched_off_during_a_pause_no_longer_waits_on_an_at_all() -> 
         .await?;
     rig.server.store.set_dispatch_paused(false, "zane").await?;
     rig.says(all, &[]).await?;
+    rig.called(1).await?;
     assert_eq!(rig.driver.recorded_calls().len(), 1);
     Ok(())
 }

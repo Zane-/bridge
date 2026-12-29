@@ -98,6 +98,7 @@ async fn finish(server: &TestServer, run_id: String, error: Option<&str>) -> Res
             summary: None,
             error: error.map(ToString::to_string),
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })
@@ -200,6 +201,7 @@ async fn time_out(server: &TestServer, run_id: String) -> Result<()> {
             summary: None,
             error: Some("turn timed out after 900s".to_string()),
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })
@@ -581,6 +583,7 @@ async fn say_past_the_limit(server: &TestServer) -> Result<i64> {
             summary: None,
             error: Some(limit.to_string()),
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })

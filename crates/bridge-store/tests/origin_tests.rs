@@ -101,6 +101,7 @@ async fn finish(store: &SqliteStore, run: &DispatchRun) {
             summary: None,
             error: None,
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })

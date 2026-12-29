@@ -10,7 +10,8 @@ use bridge_core::{
     Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput,
     SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::header::HeaderValue;
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -395,13 +396,14 @@ impl HubClient {
         input: &UpdateDispatchRunWorkspace,
     ) -> Result<(DispatchRun, SessionRoute)> {
         let body = update_dispatch_run_workspace_payload(input);
-        let resp = self
+        let request = self
             .http
             .patch(format!(
                 "{}/api/dispatch/runs/{}/workspace",
                 self.base_url, input.run_id
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(&self.token);
+        let resp = reported_by(request, input.expected_worker_id.as_deref())
             .json(&body)
             .timeout(Duration::from_secs(15))
             .send()
@@ -425,13 +427,14 @@ impl HubClient {
         input: &CompleteDispatchRun,
     ) -> Result<(DispatchRun, SessionRoute)> {
         let body = complete_dispatch_run_payload(input);
-        let resp = self
+        let request = self
             .http
             .post(format!(
                 "{}/api/dispatch/runs/{}/complete",
                 self.base_url, input.run_id
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(&self.token);
+        let resp = reported_by(request, input.expected_worker_id.as_deref())
             .json(&body)
             .timeout(Duration::from_secs(15))
             .send()
@@ -445,18 +448,25 @@ impl HubClient {
         Ok((parsed.run, parsed.route))
     }
 
-    /// Appends a batch of run events (the hub sanitizes and assigns `seq`).
+    /// Appends a batch of run events (the hub sanitizes and assigns `seq`). The hub refuses it once
+    /// another dispatcher than `worker_id` has claimed the run.
     ///
     /// # Errors
     /// Returns an error on HTTP failure or non-2xx status.
-    pub async fn append_run_events(&self, run_id: &str, events: &[RunEventInput]) -> Result<()> {
-        let resp = self
+    pub async fn append_run_events(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        events: &[RunEventInput],
+    ) -> Result<()> {
+        let request = self
             .http
             .post(format!(
                 "{}/api/dispatch/runs/{run_id}/events",
                 self.base_url
             ))
-            .bearer_auth(&self.token)
+            .bearer_auth(&self.token);
+        let resp = reported_by(request, Some(worker_id))
             .json(&json!({ "events": events }))
             .timeout(Duration::from_secs(15))
             .send()
@@ -759,6 +769,17 @@ async fn ensure_ok(resp: reqwest::Response, label: &str) -> Result<reqwest::Resp
     .into())
 }
 
+/// The header that tells the hub which dispatcher reports on a run.
+pub const WORKER_ID_HEADER: &str = "x-bridge-worker-id";
+
+/// Adds [`WORKER_ID_HEADER`]. Without an id that fits in one, the hub skips the check.
+fn reported_by(request: RequestBuilder, worker_id: Option<&str>) -> RequestBuilder {
+    match worker_id.and_then(|id| HeaderValue::from_bytes(id.as_bytes()).ok()) {
+        Some(id) => request.header(WORKER_ID_HEADER, id),
+        None => request,
+    }
+}
+
 /// The hub answered with an error status.
 #[derive(Debug, thiserror::Error)]
 #[error("{label} returned HTTP {status}: {excerpt}")]
@@ -862,6 +883,7 @@ mod tests {
             summary: Some("done".to_string()),
             error: None,
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: Some("bridge/opus-mac/ch-general-r2".to_string()),
             usage: None,
         };
@@ -879,6 +901,7 @@ mod tests {
             clear_session_id: true,
             session_id: Some("fresh-sid".to_string()),
             expected_agent_id: None,
+            expected_worker_id: None,
         };
         let ws_json = update_dispatch_run_workspace_payload(&ws);
         assert_eq!(ws_json["cwd"], "/repo/base");

@@ -213,7 +213,8 @@ mask_fields! {
     CompleteDispatchRun {
         mask: [summary, error],
         keep: [run_id, run_state, session_state, session_id, clear_session_id,
-               last_dispatched_seq, human_triggered, expected_agent_id, worktree_branch, usage]
+               last_dispatched_seq, human_triggered, expected_agent_id, expected_worker_id,
+               worktree_branch, usage]
     }
     RegisterAgent by agent_id {
         mask: [environment],

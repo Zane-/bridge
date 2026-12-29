@@ -227,7 +227,15 @@ impl BridgeStore for MockStore {
     }
 
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
-        self.op_post_message(input)
+        self.op_post_message(input, true)
+    }
+
+    async fn post_quiet_message(
+        &self,
+        input: PostMessage,
+        _run_id: Option<&str>,
+    ) -> BridgeResult<Message> {
+        self.op_post_message(input, false)
     }
 
     async fn read_messages(&self, f: ReadMessagesFilter) -> BridgeResult<Vec<Message>> {

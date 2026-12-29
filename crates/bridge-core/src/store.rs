@@ -1379,6 +1379,19 @@ pub trait BridgeStore: Send + Sync {
         self.post_message(input).await
     }
 
+    /// Posts a message that mentions nobody, whatever its body and `mentions` say, so it starts no
+    /// agent. `run_id` is as in [`BridgeStore::post_session_message`].
+    async fn post_quiet_message(
+        &self,
+        input: PostMessage,
+        run_id: Option<&str>,
+    ) -> BridgeResult<Message> {
+        let _ = (input, run_id);
+        Err(crate::error::BridgeError::Storage(
+            "post_quiet_message is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Whom message `seq` started from. `None` when that isn't on record.
     async fn message_origin(&self, seq: i64) -> BridgeResult<Option<crate::Origin>> {
         let _ = seq;

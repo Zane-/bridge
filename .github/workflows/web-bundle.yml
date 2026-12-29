@@ -99,6 +99,12 @@ jobs:
         with:
           subject-path: ${{ env.BUNDLE }}
 
+      # The same check the installer makes, so a bundle it would refuse is never uploaded.
+      - name: Check the signature
+        run: |
+          gh attestation verify "$BUNDLE" --repo "$GH_REPO" --source-ref refs/heads/main \
+            --signer-workflow "$GH_REPO/.github/workflows/web-bundle.yml"
+
       - name: Upload
         run: |
           # Two first runs can race to create the release, so a failed create is fine if it exists.

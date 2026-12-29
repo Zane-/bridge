@@ -129,7 +129,10 @@ def verify(archive: Path, slug: str) -> bool:
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
-        raise BundleError(f"The downloaded web app failed its signature check, so it was not used.\n{detail}")
+        raise BundleError(
+            "The signature check on the downloaded web app did not pass, so it was not used. "
+            f"To build it with Node instead, run: python3 scripts/web_bundle.py --build\n{detail}"
+        )
     return True
 
 

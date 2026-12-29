@@ -1423,9 +1423,17 @@ fn typing_heartbeat_progress_and_custom_status_preservation() {
         vec![],
     );
     assert_eq!(
-        classify_agent_message_progress(&[trigger, reply], 415, "opus-mac"),
+        classify_agent_message_progress(&[trigger.clone(), reply.clone()], 415, "opus-mac"),
         AgentMessageProgress::Replied
     );
+    for not_a_reply in ["thread_op:t1", "bounce-cap:r:1:1"] {
+        let mut automatic = reply.clone();
+        automatic.external_ref = Some(not_a_reply.to_string());
+        assert_ne!(
+            classify_agent_message_progress(&[trigger.clone(), automatic], 415, "opus-mac"),
+            AgentMessageProgress::Replied
+        );
+    }
 
     let now: jiff::Timestamp = "2026-12-27T04:20:00Z".parse().unwrap();
     let custom_fresh = TypingIndicator {

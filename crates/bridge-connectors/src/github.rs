@@ -11,7 +11,7 @@ use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, FailedCheck,
     GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority, PullRequestChecks,
     ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem, checks::MAX_CHECK_LOGS,
-    failure_log_tail, parse_timestamp,
+    failure_log_tail, parse_timestamp, redact_secrets,
 };
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -1073,7 +1073,8 @@ impl GitHubBridge {
                 "head and base branches must differ".to_string(),
             ));
         }
-        let title = title.trim();
+        // Agents write these, and GitHub shows them to everyone who can see the repository.
+        let (title, body) = (redact_secrets(title.trim()), redact_secrets(body));
         if title.is_empty()
             || title.chars().count() > MAX_PR_TITLE_CHARS
             || title.chars().any(char::is_control)
@@ -1102,14 +1103,14 @@ impl GitHubBridge {
             "--base".to_string(),
             base.clone(),
             "--title".to_string(),
-            title.to_string(),
+            title,
             "--body-file".to_string(),
             "-".to_string(),
         ];
         if draft {
             create_args.push("--draft".to_string());
         }
-        let create_out = self.runner.run("gh", &create_args, Some(body)).await?;
+        let create_out = self.runner.run("gh", &create_args, Some(&body)).await?;
         if !create_out.is_success() {
             return Err(BridgeError::Connector(format!(
                 "gh pr create failed for {repo} ({head} -> {base}, exit {}): {}",
@@ -2063,11 +2064,13 @@ fn build_pr_update_patch(
     let mut patch = conflicts_patch(existing, pr);
     // A mirrored task's title comes from its file, and its description isn't the PR's either.
     if !existing.external_readonly {
-        if existing.title != pr.title && !pr.title.is_empty() {
-            patch.title = Some(pr.title.clone());
+        // The store masks credentials, so compare what it would keep.
+        let (title, body) = (redact_secrets(&pr.title), redact_secrets(&pr.body));
+        if existing.title != title && !title.is_empty() {
+            patch.title = Some(title);
         }
-        if existing.description != pr.body {
-            patch.description = Some(pr.body.clone());
+        if existing.description != body {
+            patch.description = Some(body);
         }
     }
     if let Some(url) = non_empty(&pr.url)

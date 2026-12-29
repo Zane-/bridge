@@ -2,10 +2,12 @@
 
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use bridge_core::{AgentRole, BridgeError, BridgeResult};
+use bridge_core::{
+    AgentRole, BridgeError, BridgeResult, BridgeStore, DISPATCHED_SESSION_HEADER, typed_by_person,
+};
 use bridge_mcp::{McpCaller, MemberScope};
 use serde::Deserialize;
 use serde_json::json;
@@ -274,9 +276,8 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     if state.auth.dev_no_auth {
-        req.extensions_mut()
-            .insert(McpCaller::new(DEV_NO_AUTH_AGENT_ID, AgentRole::Admin));
-        return next.run(req).await;
+        let caller = McpCaller::new(DEV_NO_AUTH_AGENT_ID, AgentRole::Admin);
+        return run_as(&state, caller, None, req, next).await;
     }
 
     let token = extract_bearer_token(req.headers().get(header::AUTHORIZATION))
@@ -287,6 +288,7 @@ pub async fn auth_middleware(
 
     match state.store.authenticate_token(token).await {
         Ok(Some(record)) => {
+            let token_id = record.id;
             let mut caller = McpCaller::new(record.agent_id, record.role).with_model(record.model);
             if let Some(member_id) = record.member_id {
                 let store = state.store.as_ref();
@@ -300,8 +302,7 @@ pub async fn auth_middleware(
                 };
                 caller = caller.with_member(scope);
             }
-            req.extensions_mut().insert(caller);
-            next.run(req).await
+            run_as(&state, caller, Some(&token_id), req, next).await
         }
         Ok(None) => unauthorized_response("invalid or revoked bearer token"),
         Err(err) => {
@@ -316,6 +317,55 @@ pub async fn auth_middleware(
                 .into_response()
         }
     }
+}
+
+/// Runs an authenticated request, noting whether a person made it.
+async fn run_as(
+    state: &AppState,
+    caller: McpCaller,
+    token_id: Option<&str>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let writes = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    let is_agent_route = req.uri().path().starts_with("/mcp")
+        || req.headers().contains_key(DISPATCHED_SESSION_HEADER);
+    let by_person = writes
+        && !is_agent_route
+        && match is_person(state.store.as_ref(), &caller, token_id).await {
+            Ok(by_person) => by_person,
+            Err(err) => return ApiError(err).into_response(),
+        };
+    let handle = caller.agent_id.clone();
+    req.extensions_mut().insert(caller);
+    if by_person {
+        typed_by_person(handle, next.run(req)).await
+    } else {
+        next.run(req).await
+    }
+}
+
+/// Whether `caller` signs in as a person, so what they type is kept as typed.
+///
+/// A member's own sign-in counts and the tokens they made for their agents don't. The hub owner
+/// has no such record: an admin token counts unless its handle is registered as an agent or the
+/// token is bound to a model.
+async fn is_person(
+    store: &dyn BridgeStore,
+    caller: &McpCaller,
+    token_id: Option<&str>,
+) -> BridgeResult<bool> {
+    if let Some(member) = caller.member.as_deref() {
+        let sign_in = store.member_sign_in_token_id(&member.member_id).await?;
+        return Ok(token_id.is_some() && sign_in.as_deref() == token_id);
+    }
+    if caller.role != AgentRole::Admin || caller.model.is_some() {
+        return Ok(false);
+    }
+    let agents = store.list_agents().await?;
+    Ok(!agents
+        .iter()
+        .any(|agent| agent.agent_id.eq_ignore_ascii_case(&caller.agent_id)))
 }
 
 /// Enforces write privileges (`Admin` or `Agent`) on mutating REST endpoints.

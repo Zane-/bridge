@@ -26,8 +26,8 @@ use bridge_core::{
     SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
     TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
     UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
-    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired, now_rfc3339,
-    now_utc, rfc3339_after_secs_from,
+    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired, mask_agent_text,
+    masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -158,6 +158,7 @@ impl SqliteStore {
         input: PostMessage,
         session_run_id: Option<String>,
     ) -> BridgeResult<Message> {
+        let input = mask_agent_text(input);
         let outcome = self
             .with_conn(move |conn| messages::post_message(conn, input, session_run_id.as_deref()))
             .await?;
@@ -292,6 +293,7 @@ impl SqliteStore {
 #[async_trait]
 impl BridgeStore for SqliteStore {
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {
+        let input = mask_agent_text(input);
         self.with_conn(move |conn| projects::upsert_project(conn, input))
             .await
     }
@@ -307,6 +309,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn register_agent(&self, input: RegisterAgent) -> BridgeResult<AgentPresence> {
+        let input = mask_agent_text(input);
         let agent = self
             .with_conn(move |conn| projects::register_agent(conn, input))
             .await?;
@@ -344,6 +347,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
+        let input = mask_agent_text(input);
         let item = self
             .with_conn(move |conn| items::create_item(conn, input))
             .await?;
@@ -354,6 +358,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem> {
+        let patch = mask_agent_text(patch);
         let item_id = item_id.to_string();
         let (outcome, previous_milestone) = self
             .with_conn(move |conn| {
@@ -406,6 +411,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
+        let input = mask_agent_text(input);
         let milestone = self
             .with_conn(move |conn| milestones::create_milestone(conn, &input))
             .await?;
@@ -418,6 +424,7 @@ impl BridgeStore for SqliteStore {
         milestone_id: &str,
         patch: UpdateMilestone,
     ) -> BridgeResult<Milestone> {
+        let patch = mask_agent_text(patch);
         let milestone_id = milestone_id.to_string();
         let milestone = self
             .with_conn(move |conn| milestones::update_milestone(conn, &milestone_id, patch))
@@ -577,6 +584,7 @@ impl BridgeStore for SqliteStore {
         &self,
         input: bridge_core::RecordAutopilotRun,
     ) -> BridgeResult<(bridge_core::AutopilotRun, bridge_core::AutopilotRule)> {
+        let input = masked(input);
         let (run, rule) = self
             .with_conn(move |conn| autopilots::record_autopilot_run(conn, &input))
             .await?;
@@ -652,6 +660,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn claim_item(&self, input: ClaimItem) -> BridgeResult<WorkItem> {
+        let input = mask_agent_text(input);
         let item = self
             .with_conn(move |conn| items::claim_item(conn, input))
             .await?;
@@ -677,6 +686,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn submit_review(&self, input: SubmitReview) -> BridgeResult<ReviewRecord> {
+        let input = mask_agent_text(input);
         let (review, updated_item) = self
             .with_conn(move |conn| reviews::submit_review(conn, input))
             .await?;
@@ -696,6 +706,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn update_finding(&self, input: UpdateFinding) -> BridgeResult<ReviewRecord> {
+        let input = mask_agent_text(input);
         let (review, changed_item) = self
             .with_conn(move |conn| findings::update_finding(conn, &input))
             .await?;
@@ -711,6 +722,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn acquire_lock(&self, input: AcquireLock) -> BridgeResult<ResourceLock> {
+        let input = mask_agent_text(input);
         let lock = self
             .with_conn(move |conn| locks::acquire_lock(conn, input))
             .await?;
@@ -835,6 +847,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn set_typing(&self, input: SetTyping) -> BridgeResult<Option<TypingIndicator>> {
+        let input = mask_agent_text(input);
         let project_slug = input.project_slug.trim().to_string();
         if project_slug.is_empty() {
             return Err(BridgeError::InvalidInput(
@@ -1063,6 +1076,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn close_work_queue_handout(&self, input: CloseHandout) -> BridgeResult<()> {
+        let input = masked(input);
         let released = self
             .with_conn(move |conn| work_queue::close_handout(conn, &input))
             .await?;
@@ -1204,6 +1218,7 @@ impl BridgeStore for SqliteStore {
         &self,
         input: CompleteDispatchRun,
     ) -> BridgeResult<(DispatchRun, SessionRoute)> {
+        let input = masked(input);
         let (run, route, events) = self
             .with_conn(move |conn| dispatch::complete_dispatch_run(conn, &input))
             .await?;
@@ -1406,6 +1421,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_attachment(&self, input: CreateAttachment) -> BridgeResult<AttachmentMeta> {
+        let input = mask_agent_text(input);
         let prepared = attachments::prepare_attachment(&input)?;
         let max_total = self.max_attachment_storage_bytes();
         let adding = prepared.meta.size_bytes;
@@ -1516,6 +1532,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {
+        let req = mask_agent_text(req);
         let thread = self
             .with_conn(move |conn| {
                 let created = threads::create_thread(conn, req)?;
@@ -1544,6 +1561,7 @@ impl BridgeStore for SqliteStore {
         thread_id: &str,
         patch: UpdateThread,
     ) -> BridgeResult<ForumThread> {
+        let patch = mask_agent_text(patch);
         let thread_id = thread_id.to_string();
         let thread = self
             .with_conn(move |conn| threads::update_thread(conn, &thread_id, patch))
@@ -1601,6 +1619,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_approval(&self, input: CreateApproval) -> BridgeResult<ApprovalRequest> {
+        let input = mask_agent_text(input);
         let (created, posted) = self
             .with_conn(move |conn| approvals::create_approval(conn, &input))
             .await?;
@@ -1636,6 +1655,7 @@ impl BridgeStore for SqliteStore {
         &self,
         input: DecideApproval,
     ) -> BridgeResult<(ApprovalRequest, Message)> {
+        let input = mask_agent_text(input);
         let (decided, audit) = self
             .with_conn(move |conn| approvals::decide_approval(conn, &input))
             .await?;
@@ -2017,6 +2037,7 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn create_goal(&self, input: bridge_core::CreateGoal) -> BridgeResult<bridge_core::Goal> {
+        let input = mask_agent_text(input);
         let goal = self
             .with_conn(move |conn| goals::create_goal(conn, &input))
             .await?;
@@ -2034,6 +2055,7 @@ impl BridgeStore for SqliteStore {
         audit_actor: &str,
         is_admin: bool,
     ) -> BridgeResult<bridge_core::Goal> {
+        let patch = mask_agent_text(patch);
         let id = goal_id.to_string();
         let actor = audit_actor.to_string();
         let (goal, cancelled_cards) = self
@@ -2229,6 +2251,7 @@ impl BridgeStore for SqliteStore {
         &self,
         input: bridge_core::RecordGoalEvidence,
     ) -> BridgeResult<(bridge_core::GoalEvidence, bridge_core::Goal)> {
+        let input = mask_agent_text(input);
         let (evidence, goal) = self
             .with_conn(move |conn| goals::record_goal_evidence(conn, &input))
             .await?;
@@ -2292,6 +2315,7 @@ impl BridgeStore for SqliteStore {
         thread_id: Option<&str>,
         input: PostMessage,
     ) -> BridgeResult<(Message, bridge_core::GoalCheckin)> {
+        let input = mask_agent_text(input);
         let cid = checkin_id.to_string();
         let tid = thread_id.map(ToString::to_string);
         let (outcome, updated_checkin) = self
@@ -2313,6 +2337,7 @@ impl BridgeStore for SqliteStore {
         checkin_id: &str,
         input: CreateApproval,
     ) -> BridgeResult<Option<String>> {
+        let input = mask_agent_text(input);
         let cid = checkin_id.to_string();
         let outcome = self
             .with_conn(move |conn| {
@@ -2400,6 +2425,7 @@ impl BridgeStore for SqliteStore {
         goal_id: &str,
         req: CreateThread,
     ) -> BridgeResult<(ForumThread, bool)> {
+        let req = mask_agent_text(req);
         let gid = goal_id.to_string();
         let (thread, created) = self
             .with_conn(move |conn| goal_checkins::ensure_goal_thread(conn, &gid, &req))
@@ -2418,6 +2444,7 @@ impl BridgeStore for SqliteStore {
         &self,
         input: bridge_core::CreateGoalCheckin,
     ) -> BridgeResult<Option<bridge_core::GoalCheckin>> {
+        let input = masked(input);
         self.with_conn(move |conn| goal_checkins::create_goal_checkin(conn, &input))
             .await
     }
@@ -2432,6 +2459,7 @@ impl BridgeStore for SqliteStore {
             Option<bridge_core::GoalEvidence>,
         )>,
     > {
+        let input = masked(input);
         let Some(outcome) = self
             .with_conn(move |conn| goal_checkins::finalize_goal_checkin(conn, &input))
             .await?

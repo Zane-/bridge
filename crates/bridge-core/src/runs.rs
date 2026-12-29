@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+pub use crate::masking::redact_secrets;
 use crate::skill::{MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_PROJECT, SkillMode};
 use crate::turn_reason::TurnReasonStats;
 use crate::types::DispatchRunState;
@@ -28,7 +29,6 @@ pub const EVENTS_TRUNCATED_REASON: &str = "events_truncated";
 const MAX_ID_CHARS: usize = 128;
 const MAX_TOOL_CHARS: usize = 64;
 const MAX_FILE_CHARS: usize = 300;
-const REDACTED: &str = "***";
 
 /// US-dollar amount stored as integer micro-dollars so run records stay `Eq`; serialized as a
 /// plain JSON number of dollars (e.g. `0.0421`).
@@ -461,180 +461,11 @@ fn sanitize_files(files: Vec<String>) -> Vec<String> {
     out
 }
 
-const SECRET_PREFIXES: &[&str] = &[
-    "sk-",
-    "sk_",
-    "rk_",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "brg_",
-    "akia",
-    "aiza",
-];
-
-const SECRET_KEYS: &[&str] = &[
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "api_key",
-    "apikey",
-    "access_key",
-    "authorization",
-];
-
-const fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '+' | '=' | '?' | '&')
-}
-
-/// Masks values that look like credentials: well-known token prefixes (`ghp_`, `sk-`,
-/// `brg_`, …), `key=value` pairs whose key names a secret, the word after `Bearer`, and long
-/// high-entropy segments. Lowercase hex (commit SHAs) is left alone.
-#[must_use]
-pub fn redact_secrets(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut word = String::new();
-    let mut after_bearer = false;
-    let flush = |word: &mut String, out: &mut String, after_bearer: &mut bool| {
-        if word.is_empty() {
-            return;
-        }
-        let masked = if *after_bearer && word.len() >= 8 {
-            REDACTED.to_string()
-        } else {
-            redact_word(word)
-        };
-        *after_bearer = word.eq_ignore_ascii_case("bearer");
-        out.push_str(&masked);
-        word.clear();
-    };
-    for c in input.chars() {
-        if is_word_char(c) {
-            word.push(c);
-        } else {
-            flush(&mut word, &mut out, &mut after_bearer);
-            if !c.is_whitespace() {
-                after_bearer = false;
-            }
-            out.push(c);
-        }
-    }
-    flush(&mut word, &mut out, &mut after_bearer);
-    out
-}
-
-fn redact_word(word: &str) -> String {
-    // key=value / key:value pairs (also inside query strings).
-    let mut out = String::with_capacity(word.len());
-    let mut rest = word;
-    while !rest.is_empty() {
-        let cut = rest.find(['&', '?']).map_or(rest.len(), |i| i + 1);
-        let (part, tail) = rest.split_at(cut);
-        out.push_str(&redact_pair(part));
-        rest = tail;
-    }
-    out
-}
-
-fn redact_pair(part: &str) -> String {
-    if let Some(eq) = part.find('=') {
-        let (key, value) = part.split_at(eq);
-        let key_l = key.to_ascii_lowercase();
-        let value = &value[1..];
-        let trailing = value.ends_with(['&', '?']);
-        let core = value.trim_end_matches(['&', '?']);
-        if !core.is_empty() && SECRET_KEYS.iter().any(|k| key_l.ends_with(k)) {
-            return format!(
-                "{key}={REDACTED}{}",
-                if trailing { &value[core.len()..] } else { "" }
-            );
-        }
-        return format!("{}={}", redact_segments(key), redact_segments(value));
-    }
-    redact_segments(part)
-}
-
-fn redact_segments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut seg = String::new();
-    for c in s.chars() {
-        if matches!(c, '/' | ':' | '.' | '&' | '?' | '=') {
-            out.push_str(&redact_segment(&seg));
-            seg.clear();
-            out.push(c);
-        } else {
-            seg.push(c);
-        }
-    }
-    out.push_str(&redact_segment(&seg));
-    out
-}
-
-fn redact_segment(seg: &str) -> String {
-    if seg.is_empty() {
-        return String::new();
-    }
-    let lower = seg.to_ascii_lowercase();
-    if let Some(prefix) = SECRET_PREFIXES
-        .iter()
-        .find(|p| lower.starts_with(**p) && seg.len() >= p.len() + 8)
-    {
-        return format!("{}{REDACTED}", &seg[..prefix.len()]);
-    }
-    let is_lower_hex = seg
-        .chars()
-        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
-    if seg.len() >= 32 && !is_lower_hex {
-        let has_digit = seg.chars().any(|c| c.is_ascii_digit());
-        let has_alpha = seg.chars().any(|c| c.is_ascii_alphabetic());
-        let token_chars = seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'));
-        // Long identifiers made of words (snake/kebab case) are not secrets.
-        let separators = seg.chars().filter(|c| matches!(c, '_' | '-')).count();
-        if has_digit && has_alpha && token_chars && separators <= 2 {
-            return REDACTED.to_string();
-        }
-    }
-    seg.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-
-    #[test]
-    fn redacts_known_prefixes_bearer_and_secret_pairs_but_keeps_shas_and_paths() {
-        let s = redact_secrets(
-            "push with ghp_abcdefghijklmnop1234 and Bearer abcDEF123456789 then \
-             curl https://x.test/api?token=hunter2hunter2&page=2 brg_0123456789abcdef \
-             commit e30bf3dee584d768cddd6ee061242dce91e6537d in crates/bridge-core/src/runs.rs \
-             API_KEY=supersecretvalue key aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gH",
-        );
-        assert!(!s.contains("abcdefghijklmnop1234"), "{s}");
-        assert!(s.contains("ghp_***"), "{s}");
-        assert!(!s.contains("abcDEF123456789"), "{s}");
-        assert!(!s.contains("hunter2"), "{s}");
-        assert!(s.contains("page=2"), "{s}");
-        assert!(s.contains("brg_***"), "{s}");
-        assert!(
-            s.contains("e30bf3dee584d768cddd6ee061242dce91e6537d"),
-            "{s}"
-        );
-        assert!(s.contains("crates/bridge-core/src/runs.rs"), "{s}");
-        assert!(!s.contains("supersecretvalue"), "{s}");
-        assert!(!s.contains("aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gH"), "{s}");
-    }
 
     #[test]
     fn sanitize_bounds_text_drops_secret_files_and_keeps_first_error_line() {

@@ -1297,9 +1297,9 @@ fn posted_from(
                    -- A limit can hold a message for days, and the agent may post from elsewhere.
                    AND m.created_at <= COALESCE(?5, m.created_at)
                    -- The dispatcher's own note that the agent stopped answering other agents.
-                   AND COALESCE(m.external_ref, '') NOT LIKE 'bounce-cap:%'
+                   AND COALESCE(m.external_ref, '') NOT GLOB 'bounce-cap:*'
                    -- The hub writes a send-to's opening post under the thread author's name.
-                   AND COALESCE(m.external_ref, '') NOT LIKE 'thread!_op:%' ESCAPE '!'
+                   AND COALESCE(m.external_ref, '') NOT GLOB 'thread_op:*'
                    AND NOT EXISTS(
                        SELECT 1 FROM dispatch_runs own, dispatch_runs d
                        WHERE own.id = ?4 AND d.id != ?4 AND LOWER(d.agent_id) = LOWER(?1)
@@ -1535,6 +1535,7 @@ pub(crate) fn update_dispatch_run_workspace(
     {
         return Err(BridgeError::Forbidden);
     }
+    require_worker(&existing_run, input.expected_worker_id.as_deref())?;
 
     if existing_run.state != DispatchRunState::Claimed {
         return Err(BridgeError::Conflict(format!(
@@ -1652,6 +1653,7 @@ pub(crate) fn complete_dispatch_run(
     {
         return Err(BridgeError::Forbidden);
     }
+    require_worker(&existing_run, input.expected_worker_id.as_deref())?;
 
     // A repeat of a report whose answer got lost. Applying it again would count the turn twice.
     let limited = input.run_state == DispatchRunState::Retired
@@ -1790,6 +1792,17 @@ pub(crate) fn complete_dispatch_run(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit complete_dispatch_run tx", &err))?;
     Ok((updated_run, updated_route, events))
+}
+
+/// Refuses a report about a run that another dispatcher has claimed since.
+pub(crate) fn require_worker(run: &DispatchRun, expected: Option<&str>) -> BridgeResult<()> {
+    match expected.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expected) if run.worker_id != expected => Err(BridgeError::Conflict(format!(
+            "dispatch run '{}' belongs to another dispatcher now",
+            run.id
+        ))),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn fetch_run_by_id(conn: &Connection, id: &str) -> BridgeResult<Option<DispatchRun>> {

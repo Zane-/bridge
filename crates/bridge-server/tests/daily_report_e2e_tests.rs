@@ -120,6 +120,7 @@ async fn failed_turn(server: &TestServer, slug: &str) -> Result<()> {
             summary: None,
             error: Some("OAuth token has expired".to_string()),
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })

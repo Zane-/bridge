@@ -443,6 +443,7 @@ async fn an_overtaken_run_leaves_the_route_alone() {
             clear_session_id: true,
             session_id: Some("old".to_string()),
             expected_agent_id: None,
+            expected_worker_id: None,
         })
         .await
         .expect_err("an overtaken run can't move the route");
@@ -572,6 +573,7 @@ async fn an_agent_relay_cannot_launder_a_members_request() {
             clear_session_id: false,
             session_id: None,
             expected_agent_id: None,
+            expected_worker_id: None,
         })
         .await;
     assert!(widened.is_err());
@@ -741,6 +743,7 @@ async fn a_downgraded_run_still_counts_for_its_scope() {
                 clear_session_id: false,
                 session_id: None,
                 expected_agent_id: None,
+                expected_worker_id: None,
             })
             .await
             .unwrap();

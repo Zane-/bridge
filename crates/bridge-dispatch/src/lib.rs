@@ -39,7 +39,7 @@ pub use driver::{
     build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
     execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
 };
-pub use hub_client::{DispatchSnapshot, HubClient, parse_sse_frame};
+pub use hub_client::{DispatchSnapshot, HubClient, WORKER_ID_HEADER, parse_sse_frame};
 pub use models::{curated_model_catalog_for_config, discover_model_catalog};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
 pub use router::{

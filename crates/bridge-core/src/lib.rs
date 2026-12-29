@@ -12,6 +12,7 @@ pub mod github_repo;
 pub mod goal;
 pub mod goal_checkin;
 pub mod handoff;
+pub mod masking;
 pub mod model_catalog;
 pub mod model_family;
 pub mod not_started;
@@ -84,6 +85,10 @@ pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
     build_handoff_packet,
 };
+pub use masking::{
+    MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,
+    redact_secrets, typed_by_person,
+};
 pub use model_catalog::{
     AgentHarnessInfo, AgentPhaseModelOverrides, DispatchModelCatalogResponse, HarnessCatalog,
     HarnessModelOption, MAX_MODEL_ID_CHARS, MAX_MODEL_OVERRIDE_AGENTS, ModelSelection,
@@ -100,7 +105,7 @@ pub use pr_refs::extract_pr_numbers;
 pub use runs::{
     AgentActivity, AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS,
     MAX_STEER_CHARS, RunEvent, RunEventData, RunEventInput, RunUsage, SessionCost, SteerMode,
-    SuccessRate, UsdCost, redact_secrets,
+    SuccessRate, UsdCost,
 };
 pub use skill::{
     CreateProjectSkill, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, MAX_SKILL_BODY_CHARS,

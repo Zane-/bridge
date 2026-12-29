@@ -254,6 +254,7 @@ permission_profile = "worktree_edit"
                 summary: None,
                 error: Some(error.to_string()),
                 expected_agent_id: None,
+                expected_worker_id: None,
                 worktree_branch: None,
                 usage: None,
             })

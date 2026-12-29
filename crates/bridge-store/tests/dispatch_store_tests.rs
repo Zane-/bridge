@@ -97,6 +97,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("hijack".to_string()),
             error: None,
             expected_agent_id: Some("neon-mac".to_string()),
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })
@@ -117,6 +118,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: Some("replied".to_string()),
             error: None,
             expected_agent_id: Some("opus-mac".to_string()),
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })
@@ -153,6 +155,7 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
             summary: None,
             error: None,
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })
@@ -198,6 +201,7 @@ async fn a_repeated_completion_report_changes_nothing() {
         summary: Some("replied".to_string()),
         error: None,
         expected_agent_id: None,
+        expected_worker_id: None,
         worktree_branch: None,
         usage: None,
     };
@@ -358,6 +362,7 @@ async fn dispatch_runs_record_immutable_worktree_branch_across_route_rotation() 
             summary: None,
             error: None,
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })
@@ -382,6 +387,7 @@ async fn dispatch_runs_record_immutable_worktree_branch_across_route_rotation() 
             summary: None,
             error: None,
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: Some("bridge/opus-mac/thread-rot-r2".to_string()),
             usage: None,
         })
@@ -436,6 +442,7 @@ async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_
             clear_session_id: false,
             session_id: None,
             expected_agent_id: Some("neon-mac".to_string()),
+            expected_worker_id: None,
         })
         .await
         .expect_err("other agent must be forbidden");
@@ -451,6 +458,7 @@ async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_
             clear_session_id: false,
             session_id: None,
             expected_agent_id: Some("opus-mac".to_string()),
+            expected_worker_id: None,
         })
         .await
         .expect("update rotated workspace");
@@ -475,6 +483,7 @@ async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_
             clear_session_id: true,
             session_id: Some("sess-fallback-fresh".to_string()),
             expected_agent_id: Some("opus-mac".to_string()),
+            expected_worker_id: None,
         })
         .await
         .expect("update fallback workspace");
@@ -552,6 +561,7 @@ async fn a_cut_off_turn_that_failed_was_cancelled_or_was_overtaken_is_not_claime
             summary: None,
             error: Some("boom".to_string()),
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage: None,
         })

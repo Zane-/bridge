@@ -309,6 +309,7 @@ pub(crate) fn append_run_events(
     run_id: &str,
     inputs: Vec<RunEventInput>,
     expected_agent_id: Option<&str>,
+    expected_worker_id: Option<&str>,
 ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
     let run_id = require_non_empty("run_id", run_id)?.to_string();
     if inputs.len() > MAX_RUN_EVENT_BATCH {
@@ -326,6 +327,7 @@ pub(crate) fn append_run_events(
     {
         return Err(BridgeError::Forbidden);
     }
+    crate::dispatch::require_worker(&run, expected_worker_id)?;
     let events = append_events_tx(&tx, &run_id, inputs, false)?;
     let run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::Storage("dispatch_run disappeared".to_string()))?;

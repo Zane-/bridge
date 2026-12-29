@@ -616,8 +616,10 @@ impl DispatcherRunner {
         config.validate()?;
         let worker_id = config
             .worker_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            // As the hub stores it, so that the runner knows its own runs.
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("dispatch-{}", &Uuid::new_v4().to_string()[..8]));
 
         let (agents, hub_token) =
@@ -707,8 +709,10 @@ impl DispatcherRunner {
         config.validate()?;
         let worker_id = config
             .worker_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            // As the hub stores it, so that the runner knows its own runs.
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("dispatch-{}", &Uuid::new_v4().to_string()[..8]));
         let hub = HubClient::new(&config.hub_url, hub_token)?;
 
@@ -2321,6 +2325,7 @@ async fn execute_single_trigger(
             clear_session_id: cwd_diverged,
             session_id: fallback_sid.clone(),
             expected_agent_id: None,
+            expected_worker_id: Some(worker_id.to_string()),
         };
         match agent.client.update_dispatch_run_workspace(&ws_update).await {
             Ok((_updated_run, updated_route)) => {
@@ -2396,6 +2401,7 @@ async fn execute_single_trigger(
         summary: None,
         error: Some(error),
         expected_agent_id: None,
+        expected_worker_id: Some(worker_id.to_string()),
         worktree_branch: worktree_branch.clone(),
         usage: None,
     };
@@ -2454,7 +2460,11 @@ async fn execute_single_trigger(
                     message: format!("failed to load project skills: {err}"),
                 },
             }];
-            if let Err(post_err) = agent.client.append_run_events(&run.id, &err_event).await {
+            if let Err(post_err) = agent
+                .client
+                .append_run_events(&run.id, worker_id, &err_event)
+                .await
+            {
                 debug!(run_id = %run.id, error = %post_err, "failed to record skills fetch error event");
             }
             Vec::new()
@@ -2476,7 +2486,11 @@ async fn execute_single_trigger(
                 dropped: selected_skills.dropped_count,
             },
         }];
-        if let Err(err) = agent.client.append_run_events(&run.id, &skill_event).await {
+        if let Err(err) = agent
+            .client
+            .append_run_events(&run.id, worker_id, &skill_event)
+            .await
+        {
             debug!(run_id = %run.id, error = %err, "failed to record active skills event");
         }
     }
@@ -2654,7 +2668,11 @@ async fn execute_single_trigger(
                 ),
             },
         }];
-        if let Err(err) = agent.client.append_run_events(&run.id, &note).await {
+        if let Err(err) = agent
+            .client
+            .append_run_events(&run.id, worker_id, &note)
+            .await
+        {
             debug!(run_id = %run.id, error = %err, "failed to record retry event");
         }
         let timed_out = matches!(err, DriverError::TimedOut { .. });
@@ -2696,7 +2714,11 @@ async fn execute_single_trigger(
                 text: format!("Starting attempt {attempt} of {attempts}."),
             },
         }];
-        if let Err(err) = agent.client.append_run_events(&run.id, &again).await {
+        if let Err(err) = agent
+            .client
+            .append_run_events(&run.id, worker_id, &again)
+            .await
+        {
             debug!(run_id = %run.id, error = %err, "failed to record attempt event");
         }
     };
@@ -2729,6 +2751,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(limit.to_string()),
                 expected_agent_id: None,
+                expected_worker_id: Some(worker_id.to_string()),
                 worktree_branch: worktree_branch.clone(),
                 usage: None,
             }
@@ -2747,6 +2770,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(CUT_OFF.to_string()),
                 expected_agent_id: None,
+                expected_worker_id: Some(worker_id.to_string()),
                 worktree_branch: worktree_branch.clone(),
                 usage: None,
             }
@@ -2779,6 +2803,7 @@ async fn execute_single_trigger(
                 summary: output.summary,
                 error: None,
                 expected_agent_id: None,
+                expected_worker_id: Some(worker_id.to_string()),
                 worktree_branch: worktree_branch.clone(),
                 usage: output.usage,
             }
@@ -2799,6 +2824,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some("cancelled by operator".to_string()),
                 expected_agent_id: None,
+                expected_worker_id: Some(worker_id.to_string()),
                 worktree_branch: worktree_branch.clone(),
                 usage: None,
             }
@@ -2816,6 +2842,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(format!("turn timed out after {timeout_secs}s")),
                 expected_agent_id: None,
+                expected_worker_id: Some(worker_id.to_string()),
                 worktree_branch: worktree_branch.clone(),
                 usage: None,
             }
@@ -2833,6 +2860,7 @@ async fn execute_single_trigger(
                 summary: None,
                 error: Some(err.to_string()),
                 expected_agent_id: None,
+                expected_worker_id: Some(worker_id.to_string()),
                 worktree_branch,
                 usage: None,
             }

@@ -777,6 +777,9 @@ pub struct CompleteDispatchRun {
     /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
     #[serde(default)]
     pub expected_agent_id: Option<String>,
+    /// Optional dispatcher ownership guard: refused once another dispatcher has claimed the run.
+    #[serde(default)]
+    pub expected_worker_id: Option<String>,
     /// Optional final worktree branch if rotated after claim (updates both the run and route).
     #[serde(default)]
     pub worktree_branch: Option<String>,
@@ -808,6 +811,9 @@ pub struct UpdateDispatchRunWorkspace {
     /// Optional agent ownership guard enforced atomically by the store (set for non-admin callers).
     #[serde(default)]
     pub expected_agent_id: Option<String>,
+    /// Optional dispatcher ownership guard: refused once another dispatcher has claimed the run.
+    #[serde(default)]
+    pub expected_worker_id: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -1891,14 +1897,16 @@ pub trait BridgeStore: Send + Sync {
 
     /// Sanitizes and appends `events` to a run (assigning per-run `seq`), applies `state` and
     /// `usage` events to the run row, and returns the updated run plus the stored events.
-    /// `expected_agent_id` (non-admin callers) must own the run. Finished runs reject events.
+    /// `expected_agent_id` (non-admin callers) must own the run, and `expected_worker_id`
+    /// must be the dispatcher that claimed it last. Finished runs reject events.
     async fn append_run_events(
         &self,
         run_id: &str,
         events: Vec<RunEventInput>,
         expected_agent_id: Option<&str>,
+        expected_worker_id: Option<&str>,
     ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
-        let _ = (run_id, events, expected_agent_id);
+        let _ = (run_id, events, expected_agent_id, expected_worker_id);
         Err(crate::BridgeError::Storage(
             "append_run_events is not implemented for this store".to_string(),
         ))

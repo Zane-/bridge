@@ -15,6 +15,7 @@ use bridge_core::{
     UpdateDispatchRunWorkspace, normalize_model_overrides,
     validate_model_overrides_against_catalog,
 };
+use bridge_dispatch::WORKER_ID_HEADER;
 use bridge_mcp::McpCaller;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -655,11 +656,21 @@ pub struct UpdateRunWorkspaceRequest {
     pub session_id: Option<String>,
 }
 
+/// The dispatcher that sends a report on a run. When given, the report is refused once another
+/// dispatcher has claimed the run. A hub without this check ignores the header.
+pub(crate) fn reporting_worker(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(WORKER_ID_HEADER)
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .map(ToString::to_string)
+}
+
 /// `PATCH /api/dispatch/runs/{id}/workspace`
 pub async fn update_run_workspace(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<UpdateRunWorkspaceRequest>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
@@ -679,6 +690,7 @@ pub async fn update_run_workspace(
             clear_session_id: body.clear_session_id,
             session_id: body.session_id,
             expected_agent_id,
+            expected_worker_id: reporting_worker(&headers),
         })
         .await?;
     Ok(Json(json!({ "run": run, "route": route })))
@@ -689,6 +701,7 @@ pub async fn complete_run(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<CompleteRunRequest>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
@@ -711,6 +724,7 @@ pub async fn complete_run(
             summary: body.summary,
             error: body.error,
             expected_agent_id,
+            expected_worker_id: reporting_worker(&headers),
             worktree_branch: body.worktree_branch,
             usage: body.usage,
         })

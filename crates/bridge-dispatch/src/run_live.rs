@@ -84,8 +84,11 @@ impl LiveRun {
             hooks.stdout_lines = Some(line_tx);
             hooks.run_events = Some(ev_tx);
             let client = client.clone();
+            let worker_id = worker_id.to_string();
             let run_id = run_id.to_string();
-            let task = tokio::spawn(forward_events(client, run_id, cwd, line_rx, ev_rx, done_rx));
+            let task = tokio::spawn(forward_events(
+                client, run_id, worker_id, cwd, line_rx, ev_rx, done_rx,
+            ));
             (Some(task), Some(done_tx))
         } else {
             (None, None)
@@ -139,12 +142,12 @@ async fn watch_run(client: &HubClient, run_id: &str, worker_id: &str) -> CancelC
     }
 }
 
-async fn flush(client: &HubClient, run_id: &str, buf: &mut Vec<RunEventInput>) {
+async fn flush(client: &HubClient, run_id: &str, worker_id: &str, buf: &mut Vec<RunEventInput>) {
     if buf.is_empty() {
         return;
     }
     let batch = std::mem::take(buf);
-    if let Err(err) = client.append_run_events(run_id, &batch).await {
+    if let Err(err) = client.append_run_events(run_id, worker_id, &batch).await {
         debug!(run_id = %run_id, error = %err, "failed to forward run events");
     }
 }
@@ -152,6 +155,7 @@ async fn flush(client: &HubClient, run_id: &str, buf: &mut Vec<RunEventInput>) {
 async fn forward_events(
     client: HubClient,
     run_id: String,
+    worker_id: String,
     cwd: PathBuf,
     mut line_rx: mpsc::UnboundedReceiver<String>,
     mut ev_rx: mpsc::UnboundedReceiver<RunEventData>,
@@ -174,7 +178,7 @@ async fn forward_events(
                         seen += 1;
                         buffer_line(&line, &cwd, &mut buf);
                         if buf.len() >= FLUSH_AT {
-                            flush(&client, &run_id, &mut buf).await;
+                            flush(&client, &run_id, &worker_id, &mut buf).await;
                         }
                     }
                     None => lines_open = false,
@@ -186,7 +190,7 @@ async fn forward_events(
                         seen += 1;
                         buffer_event(data, &mut buf);
                         if buf.len() >= FLUSH_AT {
-                            flush(&client, &run_id, &mut buf).await;
+                            flush(&client, &run_id, &worker_id, &mut buf).await;
                         }
                     }
                     None => events_open = false,
@@ -203,12 +207,12 @@ async fn forward_events(
                 }
                 break;
             }
-            _ = tick.tick() => flush(&client, &run_id, &mut buf).await,
+            _ = tick.tick() => flush(&client, &run_id, &worker_id, &mut buf).await,
         }
     }
     for chunk in buf.chunks(FLUSH_AT) {
         let mut batch = chunk.to_vec();
-        flush(&client, &run_id, &mut batch).await;
+        flush(&client, &run_id, &worker_id, &mut batch).await;
     }
     seen
 }

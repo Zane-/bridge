@@ -51,7 +51,7 @@ async fn run_events_stop_at_the_cap_with_one_truncation_marker() {
     let batches = usize::try_from(MAX_RUN_EVENTS).unwrap() / MAX_RUN_EVENT_BATCH + 2;
     for _ in 0..batches {
         store
-            .append_run_events(&run.id, batch(), Some("opus-mac"))
+            .append_run_events(&run.id, batch(), Some("opus-mac"), None)
             .await
             .unwrap();
     }
@@ -80,7 +80,7 @@ async fn run_events_stop_at_the_cap_with_one_truncation_marker() {
         }),
     };
     let (run, stored) = store
-        .append_run_events(&run.id, vec![usage], None)
+        .append_run_events(&run.id, vec![usage], None, None)
         .await
         .unwrap();
     assert_eq!(stored, []);
@@ -92,7 +92,7 @@ async fn run_events_stop_at_the_cap_with_one_truncation_marker() {
     too_big.push(too_big[0].clone());
     assert!(
         store
-            .append_run_events(&run.id, too_big, None)
+            .append_run_events(&run.id, too_big, None, None)
             .await
             .is_err()
     );
@@ -141,6 +141,7 @@ async fn finish_turn(
             summary: None,
             error: None,
             expected_agent_id: None,
+            expected_worker_id: None,
             worktree_branch: None,
             usage,
         })

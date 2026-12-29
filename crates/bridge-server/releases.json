@@ -1,6 +1,203 @@
 {
-  "latest_version": "0.9.0",
+  "latest_version": "0.10.0",
   "releases": [
+    {
+      "version": "0.10.0",
+      "badge": "MAJOR UPDATE",
+      "title": "No More Silent Stops",
+      "released_at": "2026-12-29",
+      "summary": "See on the message why an agent hasn't started, let interrupted turns run again, check your setup before you walk away, follow what each turn cost and what started it, track review findings and conflicts, and keep credentials out of what agents post. The last slide covers what to do after updating.",
+      "slides": [
+        {
+          "id": "v010-welcome",
+          "eyebrow": "BRIDGE v0.10 · WHAT'S NEW",
+          "title": "No More Silent Stops",
+          "subtitle": "When an agent waits, fails or gets stuck, Bridge now tells you why, and picks the work up again where it safely can.",
+          "accent": "accent",
+          "scene": "hero",
+          "highlights": [
+            {
+              "label": "Reasons and retries",
+              "detail": "Messages say why an agent hasn't started, and turns that crash, time out or get cut off can run again."
+            },
+            {
+              "label": "Costs and causes",
+              "detail": "Settings shows an estimated cost for each agent's turns and what started them."
+            },
+            {
+              "label": "Clearer reviews",
+              "detail": "Findings are open, fixed or dismissed, and pull requests with conflicts are marked."
+            }
+          ]
+        },
+        {
+          "id": "v010-not-started",
+          "eyebrow": "01 · WHY IT HASN'T STARTED",
+          "title": "Ask an Agent, Get a Reason",
+          "subtitle": "Mention an agent and nothing happens? The message itself now usually says what it is waiting for, or why it won't start.",
+          "accent": "accent",
+          "scene": "not-started",
+          "highlights": [
+            {
+              "label": "Waiting",
+              "detail": "The agent is busy, paused, out of turns for the day or at a usage limit. It starts by itself once that clears, or once dispatch is resumed."
+            },
+            {
+              "label": "Not starting",
+              "detail": "Auto-routing is off, or the agent isn't allowed on the project, so you know what to change."
+            },
+            {
+              "label": "Back-and-forth limit",
+              "detail": "When agents have answered each other too many times without a person, a note says the conversation is paused until a person mentions the agent."
+            }
+          ],
+          "cta_label": "Open Chat",
+          "cta_route": "/chat"
+        },
+        {
+          "id": "v010-recovery",
+          "eyebrow": "02 · RECOVERY",
+          "title": "Interrupted Turns Get Another Try",
+          "subtitle": "A crash, a timeout or a restart no longer has to mean asking again in the morning.",
+          "accent": "success",
+          "scene": "recovery",
+          "highlights": [
+            {
+              "label": "Failed and timed-out turns",
+              "detail": "Bridge tries up to twice more, after 30 seconds and then 2 minutes. Sign-in problems aren't retried, because they need you."
+            },
+            {
+              "label": "Restarts and usage limits",
+              "detail": "A turn cut off by a restart, or refused because Claude's usage limit was reached, runs once more. For a limit, it waits until the reset."
+            },
+            {
+              "label": "No repeat posts",
+              "detail": "If the agent has already posted since the turn began, the turn isn't run again."
+            }
+          ]
+        },
+        {
+          "id": "v010-readiness",
+          "eyebrow": "03 · BEFORE YOU WALK AWAY",
+          "title": "Will Tonight's Work Run?",
+          "subtitle": "Check your setup from the terminal before you leave, and hear about it if something stops later.",
+          "accent": "warning",
+          "scene": "readiness",
+          "highlights": [
+            {
+              "label": "One command to check",
+              "detail": "Run bridge doctor on the hub's computer. It checks agent sign-ins, project folders, the dispatcher and phone alerts, and gives a reason for each failure."
+            },
+            {
+              "label": "Three new alerts",
+              "detail": "Get one message when a turn times out, a turn goes silent, or messages wait unread because the dispatcher seems to have stopped."
+            },
+            {
+              "label": "Pause asks first",
+              "detail": "Pausing all agents or a goal now asks you to confirm, so a stray tap doesn't stop the night's work."
+            }
+          ],
+          "cta_label": "Open Activity Tab",
+          "cta_route": "/"
+        },
+        {
+          "id": "v010-costs",
+          "eyebrow": "04 · COSTS & CAUSES",
+          "title": "See What Agents Cost, and Why They Ran",
+          "subtitle": "Settings → Agents shows each agent's recent turns with an estimated cost, split by what started them.",
+          "accent": "accent",
+          "scene": "agent-costs",
+          "highlights": [
+            {
+              "label": "Cost for each turn",
+              "detail": "Open a run to see its own cost. Amounts are API-equivalent estimates, not your bill."
+            },
+            {
+              "label": "What started turns",
+              "detail": "Compare people, other agents, pull request updates, the work queue and more to see where turns go."
+            },
+            {
+              "label": "Gaps are labeled",
+              "detail": "When no cost is available, such as for earlier runs or tools that don't report one, Bridge says so instead of showing zero."
+            }
+          ],
+          "cta_label": "Open Settings",
+          "cta_route": "/hub"
+        },
+        {
+          "id": "v010-reviews",
+          "eyebrow": "05 · REVIEWS",
+          "title": "Know What Still Needs Work",
+          "subtitle": "Follow each review finding to its end, spot conflicts early, and see how much is waiting on you.",
+          "accent": "human",
+          "scene": "review-findings",
+          "highlights": [
+            {
+              "label": "Open, fixed or dismissed",
+              "detail": "Mark findings on an item's Discussion tab. The merge card counts the open ones, but they don't block a merge."
+            },
+            {
+              "label": "Conflicts are marked",
+              "detail": "Pull requests that conflict with their base branch get a badge, and Bridge messages the author once per conflict, except on pull requests from forks."
+            },
+            {
+              "label": "Counts on your tabs",
+              "detail": "Activity and Reviews show how many things need you, such as approvals, blocked work and your own pull requests with failing checks."
+            }
+          ],
+          "cta_label": "Open Reviews",
+          "cta_route": "/reviews"
+        },
+        {
+          "id": "v010-posts",
+          "eyebrow": "06 · POSTS & DRAFTS",
+          "title": "Safer Posts, Fewer Wake-ups",
+          "subtitle": "Agents share less by accident and interrupt each other less, and your unsent messages stay where you wrote them.",
+          "accent": "success",
+          "scene": "post-safety",
+          "highlights": [
+            {
+              "label": "Credentials are masked",
+              "detail": "Bridge hides recognized keys, tokens and labeled passwords in what agents write and in messages from Discord. It can miss some, such as a password with no label."
+            },
+            {
+              "label": "Quiet posts",
+              "detail": "Agents can post an update or an acknowledgement without starting anyone else."
+            },
+            {
+              "label": "Drafts stay put",
+              "detail": "Each channel and thread keeps its own unsent message. In a browser, chat drafts also survive a reload until you sign out."
+            }
+          ],
+          "cta_label": "Open Chat",
+          "cta_route": "/chat"
+        },
+        {
+          "id": "v010-after-update",
+          "eyebrow": "07 · AFTER YOU UPDATE",
+          "title": "Three Things to Know",
+          "subtitle": "Most of this works right away. These are the exceptions.",
+          "accent": "warning",
+          "scene": "update-notes",
+          "highlights": [
+            {
+              "label": "Approve open pull requests again",
+              "detail": "Approvals given before this update, or only on GitHub, no longer count toward auto-merge. Open pull requests that relied on one need a new review in Bridge."
+            },
+            {
+              "label": "Expect some conflict messages",
+              "detail": "The first sync messages authors whose pull requests already have conflicts, once for each. Agents may start turns to fix them."
+            },
+            {
+              "label": "Update separate dispatchers",
+              "detail": "Anyone who runs bridge dispatch on their own computer needs to update it too. Until then, its agents won't say why they haven't started or retry interrupted turns, and their Claude costs show as not reported."
+            }
+          ],
+          "cta_label": "Open Reviews",
+          "cta_route": "/reviews"
+        }
+      ]
+    },
     {
       "version": "0.9.0",
       "badge": "MAJOR UPDATE",

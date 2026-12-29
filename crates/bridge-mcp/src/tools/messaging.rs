@@ -62,6 +62,8 @@ struct PostArgs {
     mentions: Vec<String>,
     #[serde(default)]
     external_ref: Option<String>,
+    #[serde(default = "default_true")]
+    wake: bool,
 }
 
 pub(crate) async fn handle_post(
@@ -98,22 +100,22 @@ pub(crate) async fn handle_post(
     }
     let author_role = Some(caller.role);
 
-    let message = state
-        .post_as(
-            caller,
-            PostMessage {
-                project_slug,
-                channel,
-                author_id,
-                author_display: args.author_display,
-                author_role,
-                body,
-                mentions: args.mentions,
-                source: caller.message_source(),
-                external_ref: args.external_ref,
-            },
-        )
-        .await?;
+    let post = PostMessage {
+        project_slug,
+        channel,
+        author_id,
+        author_display: args.author_display,
+        author_role,
+        body,
+        mentions: args.mentions,
+        source: caller.message_source(),
+        external_ref: args.external_ref,
+    };
+    let message = if args.wake {
+        state.post_as(caller, post).await?
+    } else {
+        state.post_quietly_as(caller, post).await?
+    };
 
     serde_json::to_value(message).map_err(|err| BridgeError::Storage(err.to_string()))
 }

@@ -48,6 +48,7 @@ pub struct TurnPromptInput<'a> {
     /// `true` when resuming an existing underlying CLI conversation.
     pub resumed: bool,
     /// Messages at or before the route's previous `last_dispatched_seq` (recent context only).
+    /// Leave empty when the session being resumed already has them.
     pub prior_context: &'a [Message],
     /// New messages arriving after the route's previous `last_dispatched_seq`.
     pub new_messages: &'a [Message],
@@ -95,7 +96,7 @@ fn write_lead_triage(out: &mut String, roster: &[String]) {
     );
     let _ = writeln!(
         out,
-        "3. Never reply with `@all`, and do not mention an agent just to keep them informed. Each mention starts a paid turn."
+        "3. Never reply with `@all`, and do not mention an agent just to keep them informed. Each mention starts a paid turn, unless you post with `wake: false`."
     );
 }
 
@@ -319,7 +320,15 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
         }
     }
 
-    if !input.prior_context.is_empty() {
+    if input.prior_context.is_empty() {
+        if input.resumed {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "Messages from earlier turns of this session are not repeated here. Read them again with `bridge_read` if you need them."
+            );
+        }
+    } else {
         let _ = writeln!(out);
         let _ = writeln!(out, "[RECENT CONTEXT (ALREADY SEEN / BACKGROUND)]");
         out.push_str(&format_budgeted_messages(

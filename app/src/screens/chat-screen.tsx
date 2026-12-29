@@ -34,6 +34,7 @@ import {
   MentionComposer,
   type MentionComposerHandle,
   type ReplyContext,
+  useComposerDraft,
 } from '@/components/mention-composer';
 import {
   buildMessageExcerpt,
@@ -117,62 +118,69 @@ const IsolatedChannelComposer = React.memo(
     ref,
   ) {
     const { postMessage, showToast } = useBridgeStore();
-    const [text, setText] = useState('');
-    const [sending, setSending] = useState(false);
-    const [replyContext, setReplyContext] = useState<ReplyContext | null>(null);
+    const { draftKey, draft, updateDraft } = useComposerDraft(channel);
+    const { sending } = draft;
+    const visibleDraftKeyRef = useRef(draftKey);
+    visibleDraftKeyRef.current = draftKey;
     const composerRef = useRef<MentionComposerHandle>(null);
 
     useImperativeHandle(
       ref,
       () => ({
         insertQuote: (markdown: string) => {
-          setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${markdown}` : markdown));
+          updateDraft(({ text }) => ({
+            text: text.trim() ? `${text.trimEnd()}\n\n${markdown}` : markdown,
+          }));
           requestAnimationFrame(() => composerRef.current?.focus());
         },
         startReply: (context: ReplyContext) => {
-          setReplyContext(context);
+          updateDraft(() => ({ reply: context }));
           composerRef.current?.addMention(context.authorId);
           requestAnimationFrame(() => composerRef.current?.focus());
         },
         focus: () => composerRef.current?.focus(),
       }),
-      [],
+      [updateDraft],
     );
 
     const handleSend = useCallback(
       async (composedBody: string) => {
         const body = composedBody.trim();
         if (!body || sending) return false;
-        setSending(true);
+        updateDraft(() => ({ sending: true }));
         try {
           await postMessage(channel, body, false);
-          setText('');
-          setReplyContext(null);
-          onSent?.();
+          updateDraft(() => ({ text: '', reply: null }));
+          if (visibleDraftKeyRef.current === draftKey) onSent?.();
         } catch (err) {
           showToast(err instanceof Error ? err.message : 'Failed to send message', 'danger');
           return false;
         } finally {
-          setSending(false);
+          updateDraft(() => ({ sending: false }));
         }
       },
-      [channel, onSent, postMessage, sending, showToast],
+      [channel, draftKey, onSent, postMessage, sending, showToast, updateDraft],
+    );
+
+    const handleChangeText = useCallback(
+      (text: string) => updateDraft(() => ({ text })),
+      [updateDraft],
     );
 
     return (
       <MentionComposer
         ref={composerRef}
         channel={channel}
-        value={text}
-        onChangeText={setText}
+        value={draft.text}
+        onChangeText={handleChangeText}
         onSend={handleSend}
         sending={sending}
         placeholder={placeholder}
         sendLabel={sendLabel}
         sendVariant={sendVariant}
         bottomInset={bottomInset}
-        replyContext={replyContext}
-        onClearReply={() => setReplyContext(null)}
+        replyContext={draft.reply}
+        onClearReply={() => updateDraft(() => ({ reply: null }))}
       />
     );
   }),

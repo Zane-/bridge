@@ -7,9 +7,11 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import {
   Platform,
@@ -32,6 +34,15 @@ import { Icon, type IconName } from '@/components/icon';
 import { WebRichInput, type WebRichInputHandle } from '@/components/web-rich-input';
 import { classifyModel, formatBytes } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
+import { draftStorage } from '@/lib/prefs-storage';
+import {
+  type ComposerDraft,
+  composerDraftKey,
+  type ComposerTurnMode,
+  createDraftStore,
+  type PendingAttachment,
+  type ReplyContext,
+} from '@/lib/prefs-storage-drafts';
 import {
   applyPlainTextEditWithCaret,
   buildRichRenderRuns,
@@ -47,9 +58,45 @@ import {
 } from '@/lib/rich-composer';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { AttachmentMeta } from '@/types/bridge';
 
-export type ComposerTurnMode = 'auto' | 'discuss' | 'plan' | 'build';
+export type { ComposerTurnMode, ReplyContext };
+
+const composerDrafts = createDraftStore(draftStorage);
+
+/**
+ * The saved draft for `channel`. `update` stays bound to the channel it was created for, so an
+ * upload or send that finishes after switching channel still lands on its own draft.
+ */
+export function useComposerDraft(channel: string): {
+  draftKey: string;
+  draft: ComposerDraft;
+  updateDraft: (change: (draft: ComposerDraft) => Partial<ComposerDraft>) => void;
+} {
+  const { serverUrl, caller, activeProjectSlug } = useBridgeStore();
+  const draftKey = composerDraftKey({
+    serverUrl,
+    account: caller?.agent_id ?? '',
+    project: activeProjectSlug,
+    channel,
+  });
+  const getDraft = () => composerDrafts.get(draftKey);
+  const draft = useSyncExternalStore(composerDrafts.subscribe, getDraft, getDraft);
+  const updateDraft = useCallback(
+    (change: (draft: ComposerDraft) => Partial<ComposerDraft>) =>
+      composerDrafts.update(draftKey, change),
+    [draftKey],
+  );
+  return { draftKey, draft, updateDraft };
+}
+
+/** Phones and tablets, whose on-screen keyboards have no Shift+Return for a newline. */
+function isTouchWeb(): boolean {
+  return (
+    Platform.OS === 'web' &&
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(pointer: coarse)').matches)
+  );
+}
 
 const COMPOSER_TURN_MODES: {
   key: ComposerTurnMode;
@@ -62,13 +109,6 @@ const COMPOSER_TURN_MODES: {
   { key: 'plan', label: 'Plan', hint: 'Outline plan or Decision card first', icon: 'clipboard' },
   { key: 'build', label: 'Build', hint: 'Edit, test & push in a worktree', icon: 'terminal' },
 ];
-
-export interface ReplyContext {
-  seq: number;
-  authorId: string;
-  displayName: string;
-  excerpt: string;
-}
 
 export interface MentionComposerHandle {
   focus: () => void;
@@ -97,16 +137,6 @@ interface MentionOption {
   kind: 'all' | 'agent' | 'human';
   avatarUrl?: string | null;
   online?: boolean;
-}
-
-interface PendingAttachment {
-  localId: string;
-  filename: string;
-  previewUri?: string;
-  isImage: boolean;
-  uploading: boolean;
-  meta?: AttachmentMeta;
-  error?: string;
 }
 
 interface ActiveMention {
@@ -269,8 +299,18 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const pendingEditEchoFrameRef = useRef<number | null>(null);
     const [highlightIndex, setHighlightIndex] = useState(0);
     const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-    const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-    const [turnMode, setTurnMode] = useState<ComposerTurnMode>('auto');
+    const { draftKey, draft, updateDraft } = useComposerDraft(channel ?? 'default');
+    const { attachments, mode: turnMode } = draft;
+    const setAttachments = useCallback(
+      (change: (prev: readonly PendingAttachment[]) => readonly PendingAttachment[]) =>
+        updateDraft((d) => ({ attachments: change(d.attachments) })),
+      [updateDraft],
+    );
+    const setTurnMode = useCallback(
+      (mode: ComposerTurnMode) => updateDraft(() => ({ mode })),
+      [updateDraft],
+    );
+    const draftKeyRef = useRef(draftKey);
     const prevValueRef = useRef(value);
     const attachButtonRef = useRef<React.ComponentRef<typeof View>>(null);
     const formatButtonRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -339,11 +379,20 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       [onChangeText],
     );
 
-    // Sync external controlled `value` updates (reset on send, Quote from message, etc.).
-    useEffect(() => {
+    // Sync external controlled `value` updates (reset on send, Quote from message, etc.) and
+    // channel switches. A layout effect, so no keystroke can land between the switch and the sync
+    // and write the previous channel's text into this one.
+    useLayoutEffect(() => {
       const prev = prevValueRef.current;
       prevValueRef.current = value;
-      if (value === lastEmittedMarkdownRef.current) return;
+      const switched = draftKeyRef.current !== draftKey;
+      draftKeyRef.current = draftKey;
+      if (switched) {
+        setHighlightIndex(0);
+        setDismissedAt(null);
+        closeMenu();
+      }
+      if (value === lastEmittedMarkdownRef.current && !switched) return;
       lastEmittedMarkdownRef.current = value;
       if (value.length === 0) {
         const empty = emptyRichDoc();
@@ -366,7 +415,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       setRichDoc(parsed);
       setActiveMarks(new Set());
       setSelection({ start: endPos, end: endPos });
-    }, [value]);
+    }, [closeMenu, draftKey, value]);
 
     const richRuns = useMemo(() => buildRichRenderRuns(richDoc), [richDoc]);
     const activeFormatState = useMemo(
@@ -682,7 +731,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           showToast(message, 'danger');
         }
       },
-      [showToast, uploadAttachment],
+      [setAttachments, showToast, uploadAttachment],
     );
 
     const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
@@ -962,6 +1011,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
       clearTypingState(false);
       if ((await onSend(finalBody)) === false) return;
+      updateDraft(() => ({ attachments: [], mode: 'auto' }));
+      // Another channel is on screen by now: its draft must not be wiped by this send.
+      if (draftKeyRef.current !== draftKey) return;
       const empty = emptyRichDoc();
       richDocRef.current = empty;
       activeMarksRef.current = new Set();
@@ -973,10 +1025,18 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       if (Platform.OS !== 'web') {
         inputRef.current?.clear();
       }
-      setAttachments([]);
-      setTurnMode('auto');
       closeMenu();
-    }, [canSend, clearTypingState, closeMenu, onSend, readyAttachments, richDoc, turnMode]);
+    }, [
+      canSend,
+      clearTypingState,
+      closeMenu,
+      draftKey,
+      onSend,
+      readyAttachments,
+      richDoc,
+      turnMode,
+      updateDraft,
+    ]);
 
     useEffect(() => {
       if (showPopover) {
@@ -1175,7 +1235,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           })),
         });
       });
-    }, [closeMenu, isModeMenuOpen, measureAnchor, modeMenuId, openMenu, turnMode]);
+    }, [closeMenu, isModeMenuOpen, measureAnchor, modeMenuId, openMenu, setTurnMode, turnMode]);
 
     const handleKeyPress = useCallback(
       (e: { nativeEvent: unknown; preventDefault?: () => void }) => {
@@ -1213,7 +1273,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           closeMenu();
           return;
         }
-        if (native.key === 'Enter' && !native.shiftKey) {
+        if (native.key === 'Enter' && !native.shiftKey && !isTouchWeb()) {
           e.preventDefault?.();
           void handleSubmit();
         }

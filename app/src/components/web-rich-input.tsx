@@ -346,8 +346,9 @@ export const WebRichInput = forwardRef<WebRichInputHandle, WebRichInputProps>(
         });
         if (prevented) return;
 
-        // Shift+Enter inserts a clean plain newline inside our RichDoc model
-        if (e.key === 'Enter' && e.shiftKey) {
+        // Enter the composer did not consume (Shift+Enter, or Return on touch) inserts a clean
+        // plain newline inside our RichDoc model. While an IME is composing, Enter belongs to it.
+        if (e.key === 'Enter' && !isComposingRef.current) {
           e.preventDefault();
           const el = editorRef.current;
           if (!el) return;

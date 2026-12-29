@@ -2390,7 +2390,7 @@ function HealthWatchdogScene({ active }: { active: boolean }) {
     },
     {
       title: 'Rate limited',
-      detail: 'Skipped until reset',
+      detail: 'Agent B · 1 alert sent',
       icon: 'pause' as IconName,
       fg: colors.accent,
       bg: colors.accentSoft,

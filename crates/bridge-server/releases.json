@@ -6,7 +6,7 @@
       "badge": "MAJOR UPDATE",
       "title": "Night Shift: Unattended Runs & Guardrails",
       "released_at": "2026-12-29",
-      "summary": "Start scheduled Work Queue shifts from Work → Tasks, get automated health alerts for stuck reviews or sign-in issues, enforce daily goal turn budgets and single-editor guards, keep capped turns queued safely, sync tasks one way from repository files, and forward messages to multiple agents with Send To.",
+      "summary": "Start owner-run Work Queue shifts from Work → Tasks, get automated health alerts for stuck reviews or sign-in issues, cap unattended runs with daily goal turn budgets and single-editor guards, keep capped turns queued safely, sync tasks one way from repository files, and forward messages to multiple agents with Send To.",
       "slides": [
         {
           "id": "v09-welcome",
@@ -18,7 +18,7 @@
           "highlights": [
             {
               "label": "Work Queue shifts",
-              "detail": "Start a timed shift from Work → Tasks and let Bridge hand ready, unblocked work to available agents automatically."
+              "detail": "Owner-started timed shifts on Work → Tasks hand ready, unblocked work to available agents automatically (not yet available on hubs with members)."
             },
             {
               "label": "Health alerts & briefings",
@@ -26,7 +26,7 @@
             },
             {
               "label": "Budgets & task sync",
-              "detail": "Enforce per-goal turn caps, keep one editing agent per pull request, and mirror tasks one way from repository files."
+              "detail": "Cap unattended turns per goal, keep one editing agent per pull request, and mirror tasks one way from repository files."
             }
           ]
         },
@@ -34,7 +34,7 @@
           "id": "v09-work-queue",
           "eyebrow": "01 · WORK QUEUE",
           "title": "Automated Shifts With a Stop Time",
-          "subtitle": "Pick a duration from the Work Queue menu on Work → Tasks and let the hub keep agents moving through ready, unblocked work until time is up.",
+          "subtitle": "The hub owner picks a duration from the Work Queue menu on Work → Tasks to keep agents moving through ready, unblocked work until time is up. Not yet available on hubs with members.",
           "accent": "accent",
           "scene": "work-queue",
           "highlights": [
@@ -48,7 +48,7 @@
             },
             {
               "label": "Built-in retry bounds",
-              "detail": "Each task is offered once per shift and retried up to twice only if an agent never started working on it."
+              "detail": "Each task is offered once per shift and offered again up to twice if the agent couldn't start or was interrupted."
             }
           ],
           "cta_label": "Open Work Tab",
@@ -81,14 +81,14 @@
         {
           "id": "v09-guardrails",
           "eyebrow": "03 · BUDGETS & GUARDS",
-          "title": "Hard Budgets & One Editor Per Task",
+          "title": "Goal Budgets & One Editor Per Task",
           "subtitle": "Keep unattended runs predictable by capping turns on every goal and preventing multiple agents from editing the same pull request at once.",
           "accent": "human",
           "scene": "guardrails",
           "highlights": [
             {
               "label": "Goal turn budgets enforced",
-              "detail": "Runs pause across all scopes linked to a goal once its daily turn cap is spent, even when a goal is paused or stalled."
+              "detail": "Unattended runs pause across all scopes linked to a goal once its daily turn cap is spent, even when the goal is paused or stalled. Messages from the hub owner still run and count toward it."
             },
             {
               "label": "One editing turn at a time",
@@ -96,7 +96,7 @@
             },
             {
               "label": "Held turns wait safely",
-              "detail": "Messages over an agent's daily cap or a goal budget stay queued, combine newer updates, and replay once capacity resets."
+              "detail": "Messages over an agent's daily cap or unattended messages over a goal budget stay queued, combine newer updates, and replay once capacity resets."
             }
           ],
           "cta_label": "Open Work Tab",

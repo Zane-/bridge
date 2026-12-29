@@ -275,6 +275,12 @@ async fn run_events_ingest_stream_replay_cancel_and_stats() -> Result<()> {
     assert_eq!(stats["input_tokens"], 1600);
     assert!((stats["cost_usd"].as_f64().unwrap() - 0.025).abs() < 1e-9);
     assert!(stats["p50_duration_ms"].is_i64());
+    let by_reason = stats["by_reason"].as_array().unwrap();
+    assert_eq!(by_reason.len(), 1);
+    assert_eq!(by_reason[0]["reason"], "person");
+    assert_eq!(by_reason[0]["runs"], 2);
+    assert_eq!(by_reason[0]["cost_reported_runs"], 2);
+    assert_eq!(by_reason[0]["cost_usd"], stats["cost_usd"]);
 
     // Unknown run → 404.
     assert_eq!(

@@ -14,8 +14,10 @@ export function turnCostLabel(usd?: number | null): string {
   return amount ? `${amount} API-equivalent est.` : COST_NOT_REPORTED;
 }
 
-/** An agent's summed cost, saying so when some runs in the window reported none. */
-export function agentCostLabel(stats: AgentRunStats): string {
+/** A summed cost, saying so when some runs in the window reported none. */
+export function agentCostLabel(
+  stats: Pick<AgentRunStats, 'runs' | 'cost_usd' | 'cost_reported_runs'>,
+): string {
   const covered = stats.cost_reported_runs ?? 0;
   const amount = covered > 0 ? formatUsd(stats.cost_usd) : null;
   if (!amount) return COST_NOT_REPORTED;

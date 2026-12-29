@@ -6,14 +6,16 @@ use std::collections::BTreeMap;
 use bridge_core::{
     AgentActivity, AgentRunStats, BridgeError, BridgeResult, DispatchRun, DispatchRunFilter,
     DispatchRunState, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, Message,
-    RunEvent, RunEventData, RunEventInput, RunUsage, SessionCost, SteerMode, SuccessRate, UsdCost,
-    now_rfc3339, parse_timestamp,
+    RunEvent, RunEventData, RunEventInput, RunUsage, SessionCost, SteerMode, SuccessRate,
+    TurnReason, TurnReasonStats, TurnTrigger, UsdCost, now_rfc3339, parse_timestamp,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
 use crate::dispatch::{RUN_COLUMNS, fetch_run_by_id, row_to_run};
-use crate::helpers::{decode_json, encode_json, map_sqlite_err, require_non_empty, usize_to_i64};
+use crate::helpers::{
+    decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty, usize_to_i64,
+};
 
 const ACTIVE_STATES_SQL: &str = "('queued', 'claimed', 'running')";
 const DEFAULT_RUN_LIMIT: usize = 50;
@@ -562,6 +564,30 @@ pub(crate) fn project_agent_activity(
     Ok(agents.into_values().collect())
 }
 
+/// The trigger columns of a run, with its message's reference when that still exists.
+struct RawTrigger {
+    source: String,
+    author_role: Option<String>,
+    author: String,
+    external_ref: Option<String>,
+}
+
+impl RawTrigger {
+    /// `member_handles` are the lowercase handles members sign in with.
+    fn reason(&self, member_handles: &[String]) -> BridgeResult<TurnReason> {
+        Ok(TurnReason::of(&TurnTrigger {
+            source: parse_stored_enum("dispatch_runs.trigger_source", &self.source)?,
+            author_role: self
+                .author_role
+                .as_deref()
+                .map(|raw| parse_stored_enum("dispatch_runs.trigger_author_role", raw))
+                .transpose()?,
+            by_member: member_handles.contains(&self.author),
+            external_ref: self.external_ref.as_deref(),
+        }))
+    }
+}
+
 pub(crate) fn agent_run_stats(
     conn: &Connection,
     agent_id: &str,
@@ -571,9 +597,12 @@ pub(crate) fn agent_run_stats(
     let agent = require_non_empty("agent_id", agent_id)?.to_string();
     let mut stmt = conn
         .prepare(
-            "SELECT state, input_tokens, output_tokens, turn_cost_micros, duration_ms
-             FROM dispatch_runs
-             WHERE LOWER(agent_id) = LOWER(?1) AND started_at >= ?2 AND state != 'retired'",
+            "SELECT r.state, r.input_tokens, r.output_tokens, r.turn_cost_micros, r.duration_ms,
+                    r.trigger_source, r.trigger_author_role, LOWER(r.trigger_author_id),
+                    m.external_ref
+             FROM dispatch_runs r
+             LEFT JOIN messages m ON m.seq = r.trigger_seq AND m.project_slug = r.project_slug
+             WHERE LOWER(r.agent_id) = LOWER(?1) AND r.started_at >= ?2 AND r.state != 'retired'",
         )
         .map_err(|err| map_sqlite_err("prepare agent_run_stats", &err))?;
     let rows = stmt
@@ -584,9 +613,16 @@ pub(crate) fn agent_run_stats(
                 row.get::<_, Option<i64>>(2)?,
                 row.get::<_, Option<i64>>(3)?,
                 row.get::<_, Option<i64>>(4)?,
+                RawTrigger {
+                    source: row.get(5)?,
+                    author_role: row.get(6)?,
+                    author: row.get(7)?,
+                    external_ref: row.get(8)?,
+                },
             ))
         })
         .map_err(|err| map_sqlite_err("query agent_run_stats", &err))?;
+    let member_handles = crate::members::sign_in_handles(conn)?;
 
     let mut stats = AgentRunStats {
         agent_id: agent,
@@ -595,9 +631,18 @@ pub(crate) fn agent_run_stats(
     };
     let mut durations = Vec::new();
     let mut cost: i64 = 0;
+    let mut by_reason = BTreeMap::<TurnReason, TurnReasonStats>::new();
     for row in rows {
-        let (run_state, tokens_in, tokens_out, micros, duration) =
+        let (run_state, tokens_in, tokens_out, micros, duration, trigger) =
             row.map_err(|err| map_sqlite_err("decode agent_run_stats row", &err))?;
+        let reason = trigger.reason(&member_handles)?;
+        let started = by_reason.entry(reason).or_insert(TurnReasonStats {
+            reason,
+            runs: 0,
+            cost_usd: UsdCost(0),
+            cost_reported_runs: 0,
+        });
+        started.runs += 1;
         stats.runs += 1;
         match run_state.as_str() {
             "succeeded" => stats.succeeded += 1,
@@ -611,6 +656,8 @@ pub(crate) fn agent_run_stats(
         if let Some(micros) = micros {
             cost = cost.saturating_add(micros);
             stats.cost_reported_runs += 1;
+            started.cost_usd.0 = started.cost_usd.0.saturating_add(micros);
+            started.cost_reported_runs += 1;
         }
         if let Some(d) = duration {
             durations.push(d);
@@ -623,6 +670,8 @@ pub(crate) fn agent_run_stats(
     );
     durations.sort_unstable();
     stats.p50_duration_ms = durations.get(durations.len() / 2).copied();
+    stats.by_reason = by_reason.into_values().collect();
+    stats.by_reason.sort_by_key(|r| std::cmp::Reverse(r.runs));
     Ok(stats)
 }
 

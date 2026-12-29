@@ -21,6 +21,7 @@ pub mod skill;
 pub mod store;
 pub mod task_sync;
 pub mod time;
+pub mod turn_reason;
 pub mod types;
 pub mod verify;
 pub mod work_queue;
@@ -134,6 +135,7 @@ pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
 };
+pub use turn_reason::{TurnReason, TurnReasonStats, TurnTrigger};
 pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest,

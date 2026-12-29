@@ -1063,6 +1063,27 @@ export interface RunDetailResponse {
   truncated: boolean;
 }
 
+export type TurnReason =
+  | 'person'
+  | 'agent'
+  | 'pr_updated'
+  | 'changes_requested'
+  | 'verification_failed'
+  | 'verification_passed'
+  | 'unblocked'
+  | 'work_queue'
+  | 'goal_checkin'
+  | 'schedule'
+  | 'other_hub';
+
+export interface TurnReasonStats {
+  reason: TurnReason;
+  runs: number;
+  /** Summed over the `cost_reported_runs` turns that reported a cost. */
+  cost_usd: number;
+  cost_reported_runs: number;
+}
+
 export interface AgentRunStats {
   agent_id: string;
   days: number;
@@ -1079,6 +1100,8 @@ export interface AgentRunStats {
   input_tokens: number;
   output_tokens: number;
   p50_duration_ms?: number | null;
+  /** `runs` split by what started them, most first. Absent on older hubs. */
+  by_reason?: TurnReasonStats[];
 }
 
 export interface DispatchBootstrapSnapshot {

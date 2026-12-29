@@ -179,7 +179,7 @@ export function NotificationBellButton() {
               paddingHorizontal: 4,
             }}
           >
-            <Text style={[typography.tabular, { color: '#ffffff', fontSize: 10, fontWeight: '700' }]}>
+            <Text style={[typography.tabular, { color: colors.onAccent, fontSize: 10, fontWeight: '700' }]}>
               {needsYouCount > 99 ? '99+' : needsYouCount}
             </Text>
           </View>

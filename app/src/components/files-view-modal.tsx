@@ -2103,11 +2103,11 @@ export function FilesViewModal({
                         })}
                       >
                         {mutatingAction === 'delete' ? (
-                          <BridgeLoader size="xs" color="#ffffff" accessibilityLabel="Deleting file" />
+                          <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Deleting file" />
                         ) : (
-                          <Icon name="trash" size={14} color="#ffffff" />
+                          <Icon name="trash" size={14} color={colors.onAccent} />
                         )}
-                        <Text style={[typography.subhead, { color: '#ffffff', fontWeight: '700' }]}>
+                        <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
                           {mutatingAction === 'delete' ? 'Deleting…' : 'Delete'}
                         </Text>
                       </Pressable>

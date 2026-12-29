@@ -16,7 +16,7 @@ use bridge_core::{
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{ChildStdin, Command};
 use uuid::Uuid;
 
 use crate::config::AgentDispatchConfig;
@@ -1794,23 +1794,19 @@ pub async fn execute_command_spec_with_hooks(
 
     let prompt_bytes = spec.stdin_prompt.as_bytes();
     let full_turn = async {
-        if let Some(mut stdin) = stdin_pipe {
-            stdin
-                .write_all(prompt_bytes)
-                .await
-                .map_err(|source| DriverError::Io {
-                    context: "write prompt to child stdin".to_string(),
-                    source,
-                })?;
-            let _ = stdin.shutdown().await;
-        }
+        // A write fails when the child exits or closes stdin with the prompt unread. Its exit status
+        // and output say why, so a failed exit is reported ahead of this error.
+        let written = match stdin_pipe {
+            Some(stdin) => write_prompt(stdin, prompt_bytes).await,
+            None => Ok(()),
+        };
         let status = child.wait().await.map_err(|source| DriverError::Io {
             context: "wait for driver process".to_string(),
             source,
         })?;
         let stdout = (&mut stdout_task).await.unwrap_or_default();
         let stderr = (&mut stderr_task).await.unwrap_or_default();
-        Ok::<_, DriverError>((status, stdout, stderr))
+        Ok::<_, DriverError>((status, stdout, stderr, written))
     };
 
     let timed = async {
@@ -1831,7 +1827,7 @@ pub async fn execute_command_spec_with_hooks(
         stderr_task.abort();
         return Err(DriverError::Cancelled);
     };
-    let (status, stdout, stderr) = match outcome {
+    let (status, stdout, stderr, written) = match outcome {
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
             terminate_process_group(&mut child, pgid).await;
@@ -1853,8 +1849,20 @@ pub async fn execute_command_spec_with_hooks(
             stderr: failure_detail(&stdout, &stderr),
         });
     }
+    // A clean exit without the whole prompt is not a finished turn.
+    written.map_err(|source| DriverError::Io {
+        context: "write prompt to child stdin".to_string(),
+        source,
+    })?;
 
     Ok(stdout)
+}
+
+/// Writes the whole prompt, then closes stdin so the child sees its end.
+async fn write_prompt(mut stdin: ChildStdin, prompt: &[u8]) -> std::io::Result<()> {
+    stdin.write_all(prompt).await?;
+    let _ = stdin.shutdown().await;
+    Ok(())
 }
 
 /// Longest failure text kept on a run.

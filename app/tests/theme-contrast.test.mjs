@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { lightPalette } from '../src/theme/colors.ts';
+import { darkPalette, lightPalette } from '../src/theme/colors.ts';
 
 const MIN_RATIO = 4.5;
 const TEXT = ['text', 'textSecondary', 'textMuted', 'accent', 'success', 'warning', 'danger'];
@@ -36,18 +36,24 @@ function ratio(a, b) {
   return (hi + 0.05) / (lo + 0.05);
 }
 
-for (const token of TEXT) {
-  test(`light ${token} is readable on every surface and tint`, () => {
+// The other dark tokens are not covered here yet; textMuted and success still miss on some tints.
+const CASES = [
+  ...TEXT.map((token) => ['light', lightPalette, token]),
+  ['dark', darkPalette, 'danger'],
+];
+
+for (const [mode, palette, token] of CASES) {
+  test(`${mode} ${token} is readable on every surface and tint`, () => {
     for (const surface of SURFACES) {
       // A row can be tinted, and a badge or chip inside it tinted again.
       for (const outer of TINTS) {
         for (const inner of TINTS) {
           const layers = [outer, inner].filter(Boolean);
           const background = layers.reduce(
-            (base, tint) => blend(lightPalette[tint], base),
-            rgba(lightPalette[surface]).slice(0, 3),
+            (base, tint) => blend(palette[tint], base),
+            rgba(palette[surface]).slice(0, 3),
           );
-          const value = ratio(rgba(lightPalette[token]).slice(0, 3), background);
+          const value = ratio(rgba(palette[token]).slice(0, 3), background);
           const where = [surface, ...layers].join(' + ');
           assert.ok(value >= MIN_RATIO, `${token} on ${where} is ${value.toFixed(2)}:1`);
         }
@@ -56,10 +62,12 @@ for (const token of TEXT) {
   });
 }
 
-test('light button labels are readable on their fill', () => {
-  const onAccent = rgba(lightPalette.onAccent).slice(0, 3);
-  for (const fill of ['accent', 'warning', 'danger']) {
-    const value = ratio(onAccent, rgba(lightPalette[fill]).slice(0, 3));
-    assert.ok(value >= MIN_RATIO, `onAccent on ${fill} is ${value.toFixed(2)}:1`);
-  }
-});
+for (const [mode, palette] of [['light', lightPalette], ['dark', darkPalette]]) {
+  test(`${mode} button labels are readable on their fill`, () => {
+    const onAccent = rgba(palette.onAccent).slice(0, 3);
+    for (const fill of ['accent', 'warning', 'danger']) {
+      const value = ratio(onAccent, rgba(palette[fill]).slice(0, 3));
+      assert.ok(value >= MIN_RATIO, `onAccent on ${fill} is ${value.toFixed(2)}:1`);
+    }
+  });
+}

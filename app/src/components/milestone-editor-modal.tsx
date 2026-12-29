@@ -355,21 +355,21 @@ export function MilestoneEditorModal({
                   {deleting ? (
                     <BridgeLoader
                       size="xs"
-                      color={confirmDelete ? '#fff' : colors.danger}
+                      color={confirmDelete ? colors.onAccent : colors.danger}
                       accessibilityLabel="Deleting milestone"
                     />
                   ) : (
                     <Icon
                       name="x-circle"
                       size={15}
-                      color={confirmDelete ? '#fff' : colors.danger}
+                      color={confirmDelete ? colors.onAccent : colors.danger}
                     />
                   )}
                   <Text
                     style={[
                       typography.subhead,
                       {
-                        color: confirmDelete ? '#fff' : colors.danger,
+                        color: confirmDelete ? colors.onAccent : colors.danger,
                         fontWeight: '700',
                       },
                     ]}

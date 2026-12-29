@@ -63,7 +63,8 @@ export const darkPalette: BridgePalette = {
   warning: '#f59e0b',
   warningSoft: 'rgba(245, 158, 11, 0.14)',
   warningBorder: 'rgba(245, 158, 11, 0.34)',
-  danger: '#f43f5e',
+  // Readable as text on every dark surface and tint. Labels on a danger fill use onAccent.
+  danger: '#fe929f',
   dangerSoft: 'rgba(244, 63, 94, 0.14)',
   dangerBorder: 'rgba(244, 63, 94, 0.34)',
   neutralSoft: 'rgba(148, 163, 184, 0.10)',

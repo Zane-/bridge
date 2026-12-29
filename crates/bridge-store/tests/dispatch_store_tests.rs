@@ -179,6 +179,43 @@ async fn record_first_claim_dedups_blocks_busy_and_honors_pause() {
 }
 
 #[tokio::test]
+async fn a_repeated_completion_report_changes_nothing() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let run = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:abc", 42, "worker-1"))
+        .await
+        .expect("claim")
+        .run
+        .expect("run");
+    let report = CompleteDispatchRun {
+        run_id: run.id,
+        run_state: DispatchRunState::Succeeded,
+        session_state: SessionState::Idle,
+        session_id: Some("sess-1".to_string()),
+        clear_session_id: false,
+        last_dispatched_seq: Some(42),
+        human_triggered: false,
+        summary: Some("replied".to_string()),
+        error: None,
+        expected_agent_id: None,
+        worktree_branch: None,
+        usage: None,
+    };
+    let first = store
+        .complete_dispatch_run(report.clone())
+        .await
+        .expect("complete run");
+    let again = store
+        .complete_dispatch_run(report)
+        .await
+        .expect("repeat report");
+    assert_eq!(first, again);
+    assert_eq!(again.1.turn_count, 1);
+    assert_eq!(again.1.consecutive_agent_turns, 1);
+    assert_eq!(again.0.event_count, 1);
+}
+
+#[tokio::test]
 async fn force_rotate_reset_retire_stale_and_daily_count() {
     let store = SqliteStore::open_in_memory().expect("open store");
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bridge_core::{
     DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER,
-    DriverCapabilities, PermissionProfile, RunEventData, RunUsage, UsdCost,
+    DriverCapabilities, PermissionProfile, RunEventData, RunUsage, SessionCost, UsdCost,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -900,13 +900,88 @@ impl AgentDriver for ClaudeDriver {
         let confirmed_sid = parsed
             .session_id
             .or_else(|| (!req.session_id.trim().is_empty()).then(|| req.session_id.clone()));
+        let usage = parsed.usage.and_then(|usage| {
+            let scope = claude_cost_scope(&raw, req.resume_existing);
+            scope_claude_cost(usage, scope, confirmed_sid.as_deref())
+        });
         Ok(DriverTurnOutput {
             session_id: confirmed_sid,
             summary: parsed.summary,
             raw_stdout: raw,
-            usage: parsed.usage,
+            usage,
         })
     }
+}
+
+/// First Claude Code release whose `-p --resume` turns report the whole session's cost. Earlier
+/// ones started the total at zero on every call.
+const CLAUDE_SESSION_COST_SINCE: (u64, u64, u64) = (2, 1, 277);
+
+/// What Claude's `total_cost_usd` covers on one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeCostScope {
+    /// This turn only, and the CLI keeps no session total.
+    Turn,
+    /// The first turn of a session whose total carries over to later turns.
+    FirstOfSession,
+    /// Every turn of the session so far.
+    Session,
+    /// A resumed turn from a CLI that did not say which version it is.
+    Unknown,
+}
+
+fn claude_cost_scope(raw_stdout: &str, resumed: bool) -> ClaudeCostScope {
+    let keeps_total = claude_code_version(raw_stdout).map(|v| v >= CLAUDE_SESSION_COST_SINCE);
+    match (keeps_total, resumed) {
+        (Some(true), true) => ClaudeCostScope::Session,
+        (Some(true), false) => ClaudeCostScope::FirstOfSession,
+        (Some(false), _) | (None, false) => ClaudeCostScope::Turn,
+        (None, true) => ClaudeCostScope::Unknown,
+    }
+}
+
+/// `claude_code_version` from the stream's `init` line.
+fn claude_code_version(raw_stdout: &str) -> Option<(u64, u64, u64)> {
+    let init = raw_stdout
+        .lines()
+        .filter(|line| line.contains("\"claude_code_version\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .find(|val| val.get("subtype").and_then(Value::as_str) == Some("init"))?;
+    let version = init.get("claude_code_version")?.as_str()?;
+    let mut parts = version
+        .split(['-', '+'])
+        .next()?
+        .split('.')
+        .map(|part| part.parse::<u64>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// Separates a turn's own cost from its session's running total. A zero figure is what the CLI
+/// prints when a turn crashed or never reached the API, so it counts as not reported.
+fn scope_claude_cost(
+    mut usage: RunUsage,
+    scope: ClaudeCostScope,
+    session_id: Option<&str>,
+) -> Option<RunUsage> {
+    let reported = usage.cost_usd.take().filter(|cost| cost.0 > 0);
+    if matches!(
+        scope,
+        ClaudeCostScope::Turn | ClaudeCostScope::FirstOfSession
+    ) {
+        usage.cost_usd = reported;
+    }
+    if matches!(
+        scope,
+        ClaudeCostScope::Session | ClaudeCostScope::FirstOfSession
+    ) {
+        usage.session_cost = reported
+            .zip(session_id)
+            .map(|(total_usd, session_id)| SessionCost {
+                session_id: session_id.to_string(),
+                total_usd,
+            });
+    }
+    (usage != RunUsage::default()).then_some(usage)
 }
 
 /// Antigravity CLI driver (`agy --output-format json --sandbox --settings <ro> --print=<prompt>`).
@@ -1327,6 +1402,7 @@ impl AgentDriver for MockDriver {
                 output_tokens: Some(30),
                 cache_read_tokens: None,
                 cost_usd: Some(UsdCost::from_usd(0.001)),
+                session_cost: None,
             }),
         })
     }
@@ -1377,6 +1453,9 @@ pub struct ParsedCliOutput {
 
 /// Reads `usage` / `total_cost_usd` from a CLI result document (Claude `result` shape; other
 /// CLIs only when they use the same keys). Returns `None` when nothing is reported.
+///
+/// The cost is passed on as printed. On a resumed Claude turn it can cover the whole session, which
+/// [`ClaudeDriver`] sorts out.
 #[must_use]
 pub fn usage_from_result(val: &Value) -> Option<RunUsage> {
     let usage = val.get("usage");
@@ -1391,6 +1470,7 @@ pub fn usage_from_result(val: &Value) -> Option<RunUsage> {
         output_tokens: tokens("output_tokens"),
         cache_read_tokens: tokens("cache_read_input_tokens"),
         cost_usd: cost,
+        session_cost: None,
     };
     (out != RunUsage::default()).then_some(out)
 }
@@ -1522,6 +1602,9 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
 ) -> String {
     let mut buf = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
+    // The result comes on the last line, which must survive when a long turn exceeds the cap.
+    let mut last = String::new();
+    let mut cut = false;
     let mut chunk = [0_u8; 4_096];
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
@@ -1531,9 +1614,11 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
         if remaining > 0 {
             buf.extend_from_slice(&chunk[..n.min(remaining)]);
         }
+        cut |= n > remaining;
         for &b in &chunk[..n] {
             if b == b'\n' {
-                let _ = lines.send(String::from_utf8_lossy(&pending).into_owned());
+                last = String::from_utf8_lossy(&pending).into_owned();
+                let _ = lines.send(last.clone());
                 pending.clear();
             } else if pending.len() < MAX_STREAM_LINE_BYTES {
                 pending.push(b);
@@ -1541,9 +1626,15 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
         }
     }
     if !pending.is_empty() {
-        let _ = lines.send(String::from_utf8_lossy(&pending).into_owned());
+        last = String::from_utf8_lossy(&pending).into_owned();
+        let _ = lines.send(last.clone());
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    let mut out = String::from_utf8_lossy(&buf).into_owned();
+    if cut {
+        out.push('\n');
+        out.push_str(&last);
+    }
+    out
 }
 
 /// Grace period between SIGTERM and SIGKILL when an operator cancels a turn.
@@ -1991,5 +2082,95 @@ mod allowlist_tests {
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git worktree list:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git merge:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git grep:*)"));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod claude_cost_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use bridge_core::{PermissionProfile, RunUsage, SessionCost, UsdCost};
+
+    use super::{AgentDriver as _, ClaudeDriver, DriverTurnRequest, MAX_CAPTURE_BYTES, TurnHooks};
+
+    /// Runs one turn against a fake `claude` that prints `init`, `filler` bytes and a result.
+    async fn turn(version: Option<&str>, resumed: bool, cost: &str, filler: usize) -> RunUsage {
+        let dir = std::env::temp_dir().join(format!("bridge-cost-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = version.map_or_else(String::new, |v| {
+            format!(r#"{{"type":"system","subtype":"init","claude_code_version":"{v}"}}"#)
+        });
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\necho '{init}'\nhead -c {filler} /dev/zero | tr '\\0' 'x'\necho\n\
+             echo '{{\"type\":\"result\",\"session_id\":\"s1\",\"result\":\"ok\",\
+             \"usage\":{{\"input_tokens\":7}},\"total_cost_usd\":{cost}}}'\n"
+        );
+        let binary = dir.join("claude");
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (lines, _seen) = tokio::sync::mpsc::unbounded_channel();
+        let req = DriverTurnRequest {
+            agent_id: "opus-mac".to_string(),
+            run_id: "drun-test".to_string(),
+            project_slug: "bridge".to_string(),
+            scope_key: "thread:abc".to_string(),
+            reply_channel: "thread:abc".to_string(),
+            cwd: dir.clone(),
+            permission_profile: PermissionProfile::ReadReviewReply,
+            allow_approval_gated_merge: false,
+            hub_url: "http://127.0.0.1:9".to_string(),
+            bridge_token: "t".to_string(),
+            session_id: "s1".to_string(),
+            resume_existing: resumed,
+            prompt: "hi".to_string(),
+            timeout_secs: 60,
+            model: None,
+            effort: None,
+            allowed_tools: Vec::new(),
+            extra_args: Vec::new(),
+            shared_cargo_target_dir: None,
+            hooks: TurnHooks {
+                stdout_lines: Some(lines),
+                ..TurnHooks::default()
+            },
+        };
+        let out = ClaudeDriver::new(Some(binary)).run_turn(req).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        out.usage.expect("usage")
+    }
+
+    #[tokio::test]
+    async fn a_resumed_turn_reports_a_session_total_only_when_the_cli_keeps_one() {
+        let usd = UsdCost::from_usd(0.25);
+        let total = SessionCost {
+            session_id: "s1".to_string(),
+            total_usd: usd,
+        };
+        for (version, resumed, own, session) in [
+            (Some("2.1.358"), true, None, Some(total.clone())),
+            (Some("2.1.277"), true, None, Some(total.clone())),
+            (Some("2.1.277"), false, Some(usd), Some(total)),
+            (Some("2.1.276"), true, Some(usd), None),
+            (None, false, Some(usd), None),
+            (None, true, None, None),
+        ] {
+            let usage = turn(version, resumed, "0.25", 0).await;
+            assert_eq!(usage.cost_usd, own, "{version:?} resumed={resumed}");
+            assert_eq!(usage.session_cost, session, "{version:?} resumed={resumed}");
+            assert_eq!(usage.input_tokens, Some(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zero_cost_is_not_reported() {
+        let usage = turn(Some("2.1.358"), false, "0", 0).await;
+        assert_eq!((usage.cost_usd, usage.session_cost), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_turn_longer_than_the_capture_limit_still_reports_its_cost() {
+        let usage = turn(Some("2.1.358"), false, "0.25", MAX_CAPTURE_BYTES).await;
+        assert_eq!(usage.cost_usd, Some(UsdCost::from_usd(0.25)));
     }
 }

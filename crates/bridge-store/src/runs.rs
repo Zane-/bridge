@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use bridge_core::{
     AgentActivity, AgentRunStats, BridgeError, BridgeResult, DispatchRun, DispatchRunFilter,
     DispatchRunState, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS, Message,
-    RunEvent, RunEventData, RunEventInput, RunUsage, SteerMode, SuccessRate, UsdCost, now_rfc3339,
-    parse_timestamp,
+    RunEvent, RunEventData, RunEventInput, RunUsage, SessionCost, SteerMode, SuccessRate, UsdCost,
+    now_rfc3339, parse_timestamp,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
@@ -86,6 +86,16 @@ pub(crate) fn append_events_tx(
         if truncated {
             continue;
         }
+        let (data, session_cost) = match data {
+            RunEventData::Usage(usage) => {
+                let (usage, session_cost) = split_turn_cost(conn, run_id, usage)?;
+                (RunEventData::Usage(usage), session_cost)
+            }
+            other => (other, None),
+        };
+        if let Some(total) = session_cost {
+            store_session_cost(conn, run_id, &total)?;
+        }
         let data = if next_seq + 1 >= MAX_RUN_EVENTS {
             truncated = true;
             RunEventData::State {
@@ -131,6 +141,59 @@ pub(crate) fn append_events_tx(
     Ok(stored)
 }
 
+/// Works out what one turn cost when the CLI reported its session's running total, and returns
+/// the total separately so the next turn can subtract it.
+///
+/// The figure is the difference from the previous run on the same route. When that run recorded no
+/// total (it failed, timed out, was lost, or predates totals) the difference could include spend
+/// that isn't this turn's, so the cost stays unknown (`None`) instead.
+fn split_turn_cost(
+    conn: &Connection,
+    run_id: &str,
+    mut usage: RunUsage,
+) -> BridgeResult<(RunUsage, Option<SessionCost>)> {
+    let Some(session) = usage.session_cost.take() else {
+        return Ok((usage, None));
+    };
+    if usage.cost_usd.is_none() {
+        let previous: Option<(Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT prev.cost_session_id, prev.session_cost_micros
+                 FROM dispatch_runs AS cur
+                 JOIN dispatch_runs AS prev
+                   ON prev.route_id = cur.route_id AND prev.rowid < cur.rowid
+                 WHERE cur.id = ?1
+                 ORDER BY prev.rowid DESC
+                 LIMIT 1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err("read previous session cost", &err))?;
+        let before = match previous {
+            Some((Some(id), Some(before))) if id == session.session_id => Some(before),
+            // Dispatched sessions belong to one route, so with no earlier run, or an earlier run
+            // on another session, this one began within this run (a retry resuming itself).
+            None | Some((Some(_), _)) => Some(0),
+            Some((None, _)) => None,
+        };
+        usage.cost_usd = before
+            .map(|before| session.total_usd.0.saturating_sub(before))
+            .filter(|spent| *spent > 0)
+            .map(UsdCost);
+    }
+    Ok((usage, Some(session)))
+}
+
+fn store_session_cost(conn: &Connection, run_id: &str, total: &SessionCost) -> BridgeResult<()> {
+    conn.execute(
+        "UPDATE dispatch_runs SET cost_session_id = ?1, session_cost_micros = ?2 WHERE id = ?3",
+        params![total.session_id, total.total_usd.0, run_id],
+    )
+    .map_err(|err| map_sqlite_err("store session cost", &err))?;
+    Ok(())
+}
+
 /// Applies an event's side effects to the run row. Returns `true` when the run moved to
 /// `running`.
 fn apply_event_effects(
@@ -157,7 +220,7 @@ fn apply_event_effects(
                  SET input_tokens = COALESCE(?1, input_tokens),
                      output_tokens = COALESCE(?2, output_tokens),
                      cache_read_tokens = COALESCE(?3, cache_read_tokens),
-                     cost_micros = COALESCE(?4, cost_micros)
+                     turn_cost_micros = COALESCE(?4, turn_cost_micros)
                  WHERE id = ?5",
                 params![
                     usage.input_tokens,
@@ -427,7 +490,7 @@ pub(crate) fn project_agent_activity(
 ) -> BridgeResult<Vec<AgentActivity>> {
     let mut stmt = conn
         .prepare(
-            "SELECT agent_id, state, cost_micros, error FROM dispatch_runs
+            "SELECT agent_id, state, turn_cost_micros, error FROM dispatch_runs
              WHERE project_slug = ?1 AND started_at >= ?2 AND started_at < ?3
                AND state NOT IN ('queued', 'retired')
              ORDER BY started_at, rowid",
@@ -475,7 +538,7 @@ pub(crate) fn agent_run_stats(
     let agent = require_non_empty("agent_id", agent_id)?.to_string();
     let mut stmt = conn
         .prepare(
-            "SELECT state, input_tokens, output_tokens, cost_micros, duration_ms
+            "SELECT state, input_tokens, output_tokens, turn_cost_micros, duration_ms
              FROM dispatch_runs
              WHERE LOWER(agent_id) = LOWER(?1) AND started_at >= ?2 AND state != 'retired'",
         )
@@ -512,7 +575,10 @@ pub(crate) fn agent_run_stats(
         }
         stats.input_tokens = stats.input_tokens.saturating_add(tokens_in.unwrap_or(0));
         stats.output_tokens = stats.output_tokens.saturating_add(tokens_out.unwrap_or(0));
-        cost = cost.saturating_add(micros.unwrap_or(0));
+        if let Some(micros) = micros {
+            cost = cost.saturating_add(micros);
+            stats.cost_reported_runs += 1;
+        }
         if let Some(d) = duration {
             durations.push(d);
         }

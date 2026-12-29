@@ -66,7 +66,17 @@ impl<'de> Deserialize<'de> for UsdCost {
     }
 }
 
-/// Cumulative token/cost usage for a run. `None` means the driver did not report that figure.
+/// Running cost total of a CLI session, for CLIs that report the session's spend rather than the
+/// turn's. The hub turns it into a per-turn figure by subtracting the previous turn's total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCost {
+    /// CLI session the total belongs to.
+    pub session_id: String,
+    /// Everything the session has cost so far, this turn included.
+    pub total_usd: UsdCost,
+}
+
+/// Token/cost usage of one run. `None` means the figure is not known.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunUsage {
     /// Input (prompt) tokens.
@@ -78,9 +88,12 @@ pub struct RunUsage {
     /// Prompt-cache read tokens.
     #[serde(default)]
     pub cache_read_tokens: Option<i64>,
-    /// Total cost in US dollars.
+    /// This run's own cost in US dollars (an API-equivalent estimate, not a bill).
     #[serde(default)]
     pub cost_usd: Option<UsdCost>,
+    /// Session running total, when that is what the CLI reports. Never stored on events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost: Option<SessionCost>,
 }
 
 /// How a steer note is delivered.
@@ -232,6 +245,10 @@ impl RunEventData {
                 output_tokens: usage.output_tokens.map(|n| n.max(0)),
                 cache_read_tokens: usage.cache_read_tokens.map(|n| n.max(0)),
                 cost_usd: usage.cost_usd.map(|c| UsdCost(c.0.max(0))),
+                session_cost: usage.session_cost.map(|s| SessionCost {
+                    session_id: bound(&s.session_id, MAX_ID_CHARS),
+                    total_usd: UsdCost(s.total_usd.0.max(0)),
+                }),
             }),
             Self::Steer {
                 author_id,
@@ -345,6 +362,9 @@ pub struct AgentRunStats {
     pub success_rate: Option<SuccessRate>,
     /// Summed cost of runs that reported one.
     pub cost_usd: UsdCost,
+    /// How many runs `cost_usd` covers; the others did not report a cost.
+    #[serde(default)]
+    pub cost_reported_runs: i64,
     /// Summed input tokens.
     pub input_tokens: i64,
     /// Summed output tokens.
@@ -659,6 +679,7 @@ mod tests {
                 output_tokens: Some(5),
                 cache_read_tokens: None,
                 cost_usd: Some(UsdCost::from_usd(0.0421)),
+                session_cost: None,
             }),
         };
         let v: serde_json::Value = serde_json::to_value(&ev).unwrap();

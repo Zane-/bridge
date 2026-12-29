@@ -98,6 +98,7 @@ impl AgyUsageAccumulator {
             output_tokens: Some(self.output_tokens),
             cache_read_tokens: (self.cache_read_tokens > 0).then_some(self.cache_read_tokens),
             cost_usd: None,
+            session_cost: None,
         })
     }
 }

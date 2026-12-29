@@ -22,11 +22,14 @@ use uuid::Uuid;
 use crate::config::AgentDispatchConfig;
 
 /// Explicit minimal built-in tools enabled under `claude --restricted --tools` in `ReadReviewReply`.
-pub const CLAUDE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob,Bash";
+///
+/// Subagents spawned via `Agent` strictly inherit `--restricted`, `--permission-mode dontAsk`,
+/// `--allowedTools`, `--disallowedTools`, and `--strict-mcp-config`.
+pub const CLAUDE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob,Bash,Agent,SendMessage,TaskStop";
 
 /// Explicit built-in tools enabled under `claude --restricted --tools` in `WorktreeEdit` (confined to worktree `cwd`).
 pub const CLAUDE_WORKTREE_EDIT_TOOLS: &str =
-    "Read,Grep,Glob,Write,Edit,MultiEdit,NotebookEdit,Bash";
+    "Read,Grep,Glob,Write,Edit,MultiEdit,NotebookEdit,Bash,Agent,SendMessage,TaskStop";
 
 /// Hard-denied secrets, merge, force-push, and live-service commands passed via `--disallowedTools`
 /// in `WorktreeEdit` mode.
@@ -96,7 +99,6 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "MultiEdit",
     "NotebookEdit",
     "WebFetch",
-    "Agent",
     "Bash(git diff:*)",
     "Bash(git diff *--output*)",
     "Bash(git log *--output*)",
@@ -1918,7 +1920,41 @@ mod allowlist_tests {
 
     use crate::config::{DEFAULT_CLAUDE_READ_REVIEW_TOOLS, DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS};
 
-    use super::{build_agy_read_only_settings_json, build_agy_worktree_edit_settings_json};
+    use super::{
+        CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
+        CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS, CLAUDE_WORKTREE_EDIT_TOOLS,
+        build_agy_read_only_settings_json, build_agy_worktree_edit_settings_json,
+    };
+
+    #[test]
+    fn subagents_enabled_for_claude_while_hard_denies_remain() {
+        for tool in ["Agent", "SendMessage", "TaskStop"] {
+            assert!(
+                CLAUDE_READ_ONLY_TOOLS.split(',').any(|t| t == tool),
+                "missing {tool} in CLAUDE_READ_ONLY_TOOLS"
+            );
+            assert!(
+                CLAUDE_WORKTREE_EDIT_TOOLS.split(',').any(|t| t == tool),
+                "missing {tool} in CLAUDE_WORKTREE_EDIT_TOOLS"
+            );
+            assert!(
+                DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&tool),
+                "missing {tool} in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+            );
+            assert!(
+                DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&tool),
+                "missing {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+            );
+        }
+        assert!(!CLAUDE_READ_ONLY_DISALLOWED_TOOLS.contains(&"Agent"));
+        assert!(!CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Agent"));
+        // Read-only writes and secret reads remain hard-denied (inherited by subagents).
+        assert!(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.contains(&"Write"));
+        assert!(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.contains(&"Edit"));
+        assert!(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.contains(&"Read(.env)"));
+        assert!(CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Read(.env)"));
+        assert!(CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Bash(gh pr merge:*)"));
+    }
 
     #[test]
     fn safe_git_inspection_and_merge_allowed_while_dangers_stay_denied() {

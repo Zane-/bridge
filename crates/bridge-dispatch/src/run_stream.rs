@@ -144,6 +144,30 @@ fn summarize_tool(tool: &str, input: &Value, cwd: Option<&Path>) -> (String, Vec
             let scope = str_field(input, "path").map(|d| rel_path(d, cwd));
             scope.map_or_else(|| format!("{tool} {p}"), |d| format!("{tool} {p} in {d}"))
         }),
+        "Agent" | "Task" => {
+            let kind = str_field(input, "subagent_type");
+            let desc = str_field(input, "description");
+            Some(match (kind, desc) {
+                (Some(k), Some(d)) => format!("Agent ({k}): {d}"),
+                (None, Some(d)) => format!("Agent: {d}"),
+                (Some(k), None) => format!("Agent ({k})"),
+                (None, None) => "Agent".to_string(),
+            })
+        }
+        "SendMessage" => {
+            let to = str_field(input, "to");
+            let label = str_field(input, "summary");
+            Some(match (to, label) {
+                (Some(t), Some(l)) => format!("SendMessage → {t}: {l}"),
+                (Some(t), None) => format!("SendMessage → {t}"),
+                (None, Some(l)) => format!("SendMessage: {l}"),
+                (None, None) => "SendMessage".to_string(),
+            })
+        }
+        "TaskStop" => Some(
+            str_field(input, "task_id")
+                .map_or_else(|| "TaskStop".to_string(), |id| format!("TaskStop {id}")),
+        ),
         _ if tool.starts_with("mcp__") => {
             let short = tool.rsplit("__").next().unwrap_or(tool);
             let target = [
@@ -240,5 +264,28 @@ mod tests {
 
         assert!(claude_stream_events("not json", None).is_empty());
         assert!(claude_stream_events(r#"{"type":"system","subtype":"init"}"#, None).is_empty());
+
+        let subagent = r#"{"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"t4","name":"Agent","input":{"subagent_type":"Explore","description":"Audit dispatch routing","prompt":"SECRET SUBAGENT PROMPT"}},
+            {"type":"tool_use","id":"t5","name":"SendMessage","input":{"to":"agent-1","summary":"Follow-up check","message":"SECRET MESSAGE BODY"}},
+            {"type":"tool_use","id":"t6","name":"TaskStop","input":{"task_id":"bg-42"}}
+        ]}}"#
+            .replace('\n', "");
+        let sub_ev = claude_stream_events(&subagent, None);
+        assert_eq!(sub_ev.len(), 3);
+        let RunEventData::ToolCall { summary, .. } = &sub_ev[0] else {
+            panic!("expected Agent tool call");
+        };
+        assert_eq!(summary, "Agent (Explore): Audit dispatch routing");
+        let RunEventData::ToolCall { summary, .. } = &sub_ev[1] else {
+            panic!("expected SendMessage tool call");
+        };
+        assert_eq!(summary, "SendMessage → agent-1: Follow-up check");
+        let RunEventData::ToolCall { summary, .. } = &sub_ev[2] else {
+            panic!("expected TaskStop tool call");
+        };
+        assert_eq!(summary, "TaskStop bg-42");
+        let sub_dbg = format!("{sub_ev:?}");
+        assert!(!sub_dbg.contains("SECRET"));
     }
 }

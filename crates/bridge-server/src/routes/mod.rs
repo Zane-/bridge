@@ -97,6 +97,17 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/items/{id}/diff", get(item_diff::get_item_diff))
         .route("/api/review-queue", get(items::get_review_queue))
+        .merge(message_thread_and_attachment_routes())
+        .merge(approval_and_dispatch_routes())
+        .merge(channels_search_and_notifications_routes())
+        // Budgeted portable handoff packets
+        .route("/api/handoff", get(handoff::get_handoff))
+        // Live Server-Sent Events stream
+        .route("/api/events", get(events::stream_events))
+}
+
+fn message_thread_and_attachment_routes() -> Router<AppState> {
+    Router::new()
         // Locks, messages, and forum threads
         .route(
             "/api/locks",
@@ -114,6 +125,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/messages/reads", get(board::list_message_reads))
         .route("/api/messages/{seq}/ack", post(board::ack_single_message))
         .route("/api/messages/{seq}/pin", patch(board::pin_message))
+        .route("/api/messages/{seq}/send-to", post(board::send_message_to))
         .route(
             "/api/typing",
             get(board::list_typing).post(board::set_typing),
@@ -142,12 +154,6 @@ pub fn api_router() -> Router<AppState> {
             "/api/threads/{id}/follow",
             post(approvals::set_thread_follow),
         )
-        .merge(approval_and_dispatch_routes())
-        .merge(channels_search_and_notifications_routes())
-        // Budgeted portable handoff packets
-        .route("/api/handoff", get(handoff::get_handoff))
-        // Live Server-Sent Events stream
-        .route("/api/events", get(events::stream_events))
 }
 
 fn channels_search_and_notifications_routes() -> Router<AppState> {

@@ -765,6 +765,18 @@ impl BridgeStore for SqliteStore {
         Ok(msg)
     }
 
+    async fn add_message_mentions(
+        &self,
+        seq: i64,
+        targets: Vec<String>,
+    ) -> BridgeResult<(Message, Vec<String>)> {
+        let (msg, resolved) = self
+            .with_conn(move |conn| messages::add_message_mentions(conn, seq, &targets))
+            .await?;
+        self.emit(HubEvent::MessageUpdated(msg.clone()));
+        Ok((msg, resolved))
+    }
+
     async fn ack_messages(&self, reader_id: &str, seqs: &[i64]) -> BridgeResult<Vec<Message>> {
         let reader = reader_id.to_string();
         let seqs_owned = seqs.to_vec();

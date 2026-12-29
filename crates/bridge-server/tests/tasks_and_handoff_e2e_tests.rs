@@ -664,3 +664,104 @@ async fn mcp_attachment_read_stages_to_worktree_edit_workspace() -> Result<()> {
     let _ = std::fs::remove_dir_all(&wt_dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn send_message_to_adds_mentions_posts_wakeup_and_excludes_from_search() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, zane_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+
+    // Register neon-mac with display name "Neon" so alias resolution works ("neon" -> "neon-mac").
+    server
+        .post_json(
+            "/api/agents",
+            Some(&neon_tok),
+            json!({ "agent_id": "neon-mac", "display_name": "Neon", "model": "gemini-neon" }),
+        )
+        .await?;
+
+    // Post a message with no mentions (the exact "forgot @neon" scenario).
+    let posted_resp = server
+        .post_json(
+            "/api/messages",
+            Some(&zane_tok),
+            json!({
+                "project_slug": "bridge",
+                "channel": "general",
+                "body": "Can you check the architecture question?",
+            }),
+        )
+        .await?;
+    assert_eq!(posted_resp.status(), StatusCode::CREATED);
+    let posted: Value = posted_resp.json().await?;
+    let orig_seq = posted["seq"].as_i64().unwrap();
+    assert_eq!(posted["mentions"], json!([]));
+
+    // Spoofing reserved sendto: external_ref via POST /api/messages is rejected.
+    let spoof_status = server
+        .client
+        .post(server.url("/api/messages"))
+        .bearer_auth(&zane_tok)
+        .json(&json!({
+            "project_slug": "bridge",
+            "channel": "general",
+            "body": "spoof",
+            "external_ref": "sendto:1:fake",
+        }))
+        .send()
+        .await?
+        .status();
+    assert_eq!(spoof_status, StatusCode::BAD_REQUEST);
+
+    // Send original message to ["neon", "opus-mac"] after the fact.
+    let sent_resp = server
+        .post_json(
+            &format!("/api/messages/{orig_seq}/send-to"),
+            Some(&zane_tok),
+            json!({ "targets": ["@neon", "opus-mac"] }),
+        )
+        .await?;
+    assert_eq!(sent_resp.status(), StatusCode::OK);
+    let sent: Value = sent_resp.json().await?;
+    assert_eq!(sent["targets"], json!(["neon-mac", "opus-mac"]));
+    assert_eq!(sent["message"]["seq"], orig_seq);
+    assert_eq!(sent["message"]["mentions"], json!(["neon-mac", "opus-mac"]));
+    let wakeup_seq = sent["wakeup_seq"].as_i64().unwrap();
+    assert!(wakeup_seq > orig_seq);
+
+    // Verify the durable wakeup row exists with reserved sendto: prefix and carries original text.
+    let msgs = server
+        .get_json(
+            "/api/messages?project=bridge&channel=general",
+            Some(&zane_tok),
+        )
+        .await?;
+    let wakeup_row = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["seq"].as_i64() == Some(wakeup_seq))
+        .expect("wakeup row");
+    assert!(
+        wakeup_row["external_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("sendto:")
+    );
+    assert_eq!(wakeup_row["mentions"], json!(["neon-mac", "opus-mac"]));
+    assert!(
+        wakeup_row["body"]
+            .as_str()
+            .unwrap()
+            .contains("Can you check the architecture question?")
+    );
+
+    // Chat search must return only the original message, never the synthetic sendto: wakeup row.
+    let search = server
+        .get_json("/api/search?project=bridge&q=architecture", Some(&zane_tok))
+        .await?;
+    let hits = search["hits"].as_array().expect("search hits");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["seq"].as_i64(), Some(orig_seq));
+    Ok(())
+}

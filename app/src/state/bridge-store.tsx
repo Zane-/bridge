@@ -17,6 +17,7 @@ import {
 } from '@/data/releases';
 import { ApiError, type BridgeApiClient, createBridgeApi } from '@/lib/api';
 import type { BridgeLinkTarget } from '@/lib/bridge-links';
+import { isHiddenSendToMessage } from '@/lib/format';
 import {
   clearStoredCredentials,
   getDefaultServerUrl,
@@ -82,6 +83,7 @@ import type {
   ReviewVerdict,
   RunDetailResponse,
   RunEvent,
+  SendMessageToResponse,
   SessionRoute,
   SteerMode,
   TestPushReport,
@@ -175,6 +177,7 @@ interface BridgeStoreValue {
   refreshAll: (projectOverride?: string) => Promise<void>;
   postMessage: (channel: string, body: string, mirrorToDiscord?: boolean) => Promise<Message>;
   pinMessage: (seq: number, pinned: boolean) => Promise<Message>;
+  sendMessageTo: (seq: number, targets: string[]) => Promise<SendMessageToResponse>;
   ackMessages: (seqs: number[]) => Promise<void>;
   setTyping: (channel: string, typing: boolean, status?: string, ttlSecs?: number) => void;
   uploadAttachment: (payload: {
@@ -413,6 +416,7 @@ interface BridgeMediaValue {
     note?: string,
   ) => Promise<ApprovalRequest>;
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
+  sendMessageTo: (seq: number, targets: string[]) => Promise<SendMessageToResponse>;
 }
 
 interface BridgeTypingValue {
@@ -576,6 +580,16 @@ function sameReads(
   return true;
 }
 
+function sameStringList(a?: string[], b?: string[]): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i += 1) {
+    if (la[i] !== lb[i]) return false;
+  }
+  return true;
+}
+
 function sameMessage(a: Message, b: Message): boolean {
   return (
     a.seq === b.seq &&
@@ -585,6 +599,7 @@ function sameMessage(a: Message, b: Message): boolean {
     (a.author_display ?? null) === (b.author_display ?? null) &&
     (a.author_role ?? null) === (b.author_role ?? null) &&
     a.body === b.body &&
+    sameStringList(a.mentions, b.mentions) &&
     Boolean(a.pinned) === Boolean(b.pinned) &&
     sameReads(a.reads, b.reads) &&
     a.source === b.source &&
@@ -666,10 +681,13 @@ function mergeSingleMessage(prev: Message | undefined, incoming: Message): Messa
 }
 
 function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
-  if (incoming.length === 0) return existing;
+  const visibleIncoming = incoming.filter((m) => !isHiddenSendToMessage(m));
+  if (visibleIncoming.length === 0) return existing;
   const bySeq = new Map<number, Message>();
-  for (const m of existing) bySeq.set(m.seq, m);
-  for (const m of incoming) {
+  for (const m of existing) {
+    if (!isHiddenSendToMessage(m)) bySeq.set(m.seq, m);
+  }
+  for (const m of visibleIncoming) {
     bySeq.set(m.seq, mergeSingleMessage(bySeq.get(m.seq), m));
   }
   const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
@@ -682,11 +700,14 @@ function reconcileBootstrapMessages(
   preserveOlderForProject: string | null,
 ): Message[] {
   const existingBySeq = new Map<number, Message>();
-  for (const m of existing) existingBySeq.set(m.seq, m);
+  for (const m of existing) {
+    if (!isHiddenSendToMessage(m)) existingBySeq.set(m.seq, m);
+  }
 
   const bySeq = new Map<number, Message>();
   let minIncomingSeq = Number.POSITIVE_INFINITY;
   for (const m of incoming) {
+    if (isHiddenSendToMessage(m)) continue;
     if (m.seq < minIncomingSeq) minIncomingSeq = m.seq;
     bySeq.set(m.seq, mergeSingleMessage(existingBySeq.get(m.seq), m));
   }
@@ -1231,6 +1252,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'message_posted': {
           const msg = event.data;
           if (!msg) return;
+          if (msg.seq > latestSeqRef.current) {
+            latestSeqRef.current = msg.seq;
+            setLatestSeq(msg.seq);
+          }
+          // Synthetic "Send To..." wakeups wake agents on the hub without cluttering human chat.
+          if (isHiddenSendToMessage(msg)) {
+            return;
+          }
           setMessages((prev) => mergeMessages(prev, [msg]));
           setTypingIndicators((prev) => {
             if (prev.length === 0) return prev;
@@ -1245,10 +1274,6 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             );
             return next.length === prev.length ? prev : next;
           });
-          if (msg.seq > latestSeqRef.current) {
-            latestSeqRef.current = msg.seq;
-            setLatestSeq(msg.seq);
-          }
 
           const sameProject =
             !activeProjectRef.current || msg.project_slug === activeProjectRef.current;
@@ -1902,6 +1927,27 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       return updated;
     },
     [api, applyHubEvent, showToast],
+  );
+
+  const sendMessageTo = useCallback(
+    async (seq: number, targets: string[]) => {
+      const res = await api.sendMessageTo(seq, targets);
+      applyHubEvent({ type: 'message_updated', data: res.message });
+      if (Platform.OS === 'ios') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
+      const labels = res.targets.map((handle) => {
+        if (handle.toLowerCase() === 'all') return 'everyone';
+        const match = agents.find((a) => a.agent_id.toLowerCase() === handle.toLowerCase());
+        return match?.display_name || `@${handle}`;
+      });
+      showToast(
+        labels.length > 0 ? `Sent to ${labels.join(', ')}` : 'Sent to agents',
+        'success',
+      );
+      return res;
+    },
+    [agents, api, applyHubEvent, showToast],
   );
 
   const ackMessages = useCallback(
@@ -3093,6 +3139,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAll,
       postMessage,
       pinMessage,
+      sendMessageTo,
       ackMessages,
       setTyping,
       uploadAttachment,
@@ -3224,6 +3271,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       refreshAll,
       postMessage,
       pinMessage,
+      sendMessageTo,
       ackMessages,
       setTyping,
       uploadAttachment,
@@ -3396,6 +3444,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       resolveBridgeTarget,
       decideApproval: decideApprovalAction,
       cancelApproval: cancelApprovalAction,
+      sendMessageTo,
     }),
     [
       agentProfilesById,
@@ -3406,6 +3455,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       humanMembersById,
       openFileAttachment,
       resolveBridgeTarget,
+      sendMessageTo,
       serverUrl,
       setActiveChannel,
       showToast,

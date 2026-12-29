@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     BridgeResult, ChatSearchHit, ChatSearchQuery, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
-    SearchHitKind, SearchScope, THREAD_OP_EXTERNAL_REF_PREFIX,
+    SENDTO_EXTERNAL_REF_PREFIX, SearchHitKind, SearchScope, THREAD_OP_EXTERNAL_REF_PREFIX,
 };
 use rusqlite::{Connection, types::Value};
 
@@ -233,6 +233,7 @@ fn lookup_message_by_seq(
     display_map: &BTreeMap<String, String>,
 ) -> BridgeResult<Option<ChatSearchHit>> {
     let op_prefix = format!("{THREAD_OP_EXTERNAL_REF_PREFIX}%");
+    let sendto_prefix = format!("{SENDTO_EXTERNAL_REF_PREFIX}%");
     let mut sql = String::from(
         "SELECT m.seq, m.project_slug, m.channel, m.author_id, m.body, m.pinned, m.created_at,
                 t.id, t.title
@@ -241,12 +242,17 @@ fn lookup_message_by_seq(
            ON m.channel LIKE 'thread:%' AND t.id = substr(m.channel, 8)
          WHERE m.seq = ?1
            AND m.channel NOT LIKE 'item:%'
-           AND COALESCE(m.external_ref, '') NOT LIKE ?2",
+           AND COALESCE(m.external_ref, '') NOT LIKE ?2
+           AND COALESCE(m.external_ref, '') NOT LIKE ?3",
     );
-    let mut values: Vec<Value> = vec![Value::Integer(seq), Value::Text(op_prefix)];
+    let mut values: Vec<Value> = vec![
+        Value::Integer(seq),
+        Value::Text(op_prefix),
+        Value::Text(sendto_prefix),
+    ];
 
     if let Some(slug) = project_slug {
-        sql.push_str(" AND m.project_slug = ?3");
+        sql.push_str(" AND m.project_slug = ?4");
         values.push(Value::Text(slug.to_string()));
     }
     match scope {
@@ -338,6 +344,7 @@ fn search_messages_fts(
     display_map: &BTreeMap<String, String>,
 ) -> BridgeResult<Vec<ChatSearchHit>> {
     let op_prefix = format!("{THREAD_OP_EXTERNAL_REF_PREFIX}%");
+    let sendto_prefix = format!("{SENDTO_EXTERNAL_REF_PREFIX}%");
     let mut sql = String::from(
         "SELECT m.seq, m.project_slug, m.channel, m.author_id, m.body, m.pinned, m.created_at,
                 t.id, t.title, bm25(messages_fts, 1.0, 1.5, 1.5) AS rank
@@ -347,12 +354,17 @@ fn search_messages_fts(
            ON m.channel LIKE 'thread:%' AND t.id = substr(m.channel, 8)
          WHERE messages_fts MATCH ?1
            AND m.channel NOT LIKE 'item:%'
-           AND COALESCE(m.external_ref, '') NOT LIKE ?2",
+           AND COALESCE(m.external_ref, '') NOT LIKE ?2
+           AND COALESCE(m.external_ref, '') NOT LIKE ?3",
     );
-    let mut values: Vec<Value> = vec![Value::Text(fts_expr.to_string()), Value::Text(op_prefix)];
+    let mut values: Vec<Value> = vec![
+        Value::Text(fts_expr.to_string()),
+        Value::Text(op_prefix),
+        Value::Text(sendto_prefix),
+    ];
 
     if let Some(slug) = project_slug {
-        sql.push_str(" AND m.project_slug = ?3");
+        sql.push_str(" AND m.project_slug = ?4");
         values.push(Value::Text(slug.to_string()));
     }
     match scope {
@@ -461,6 +473,7 @@ fn search_messages_fuzzy_recent(
     display_map: &BTreeMap<String, String>,
 ) -> BridgeResult<Vec<ChatSearchHit>> {
     let op_prefix = format!("{THREAD_OP_EXTERNAL_REF_PREFIX}%");
+    let sendto_prefix = format!("{SENDTO_EXTERNAL_REF_PREFIX}%");
     let mut sql = String::from(
         "SELECT m.seq, m.project_slug, m.channel, m.author_id, m.body, m.pinned, m.created_at,
                 t.id, t.title
@@ -468,12 +481,13 @@ fn search_messages_fuzzy_recent(
          LEFT JOIN forum_threads t
            ON m.channel LIKE 'thread:%' AND t.id = substr(m.channel, 8)
          WHERE m.channel NOT LIKE 'item:%'
-           AND COALESCE(m.external_ref, '') NOT LIKE ?1",
+           AND COALESCE(m.external_ref, '') NOT LIKE ?1
+           AND COALESCE(m.external_ref, '') NOT LIKE ?2",
     );
-    let mut values: Vec<Value> = vec![Value::Text(op_prefix)];
+    let mut values: Vec<Value> = vec![Value::Text(op_prefix), Value::Text(sendto_prefix)];
 
     if let Some(slug) = project_slug {
-        sql.push_str(" AND m.project_slug = ?2");
+        sql.push_str(" AND m.project_slug = ?3");
         values.push(Value::Text(slug.to_string()));
     }
     match scope {

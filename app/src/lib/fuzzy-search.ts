@@ -440,7 +440,12 @@ export function fuzzySearchWorkspaceLocal({
   for (const m of messages) {
     if (projectSlug && m.project_slug !== projectSlug) continue;
     if (!m.channel || m.channel.startsWith('item:')) continue;
-    if (m.external_ref && m.external_ref.startsWith('thread_op:')) continue;
+    if (
+      m.external_ref &&
+      (m.external_ref.startsWith('thread_op:') || m.external_ref.startsWith('sendto:'))
+    ) {
+      continue;
+    }
     const isThreadReply = m.channel.startsWith('thread:');
     if (scope === 'channels' && isThreadReply) continue;
     if (scope === 'threads' && !isThreadReply) continue;

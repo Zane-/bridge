@@ -20,7 +20,9 @@ type Source = (String, Option<i64>, String, String, String);
 
 const MESSAGE_SOURCES: &str = "
     SELECT channel, seq, author_id, created_at, body FROM messages
-    WHERE project_slug = ?1 AND body LIKE '%/api/attachments/%'
+    WHERE project_slug = ?1
+      AND body LIKE '%/api/attachments/%'
+      AND COALESCE(external_ref, '') NOT LIKE 'sendto:%'
     ORDER BY seq";
 
 const THREAD_SOURCES: &str = "

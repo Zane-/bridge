@@ -332,6 +332,12 @@ export interface ProjectFile {
   refs: FileRef[];
 }
 
+export interface SendMessageToResponse {
+  message: Message;
+  targets: string[];
+  wakeup_seq: number;
+}
+
 export interface AttachmentStorageUsage {
   used_bytes: number;
   limit_bytes: number;

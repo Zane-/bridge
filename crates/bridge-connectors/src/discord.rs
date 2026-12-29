@@ -10,7 +10,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use bridge_core::{BridgeError, BridgeResult, BridgeStore, HubEvent, MessageSource};
+use bridge_core::{
+    BridgeError, BridgeResult, BridgeStore, HubEvent, MessageSource, SENDTO_EXTERNAL_REF_PREFIX,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
@@ -189,7 +191,12 @@ impl DiscordBridge {
     pub async fn handle_hub_event(&self, event: &HubEvent) -> BridgeResult<Option<String>> {
         match event {
             HubEvent::MessagePosted(msg) => {
-                if msg.source == MessageSource::Discord {
+                if msg.source == MessageSource::Discord
+                    || msg
+                        .external_ref
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(SENDTO_EXTERNAL_REF_PREFIX))
+                {
                     return Ok(None);
                 }
                 let Some(target) = self

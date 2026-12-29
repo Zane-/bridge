@@ -106,6 +106,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/messages/reads", MemberProjects(Viewer)),
     (Method::POST, "/api/messages/{seq}/ack", Project(Message, Viewer)),
     (Method::PATCH, "/api/messages/{seq}/pin", Project(Message, Contributor)),
+    (Method::POST, "/api/messages/{seq}/send-to", Project(Message, Contributor)),
     (Method::GET, "/api/typing", MemberProjects(Viewer)),
     (Method::POST, "/api/typing", Project(Named, Contributor)),
     (Method::GET, "/api/channels", Project(Named, Viewer)),

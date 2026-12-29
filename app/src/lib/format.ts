@@ -120,6 +120,50 @@ export function formatBytes(bytes: number): string {
   return `${Number.isInteger(gb) ? gb : gb.toFixed(gb < 10 ? 2 : 1)} GB`;
 }
 
+/**
+ * Returns true for synthetic after-the-fact "Send To..." wakeup messages (`external_ref: "sendto:..."`),
+ * which wake target agents via the hub without cluttering human chat timelines.
+ */
+export function isHiddenSendToMessage(msg?: { external_ref?: string | null } | null): boolean {
+  return Boolean(msg?.external_ref && msg.external_ref.startsWith('sendto:'));
+}
+
+/**
+ * Extracts mentions recorded on a message that were not already written inline as `@...` in its body
+ * (e.g. agents added after the fact via the "Send to..." overflow action).
+ */
+export function getAfterTheFactMentions(
+  body: string,
+  mentions: string[] | undefined,
+  agentsById: Map<string, { agent_id: string; display_name?: string | null }>,
+): string[] {
+  if (!mentions || mentions.length === 0) return [];
+  const stripped = body.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]+`/g, ' ');
+  const inlineTokens = new Set<string>();
+  const re = /(?:^|[^\w@])@([a-z0-9._-]+)/gi;
+  let match: RegExpExecArray | null = re.exec(stripped);
+  while (match) {
+    if (match[1]) inlineTokens.add(match[1].toLowerCase());
+    match = re.exec(stripped);
+  }
+
+  return mentions.filter((raw) => {
+    const lower = raw.trim().replace(/^@+/, '').toLowerCase();
+    if (!lower) return false;
+    if (inlineTokens.has(lower)) return false;
+    const prefix = lower.split(/[-_]/)[0];
+    if (prefix && inlineTokens.has(prefix)) return false;
+    const agent = agentsById.get(lower);
+    const display = agent?.display_name?.trim().toLowerCase();
+    if (display) {
+      if (inlineTokens.has(display)) return false;
+      const firstWord = display.split(/\s+/)[0];
+      if (firstWord && inlineTokens.has(firstWord)) return false;
+    }
+    return true;
+  });
+}
+
 export function sanitizeAttachmentOrHttpUrl(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();

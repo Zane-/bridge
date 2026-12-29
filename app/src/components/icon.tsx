@@ -60,6 +60,7 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   pause: '⏸',
   bug: '◈',
   layers: '⧉',
+  paperplane: '➤',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

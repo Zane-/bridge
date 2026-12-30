@@ -1,7 +1,8 @@
 # Voice calls: hub protocol
 
 The contract between the hub, the voice worker and the app. Plan: forum thread
-`ec57b562`. Each section says which task builds it. **1a** and **1c** are implemented, and part of **2a**.
+`ec57b562`. Each section says which task builds it. **1a**, **1b** and **1c** are implemented, and
+part of **2a**.
 
 ## Parts
 
@@ -47,12 +48,21 @@ The worker transcribes `user:*` tracks and no others.
   "ended_at": null, "ended_by": null,
   "participants": [
     { "handle": "zane", "kind": "human", "joined_at": "…", "left_at": null }
-  ]
+  ],
+  "health": { "worker": "ok", "stt": "ok", "tts": "ok" }
 }
 ```
 
 A project has at most one active call. The call ends when a participant ends it, or when the last
 person leaves.
+
+`health` (1b) is on running calls only, and each value is `ok` or `down`:
+
+- `worker` is `down` while no worker events stream is open, and then so are `stt` and `tts`.
+- `stt` and `tts` are what the worker last reported for this call, and `ok` before any report. The
+  hub forgets reports when the last stream closes, so the worker reports again when it reconnects.
+
+It isn't stored. A change arrives as `call_updated`.
 
 ## App routes (1a)
 
@@ -109,9 +119,10 @@ hub token opens them.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/voice/worker/events` | Server-sent events. First `snapshot` `{ "calls": [ … ] }` of active calls, then `call_updated` `{ call }`. |
+| `GET /api/voice/worker/events` | Server-sent events. First `snapshot` `{ "calls": [ … ] }` of active calls, then `call_updated` `{ call }`, `speak` and `stop_speech`. |
 | `POST /api/voice/worker/calls/{id}/token` `{identity}` | `{ url, identity, token, expires_at }` for `worker`, or for an `agent:<id>` in the call. |
 | `POST /api/voice/worker/calls/{id}/participants/{handle}/left` | The person's connection dropped. |
+| `POST /api/voice/worker/calls/{id}/status` `{ "stt": "ok", "tts": "down" }` | (1b) Whether the speech vendors work for this call. `204`, or `409` once the call has ended. |
 
 On reconnect the worker replaces its state with the new `snapshot`.
 
@@ -154,13 +165,18 @@ A caption replaces the earlier one with the same `kind`, `speaker` and `utteranc
 `null` until the line is saved. Captions are not replayed after a reconnect, so fetch the
 transcript after the last `seq` seen.
 
-## Speech and interruption (1c; `stop_speech` in 2b)
+## Speech and interruption (1c; `stop_speech` 1b)
 
 Hub to worker, on the events stream:
 
 - `speak` `{ speech_id, call_id, project_slug, agent_id, text }`. `text` is already masked.
   Synthesize only now, and stream it. It is sent once, and not again after a reconnect.
-- `stop_speech` `{ speech_id }` (2b, not built).
+- `stop_speech` `{ speech_id }`. Stop saying it, or don't start, and report it as `interrupted`.
+  Sent once, when its agent is taken out of the call before the speech is settled. A call that ends
+  sends no `stop_speech`: the worker stops everything in it.
+
+Captions don't go to the worker, so a talkative call can't push a `speak` or `stop_speech` off its
+stream.
 
 Worker to hub: `POST /api/voice/worker/calls/{id}/speech/{speech_id}` answers `204`.
 
@@ -170,8 +186,9 @@ Worker to hub: `POST /api/voice/worker/calls/{id}/speech/{speech_id}` answers `2
 
 `played_chars` counts the Unicode scalar values of `text` that were **played**, not merely
 generated. It is required for `interrupted`, including when the worker stopped speech on its own
-because a person talked over it. The hub stores the line cut there and marks it interrupted. A
-`failed` speech is stored the same way if any of it was played, and dropped if none was. The first
+because a person talked over it. The hub refuses one longer than `text` with `400`. It stores the
+line cut there and marks it interrupted. A `failed` speech is stored the same way. An `interrupted`
+or `failed` speech of which nothing was played isn't stored. The first
 `finished`, `interrupted` or `failed` report settles a speech; later ones change nothing. Telling
 the agent it was cut off is 2a.
 

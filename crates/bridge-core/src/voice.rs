@@ -93,13 +93,47 @@ pub struct SpeechReport {
     pub played_chars: Option<usize>,
 }
 
-/// A live change to a call that is too frequent or too narrow for [`crate::HubEvent`].
-#[derive(Debug, Clone)]
-pub enum VoiceEvent {
-    /// Words said in a call: sent to the app.
-    Caption(CallLine),
-    /// An agent's reply to speak: sent to the voice worker.
+/// What the hub tells the voice worker to do with an agent's speech. Each is sent once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeechCommand {
+    /// Say this.
     Speak(Speech),
+    /// Stop saying it, or do not start.
+    Stop {
+        /// Speech ID.
+        speech_id: String,
+    },
+}
+
+/// Whether something a call depends on is working.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceHealth {
+    /// Working, or nothing has said otherwise.
+    #[default]
+    Ok,
+    /// Not working.
+    Down,
+}
+
+/// What the voice worker says of its speech vendors in one call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorStatus {
+    /// Speech to text.
+    pub stt: ServiceHealth,
+    /// Text to speech.
+    pub tts: ServiceHealth,
+}
+
+/// What is working in a running call. All of it is down while no worker is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallHealth {
+    /// The voice worker's connection to the hub.
+    pub worker: ServiceHealth,
+    /// Speech to text.
+    pub stt: ServiceHealth,
+    /// Text to speech.
+    pub tts: ServiceHealth,
 }
 
 /// Who a call participant is.
@@ -155,6 +189,9 @@ pub struct Call {
     pub ended_by: Option<String>,
     /// Everyone who has been in the call.
     pub participants: Vec<CallParticipant>,
+    /// What is working, while the call is running. It is not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<CallHealth>,
 }
 
 impl Call {

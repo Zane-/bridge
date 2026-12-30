@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bridge_core::{
@@ -23,13 +23,13 @@ use bridge_core::{
     ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
     RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
     ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, Speech, SpeechReport, SteerMode,
-    StoredAttachment, StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
-    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    UpsertUserProfile, UserProfile, VoiceEvent, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
-    WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc,
-    rfc3339_after_secs_from,
+    RunEventInput, SessionRoute, SessionState, SetTyping, Speech, SpeechCommand, SpeechReport,
+    SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState,
+    ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace,
+    UpdateFinding, UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread,
+    UpsertProject, UpsertUserProfile, UserProfile, VendorStatus, WorkItem, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
+    now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::messages::Mentions;
+use crate::voice_health::VoiceHealth;
 use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
@@ -94,11 +95,25 @@ fn prune_expired_waiters(map: &mut BTreeMap<String, ActiveWaiter>) {
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     events: broadcast::Sender<HubEvent>,
-    voice: broadcast::Sender<VoiceEvent>,
+    captions: broadcast::Sender<CallLine>,
+    speech: broadcast::Sender<SpeechCommand>,
+    voice_health: Arc<Mutex<VoiceHealth>>,
     typing: Arc<Mutex<BTreeMap<TypingKey, TypingIndicator>>>,
     waiters: Arc<Mutex<BTreeMap<String, ActiveWaiter>>>,
     attachment_dir: Option<PathBuf>,
     max_attachment_storage_bytes: Arc<AtomicU64>,
+}
+
+/// One open worker events stream, counted until it is dropped.
+struct WorkerStream(SqliteStore);
+
+impl Drop for WorkerStream {
+    fn drop(&mut self) {
+        let changed = self.0.voice_health().worker_closed();
+        if changed {
+            self.0.publish_call_health();
+        }
+    }
 }
 
 impl fmt::Debug for SqliteStore {
@@ -217,11 +232,14 @@ impl SqliteStore {
     fn from_connection(conn: Connection, attachment_dir: Option<PathBuf>) -> BridgeResult<Self> {
         schema::init_schema(&conn)?;
         let (events, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let (voice, _voice_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (captions, _captions_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (speech, _speech_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             events,
-            voice,
+            captions,
+            speech,
+            voice_health: Arc::new(Mutex::new(VoiceHealth::default())),
             typing: Arc::new(Mutex::new(BTreeMap::new())),
             waiters: Arc::new(Mutex::new(BTreeMap::new())),
             attachment_dir,
@@ -274,6 +292,44 @@ impl SqliteStore {
     fn emit(&self, event: HubEvent) {
         debug!(event = event.event_name(), "broadcasting hub event");
         let _ = self.events.send(event);
+    }
+
+    fn voice_health(&self) -> MutexGuard<'_, VoiceHealth> {
+        // Nothing is left half-written by a panic, so a poisoned lock is still good.
+        self.voice_health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A call with what is working in it filled in.
+    fn with_health(&self, mut call: Call) -> Call {
+        self.voice_health().annotate(&mut call);
+        call
+    }
+
+    /// Sends every running call again, after what they all show has changed.
+    fn publish_call_health(&self) {
+        // No runtime means the hub is going away, and nobody is left to tell.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let store = self.clone();
+        runtime.spawn(async move {
+            let this = store.clone();
+            // The connection stays held while sending, and each call is read as it is now, so a
+            // later change is never overtaken by an earlier one.
+            let sent = store
+                .with_conn(move |conn| {
+                    for call in calls::list_calls(conn, None, true, u32::MAX)? {
+                        this.emit(HubEvent::CallUpdated(this.with_health(call)));
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = sent {
+                warn!(%error, "could not send the health of running calls");
+            }
+        });
     }
 
     /// Broadcasts stored run events as SSE `run_event`s scoped to the run's project/scope.
@@ -330,6 +386,7 @@ impl BridgeStore for SqliteStore {
         let (call, new) = self
             .with_conn(move |conn| calls::start_call(conn, &slug, &title, &by))
             .await?;
+        let call = self.with_health(call);
         if new {
             self.emit(HubEvent::CallUpdated(call.clone()));
         }
@@ -338,7 +395,10 @@ impl BridgeStore for SqliteStore {
 
     async fn get_call(&self, id: &str) -> BridgeResult<Option<Call>> {
         let id = id.to_string();
-        self.with_conn(move |conn| calls::get_call(conn, &id)).await
+        let call = self
+            .with_conn(move |conn| calls::get_call(conn, &id))
+            .await?;
+        Ok(call.map(|call| self.with_health(call)))
     }
 
     async fn list_calls(
@@ -348,8 +408,13 @@ impl BridgeStore for SqliteStore {
         limit: u32,
     ) -> BridgeResult<Vec<Call>> {
         let slug = project_slug.map(str::to_string);
-        self.with_conn(move |conn| calls::list_calls(conn, slug.as_deref(), active_only, limit))
-            .await
+        let calls = self
+            .with_conn(move |conn| calls::list_calls(conn, slug.as_deref(), active_only, limit))
+            .await?;
+        Ok(calls
+            .into_iter()
+            .map(|call| self.with_health(call))
+            .collect())
     }
 
     async fn join_call(&self, id: &str, handle: &str, kind: ParticipantKind) -> BridgeResult<Call> {
@@ -357,6 +422,7 @@ impl BridgeStore for SqliteStore {
         let call = self
             .with_conn(move |conn| calls::join_call(conn, &id, &handle, kind))
             .await?;
+        let call = self.with_health(call);
         self.emit(HubEvent::CallUpdated(call.clone()));
         Ok(call)
     }
@@ -368,9 +434,21 @@ impl BridgeStore for SqliteStore {
         kind: ParticipantKind,
     ) -> BridgeResult<Call> {
         let (id, handle) = (id.to_string(), handle.to_string());
+        let speech = self.speech.clone();
         let (call, changed) = self
-            .with_conn(move |conn| calls::leave_call(conn, &id, &handle, kind))
+            .with_conn(move |conn| {
+                let (call, changed) = calls::leave_call(conn, &id, &handle, kind)?;
+                // Sent while the connection is held, so a stop never overtakes its `speak`.
+                if changed
+                    && kind == ParticipantKind::Agent
+                    && let Err(error) = transcript::stop_speeches(conn, &speech, &call.id, &handle)
+                {
+                    warn!(%error, "could not stop an agent's speech");
+                }
+                Ok((call, changed))
+            })
             .await?;
+        let call = self.with_health(call);
         if changed {
             self.emit(HubEvent::CallUpdated(call.clone()));
         }
@@ -382,6 +460,7 @@ impl BridgeStore for SqliteStore {
         let (call, changed) = self
             .with_conn(move |conn| calls::end_call(conn, &id, &by))
             .await?;
+        let call = self.with_health(call);
         if changed {
             self.emit(HubEvent::CallUpdated(call.clone()));
         }
@@ -393,8 +472,8 @@ impl BridgeStore for SqliteStore {
         call_id: &str,
         heard: HeardLine,
     ) -> BridgeResult<Option<CallLine>> {
-        let (id, voice) = (call_id.to_string(), self.voice.clone());
-        self.with_conn(move |conn| transcript::heard_line(conn, &voice, &id, &heard))
+        let (id, captions) = (call_id.to_string(), self.captions.clone());
+        self.with_conn(move |conn| transcript::heard_line(conn, &captions, &id, &heard))
             .await
     }
 
@@ -405,8 +484,8 @@ impl BridgeStore for SqliteStore {
         text: &str,
     ) -> BridgeResult<Speech> {
         let (id, agent, text) = (call_id.to_string(), agent_id.to_string(), text.to_string());
-        let voice = self.voice.clone();
-        self.with_conn(move |conn| transcript::request_speech(conn, &voice, &id, &agent, &text))
+        let speech = self.speech.clone();
+        self.with_conn(move |conn| transcript::request_speech(conn, &speech, &id, &agent, &text))
             .await
     }
 
@@ -417,8 +496,8 @@ impl BridgeStore for SqliteStore {
         report: SpeechReport,
     ) -> BridgeResult<Option<CallLine>> {
         let (id, speech) = (call_id.to_string(), speech_id.to_string());
-        let voice = self.voice.clone();
-        self.with_conn(move |conn| transcript::report_speech(conn, &voice, &id, &speech, report))
+        let captions = self.captions.clone();
+        self.with_conn(move |conn| transcript::report_speech(conn, &captions, &id, &speech, report))
             .await
     }
 
@@ -433,8 +512,31 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
-    fn subscribe_voice(&self) -> broadcast::Receiver<VoiceEvent> {
-        self.voice.subscribe()
+    fn subscribe_captions(&self) -> broadcast::Receiver<CallLine> {
+        self.captions.subscribe()
+    }
+
+    fn subscribe_speech(&self) -> broadcast::Receiver<SpeechCommand> {
+        self.speech.subscribe()
+    }
+
+    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        if self.voice_health().worker_opened() {
+            self.publish_call_health();
+        }
+        Box::new(WorkerStream(self.clone()))
+    }
+
+    async fn report_voice_status(&self, call_id: &str, status: VendorStatus) -> BridgeResult<()> {
+        let (id, this) = (call_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let call = calls::require_active_call(conn, &id)?;
+            if this.voice_health().report(&call.id, status) {
+                this.emit(HubEvent::CallUpdated(this.with_health(call)));
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {

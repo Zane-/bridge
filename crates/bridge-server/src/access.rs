@@ -224,7 +224,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // A member's runner keeps its own cursor.
     (Method::POST, "/api/dispatch/cursor", OwnData),
     (Method::GET, "/api/dispatch/waiters", MemberProjects(Contributor)),
-    (Method::GET, "/api/dispatch/queue", MemberProjects(Contributor)),
+    (Method::GET, "/api/dispatch/queue", Project(Named, Contributor)),
     (Method::PUT, "/api/dispatch/queue", OwnerOnly),
     (Method::DELETE, "/api/dispatch/queue", OwnerOnly),
     (Method::PUT, "/api/dispatch/queue/agents/{id}", OwnData),

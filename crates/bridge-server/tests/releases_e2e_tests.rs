@@ -99,18 +99,17 @@ async fn releases_endpoint_tracks_seen_per_person_across_devices_and_rejects_unk
 }
 
 #[tokio::test]
-async fn releases_and_bootstrap_report_cross_project_pending_approvals() -> Result<()> {
+async fn releases_and_bootstrap_scope_pending_approvals_by_project() -> Result<()> {
     let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
     let (_, zane_web_tok) = server.mint_token("zane", AgentRole::Admin).await?;
     let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
 
-    // A pending approval in another project (`bridge`) is reflected in both `/api/releases` and
-    // `/api/bootstrap?project=penny` so the approval-first guard never opens the slideshow over it.
+    // A pending approval in `bridge` must NEVER bleed into `alpha`'s bootstrap or scoped releases.
     server
         .post_expect_json(
             "/api/projects",
             Some(&zane_web_tok),
-            json!({ "slug": "penny", "name": "Penny" }),
+            json!({ "slug": "alpha", "name": "Alpha" }),
             StatusCode::OK,
         )
         .await?;
@@ -132,13 +131,13 @@ async fn releases_and_bootstrap_report_cross_project_pending_approvals() -> Resu
                 "action_kind": "live_probe",
                 "title": "Run live security check",
                 "target": "bridge:dispatch",
-                "details": "Cross-project approval test"
+                "details": "Project-scoped approval test"
             }),
             StatusCode::OK,
         )
         .await?;
 
-    let releases_with_pending: Value = server
+    let releases_unscoped: Value = server
         .client
         .get(server.url("/api/releases"))
         .bearer_auth(&zane_web_tok)
@@ -147,19 +146,53 @@ async fn releases_and_bootstrap_report_cross_project_pending_approvals() -> Resu
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(releases_with_pending["pending_approvals_total"], 1);
+    assert_eq!(releases_unscoped["pending_approvals_total"], 1);
 
-    let penny_boot: Value = server
+    let releases_alpha: Value = server
         .client
-        .get(server.url("/api/bootstrap?project=penny"))
+        .get(server.url("/api/releases?project=alpha"))
         .bearer_auth(&zane_web_tok)
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(penny_boot["pending_approvals_total"], 1);
-    let pending_cards = penny_boot["pending_approvals"].as_array().unwrap();
+    assert_eq!(releases_alpha["pending_approvals_total"], 0);
+
+    let releases_bridge: Value = server
+        .client
+        .get(server.url("/api/releases?project=bridge"))
+        .bearer_auth(&zane_web_tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(releases_bridge["pending_approvals_total"], 1);
+
+    let alpha_boot: Value = server
+        .client
+        .get(server.url("/api/bootstrap?project=alpha"))
+        .bearer_auth(&zane_web_tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(alpha_boot["pending_approvals_total"], 0);
+    assert_eq!(alpha_boot["pending_approvals"].as_array().unwrap().len(), 0);
+
+    let bridge_boot: Value = server
+        .client
+        .get(server.url("/api/bootstrap?project=bridge"))
+        .bearer_auth(&zane_web_tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(bridge_boot["pending_approvals_total"], 1);
+    let pending_cards = bridge_boot["pending_approvals"].as_array().unwrap();
     assert_eq!(pending_cards.len(), 1);
     assert_eq!(pending_cards[0]["project_slug"], "bridge");
 
@@ -167,23 +200,23 @@ async fn releases_and_bootstrap_report_cross_project_pending_approvals() -> Resu
 }
 
 #[tokio::test]
-async fn sse_delivers_cross_project_approval_updated_events() -> Result<()> {
+async fn sse_isolates_approval_updated_events_by_project() -> Result<()> {
     use std::time::Duration;
 
     let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
     let (_, zane_tok) = server.mint_token("zane", AgentRole::Admin).await?;
     let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
 
-    // Open SSE stream filtered to `penny`.
+    // Open SSE stream filtered to `alpha`.
     let mut resp = server
         .client
-        .get(server.url("/api/events?project=penny"))
+        .get(server.url("/api/events?project=alpha"))
         .bearer_auth(&zane_tok)
         .send()
         .await?
         .error_for_status()?;
 
-    // Post an approval in another project (`bridge`).
+    // Post an approval in another project (`bridge`) — must NOT leak onto `alpha`'s SSE stream.
     server
         .post_expect_json(
             "/api/approvals",
@@ -192,11 +225,25 @@ async fn sse_delivers_cross_project_approval_updated_events() -> Result<()> {
                 "project_slug": "bridge",
                 "channel": "general",
                 "action_kind": "live_probe",
-                "title": "Cross-project SSE approval",
+                "title": "Other project approval",
                 "target": "bridge:dispatch",
-                "details": "Must arrive on penny SSE stream"
+                "details": "Must NOT arrive on alpha SSE stream"
             }),
             StatusCode::OK,
+        )
+        .await?;
+
+    // Post a sentinel message in `alpha` to prove the stream is live and flushed past the approval.
+    server
+        .post_expect_json(
+            "/api/messages",
+            Some(&zane_tok),
+            json!({
+                "project_slug": "alpha",
+                "channel": "general",
+                "body": "alpha-stream-sentinel"
+            }),
+            StatusCode::CREATED,
         )
         .await?;
 
@@ -207,17 +254,18 @@ async fn sse_delivers_cross_project_approval_updated_events() -> Result<()> {
             tokio::time::timeout(Duration::from_secs(2), resp.chunk()).await
         {
             received.push_str(&String::from_utf8_lossy(&chunk));
-            if received.contains("event: approval_updated")
-                && received.contains("Cross-project SSE approval")
-            {
+            if received.contains("alpha-stream-sentinel") {
                 break;
             }
         }
     }
     assert!(
-        received.contains("event: approval_updated")
-            && received.contains("Cross-project SSE approval"),
-        "expected cross-project approval_updated SSE frame, got: {received}"
+        received.contains("alpha-stream-sentinel"),
+        "expected alpha sentinel frame, got: {received}"
+    );
+    assert!(
+        !received.contains("Other project approval"),
+        "bridge approval leaked into alpha SSE stream: {received}"
     );
 
     Ok(())

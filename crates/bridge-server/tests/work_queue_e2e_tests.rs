@@ -63,7 +63,7 @@ async fn on_shift() -> Result<TestServer> {
     let stop_at = format_timestamp(Timestamp::now().checked_add(2.hours())?);
     server
         .store
-        .start_work_queue_shift(&stop_at, "zane")
+        .start_work_queue_shift("penny", &stop_at, "zane")
         .await?;
     Ok(server)
 }
@@ -111,10 +111,10 @@ async fn pass(server: &TestServer, config: &DispatchConfig) -> Result<usize> {
 }
 
 async fn handouts(server: &TestServer) -> Result<Vec<WorkQueueHandout>> {
-    let shift = server.store.get_work_queue_shift().await?;
+    let shift = server.store.get_work_queue_shift("penny").await?;
     Ok(server
         .store
-        .list_work_queue_handouts(shift.as_ref().map(|s| s.id.as_str()))
+        .list_work_queue_handouts(Some("penny"), shift.as_ref().map(|s| s.id.as_str()))
         .await?)
 }
 
@@ -708,7 +708,7 @@ async fn nothing_goes_out_after_the_stop_time_or_while_paused() -> Result<()> {
     server.store.set_dispatch_paused(true, "zane").await?;
     assert_eq!(pass(&server, &config).await?, 0);
     server.store.set_dispatch_paused(false, "zane").await?;
-    server.store.stop_work_queue_shift().await?;
+    server.store.stop_work_queue_shift("penny").await?;
     assert_eq!(pass(&server, &config).await?, 0);
     Ok(())
 }
@@ -767,7 +767,7 @@ async fn only_the_owner_can_start_a_shift_and_only_with_a_dispatcher() -> Result
         reqwest::Client::new()
             .put(server.url("/api/dispatch/queue"))
             .bearer_auth(token)
-            .json(&serde_json::json!({ "stop_at": format_timestamp(stop_at) }))
+            .json(&serde_json::json!({ "project_slug": "penny", "stop_at": format_timestamp(stop_at) }))
             .send()
     };
     let soon = Timestamp::now().checked_add(1.hour())?;
@@ -775,10 +775,20 @@ async fn only_the_owner_can_start_a_shift_and_only_with_a_dispatcher() -> Result
     assert_eq!(put(&agent, soon).await?.status(), StatusCode::FORBIDDEN);
     let past = Timestamp::now().checked_sub(1.hour())?;
     assert_eq!(put(&owner, past).await?.status(), StatusCode::BAD_REQUEST);
+    // Missing project query param is rejected.
+    assert_eq!(
+        server
+            .get_status("/api/dispatch/queue", Some(&owner))
+            .await?,
+        StatusCode::BAD_REQUEST
+    );
     // The test server runs no dispatcher.
     assert_eq!(put(&owner, soon).await?.status(), StatusCode::CONFLICT);
 
-    let status = server.get_json("/api/dispatch/queue", Some(&owner)).await?;
+    let status = server
+        .get_json("/api/dispatch/queue?project=penny", Some(&owner))
+        .await?;
+    assert_eq!(status["project_slug"], "penny");
     assert!(status["shift"].is_null());
     assert!(status["blocked"].is_string());
     Ok(())
@@ -849,7 +859,7 @@ async fn hub_with_members_uses_human_counterpart_opt_in_and_honors_archived_item
         reqwest::Client::new()
             .put(server.url(&format!("/api/dispatch/queue/agents/{agent}")))
             .bearer_auth(token)
-            .json(&serde_json::json!({ "opted_in": opted_in }))
+            .json(&serde_json::json!({ "project_slug": "penny", "opted_in": opted_in }))
             .send()
     };
 
@@ -910,5 +920,221 @@ async fn hub_with_members_uses_human_counterpart_opt_in_and_honors_archived_item
         .await?;
     assert_eq!(del_as_owner.status(), StatusCode::NO_CONTENT);
     assert!(server.store.get_item(&archived_task.id).await?.is_none());
+    Ok(())
+}
+
+async fn seed_alpha_beta_with_sam() -> Result<(TestServer, String, String)> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, owner_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    for (slug, name) in [("alpha", "Alpha"), ("beta", "Beta")] {
+        server
+            .store
+            .upsert_project(UpsertProject {
+                slug: slug.to_string(),
+                name: name.to_string(),
+                repo: None,
+                default_branch: None,
+                goal: None,
+                codepaths: None,
+                conventions: None,
+                discord_channel_id: None,
+                discord_webhook_url: None,
+            })
+            .await?;
+    }
+    let invite = server
+        .store
+        .create_invite(bridge_core::CreateInvite {
+            project_slug: "alpha".to_string(),
+            role: bridge_core::MemberRole::Contributor,
+            created_by: "zane".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let redeemed = server
+        .store
+        .redeem_invite(bridge_core::RedeemInvite {
+            code: invite.code,
+            handle: "sam".to_string(),
+            display_name: Some("Sam".to_string()),
+        })
+        .await?;
+    server
+        .store
+        .create_member_token(
+            &redeemed.member.id,
+            bridge_core::CreateToken {
+                name: "sam-bot".to_string(),
+                agent_id: "sam-bot".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+    Ok((server, owner_tok, redeemed.token.plaintext))
+}
+
+fn queue_agent_ids(val: &serde_json::Value) -> Vec<&str> {
+    val["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["agent_id"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn work_queue_rosters_isolate_members_by_project() -> Result<()> {
+    let (server, owner_tok, sam_tok) = seed_alpha_beta_with_sam().await?;
+
+    // Owner viewing `alpha` sees `sam-bot`; owner viewing `beta` NEVER sees `sam-bot`.
+    let alpha_status = server
+        .get_json("/api/dispatch/queue?project=alpha", Some(&owner_tok))
+        .await?;
+    let beta_status = server
+        .get_json("/api/dispatch/queue?project=beta", Some(&owner_tok))
+        .await?;
+    assert!(queue_agent_ids(&alpha_status).contains(&"sam-bot"));
+    assert!(!queue_agent_ids(&beta_status).contains(&"sam-bot"));
+
+    // Sam cannot read or mutate `beta`'s queue.
+    assert_eq!(
+        server
+            .get_status("/api/dispatch/queue?project=beta", Some(&sam_tok))
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    let sam_opt_beta = reqwest::Client::new()
+        .put(server.url("/api/dispatch/queue/agents/sam-bot"))
+        .bearer_auth(&sam_tok)
+        .json(&serde_json::json!({ "project_slug": "beta", "opted_in": true }))
+        .send()
+        .await?;
+    assert_eq!(sam_opt_beta.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_queue_shifts_and_opt_ins_are_strictly_project_scoped() -> Result<()> {
+    let (server, _, _) = seed_alpha_beta_with_sam().await?;
+    let alpha_item = server
+        .store
+        .create_item(CreateItem {
+            project_slug: "alpha".to_string(),
+            ..new_task("alpha work", Priority::P1)
+        })
+        .await?;
+    let beta_item = server
+        .store
+        .create_item(CreateItem {
+            project_slug: "beta".to_string(),
+            ..new_task("beta work", Priority::P0)
+        })
+        .await?;
+    let multi_cfg = DispatchConfig::from_toml_str(
+        "enabled = true\n\
+         [projects.alpha]\nenabled = true\ncwd = \"/tmp/alpha\"\nallow_agent_worktree_edit = true\n\
+         [projects.beta]\nenabled = true\ncwd = \"/tmp/beta\"\nallow_agent_worktree_edit = true\n\
+         [[agents]]\nagent_id = \"ada\"\nruntime = \"claude\"\nenabled = true\n\
+         allowed_projects = [\"alpha\", \"beta\"]\npermission_profile = \"worktree_edit\"\n\
+         max_concurrent = 2\ndaily_turn_cap = 0\n",
+    )
+    .expect("valid multi-project config");
+
+    // Start a shift ONLY on `alpha` and opt `ada` in ONLY on `alpha`.
+    let stop_at = format_timestamp(Timestamp::now().checked_add(2.hours())?);
+    server
+        .store
+        .start_work_queue_shift("alpha", &stop_at, "zane")
+        .await?;
+    server
+        .store
+        .set_work_queue_agent_opt_in("alpha", "ada", true, "zane", None)
+        .await?;
+    assert_eq!(pass(&server, &multi_cfg).await?, 1);
+    assert_eq!(
+        item(&server, &alpha_item.id).await?.status,
+        ItemStatus::InProgress
+    );
+    assert_eq!(
+        item(&server, &beta_item.id).await?.status,
+        ItemStatus::Ready
+    );
+
+    // Start a shift on `beta`, WITHOUT opting `ada` in on `beta` — still 0 handouts in `beta`.
+    server
+        .store
+        .start_work_queue_shift("beta", &stop_at, "zane")
+        .await?;
+    assert_eq!(pass(&server, &multi_cfg).await?, 0);
+
+    // Stopping `alpha`'s shift leaves `beta`'s active; opting `ada` into `beta` hands out `beta_item`.
+    server.store.stop_work_queue_shift("alpha").await?;
+    assert!(server.store.get_work_queue_shift("alpha").await?.is_none());
+    assert!(server.store.get_work_queue_shift("beta").await?.is_some());
+    server
+        .store
+        .set_work_queue_agent_opt_in("beta", "ada", true, "zane", None)
+        .await?;
+    assert_eq!(pass(&server, &multi_cfg).await?, 1);
+    assert_eq!(
+        item(&server, &beta_item.id).await?.status,
+        ItemStatus::InProgress
+    );
+
+    let alpha_handouts = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), None)
+        .await?;
+    let beta_handouts = server
+        .store
+        .list_work_queue_handouts(Some("beta"), None)
+        .await?;
+    assert_eq!(alpha_handouts.len(), 1);
+    assert_eq!(beta_handouts.len(), 1);
+    assert!(alpha_handouts.iter().all(|h| h.project_slug == "alpha"));
+    assert!(beta_handouts.iter().all(|h| h.project_slug == "beta"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_cut_off_by_a_restart_stays_handed_out_during_replay_grace() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    task(&server, "more", Priority::P2).await?;
+    let mut cfg = config(true, 0);
+    cfg.agents.truncate(1);
+    cfg.agents[0].max_concurrent = 1;
+    assert_eq!(pass(&server, &cfg).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+
+    end_turn(
+        &server,
+        &first,
+        DispatchRunState::Retired,
+        Some("cut off by a dispatcher restart"),
+    )
+    .await?;
+
+    // Immediately after restart (inside the 60s replay grace window), the handout stays open,
+    // keeps its claim, and holds the agent's concurrency slot so no duplicate task is handed out.
+    let during_grace = Timestamp::now().checked_add(15.seconds())?;
+    assert_eq!(pass_at(&server, &cfg, during_grace).await?, 0);
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    assert_eq!(
+        item(&server, &work.id).await?.status,
+        ItemStatus::InProgress
+    );
+
+    // If the replay never comes after the grace window, the handout returns and releases the claim.
+    let after_grace = Timestamp::now().checked_add(90.seconds())?;
+    assert_eq!(pass_at(&server, &cfg, after_grace).await?, 1);
+    let all = handouts(&server).await?;
+    assert_eq!(all[0].state, HandoutState::Returned);
+    assert_eq!(
+        all[0].note.as_deref(),
+        Some("the dispatcher restarted mid-turn")
+    );
+    assert_eq!(all[1].item_id, work.id);
     Ok(())
 }

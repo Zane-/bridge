@@ -618,12 +618,12 @@ async fn a_request_cannot_borrow_from_another_project_or_identity() -> Result<()
         )
         .await?;
     assert_eq!(posted, StatusCode::CREATED);
-    for (token, sees_it) in [(&hub.sam, false), (&hub.owner, true)] {
+    for token in [&hub.sam, &hub.owner] {
         let listed = hub
             .server
             .get_json("/api/projects/alpha/files", Some(token))
             .await?;
-        assert_eq!(listed.to_string().contains(&beta.attachment), sees_it);
+        assert!(!listed.to_string().contains(&beta.attachment));
     }
 
     let after = (
@@ -787,6 +787,31 @@ fn assert_no_leak(hub: &Hub, what: &str, text: &str) {
     }
 }
 
+async fn assert_bootstrap_and_releases_isolation(hub: &Hub) -> Result<()> {
+    for (url, expected, hidden) in [
+        ("/api/bootstrap", "secret-alpha", "secret-gamma"),
+        (
+            "/api/bootstrap?project=gamma",
+            "secret-gamma",
+            "secret-alpha",
+        ),
+    ] {
+        let text = hub.read(url).await?;
+        assert!(text.contains(expected) && !text.contains(hidden), "{url}");
+    }
+    let bootstrap = hub
+        .server
+        .get_json("/api/bootstrap", Some(&hub.sam))
+        .await?;
+    assert_eq!(bootstrap["pending_approvals_total"], 2);
+    for owners in ["routes", "agent_settings", "project_settings"] {
+        assert_eq!(bootstrap["dispatch"][owners], json!([]), "{owners}");
+    }
+    let releases = hub.server.get_json("/api/releases", Some(&hub.sam)).await?;
+    assert_eq!(releases["pending_approvals_total"], 4);
+    Ok(())
+}
+
 #[tokio::test]
 async fn every_list_holds_only_the_members_projects() -> Result<()> {
     let hub = hub().await?;
@@ -813,7 +838,6 @@ async fn every_list_holds_only_the_members_projects() -> Result<()> {
     assert!(lists >= 10, "only {lists} lists checked");
 
     for path in [
-        "/api/bootstrap",
         "/api/items",
         "/api/review-queue",
         "/api/locks",
@@ -827,6 +851,7 @@ async fn every_list_holds_only_the_members_projects() -> Result<()> {
         assert!(text.contains("secret-alpha"), "{path}: {text}");
         assert!(text.contains("secret-gamma"), "{path}: {text}");
     }
+    assert_bootstrap_and_releases_isolation(&hub).await?;
     // Runs take the contributor role, and the member only views gamma.
     for path in ["/api/runs", "/api/bootstrap"] {
         let text = hub.read(path).await?;
@@ -868,18 +893,6 @@ async fn every_list_holds_only_the_members_projects() -> Result<()> {
         "{reads}"
     );
     assert!(!read.contains(&beta_seq), "{reads}");
-
-    let bootstrap = hub
-        .server
-        .get_json("/api/bootstrap", Some(&hub.sam))
-        .await?;
-    // One card seeded in alpha and in gamma, and one more filled into each.
-    assert_eq!(bootstrap["pending_approvals_total"], 4);
-    for owners in ["routes", "agent_settings", "project_settings"] {
-        assert_eq!(bootstrap["dispatch"][owners], json!([]), "{owners}");
-    }
-    let releases = hub.server.get_json("/api/releases", Some(&hub.sam)).await?;
-    assert_eq!(releases["pending_approvals_total"], 4);
 
     let session = hub.server.mcp_initialize(&hub.sam).await?;
     for (name, access) in TOOL_ACCESS {

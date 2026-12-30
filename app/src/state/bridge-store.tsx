@@ -415,7 +415,14 @@ interface BridgeStoreValue {
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
-  github: { enabled: false, connected: false, repo: null, last_sync_at: null, error: null },
+  github: {
+    enabled: false,
+    connected: false,
+    repo: null,
+    last_sync_at: null,
+    error: null,
+    main_checks: null,
+  },
   discord: { enabled: false, connected: false, channel_id: null, last_sync_at: null, error: null },
 };
 
@@ -1223,6 +1230,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
               setMilestones(sortMilestones(boot.milestones));
             }
             setReviewsByItem(groupReviewsByItem(boot.reviews ?? []));
+            if (boot.bridges) {
+              setBridges((prev) => reconcileByJson(prev, boot.bridges));
+            }
             setLastSyncedAt(Date.now());
           })
           .catch(() => {
@@ -1406,6 +1416,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
                     : t,
                 ),
               );
+            }
+            if (
+              msg.external_ref?.startsWith('main-ci-red:') ||
+              msg.external_ref?.startsWith('main-ci-green:')
+            ) {
+              void refreshReviewSummaries(activeProjectRef.current);
             }
           }
           break;

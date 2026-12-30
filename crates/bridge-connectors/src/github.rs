@@ -6,18 +6,24 @@ mod runner;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, FailedCheck,
-    GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority, PullRequestChecks,
-    ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem, checks::MAX_CHECK_LOGS,
-    failure_log_tail, parse_timestamp, redact_secrets,
+    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, DefaultBranchChecks,
+    FailedCheck, GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority,
+    PullRequestChecks, ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem,
+    checks::MAX_CHECK_LOGS, failure_log_tail, now_rfc3339, parse_timestamp, redact_secrets,
 };
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use self::parse::{GhPrLifecycle, GhPullRequest, failed_checks, is_trusted_association};
+use self::parse::{
+    GhCheckAnnotation, GhJobDetails, GhPrLifecycle, GhPullRequest, GhRestCheckRunsResponse,
+    GhRestCombinedStatus, GhRestCommit, MAX_DEFAULT_BRANCH_FAILED_CHECKS,
+    collect_failed_check_names, failed_checks, format_job_fallback_summary, is_trusted_association,
+    sanitize_commit_summary,
+};
 pub use self::parse::{
     GhStatusCheck, ParsedCrossReview, detect_author_model, extract_task_refs,
     format_cross_review_comment, normalize_reviewer_identity, parse_bridge_branch_agent,
@@ -38,6 +44,14 @@ const MAX_PR_BODY_BYTES: usize = 64 * 1024;
 const MAX_API_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// A job log longer than this isn't read: only its start would arrive, not the failure.
 const MAX_JOB_LOG_BYTES: usize = 8 * 1024 * 1024;
+/// Delay before retrying a failed raw job-log fetch once.
+const JOB_LOG_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+enum JobLogAttempt {
+    Tail(String),
+    TooLong,
+    Unavailable,
+}
 
 /// Result returned by [`GitHubBridge::push_branch`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,19 +657,305 @@ impl GitHubBridge {
         })
     }
 
-    /// Puts the end of Actions job `job`'s log on `check`, or a note saying why it can't.
+    /// Polls the latest CI status of `branch` (typically the repository's default branch) via
+    /// GitHub's REST commit, check-runs, and combined status endpoints.
+    ///
+    /// Returns `Ok(None)` when the tip commit has neither check runs nor commit statuses.
+    /// Summarizes all entries through [`summarize_checks_status`] (fail-closed on in-progress,
+    /// missing, or unrecognized states), mapping `"failed"` to `"failing"`.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for malformed `repo` or `branch`, or
+    /// [`BridgeError::Connector`] when any `gh api` call fails or returns malformed data.
+    pub async fn default_branch_checks(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> BridgeResult<Option<DefaultBranchChecks>> {
+        let repo = repo.trim();
+        if !is_api_repo_path(repo) {
+            return Err(BridgeError::InvalidInput(format!(
+                "repo '{repo}' is not an owner/name pair"
+            )));
+        }
+        let branch = validate_safe_branch_name(branch)?;
+
+        let commit_raw = self
+            .gh_api(
+                vec![format!("repos/{repo}/commits/{branch}")],
+                MAX_API_JSON_BYTES,
+            )
+            .await?;
+        let commit: GhRestCommit = serde_json::from_str(&commit_raw).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse GitHub commit JSON for {repo}@{branch}: {err}"
+            ))
+        })?;
+        let sha = commit.sha.trim().to_ascii_lowercase();
+        if !is_full_sha(&sha) {
+            return Err(BridgeError::Connector(format!(
+                "GitHub returned an invalid commit SHA for {repo}@{branch}"
+            )));
+        }
+        let commit_summary = commit
+            .commit
+            .as_ref()
+            .and_then(|details| sanitize_commit_summary(&details.message));
+
+        let check_runs_raw = self
+            .gh_api(
+                vec![format!(
+                    "repos/{repo}/commits/{sha}/check-runs?per_page=100"
+                )],
+                MAX_API_JSON_BYTES,
+            )
+            .await?;
+        let check_runs: GhRestCheckRunsResponse =
+            serde_json::from_str(&check_runs_raw).map_err(|err| {
+                BridgeError::Connector(format!(
+                    "failed to parse GitHub check-runs JSON for {repo}@{sha}: {err}"
+                ))
+            })?;
+
+        let status_raw = self
+            .gh_api(
+                vec![format!("repos/{repo}/commits/{sha}/status")],
+                MAX_API_JSON_BYTES,
+            )
+            .await?;
+        let combined: GhRestCombinedStatus = serde_json::from_str(&status_raw).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse GitHub commit status JSON for {repo}@{sha}: {err}"
+            ))
+        })?;
+
+        let mut checks = Vec::with_capacity(check_runs.check_runs.len() + combined.statuses.len());
+        checks.extend(check_runs.check_runs.into_iter().map(GhStatusCheck::from));
+        checks.extend(combined.statuses.into_iter().map(GhStatusCheck::from));
+
+        let Some(raw_status) = summarize_checks_status(&checks) else {
+            return Ok(None);
+        };
+        let status = if raw_status == "failed" {
+            "failing".to_string()
+        } else {
+            raw_status
+        };
+        let failed_checks = collect_failed_check_names(&checks, MAX_DEFAULT_BRANCH_FAILED_CHECKS);
+
+        Ok(Some(DefaultBranchChecks {
+            branch,
+            sha,
+            status,
+            failed_checks,
+            commit_summary,
+            checked_at: Some(now_rfc3339()),
+        }))
+    }
+
+    /// Puts the end of Actions job `job`'s log on `check`, falling back across three tiers:
+    /// 1. `gh api repos/{repo}/actions/jobs/{job}/logs` (retrying once after 250ms on error),
+    /// 2. `gh run view --job <job> --repo <repo> --log-failed` (filtered to failed steps),
+    /// 3. Best-effort check-run annotations and failed job steps summary.
     async fn read_job_log(&self, repo: &str, job: u64, check: &mut FailedCheck) {
-        let request = vec![format!("repos/{repo}/actions/jobs/{job}/logs")];
-        match self.gh_api(request, MAX_JOB_LOG_BYTES).await {
-            Ok(log) if log.len() >= MAX_JOB_LOG_BYTES => {
-                check.log_note = Some("The log is too long to read here.".to_string());
+        let mut hit_size_cap = false;
+        match self.read_primary_job_log(repo, job).await {
+            JobLogAttempt::Tail(tail) => {
+                check.log_tail = Some(tail);
+                return;
             }
-            Ok(log) => check.log_tail = Some(failure_log_tail(&log)),
+            JobLogAttempt::TooLong => hit_size_cap = true,
+            JobLogAttempt::Unavailable => {}
+        }
+
+        match self.read_failed_step_job_log(repo, job).await {
+            JobLogAttempt::Tail(tail) => {
+                check.log_tail = Some(tail);
+                return;
+            }
+            JobLogAttempt::TooLong => hit_size_cap = true,
+            JobLogAttempt::Unavailable => {}
+        }
+
+        if let Some(summary) = self.read_job_annotations_and_steps(repo, job).await {
+            check.log_tail = Some(summary);
+            check.log_note = Some(
+                "Raw job log unavailable; showing failed steps and check annotations.".to_string(),
+            );
+            return;
+        }
+
+        check.log_note = Some(if hit_size_cap {
+            "The log is too long to read here.".to_string()
+        } else {
+            "GitHub didn't return this log.".to_string()
+        });
+    }
+
+    async fn read_primary_job_log(&self, repo: &str, job: u64) -> JobLogAttempt {
+        let log_endpoint = format!("repos/{repo}/actions/jobs/{job}/logs");
+        let primary = match self
+            .gh_api(vec![log_endpoint.clone()], MAX_JOB_LOG_BYTES)
+            .await
+        {
+            Ok(log) => Ok(log),
             Err(err) => {
-                debug!(repo, job, error = %err, "failed to read a job log");
-                check.log_note = Some("GitHub didn't return this log.".to_string());
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "primary job log fetch failed; retrying once"
+                );
+                tokio::time::sleep(JOB_LOG_RETRY_DELAY).await;
+                self.gh_api(vec![log_endpoint], MAX_JOB_LOG_BYTES).await
+            }
+        };
+        match primary {
+            Ok(log) if log.len() >= MAX_JOB_LOG_BYTES => {
+                debug!(
+                    repo,
+                    job,
+                    bytes = log.len(),
+                    "raw job log exceeded size cap; falling back to --log-failed"
+                );
+                JobLogAttempt::TooLong
+            }
+            Ok(log) if !log.trim().is_empty() => {
+                let tail = failure_log_tail(&log);
+                if !tail.trim().is_empty() {
+                    return JobLogAttempt::Tail(tail);
+                }
+                JobLogAttempt::Unavailable
+            }
+            Ok(_) => {
+                debug!(
+                    repo,
+                    job, "raw job log was empty; falling back to --log-failed"
+                );
+                JobLogAttempt::Unavailable
+            }
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "raw job log retry failed; falling back to --log-failed"
+                );
+                JobLogAttempt::Unavailable
             }
         }
+    }
+
+    async fn read_failed_step_job_log(&self, repo: &str, job: u64) -> JobLogAttempt {
+        let log_failed_args = vec![
+            "run".to_string(),
+            "view".to_string(),
+            "--job".to_string(),
+            job.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--log-failed".to_string(),
+        ];
+        match self
+            .runner
+            .run_read("gh", &log_failed_args, MAX_JOB_LOG_BYTES)
+            .await
+        {
+            Ok(output) if output.is_success() && output.stdout.len() >= MAX_JOB_LOG_BYTES => {
+                debug!(
+                    repo,
+                    job,
+                    bytes = output.stdout.len(),
+                    "gh run view --log-failed exceeded size cap; falling back to annotations/steps"
+                );
+                JobLogAttempt::TooLong
+            }
+            Ok(output) if output.is_success() && !output.stdout.trim().is_empty() => {
+                let tail = failure_log_tail(&output.stdout);
+                if !tail.trim().is_empty() {
+                    return JobLogAttempt::Tail(tail);
+                }
+                JobLogAttempt::Unavailable
+            }
+            Ok(output) => {
+                debug!(
+                    repo,
+                    job,
+                    exit = output.status_code,
+                    stderr = first_stderr_line(&output.stderr),
+                    "gh run view --log-failed returned no log; falling back to annotations/steps"
+                );
+                JobLogAttempt::Unavailable
+            }
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "gh run view --log-failed failed; falling back to annotations/steps"
+                );
+                JobLogAttempt::Unavailable
+            }
+        }
+    }
+
+    /// Best-effort fetch of check-run annotations and failed job steps when raw logs fail.
+    async fn read_job_annotations_and_steps(&self, repo: &str, job: u64) -> Option<String> {
+        let annotations = match self
+            .gh_api(
+                vec![format!(
+                    "repos/{repo}/check-runs/{job}/annotations?per_page=30"
+                )],
+                MAX_API_JSON_BYTES,
+            )
+            .await
+        {
+            Ok(raw) => serde_json::from_str::<Vec<GhCheckAnnotation>>(&raw).unwrap_or_else(|err| {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "failed to parse check-run annotations JSON"
+                );
+                Vec::new()
+            }),
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "best-effort check-run annotations fetch failed"
+                );
+                Vec::new()
+            }
+        };
+
+        let steps = match self
+            .gh_api(
+                vec![format!("repos/{repo}/actions/jobs/{job}")],
+                MAX_API_JSON_BYTES,
+            )
+            .await
+        {
+            Ok(raw) => serde_json::from_str::<GhJobDetails>(&raw).map_or_else(
+                |err| {
+                    debug!(repo, job, error = %err, "failed to parse job details JSON");
+                    Vec::new()
+                },
+                |details| details.steps,
+            ),
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "best-effort job details fetch failed"
+                );
+                Vec::new()
+            }
+        };
+
+        format_job_fallback_summary(&steps, &annotations)
     }
 
     /// Runs a read-only `gh api` request and returns at most `max_bytes` of its stdout.

@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, BridgeStore, CreateItem, ItemKind, ItemStatus,
-    MessageSource, PrMergeMethod, Priority, ReadMessagesFilter, ReviewRecord, ReviewVerdict,
-    SYSTEM_AUTHOR_ID, SubmitReview, UpdateItem, UpsertProject, WorkItem,
+    AgentRole, ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult,
+    BridgeStore, CreateItem, DefaultBranchChecks, ItemKind, ItemStatus, MessageSource,
+    PrMergeMethod, Priority, ReadMessagesFilter, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
+    SubmitReview, UpdateItem, UpsertProject, WorkItem, now_rfc3339,
 };
 use bridge_mcp::{BridgeHooks, McpCaller, McpState, PullRequestState, execute_auto_merge_for_pr};
 use common::{MockStore, call_tool, make_caller, spawn_mcp_server};
@@ -23,6 +24,7 @@ type MergeCall = (String, u64, String, PrMergeMethod);
 
 struct MergeHooks {
     live_state: Mutex<PullRequestState>,
+    default_branch_checks: Mutex<Option<DefaultBranchChecks>>,
     state_calls: Mutex<usize>,
     merge_calls: Mutex<Vec<MergeCall>>,
     sync_calls: Mutex<Vec<(String, Option<Vec<u64>>)>>,
@@ -32,6 +34,7 @@ impl MergeHooks {
     fn new(live: PullRequestState) -> Self {
         Self {
             live_state: Mutex::new(live),
+            default_branch_checks: Mutex::new(None),
             state_calls: Mutex::new(0),
             merge_calls: Mutex::new(Vec::new()),
             sync_calls: Mutex::new(Vec::new()),
@@ -40,6 +43,10 @@ impl MergeHooks {
 
     fn set_live(&self, live: PullRequestState) {
         *self.live_state.lock().unwrap() = live;
+    }
+
+    fn set_default_branch_checks(&self, checks: Option<DefaultBranchChecks>) {
+        *self.default_branch_checks.lock().unwrap() = checks;
     }
 
     fn state_call_count(&self) -> usize {
@@ -80,6 +87,13 @@ impl BridgeHooks for MergeHooks {
     ) -> BridgeResult<PullRequestState> {
         *self.state_calls.lock().unwrap() += 1;
         Ok(self.live_state.lock().unwrap().clone())
+    }
+
+    async fn default_branch_checks_status(
+        &self,
+        _project: &str,
+    ) -> BridgeResult<Option<DefaultBranchChecks>> {
+        Ok(self.default_branch_checks.lock().unwrap().clone())
     }
 
     async fn merge_github_pr(
@@ -649,5 +663,187 @@ async fn mcp_bridge_pr_merge_enforces_live_ci_gate_end_to_end() {
     .unwrap();
     assert!(!is_err, "expected auto-merge success: {payload}");
     assert_eq!(payload["merged"], true);
+    assert_eq!(hooks.merge_calls().len(), 1);
+}
+
+fn default_branch_checks(
+    branch: &str,
+    sha: &str,
+    status: &str,
+    failed_checks: Vec<&str>,
+) -> DefaultBranchChecks {
+    DefaultBranchChecks {
+        branch: branch.to_string(),
+        sha: sha.to_string(),
+        status: status.to_string(),
+        failed_checks: failed_checks.into_iter().map(str::to_string).collect(),
+        commit_summary: Some("Break build (#41)".to_string()),
+        checked_at: Some(now_rfc3339()),
+    }
+}
+
+fn approved_merge_card(
+    id: &str,
+    requester: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> ApprovalRequest {
+    let now = now_rfc3339();
+    ApprovalRequest {
+        id: id.to_string(),
+        project_slug: "alpha".to_string(),
+        channel: "general".to_string(),
+        message_seq: None,
+        requester_id: requester.to_string(),
+        kind: ApprovalKind::Approval,
+        action_kind: "merge_pr".to_string(),
+        title: format!("Merge PR #{pr_number}"),
+        target: format!("acme/alpha PR #{pr_number} @ {}", &head_sha[..12]),
+        details: String::new(),
+        options: vec!["Approve".to_string(), "Reject".to_string()],
+        option_specs: Vec::new(),
+        multi_select: false,
+        min_selections: 1,
+        max_selections: 1,
+        allow_other: false,
+        state: ApprovalState::Approved,
+        decision: Some("Approve".to_string()),
+        selected_options: Vec::new(),
+        decision_text: None,
+        decision_approved: Some(true),
+        decision_note: None,
+        decided_by: Some("admin".to_string()),
+        decided_at: Some(now.clone()),
+        used_at: None,
+        used_by: None,
+        expires_at: None,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn red_default_branch_pauses_auto_merge_while_human_card_still_merges() {
+    let main_sha = "1234567890abcdef1234567890abcdef12345678";
+    let store = Arc::new(MockStore::new());
+    seed_ready_pr(&store, Some("passing"), Some(false)).await;
+    store.set_project_has_observed_ci_checks("alpha", true);
+    let hooks = Arc::new(MergeHooks::new(live_pr(Some("green"), 2)));
+    hooks.set_default_branch_checks(Some(default_branch_checks(
+        "main",
+        main_sha,
+        "failing",
+        vec!["unit-tests", "clippy"],
+    )));
+
+    let state = Arc::new(McpState::with_hooks(store.clone(), hooks.clone()));
+    let (addr, _handle) = spawn_mcp_server(
+        state.clone(),
+        Some(make_caller("neon-mac", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Auto-merge is paused while default branch CI is failing.
+    let (is_err, payload) = call_tool(
+        &client,
+        &base,
+        "bridge_pr_merge",
+        json!({ "project_slug": "alpha", "pr_number": 42, "head_sha": SHA }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err, "red main must pause auto-merge: {payload}");
+    let err_text = payload.to_string();
+    assert!(err_text.contains("main"), "missing branch name: {err_text}");
+    assert!(
+        err_text.contains("1234567"),
+        "missing 7-char short SHA: {err_text}"
+    );
+    assert!(
+        err_text.contains("unit-tests") && err_text.contains("clippy"),
+        "missing failed check names: {err_text}"
+    );
+    assert!(
+        err_text.contains("merge_pr"),
+        "missing human merge_pr card guidance: {err_text}"
+    );
+    assert_eq!(hooks.merge_calls(), Vec::<MergeCall>::new());
+
+    // A human-approved merge_pr card still merges (so a fix PR can land on red main).
+    store.insert_approval(approved_merge_card("apr-fix-main", "neon-mac", 42, SHA));
+    let (is_err, payload) = call_tool(
+        &client,
+        &base,
+        "bridge_pr_merge",
+        json!({
+            "approval_id": "apr-fix-main",
+            "project_slug": "alpha",
+            "pr_number": 42,
+            "head_sha": SHA,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !is_err,
+        "human merge_pr approval card must still merge on red main: {payload}"
+    );
+    assert_eq!(payload["merged"], true);
+    assert_eq!(hooks.merge_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn green_default_branch_allows_auto_merge_and_implies_repo_uses_ci() {
+    let main_sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let store = Arc::new(MockStore::new());
+    // Note: item has no cached checks and project_has_observed_ci_checks is false,
+    // so ONLY default_branch_checks.is_some() informs repo_uses_ci.
+    seed_ready_pr(&store, None, Some(false)).await;
+    let hooks = Arc::new(MergeHooks::new(live_pr(None, 0)));
+    hooks.set_default_branch_checks(Some(default_branch_checks(
+        "main",
+        main_sha,
+        "green",
+        Vec::new(),
+    )));
+    let state = McpState::with_hooks(store, hooks.clone());
+
+    // PR live checks are None, but green default-branch checks prove the repo uses CI -> fail closed!
+    let err = execute_auto_merge_for_pr(
+        &state,
+        &make_caller("neon-mac", AgentRole::Agent),
+        "alpha",
+        42,
+        SHA,
+        PrMergeMethod::Merge,
+        MessageSource::Mcp,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, BridgeError::Conflict(_)));
+    assert!(
+        err.to_string().contains("have not reported green yet"),
+        "expected fail-closed CI gate when default branch has checks: {err}"
+    );
+    assert_eq!(hooks.merge_calls(), Vec::<MergeCall>::new());
+
+    // Once PR live checks are also green, green main allows auto-merge.
+    hooks.set_live(live_pr(Some("green"), 2));
+    let out = execute_auto_merge_for_pr(
+        &state,
+        &make_caller("neon-mac", AgentRole::Agent),
+        "alpha",
+        42,
+        SHA,
+        PrMergeMethod::Merge,
+        MessageSource::Mcp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["merged"], true);
+    assert_eq!(out["auto_merge"], true);
     assert_eq!(hooks.merge_calls().len(), 1);
 }

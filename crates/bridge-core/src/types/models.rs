@@ -492,6 +492,26 @@ pub struct WorkItem {
     pub updated_at: String,
 }
 
+/// Latest CI check summary for a repository's default branch (e.g. `"main"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultBranchChecks {
+    /// Branch name (e.g. `"main"`).
+    pub branch: String,
+    /// Full 40-char commit SHA checked.
+    pub sha: String,
+    /// Summarized status (`"green"`, `"pending"`, or `"failing"`).
+    pub status: String,
+    /// Names of failing check runs / status contexts (capped, deduped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_checks: Vec<String>,
+    /// First line of the tip commit message (sanitized/bounded), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_summary: Option<String>,
+    /// RFC 3339 UTC timestamp when checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+}
+
 /// Lifecycle status of a roadmap [`Milestone`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

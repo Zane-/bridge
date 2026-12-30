@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use bridge_connectors::{GitHubBridge, PrMergeState, extract_task_refs};
 use bridge_core::{
     AgentDispatchSettings, BridgeError, BridgeResult, BridgeStore, BuildLeaseSnapshot,
-    CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, ProjectDispatchSettings, PullRequestChecks,
-    ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
+    CreateGitHubRepo, DefaultBranchChecks, GitHubRepoInfo, PrMergeMethod, ProjectDispatchSettings,
+    PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite, WorkItem,
+    classify_checks_status, now_rfc3339,
 };
 use bridge_dispatch::{DispatchReloader, effective_agent_config};
 use bridge_mcp::{
@@ -18,8 +19,14 @@ use bridge_mcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::warn;
 
 use crate::build_lease::BuildLeaseService;
+pub(crate) use crate::default_branch_ci::sync_default_branch_checks;
+use crate::default_branch_ci::{
+    is_fresh_default_branch_checks, normalize_default_branch,
+    record_and_notify_default_branch_checks,
+};
 use crate::item_diff::MAX_RAW_DIFF_BYTES;
 use crate::state::{DispatchBaseline, resolve_effective_build_priority};
 
@@ -36,6 +43,9 @@ pub struct GitHubBridgeStatus {
     pub last_sync_at: Option<String>,
     /// Most recent sync error message, cleared on next successful sync.
     pub error: Option<String>,
+    /// Latest CI check summary for the active repository's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_checks: Option<DefaultBranchChecks>,
 }
 
 /// Runtime health snapshot for the Discord channel bridge.
@@ -66,11 +76,17 @@ pub struct BridgesStatusResponse {
 struct RepoSyncSnapshot {
     last_sync_at: Option<String>,
     error: Option<String>,
+    main_checks: Option<DefaultBranchChecks>,
+    /// Tracks whether this repo has observed a failing default-branch CI check since its last
+    /// green default-branch snapshot, so `Failed -> Pending -> Green` still posts recovery.
+    red_since_last_green: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct RuntimeStatusState {
     global: BridgesStatusResponse,
+    /// Startup default GitHub repository (`--github-repo`), if configured.
+    default_repo: Option<String>,
     github_by_repo: BTreeMap<String, RepoSyncSnapshot>,
 }
 
@@ -84,9 +100,16 @@ impl BridgeRuntimeStatus {
     /// Creates a new status tracker initialized with startup bridge flags.
     #[must_use]
     pub fn new(github: GitHubBridgeStatus, discord: DiscordBridgeStatus) -> Self {
+        let default_repo = github
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(ToString::to_string);
         Self {
             inner: Arc::new(RwLock::new(RuntimeStatusState {
                 global: BridgesStatusResponse { github, discord },
+                default_repo,
                 github_by_repo: BTreeMap::new(),
             })),
         }
@@ -120,6 +143,7 @@ impl BridgeRuntimeStatus {
             if let Some(repo_sync) = guard.github_by_repo.get(&key) {
                 snap.github.last_sync_at.clone_from(&repo_sync.last_sync_at);
                 snap.github.error.clone_from(&repo_sync.error);
+                snap.github.main_checks.clone_from(&repo_sync.main_checks);
             } else if guard
                 .global
                 .github
@@ -129,7 +153,22 @@ impl BridgeRuntimeStatus {
             {
                 snap.github.last_sync_at = None;
                 snap.github.error = None;
+                snap.github.main_checks = None;
             }
+        } else if let Some(ref default_repo) = guard.default_repo {
+            snap.github.repo = Some(default_repo.clone());
+            let key = default_repo.to_ascii_lowercase();
+            if let Some(repo_sync) = guard.github_by_repo.get(&key) {
+                snap.github.last_sync_at.clone_from(&repo_sync.last_sync_at);
+                snap.github.error.clone_from(&repo_sync.error);
+                snap.github.main_checks.clone_from(&repo_sync.main_checks);
+            } else {
+                snap.github.last_sync_at = None;
+                snap.github.error = None;
+                snap.github.main_checks = None;
+            }
+        } else {
+            snap.github.main_checks = None;
         }
         if let Some(ch) = active_discord_channel
             .map(str::trim)
@@ -144,19 +183,94 @@ impl BridgeRuntimeStatus {
     pub fn record_github_sync_ok(&self, repo: &str) {
         if let Ok(mut guard) = self.inner.write() {
             let now = now_rfc3339();
+            let key = repo.trim().to_ascii_lowercase();
+            let main_checks = {
+                let entry = guard.github_by_repo.entry(key).or_default();
+                entry.last_sync_at = Some(now.clone());
+                entry.error = None;
+                entry.main_checks.clone()
+            };
             guard.global.github.enabled = true;
             guard.global.github.connected = true;
             guard.global.github.repo = Some(repo.to_string());
-            guard.global.github.last_sync_at = Some(now.clone());
+            guard.global.github.last_sync_at = Some(now);
             guard.global.github.error = None;
-            guard.github_by_repo.insert(
-                repo.trim().to_ascii_lowercase(),
-                RepoSyncSnapshot {
-                    last_sync_at: Some(now),
-                    error: None,
-                },
-            );
+            guard.global.github.main_checks = main_checks;
         }
+    }
+
+    /// Records the latest default-branch CI check summary for `repo`, returning the previous
+    /// snapshot recorded for that repository.
+    #[must_use]
+    pub fn record_github_main_checks(
+        &self,
+        repo: &str,
+        checks: Option<DefaultBranchChecks>,
+    ) -> Option<DefaultBranchChecks> {
+        self.record_github_main_checks_with_red_state(repo, checks)
+            .0
+    }
+
+    /// Like [`Self::record_github_main_checks`], also returning whether `repo` had an unrecovered
+    /// failing default-branch check prior to this update.
+    pub(crate) fn record_github_main_checks_with_red_state(
+        &self,
+        repo: &str,
+        checks: Option<DefaultBranchChecks>,
+    ) -> (Option<DefaultBranchChecks>, bool) {
+        let trimmed = repo.trim();
+        let key = trimmed.to_ascii_lowercase();
+        if key.is_empty() {
+            return (None, false);
+        }
+        let Ok(mut guard) = self.inner.write() else {
+            return (None, false);
+        };
+        let (prev, had_unrecovered_failure) = {
+            let entry = guard.github_by_repo.entry(key).or_default();
+            let was_red = entry.red_since_last_green;
+            match checks
+                .as_ref()
+                .map(|c| classify_checks_status(Some(&c.status)))
+            {
+                Some(bridge_core::ChecksStatusClass::Failed) => {
+                    entry.red_since_last_green = true;
+                }
+                Some(bridge_core::ChecksStatusClass::Green) | None => {
+                    entry.red_since_last_green = false;
+                }
+                Some(
+                    bridge_core::ChecksStatusClass::Pending
+                    | bridge_core::ChecksStatusClass::Unknown,
+                ) => {}
+            }
+            let prev = std::mem::replace(&mut entry.main_checks, checks.clone());
+            (prev, was_red)
+        };
+        if guard
+            .global
+            .github
+            .repo
+            .as_deref()
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case(trimmed))
+        {
+            guard.global.github.main_checks = checks;
+        }
+        (prev, had_unrecovered_failure)
+    }
+
+    /// Returns the cached default-branch CI check summary for `repo`, if any.
+    #[must_use]
+    pub fn cached_github_main_checks(&self, repo: &str) -> Option<DefaultBranchChecks> {
+        let key = repo.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.inner.read().ok()?;
+        guard
+            .github_by_repo
+            .get(&key)
+            .and_then(|snap| snap.main_checks.clone())
     }
 
     /// Records a GitHub sync error message scoped to `repo`.
@@ -248,20 +362,34 @@ impl GitHubBridgeHooks {
         Self::new(store, bridge, default_repo, status)
     }
 
-    async fn resolve_project_repo(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+    async fn resolve_project_repo_and_branch(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Option<(String, String, String)>> {
         let project = self
             .store
             .get_project(project_slug)
             .await?
             .ok_or_else(|| BridgeError::NotFound(format!("project '{project_slug}'")))?;
-        let repo = project
+        let Some(repo) = project
             .repo
             .as_deref()
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .map(ToString::to_string)
-            .or_else(|| self.default_repo.clone());
-        Ok(repo)
+            .or_else(|| self.default_repo.clone())
+        else {
+            return Ok(None);
+        };
+        let branch = normalize_default_branch(&project.default_branch);
+        Ok(Some((project.slug, repo, branch)))
+    }
+
+    async fn resolve_project_repo(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+        Ok(self
+            .resolve_project_repo_and_branch(project_slug)
+            .await?
+            .map(|(_, repo, _)| repo))
     }
 
     async fn require_project_repo(&self, project_slug: &str) -> BridgeResult<String> {
@@ -318,7 +446,9 @@ impl BridgeHooks for GitHubBridgeHooks {
             ));
         }
 
-        let Some(repo) = self.resolve_project_repo(project_slug).await? else {
+        let Some((canonical_slug, repo, default_branch)) =
+            self.resolve_project_repo_and_branch(project_slug).await?
+        else {
             return Err(BridgeError::InvalidInput(format!(
                 "project '{project_slug}' has no configured GitHub repo (set project.repo or --github-repo)"
             )));
@@ -326,14 +456,23 @@ impl BridgeHooks for GitHubBridgeHooks {
 
         match self
             .bridge
-            .sync_open_prs(project_slug, &repo, pr_numbers.as_deref())
+            .sync_open_prs(&canonical_slug, &repo, pr_numbers.as_deref())
             .await
         {
             Ok(report) => {
                 self.status.record_github_sync_ok(&repo);
+                let main_checks = sync_default_branch_checks(
+                    self.store.as_ref(),
+                    self.bridge.as_ref(),
+                    &self.status,
+                    &canonical_slug,
+                    &repo,
+                    &default_branch,
+                )
+                .await;
                 let _ = self
                     .store
-                    .reconcile_stale_merge_approvals(Some(project_slug))
+                    .reconcile_stale_merge_approvals(Some(&canonical_slug))
                     .await;
                 let mut payload = serde_json::to_value(&report)
                     .map_err(|err| BridgeError::Storage(err.to_string()))?;
@@ -343,6 +482,11 @@ impl BridgeHooks for GitHubBridgeHooks {
                         Value::from(
                             report.created + report.updated + report.merged + report.closed,
                         ),
+                    );
+                    obj.insert(
+                        "main_checks".to_string(),
+                        serde_json::to_value(&main_checks)
+                            .map_err(|err| BridgeError::Storage(err.to_string()))?,
                     );
                 }
                 Ok(payload)
@@ -416,6 +560,50 @@ impl BridgeHooks for GitHubBridgeHooks {
     ) -> BridgeResult<PullRequestChecks> {
         let repo = self.require_project_repo(project).await?;
         self.bridge.failed_checks(&repo, pr_number).await
+    }
+
+    async fn default_branch_checks_status(
+        &self,
+        project: &str,
+    ) -> BridgeResult<Option<DefaultBranchChecks>> {
+        let slug = project.trim();
+        let (canonical_slug, repo, branch) = match self.resolve_project_repo_and_branch(slug).await
+        {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) | Err(BridgeError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+
+        let cached = self.status.cached_github_main_checks(&repo);
+        if let Some(ref entry) = cached
+            && is_fresh_default_branch_checks(entry, &branch)
+        {
+            return Ok(cached);
+        }
+
+        match self.bridge.default_branch_checks(&repo, &branch).await {
+            Ok(next) => {
+                let recorded = record_and_notify_default_branch_checks(
+                    self.store.as_ref(),
+                    &self.status,
+                    &canonical_slug,
+                    &repo,
+                    next,
+                )
+                .await;
+                Ok(recorded)
+            }
+            Err(err) => {
+                warn!(
+                    project = %canonical_slug,
+                    repo = %repo,
+                    branch = %branch,
+                    error = %err,
+                    "failed to query default-branch CI checks; falling back to cached status"
+                );
+                Ok(cached.filter(|entry| entry.branch.trim() == branch.trim()))
+            }
+        }
     }
 
     async fn merge_github_pr(
@@ -753,6 +941,7 @@ mod tests {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus::default(),
         );
@@ -809,5 +998,184 @@ mod tests {
         });
         assert_eq!(without_checks.checks_status, None);
         assert_eq!(without_checks.checks_count, 0);
+    }
+
+    #[test]
+    fn runtime_status_tracks_main_checks_per_repo_without_cross_repo_bleed() {
+        let status = BridgeRuntimeStatus::new(
+            GitHubBridgeStatus {
+                enabled: true,
+                connected: true,
+                repo: Some("acme/alpha".to_string()),
+                last_sync_at: None,
+                error: None,
+                main_checks: None,
+            },
+            DiscordBridgeStatus::default(),
+        );
+
+        let alpha_red = DefaultBranchChecks {
+            branch: "main".to_string(),
+            sha: "a".repeat(40),
+            status: "failing".to_string(),
+            failed_checks: vec!["ci".to_string()],
+            commit_summary: Some("Break ci (#1)".to_string()),
+            checked_at: Some(now_rfc3339()),
+        };
+        let beta_green = DefaultBranchChecks {
+            branch: "develop".to_string(),
+            sha: "b".repeat(40),
+            status: "green".to_string(),
+            failed_checks: Vec::new(),
+            commit_summary: Some("Green build (#2)".to_string()),
+            checked_at: Some(now_rfc3339()),
+        };
+
+        status.record_github_sync_ok("acme/alpha");
+        assert_eq!(
+            status.record_github_main_checks("acme/alpha", Some(alpha_red.clone())),
+            None
+        );
+        assert_eq!(
+            status.cached_github_main_checks("acme/alpha"),
+            Some(alpha_red.clone())
+        );
+
+        // Re-syncing acme/alpha must preserve its main_checks snapshot.
+        status.record_github_sync_ok("acme/alpha");
+        assert_eq!(
+            status.cached_github_main_checks("acme/alpha"),
+            Some(alpha_red.clone())
+        );
+
+        status.record_github_sync_ok("acme/beta");
+        assert_eq!(
+            status.record_github_main_checks("acme/beta", Some(beta_green.clone())),
+            None
+        );
+
+        let alpha_snap = status.snapshot_for_project(Some("acme/alpha"), None);
+        assert_eq!(alpha_snap.github.main_checks, Some(alpha_red.clone()));
+
+        let beta_snap = status.snapshot_for_project(Some("acme/beta"), None);
+        assert_eq!(beta_snap.github.main_checks, Some(beta_green));
+
+        // Unsynced third repo must NEVER inherit alpha's or beta's main_checks.
+        let gamma_snap = status.snapshot_for_project(Some("acme/gamma"), None);
+        assert_eq!(gamma_snap.github.main_checks, None);
+
+        // Updating alpha returns its previous snapshot.
+        let prev = status.record_github_main_checks("acme/alpha", None);
+        assert_eq!(prev, Some(alpha_red));
+        assert_eq!(status.cached_github_main_checks("acme/alpha"), None);
+    }
+
+    #[test]
+    fn runtime_status_clears_main_checks_for_repoless_project_without_default_repo() {
+        let status = BridgeRuntimeStatus::new(
+            GitHubBridgeStatus {
+                enabled: true,
+                connected: true,
+                repo: None,
+                last_sync_at: None,
+                error: None,
+                main_checks: None,
+            },
+            DiscordBridgeStatus::default(),
+        );
+
+        let alpha_red = DefaultBranchChecks {
+            branch: "main".to_string(),
+            sha: "a".repeat(40),
+            status: "failing".to_string(),
+            failed_checks: vec!["ci".to_string()],
+            commit_summary: Some("Break ci (#1)".to_string()),
+            checked_at: Some(now_rfc3339()),
+        };
+
+        status.record_github_sync_ok("acme/alpha");
+        let _ = status.record_github_main_checks("acme/alpha", Some(alpha_red.clone()));
+
+        assert_eq!(
+            status
+                .snapshot_for_project(Some("acme/alpha"), None)
+                .github
+                .main_checks,
+            Some(alpha_red)
+        );
+        // Repo-less project must never inherit another project's failing main CI.
+        assert_eq!(
+            status.snapshot_for_project(None, None).github.main_checks,
+            None
+        );
+        assert_eq!(
+            status
+                .snapshot_for_project(Some("   "), None)
+                .github
+                .main_checks,
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_status_resolves_default_repo_for_repoless_project_without_other_repo_bleed() {
+        let status = BridgeRuntimeStatus::new(
+            GitHubBridgeStatus {
+                enabled: true,
+                connected: true,
+                repo: Some("acme/default".to_string()),
+                last_sync_at: None,
+                error: None,
+                main_checks: None,
+            },
+            DiscordBridgeStatus::default(),
+        );
+
+        let alpha_red = DefaultBranchChecks {
+            branch: "main".to_string(),
+            sha: "a".repeat(40),
+            status: "failing".to_string(),
+            failed_checks: vec!["ci".to_string()],
+            commit_summary: Some("Break alpha (#1)".to_string()),
+            checked_at: Some(now_rfc3339()),
+        };
+        let default_green = DefaultBranchChecks {
+            branch: "main".to_string(),
+            sha: "b".repeat(40),
+            status: "green".to_string(),
+            failed_checks: Vec::new(),
+            commit_summary: Some("Green default (#2)".to_string()),
+            checked_at: Some(now_rfc3339()),
+        };
+
+        // Sync another repo first; default repo has never been synced.
+        status.record_github_sync_ok("acme/alpha");
+        let _ = status.record_github_main_checks("acme/alpha", Some(alpha_red.clone()));
+        status.record_github_sync_err_for_repo("acme/alpha", "rate limited");
+
+        let before_default_sync = status.snapshot_for_project(None, None);
+        assert_eq!(
+            before_default_sync.github.repo.as_deref(),
+            Some("acme/default")
+        );
+        assert_eq!(before_default_sync.github.last_sync_at, None);
+        assert_eq!(before_default_sync.github.error, None);
+        assert_eq!(before_default_sync.github.main_checks, None);
+
+        // Sync default repo green, then sync alpha failing again to overwrite global snapshot.
+        status.record_github_sync_ok("acme/default");
+        let _ = status.record_github_main_checks("acme/default", Some(default_green.clone()));
+        status.record_github_sync_ok("acme/alpha");
+        let _ = status.record_github_main_checks("acme/alpha", Some(alpha_red));
+        status.record_github_sync_err_for_repo("acme/alpha", "alpha failed");
+
+        let after_default_sync = status.snapshot_for_project(None, None);
+        assert_eq!(
+            after_default_sync.github.repo.as_deref(),
+            Some("acme/default")
+        );
+        assert!(after_default_sync.github.last_sync_at.is_some());
+        assert_eq!(after_default_sync.github.error, None);
+        assert_eq!(after_default_sync.github.main_checks, Some(default_green));
     }
 }

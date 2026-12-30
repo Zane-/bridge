@@ -13,6 +13,7 @@ import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { ProjectIcon } from '@/components/project-icon';
+import { formatDefaultBranchChecksBadge } from '@/lib/default-branch-checks';
 import { formatRelativeTime } from '@/lib/format';
 import { summarizeEffectiveSkills } from '@/lib/project-skills';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -159,6 +160,10 @@ export function ProjectDetailView({
         (r) => r.project_slug.toLowerCase() === project.slug.toLowerCase() && r.enabled,
       ).length,
     [autopilots, project.slug],
+  );
+  const mainChecksBadge = useMemo(
+    () => formatDefaultBranchChecksBadge(bridges.github.main_checks),
+    [bridges.github.main_checks],
   );
   const totalAutopilotsCount = useMemo(
     () =>
@@ -623,6 +628,13 @@ export function ProjectDetailView({
             tone={project.repo || (isActive && bridges.github.connected) ? 'success' : 'muted'}
             icon="code-branch"
           />
+          {isActive && mainChecksBadge ? (
+            <Badge
+              label={mainChecksBadge.badgeLabel}
+              tone={mainChecksBadge.tone}
+              icon={mainChecksBadge.icon}
+            />
+          ) : null}
           {project.discord_channel_id ? (
             <Badge
               label={`Discord · ${project.discord_channel_id}`}

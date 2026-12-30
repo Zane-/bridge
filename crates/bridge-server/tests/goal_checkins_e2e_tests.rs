@@ -101,6 +101,7 @@ impl GoalTestServer {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus::default(),
         );

@@ -417,12 +417,22 @@ export interface ProjectFilesResponse {
   storage?: AttachmentStorageUsage | null;
 }
 
+export interface DefaultBranchChecks {
+  branch: string;
+  sha: string;
+  status: string;
+  failed_checks?: string[];
+  commit_summary?: string | null;
+  checked_at?: string | null;
+}
+
 export interface GitHubBridgeStatus {
   enabled: boolean;
   connected: boolean;
   repo?: string | null;
   last_sync_at?: string | null;
   error?: string | null;
+  main_checks?: DefaultBranchChecks | null;
 }
 
 export interface DiscordBridgeStatus {

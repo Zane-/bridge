@@ -820,6 +820,7 @@ mod tests {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus {
                 enabled: false,

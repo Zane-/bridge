@@ -294,7 +294,7 @@ pub(crate) async fn dispatch_tool(
             &held
         }
         Ok(None) => caller,
-        Err(err) => return Ok(held_refusal(&err)),
+        Err(err) => return Ok(held_refusal(caller, &err)),
     };
 
     // A call session changes nothing on the hub, its own presence included.
@@ -397,12 +397,16 @@ async fn invoke_json_tool(
 }
 
 /// Says why a held turn was refused, so the agent can tell whoever asked.
-fn held_refusal(err: &BridgeError) -> ToolCallResult {
+fn held_refusal(caller: &McpCaller, err: &BridgeError) -> ToolCallResult {
     match err {
         BridgeError::Forbidden => ToolCallResult::error_json(
             "forbidden",
-            "the hub owner did not start this turn, so it reaches only its own project, or none \
-             when the hub can't tell which run it is",
+            if caller.call.is_some() {
+                "a call session reads only its call's project"
+            } else {
+                "the hub owner did not start this turn, so it reaches only its own project, or \
+                 none when the hub can't tell which run it is"
+            },
             None,
         ),
         other => ToolCallResult::from_bridge_error(other),

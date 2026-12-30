@@ -63,6 +63,17 @@ impl CallSessions {
     pub fn revoke(&self, call_id: &str, agent_id: &str) {
         remove(&mut self.grants(), call_id, agent_id);
     }
+
+    /// Drops `token` and nothing else. A request turned away with an old credential must not end
+    /// the newer one its agent may have been given meanwhile.
+    pub fn discard(&self, token: &str) {
+        self.grants().remove(&digest(token));
+    }
+
+    /// Drops every agent's credential for a call, once it has ended.
+    pub fn revoke_call(&self, call_id: &str) {
+        self.grants().retain(|_, grant| grant.call_id != call_id);
+    }
 }
 
 fn remove(grants: &mut HashMap<[u8; 32], CallGrant>, call_id: &str, agent_id: &str) {
@@ -95,5 +106,18 @@ mod tests {
         sessions.revoke("c1", "builder");
         assert_eq!(sessions.grant(&second), None);
         assert_eq!(sessions.grant(&other), Some(grant("reviewer")));
+    }
+
+    #[test]
+    fn discarding_an_old_credential_leaves_the_newer_one() {
+        let sessions = CallSessions::default();
+        let old = sessions.mint(grant("builder"));
+        // The agent was taken out and brought back while a request with `old` was still running.
+        sessions.revoke("c1", "builder");
+        let new = sessions.mint(grant("builder"));
+        sessions.discard(&old);
+        assert_eq!(sessions.grant(&new), Some(grant("builder")));
+        sessions.discard(&new);
+        assert_eq!(sessions.grant(&new), None);
     }
 }

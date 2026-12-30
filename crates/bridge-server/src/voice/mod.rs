@@ -168,9 +168,10 @@ impl VoiceRuntime {
         }
     }
 
-    /// Closes an ended call's room, which disconnects whoever is still in it. A failure is logged:
-    /// the call has ended either way.
+    /// Closes an ended call: drops its agents' credentials and closes its room, which disconnects
+    /// whoever is still in it. A failure to close the room is logged: the call has ended either way.
     pub fn close_room(self: &Arc<Self>, call_id: &str) {
+        self.sessions.revoke_call(call_id);
         let voice = Arc::clone(self);
         let room = room_name(call_id);
         tokio::spawn(async move {

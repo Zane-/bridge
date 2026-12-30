@@ -9,15 +9,14 @@ use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch, post};
 use bridge_core::{
-    BridgeError, CallProposal, DISPATCHED_SESSION_HEADER, NewProposal, ParticipantKind,
-    ProposalChange, ProposalKind, request_by_person,
+    BridgeError, CallProposal, NewProposal, ParticipantKind, ProposalChange, ProposalKind,
+    request_by_person,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
 
-use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
-use crate::routes::calls::{find, person, voice};
+use crate::routes::calls::{find, person, runner, voice};
 use crate::routes::extract_caller;
 use crate::state::AppState;
 
@@ -38,18 +37,6 @@ pub fn routes() -> Router<AppState> {
             post(approve),
         )
         .route("/api/calls/{id}/proposals/{proposal_id}/deny", post(deny))
-}
-
-/// An agent's runner, using that agent's own token. A call session only reads, so what its agent
-/// proposes reaches the hub this way, as data. Dispatched sessions and members are refused, as for
-/// `POST /api/calls/{id}/session`.
-fn runner(caller_ext: Option<Extension<McpCaller>>, headers: &HeaderMap) -> ApiResult<McpCaller> {
-    let caller = extract_caller(caller_ext)?;
-    require_write(&caller)?;
-    if headers.contains_key(DISPATCHED_SESSION_HEADER) || caller.member.is_some() {
-        return Err(ApiError(BridgeError::Forbidden));
-    }
-    Ok(caller)
 }
 
 /// `GET /api/calls/{id}/proposals`

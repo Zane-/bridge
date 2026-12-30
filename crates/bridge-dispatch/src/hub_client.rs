@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest,
-    ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRun,
-    DispatchRunState, ForumThread, HubEvent, Message, MessageSource, NotStartedReason, Project,
-    ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute,
-    SessionState, SubagentTask, TypingIndicator, UpdateDispatchRunWorkspace,
+    ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest, Call,
+    CallLine, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl,
+    DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, MessageSource, NotStartedReason,
+    Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput,
+    SessionRoute, SessionState, SubagentTask, TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use jiff::Timestamp;
 use reqwest::header::HeaderValue;
@@ -949,6 +949,122 @@ impl HubClient {
             anyhow::bail!("POST /api/leases/turn-token returned an empty token");
         }
         Ok(token)
+    }
+
+    /// Whether the hub has voice calls turned on.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn voice_enabled(&self) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Voice {
+            enabled: bool,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/voice", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/voice")?;
+        let voice: Voice = ensure_ok(resp, "GET /api/voice")
+            .await?
+            .json()
+            .await
+            .context("decode /api/voice")?;
+        Ok(voice.enabled)
+    }
+
+    /// The call running in a project, if there is one.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn active_call(&self, project_slug: &str) -> Result<Option<Call>> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/projects/{project_slug}/calls",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            // A project runs one call at a time, so only the newest can be running.
+            .query(&[("limit", "1")])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/projects/{slug}/calls")?;
+        let calls: Vec<Call> = ensure_ok(resp, "GET /api/projects/{slug}/calls")
+            .await?
+            .json()
+            .await
+            .context("decode a project's calls")?;
+        Ok(calls.into_iter().find(Call::is_active))
+    }
+
+    /// A call's saved transcript, starting after the line `after`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn call_transcript(&self, call_id: &str, after: i64) -> Result<Vec<CallLine>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/calls/{call_id}/transcript", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[("after", after)])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/calls/{id}/transcript")?;
+        ensure_ok(resp, "GET /api/calls/{id}/transcript")
+            .await?
+            .json()
+            .await
+            .context("decode a call transcript")
+    }
+
+    /// The credential an agent's session in a call uses, taken with the agent's own token.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn call_credential(&self, call_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Credential {
+            token: String,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/session", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({}))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/session")?;
+        let credential: Credential = ensure_ok(resp, "POST /api/calls/{id}/session")
+            .await?
+            .json()
+            .await
+            .context("decode a call credential")?;
+        Ok(credential.token)
+    }
+
+    /// Has the voice worker say `text` in a call, in the voice of the agent this token belongs to.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn say_in_call(&self, call_id: &str, text: &str) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/speech", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({ "text": text }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/speech")?;
+        ensure_ok(resp, "POST /api/calls/{id}/speech").await?;
+        Ok(())
     }
 
     /// Streams live [`HubEvent`] notifications from `GET /api/events` into `tx` until the stream

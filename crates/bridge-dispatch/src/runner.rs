@@ -51,6 +51,7 @@ use crate::worktree::{
     existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
 
+mod calls;
 mod completion;
 mod notes;
 mod retry;
@@ -841,6 +842,8 @@ impl DispatcherRunner {
 
         let (tx, mut rx) = mpsc::channel::<SseSignal>(256);
         let sse_handle = spawn_sse_reconnect_loop(self.hub.clone(), tx);
+        let (end_calls, calls_ended) = watch::channel(false);
+        let calls = (!self.dry_run).then(|| tokio::spawn(self.call_host().run(calls_ended)));
 
         // Immediately catch up any messages posted while paused or across a Hub restart.
         let mut totals = DispatchStats::default();
@@ -900,9 +903,24 @@ impl DispatcherRunner {
         }
 
         sse_handle.abort();
+        let _ = end_calls.send(true);
+        if let Some(calls) = calls
+            && let Err(err) = calls.await
+        {
+            warn!(error = %err, "voice call sessions did not end cleanly");
+        }
         self.finish_shutdown(&mut tasks, &mut requeue_rx, &mut cursor)
             .await;
         Ok(totals)
+    }
+
+    /// What keeps this dispatcher's agents in the voice calls they are invited to.
+    fn call_host(&self) -> calls::CallHost {
+        calls::CallHost {
+            snapshot: Arc::clone(&self.snapshot),
+            hub: self.hub.clone(),
+            usage_limits: self.usage_limits.clone(),
+        }
     }
 
     async fn sweep_merged_worktrees(&self) {

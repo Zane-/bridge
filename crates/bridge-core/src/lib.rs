@@ -178,7 +178,11 @@ pub use verify::{
     UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
-pub use voice::{Call, CallParticipant, MAX_CALL_TITLE_CHARS, ParticipantKind};
+pub use voice::{
+    Call, CallLine, CallParticipant, HeardLine, LATE_LINE_SECS, MAX_CALL_LINE_CHARS,
+    MAX_CALL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, ParticipantKind, Speech, SpeechReport,
+    SpeechState, VoiceEvent,
+};
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,
     WorkQueueHandout, WorkQueueShift,

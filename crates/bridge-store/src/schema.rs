@@ -820,6 +820,33 @@ CREATE TABLE IF NOT EXISTS call_participants (
     left_at TEXT,
     PRIMARY KEY (call_id, kind, agent_id)
 );
+
+-- The transcript: final lines only, and no audio. `seq` is the order they finished in.
+CREATE TABLE IF NOT EXISTS call_lines (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    kind TEXT NOT NULL,
+    utterance_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    interrupted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (call_id, kind, agent_id, utterance_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_lines_call ON call_lines (call_id, seq);
+
+-- Agent replies handed to the voice worker. They join the transcript once it says what was played.
+CREATE TABLE IF NOT EXISTS call_speeches (
+    id TEXT PRIMARY KEY NOT NULL,
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL,
+    started_at_ms INTEGER,
+    created_at TEXT NOT NULL
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

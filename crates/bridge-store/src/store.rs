@@ -736,9 +736,10 @@ impl BridgeStore for SqliteStore {
 
     async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
         let input = mask_agent_text(input);
-        let milestone = self
+        let (milestone, thread) = self
             .with_conn(move |conn| milestones::create_milestone(conn, &input))
             .await?;
+        self.emit(HubEvent::ThreadUpdated(thread));
         self.emit(HubEvent::MilestoneUpdated(milestone.clone()));
         Ok(milestone)
     }
@@ -2102,6 +2103,38 @@ impl BridgeStore for SqliteStore {
         Ok(cancelled)
     }
 
+    async fn auto_cancel_approval(
+        &self,
+        id: &str,
+        note: &str,
+    ) -> BridgeResult<Option<ApprovalRequest>> {
+        let id = id.to_string();
+        let note = note.to_string();
+        let cancelled = self
+            .with_conn(move |conn| approvals::auto_cancel_approval(conn, &id, &note))
+            .await?;
+        if let Some(ref card) = cancelled {
+            self.emit(HubEvent::ApprovalUpdated(card.clone()));
+        }
+        Ok(cancelled)
+    }
+
+    async fn reconcile_stale_merge_approvals(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<ApprovalRequest>> {
+        let slug = project_slug.map(ToString::to_string);
+        let cancelled = self
+            .with_conn(move |conn| {
+                approvals::reconcile_stale_merge_approvals(conn, slug.as_deref())
+            })
+            .await?;
+        for card in &cancelled {
+            self.emit(HubEvent::ApprovalUpdated(card.clone()));
+        }
+        Ok(cancelled)
+    }
+
     async fn get_notification_prefs(
         &self,
         agent_id: &str,
@@ -2448,9 +2481,12 @@ impl BridgeStore for SqliteStore {
 
     async fn create_goal(&self, input: bridge_core::CreateGoal) -> BridgeResult<bridge_core::Goal> {
         let input = mask_agent_text(input);
-        let goal = self
+        let (goal, created_thread) = self
             .with_conn(move |conn| goals::create_goal(conn, &input))
             .await?;
+        if let Some(thread) = created_thread {
+            self.emit(HubEvent::ThreadUpdated(thread));
+        }
         self.emit(HubEvent::GoalUpdated {
             project_slug: goal.project_slug.clone(),
             goal_id: goal.id.clone(),

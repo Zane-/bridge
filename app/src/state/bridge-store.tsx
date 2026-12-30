@@ -1046,9 +1046,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         reconcileBootstrapMessages(prev, incomingMessages, sameProject ? resolvedProject : null),
       );
 
-      if (resolvedProject && incomingMessages.length < BOOTSTRAP_FULL_THRESHOLD) {
+      if (resolvedProject) {
+        const exhausted = incomingMessages.length < BOOTSTRAP_FULL_THRESHOLD;
         setProjectHistoryExhausted((prev) =>
-          prev[resolvedProject] ? prev : { ...prev, [resolvedProject]: true },
+          Boolean(prev[resolvedProject]) === exhausted
+            ? prev
+            : { ...prev, [resolvedProject]: exhausted },
         );
       }
 

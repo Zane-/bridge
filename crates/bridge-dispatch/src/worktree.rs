@@ -438,6 +438,124 @@ fn maybe_rotate_merged_worktree(
     }
 }
 
+/// Parses `git worktree list --porcelain` and returns the path of any worktree currently holding
+/// `refs/heads/<branch>` checked out (excluding `exclude_path`).
+fn find_worktree_holding_branch(
+    repo_root: &Path,
+    branch: &str,
+    exclude_path: &Path,
+) -> Option<PathBuf> {
+    let out = run_git(repo_root, &["worktree", "list", "--porcelain"]).ok()?;
+    let target_ref = format!("refs/heads/{branch}");
+    let exclude_canon =
+        std::fs::canonicalize(exclude_path).unwrap_or_else(|_| exclude_path.to_path_buf());
+    let mut current_path: Option<PathBuf> = None;
+    for raw_line in out.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            current_path = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(rest.trim()));
+        } else if let Some(rest) = line.strip_prefix("branch ")
+            && rest.trim() == target_ref
+            && let Some(ref holder) = current_path
+        {
+            let holder_canon = std::fs::canonicalize(holder).unwrap_or_else(|_| holder.clone());
+            if holder_canon != exclude_canon {
+                return Some(holder.clone());
+            }
+        }
+    }
+    None
+}
+
+fn is_path_within(path: &Path, dir: &Path) -> bool {
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let d = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    p.starts_with(&d)
+}
+
+fn is_worktree_clean(worktree_path: &Path) -> bool {
+    run_git(worktree_path, &["status", "--porcelain"]).is_ok_and(|out| out.trim().is_empty())
+}
+
+/// If a reused Bridge worktree was previously detached (for example, after safely releasing an
+/// item branch to its dedicated scope worktree) and is clean, reattaches it onto its own scope
+/// branch (or a fresh `-rN` branch off `origin/<default>`) so future commits land on a named branch.
+fn reattach_detached_worktree_if_clean(
+    repo_root: &Path,
+    worktree_path: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+    default_branch: &str,
+) -> String {
+    let loc = resolve_worktree_location(repo_root, project_slug, agent_id, scope_key);
+    if !is_worktree_clean(worktree_path) {
+        return loc.branch;
+    }
+    let own_ref = format!("refs/heads/{}", loc.branch);
+    let own_exists = run_git(repo_root, &["show-ref", "--verify", "--quiet", &own_ref]).is_ok();
+    if own_exists
+        && find_worktree_holding_branch(repo_root, &loc.branch, worktree_path).is_none()
+        && run_git(worktree_path, &["checkout", &loc.branch]).is_ok()
+    {
+        return loc.branch;
+    }
+    let fresh = if own_exists {
+        next_fresh_branch_name(repo_root, project_slug, agent_id, scope_key)
+    } else {
+        loc.branch.clone()
+    };
+    let base = resolve_default_base_commit(repo_root, default_branch)
+        .map(|(_, sha)| sha)
+        .or_else(|| resolve_base_ref(repo_root).ok())
+        .unwrap_or_else(|| "HEAD".to_string());
+    if run_git(worktree_path, &["checkout", "-b", &fresh, &base]).is_ok() {
+        return fresh;
+    }
+    loc.branch
+}
+
+fn attach_existing_branch_worktree(
+    root: &Path,
+    repo_root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+    loc: &WorktreeLocation,
+) -> Result<(String, Option<String>), WorktreeError> {
+    let path_str = loc.path.to_string_lossy().to_string();
+    let Some(holder) = find_worktree_holding_branch(repo_root, &loc.branch, &loc.path) else {
+        run_git(repo_root, &["worktree", "add", &path_str, &loc.branch])?;
+        return Ok((loc.branch.clone(), None));
+    };
+    let safe_project = sanitize_segment(project_slug, 24, "project");
+    let safe_agent = sanitize_segment(agent_id, 24, "agent");
+    let agent_root = root.join(&safe_project).join(&safe_agent);
+    if is_path_within(&holder, &agent_root)
+        && is_worktree_clean(&holder)
+        && run_git(&holder, &["checkout", "--detach", "HEAD"]).is_ok()
+    {
+        run_git(repo_root, &["worktree", "add", &path_str, &loc.branch])?;
+        return Ok((loc.branch.clone(), None));
+    }
+    let fresh = next_fresh_branch_name(repo_root, project_slug, agent_id, scope_key);
+    run_git(
+        repo_root,
+        &["worktree", "add", "-b", &fresh, &path_str, &loc.branch],
+    )?;
+    let warning = format!(
+        "Branch '{}' is checked out in '{}'; created '{}' from its tip so edits can proceed without disturbing that checkout.",
+        loc.branch,
+        holder.display(),
+        fresh
+    );
+    Ok((fresh, Some(warning)))
+}
+
 /// Provisions or reuses a deterministic isolated git worktree for `(project, agent, scope)`.
 ///
 /// Before reusing an existing `bridge/*` worktree, fetches `origin/<default_branch>` and checks
@@ -477,11 +595,21 @@ pub fn ensure_worktree_for_branch(
         && inside.trim() == "true"
     {
         link_shared_node_modules(repo_root, &loc.path);
-        let current_branch = run_git(&loc.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        let raw_branch = run_git(&loc.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .ok()
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty() && b != "HEAD")
-            .unwrap_or(loc.branch);
+            .map_or_default(|b| b.trim().to_string());
+        let current_branch = if raw_branch.is_empty() || raw_branch == "HEAD" {
+            reattach_detached_worktree_if_clean(
+                repo_root,
+                &loc.path,
+                project_slug,
+                agent_id,
+                scope_key,
+                clean_default,
+            )
+        } else {
+            raw_branch
+        };
         let (branch, rotated_from, dirty_warning) = maybe_rotate_merged_worktree(
             repo_root,
             &loc.path,
@@ -513,27 +641,27 @@ pub fn ensure_worktree_for_branch(
 
     let ref_name = format!("refs/heads/{}", loc.branch);
     let branch_exists = run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok();
-    let path_str = loc.path.to_string_lossy().to_string();
-
-    if branch_exists {
-        run_git(repo_root, &["worktree", "add", &path_str, &loc.branch])?;
+    let (active_branch, dirty_warning) = if branch_exists {
+        attach_existing_branch_worktree(root, repo_root, project_slug, agent_id, scope_key, &loc)?
     } else {
+        let path_str = loc.path.to_string_lossy().to_string();
         let base_ref = resolve_default_base_commit(repo_root, clean_default)
             .map_or_else(|| resolve_base_ref(repo_root), |(_, sha)| Ok(sha))?;
         run_git(
             repo_root,
             &["worktree", "add", "-b", &loc.branch, &path_str, &base_ref],
         )?;
-    }
+        (loc.branch.clone(), None)
+    };
 
     link_shared_node_modules(repo_root, &loc.path);
 
     Ok(WorktreeInfo {
         path: loc.path,
-        branch: loc.branch,
+        branch: active_branch,
         created: true,
         rotated_from: None,
-        dirty_warning: None,
+        dirty_warning,
     })
 }
 

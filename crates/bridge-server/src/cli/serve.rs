@@ -537,6 +537,7 @@ async fn run_github_sync_once(
                         "periodic GitHub sync complete with no changes"
                     );
                 }
+                reconcile_project_merge_approvals(store, bridge, &project.slug, repo).await;
             }
             Err(err) => {
                 status.record_github_sync_err_for_repo(repo, &err.to_string());
@@ -550,7 +551,100 @@ async fn run_github_sync_once(
         }
     }
 
+    if let Ok(reconciled) = store.reconcile_stale_merge_approvals(None).await
+        && !reconciled.is_empty()
+    {
+        info!(
+            cancelled = reconciled.len(),
+            "reconciled stale pending merge approval cards"
+        );
+    }
+
     synced_projects
+}
+
+/// Reconciles pending `merge_pr` approval cards for `project_slug`: first against Bridge's
+/// synced work items, then live-checking up to 10 remaining PR numbers against GitHub so cards
+/// for externally merged/closed PRs never linger in Needs You.
+async fn reconcile_project_merge_approvals(
+    store: &dyn BridgeStore,
+    bridge: &GitHubBridge,
+    project_slug: &str,
+    repo: &str,
+) {
+    match store
+        .reconcile_stale_merge_approvals(Some(project_slug))
+        .await
+    {
+        Ok(cancelled) if !cancelled.is_empty() => {
+            info!(
+                project = project_slug,
+                cancelled = cancelled.len(),
+                "auto-closed stale pending merge approval cards after GitHub sync"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(
+                project = project_slug,
+                error = %err,
+                "failed to reconcile stale merge approvals from store"
+            );
+        }
+    }
+
+    let Ok(pending) = store
+        .list_approvals(bridge_core::ApprovalFilter {
+            project_slug: Some(project_slug.to_string()),
+            state: Some(bridge_core::ApprovalState::Pending),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await
+    else {
+        return;
+    };
+
+    let mut probed_prs: std::collections::BTreeMap<u64, Option<&'static str>> =
+        std::collections::BTreeMap::new();
+    for card in pending {
+        if card.kind != bridge_core::ApprovalKind::Approval
+            || !bridge_core::is_merge_approval_action_kind(&card.action_kind)
+        {
+            continue;
+        }
+        let Some(pr_number) =
+            bridge_core::extract_merge_approval_pr_number(&card.target, &card.title)
+        else {
+            continue;
+        };
+        let terminal = if let Some(cached) = probed_prs.get(&pr_number) {
+            *cached
+        } else {
+            if probed_prs.len() >= 10 {
+                continue;
+            }
+            let state = match bridge.pr_state(repo, pr_number).await {
+                Ok(pr) if pr.merged => Some("merged"),
+                Ok(pr) if !pr.open => Some("closed"),
+                _ => None,
+            };
+            probed_prs.insert(pr_number, state);
+            state
+        };
+        if let Some(status_word) = terminal {
+            let note = format!("Auto-closed: PR #{pr_number} is already {status_word} on GitHub.");
+            if let Ok(Some(_)) = store.auto_cancel_approval(&card.id, &note).await {
+                info!(
+                    project = project_slug,
+                    approval_id = %card.id,
+                    pr = pr_number,
+                    status = status_word,
+                    "auto-closed stale merge approval card via live GitHub state"
+                );
+            }
+        }
+    }
 }
 
 fn dispatch_hub_matches_port(hub_url: &str, bound_port: u16) -> bool {

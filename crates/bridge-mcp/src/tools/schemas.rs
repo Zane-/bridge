@@ -764,7 +764,7 @@ fn milestone_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_milestone_upsert",
-            "Create a roadmap milestone (omit milestone_id; project_slug and title required) or edit one (pass milestone_id). Schedule items under it with bridge_item_update milestone_id.",
+            "Create a roadmap milestone (omit milestone_id; project_slug and title required) or edit one (pass milestone_id). Creating a milestone automatically creates a dedicated forum thread in category 'milestones' (returned as thread_id) — use that thread for milestone planning and progress rollups instead of #general. Schedule items under it with bridge_item_update milestone_id.",
             json!({
                 "type": "object",
                 "properties": {

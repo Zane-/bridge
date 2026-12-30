@@ -3671,3 +3671,140 @@ fn parse_cli_json_output_extracts_claude_permission_denials_and_agy_transcript_d
         vec!["swiftc -version".to_string()]
     );
 }
+
+#[test]
+fn ensure_worktree_hands_over_clean_branch_from_sibling_and_branches_cleanly_when_dirty() {
+    use bridge_dispatch::ensure_worktree_for_branch;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-wt-handoff-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("wt");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@bridge.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@bridge.local")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    // Agent starts in ch-general and creates/checks out an item branch there, then pushes cleanly.
+    let ch_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("create ch-general");
+    git(
+        &ch_wt.path,
+        &["checkout", "-b", "bridge/neon-mac/item-12345678"],
+    );
+    std::fs::write(ch_wt.path.join("feat.txt"), "v1\n").unwrap();
+    git(&ch_wt.path, &["add", "."]);
+    git(&ch_wt.path, &["commit", "-m", "feat"]);
+
+    // Now Autopilot wakes neon-mac in scope item:12345678... -> must NOT fail closed!
+    let item_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:12345678-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("hand over clean branch from sibling worktree");
+    assert_eq!(item_wt.branch, "bridge/neon-mac/item-12345678");
+    assert!(item_wt.dirty_warning.is_none());
+    assert!(item_wt.path.join("feat.txt").exists());
+
+    // Next ch-general turn cleanly reattaches to its own branch instead of staying detached.
+    let ch_reused = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("reuse ch-general");
+    assert_eq!(ch_reused.branch, "bridge/neon-mac/ch-general");
+
+    // Dirty sibling case: preserve uncommitted changes and cut a fresh -r2 branch off the tip.
+    git(
+        &ch_reused.path,
+        &["checkout", "-b", "bridge/neon-mac/item-deadbeef"],
+    );
+    std::fs::write(ch_reused.path.join("wip.txt"), "dirty\n").unwrap();
+    let dirty_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:deadbeef-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("fallback branch off dirty sibling tip");
+    assert_eq!(dirty_wt.branch, "bridge/neon-mac/item-deadbeef-r2");
+    assert!(dirty_wt.dirty_warning.is_some());
+    assert!(ch_reused.path.join("wip.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verified_pr_autopilot_wakeup_grants_worktree_edit_in_review_phase() {
+    use bridge_core::{AgentRole, MessageSource, PermissionProfile, TurnPhase};
+    use bridge_dispatch::{
+        ResolvedScope, resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let mut msg = sample_msg(
+        42,
+        "demo",
+        "reviews",
+        "bridge",
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@neon-mac [Autopilot: Wake Opposite Reviewer When Verified] All required hub verification suites passed on #5 @ abcdef01. Ready for cross-model review.",
+        vec!["neon-mac"],
+    );
+    msg.external_ref = Some("autopilot-work:rule-1:vpass:demo:abcdef01".to_string());
+
+    let profile = resolve_turn_permission_profile_for_message(
+        PermissionProfile::WorktreeEdit,
+        PermissionProfile::WorktreeEdit,
+        false,
+        &msg,
+        true,
+    );
+    assert_eq!(profile, PermissionProfile::WorktreeEdit);
+
+    let scope = ResolvedScope {
+        scope_key: "pr:5".to_string(),
+        reply_channel: "reviews".to_string(),
+    };
+    let phase = resolve_turn_phase(&msg, &scope, profile, None, false);
+    assert_eq!(phase, TurnPhase::Review);
+}

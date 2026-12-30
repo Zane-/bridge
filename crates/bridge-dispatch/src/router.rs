@@ -178,8 +178,14 @@ pub fn resolve_turn_phase(
 
     // Hub-generated work wakeups (`changes_requested`, `verification_failed`, blocker unblocked)
     // executing in `worktree_edit` are always implementation turns even when an untrusted PR title
-    // mentions "review".
+    // mentions "review". Verified-PR wakeups (`:vpass:`) keep `TurnPhase::Review` so opposite-model
+    // reviewers use the review phase while still having `worktree_edit` access to call
+    // `bridge_review_submit`.
     if is_bridge_system_work_wakeup(trigger_message)
+        && !trigger_message
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.contains(":vpass:"))
         && matches!(turn_profile, PermissionProfile::WorktreeEdit)
     {
         return TurnPhase::Implement;

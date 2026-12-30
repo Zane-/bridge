@@ -192,6 +192,10 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
                 out,
                 "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
             );
+            let _ = writeln!(
+                out,
+                "7. Milestone & goal threads: Milestones and goals each get a dedicated forum thread (categories `milestones` and `goals`, created automatically with the milestone or goal and returned as `thread_id`). Post milestone/goal planning, progress rollups, and cross-task coordination in that dedicated thread (use `bridge_thread_list` with category='milestones' or 'goals' to locate it) rather than cluttering `#general`."
+            );
         }
         PermissionProfile::WorktreeEdit => {
             let branch_note = input
@@ -242,6 +246,10 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
             let _ = writeln!(
                 out,
                 "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
+            );
+            let _ = writeln!(
+                out,
+                "7. Milestone & goal threads: Milestones and goals each get a dedicated forum thread (categories `milestones` and `goals`, created automatically with the milestone or goal and returned as `thread_id`). Post milestone/goal planning, progress rollups, and cross-task coordination in that dedicated thread (use `bridge_thread_list` with category='milestones' or 'goals' to locate it) rather than cluttering `#general`."
             );
         }
     }

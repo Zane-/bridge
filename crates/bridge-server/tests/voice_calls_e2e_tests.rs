@@ -265,6 +265,149 @@ async fn a_member_ends_only_a_call_they_are_in() -> Result<()> {
     Ok(())
 }
 
+/// A stand-in `LiveKit` that answers its root and refuses every key.
+async fn livekit_refusing_keys() -> Result<String> {
+    let router = axum::Router::new()
+        .route("/", axum::routing::get(|| async { "OK" }))
+        .route(
+            "/twirp/livekit.RoomService/ListRooms",
+            axum::routing::post(|| async { StatusCode::UNAUTHORIZED }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok(url)
+}
+
+#[tokio::test]
+async fn only_the_hub_owner_sees_the_voice_setup_and_it_holds_no_secret() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.server.store;
+    let invite = store
+        .create_invite(CreateInvite {
+            project_slug: "alpha".to_string(),
+            role: MemberRole::Admin,
+            created_by: "owner".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let member = store
+        .redeem_invite(RedeemInvite {
+            code: invite.code,
+            handle: "kim".to_string(),
+            display_name: None,
+        })
+        .await?
+        .token
+        .plaintext;
+    let routes = [
+        (Method::GET, "/api/voice/setup"),
+        (Method::POST, "/api/voice/setup/check"),
+    ];
+    for (method, path) in &routes {
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(WORKER), StatusCode::UNAUTHORIZED),
+            (Some(hub.agent.as_str()), StatusCode::FORBIDDEN),
+            // Even a project Admin: this is the hub machine's setup.
+            (Some(member.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            let (status, _) = send(&hub.server, method.clone(), path, token, None).await?;
+            assert_eq!(status, expected, "{method} {path}");
+        }
+    }
+
+    let (status, setup) = send(
+        &hub.server,
+        Method::GET,
+        "/api/voice/setup",
+        Some(&hub.person),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    assert_eq!(setup["enabled"], true);
+    assert_eq!(setup["livekit_url"], "ws://127.0.0.1:1");
+    let shown = setup.to_string();
+    assert!(
+        !shown.contains(WORKER) && !shown.contains(API_SECRET),
+        "{shown}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_setup_shows_the_worker_only_while_it_is_listening() -> Result<()> {
+    let hub = hub().await?;
+    let connected = async || -> Result<bool> {
+        let (status, setup) = send(
+            &hub.server,
+            Method::GET,
+            "/api/voice/setup",
+            Some(&hub.person),
+            None,
+        )
+        .await?;
+        ensure!(status == StatusCode::OK, "{status}: {setup}");
+        setup["worker_connected"].as_bool().context("no flag")
+    };
+    assert!(!connected().await?);
+    let mut stream = hub
+        .server
+        .client
+        .get(hub.server.url("/api/voice/worker/events"))
+        .bearer_auth(WORKER)
+        .send()
+        .await?;
+    stream.chunk().await?.context("stream ended")?;
+    assert!(connected().await?);
+
+    drop(stream);
+    // The hub notices the closed connection shortly after.
+    for _ in 0..100 {
+        if !connected().await? {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the worker still counts as connected")
+}
+
+#[tokio::test]
+async fn the_check_says_when_livekit_refuses_the_key() -> Result<()> {
+    let config = VoiceConfig {
+        enabled: true,
+        livekit_url: Some(livekit_refusing_keys().await?),
+        ..VoiceConfig::default()
+    };
+    let voice = VoiceRuntime::from_config(&config, |name| {
+        Some(format!("{name}-value-long-enough-to-be-a-secret"))
+    })
+    .map_err(anyhow::Error::msg)?
+    .context("voice is off")?;
+    let server = TestServer::spawn_with(AuthConfig::fail_closed(), Vec::new(), |state| {
+        state.with_voice(Some(Arc::new(voice)))
+    })
+    .await?;
+    let (_, owner) = server.mint_token("owner", AgentRole::Admin).await?;
+    let (status, report) = send(
+        &server,
+        Method::POST,
+        "/api/voice/setup/check",
+        Some(&owner),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["server"]["ok"], false, "{report}");
+    let detail = report["server"]["detail"].as_str().context("no detail")?;
+    assert!(detail.contains("refused"), "{detail}");
+    assert_eq!(report["address"]["ok"], true, "{report}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_worker_secret_opens_the_worker_routes_and_nothing_else() -> Result<()> {
     let hub = hub().await?;

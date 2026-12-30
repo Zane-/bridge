@@ -21,8 +21,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::events::wait_for_shutdown;
 use crate::state::AppState;
-use crate::voice::Ticket;
 use crate::voice::token::VideoGrant;
+use crate::voice::{Ticket, VoiceRuntime};
 
 /// Most running calls a snapshot holds (one per project).
 const MAX_SNAPSHOT_CALLS: u32 = 500;
@@ -69,6 +69,7 @@ fn call_event(call: &Call) -> Event {
 async fn events(State(state): State<AppState>) -> ApiResult<Response> {
     // Subscribe first, so a change made while the snapshot is read is not lost.
     let changes = state.store.subscribe();
+    let connection = state.voice.as_ref().map(VoiceRuntime::connect_worker);
     let calls = state
         .store
         .list_calls(None, true, MAX_SNAPSHOT_CALLS)
@@ -87,8 +88,12 @@ async fn events(State(state): State<AppState>) -> ApiResult<Response> {
         });
     let frames = stream::once(future::ready(snapshot))
         .chain(live)
-        .map(Ok::<_, Infallible>)
-        .take_until(wait_for_shutdown(state.shutdown_rx.clone()));
+        .take_until(wait_for_shutdown(state.shutdown_rx.clone()))
+        .map(move |frame| {
+            // Held by the stream, so the worker counts as connected until it goes.
+            let _connected = &connection;
+            Ok::<_, Infallible>(frame)
+        });
     Ok(Sse::new(frames)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response())

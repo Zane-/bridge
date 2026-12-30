@@ -1,8 +1,15 @@
-use bridge_core::{CreateGoal, CreateThread, GoalKind, GoalStatus, UsageLimit, now_utc};
+use std::sync::Arc;
+
+use axum::Router;
+use axum::routing::{get, post};
+use bridge_core::{
+    CreateGoal, CreateThread, GoalKind, GoalStatus, UsageLimit, VoiceConfig, now_utc,
+};
 use jiff::ToSpan as _;
 
 use super::testing::{FIXTURES, Night, assert_only_failure, assert_passes_with};
 use super::*;
+use crate::voice::VoiceRuntime;
 
 #[tokio::test]
 async fn a_ready_hub_passes_and_no_token_is_shown() {
@@ -13,6 +20,89 @@ async fn a_ready_hub_passes_and_no_token_is_shown() {
     assert_passes_with(&report, Level::Warn, "push", "not set up");
     let shown = format!("{report:?}");
     assert!(!shown.contains("brg_"), "{shown}");
+}
+
+/// Voice turned on, with secrets named so that no real environment has them.
+fn voice_config(url: &str) -> VoiceConfig {
+    VoiceConfig {
+        enabled: true,
+        livekit_url: Some(url.to_string()),
+        api_key_env: "BRIDGE_DOCTOR_TEST_UNSET_KEY".to_string(),
+        api_secret_env: "BRIDGE_DOCTOR_TEST_UNSET_SECRET".to_string(),
+        worker_token_env: "BRIDGE_DOCTOR_TEST_UNSET_WORKER".to_string(),
+        ..VoiceConfig::default()
+    }
+}
+
+/// A hub whose secrets are all set, talking to the `LiveKit` at `url`.
+async fn night_with_voice(url: &str) -> Night {
+    let config = voice_config(url);
+    let voice = VoiceRuntime::from_config(&config, |name| {
+        Some(format!("{name}-doctor-test-secret-0123456789abcdef"))
+    })
+    .unwrap()
+    .unwrap();
+    Night::ready_with(|state| {
+        state
+            .with_voice(Some(Arc::new(voice)))
+            .with_voice_config(config)
+    })
+    .await
+}
+
+/// Enough of `LiveKit` for the hub's two checks: it answers its root and lists rooms.
+async fn livekit() -> String {
+    let router = Router::new().route("/", get(|| async { "OK" })).route(
+        "/twirp/livekit.RoomService/ListRooms",
+        post(|| async { "{}" }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    url
+}
+
+#[tokio::test]
+async fn calls_that_are_off_are_not_a_problem() {
+    let night = Night::ready().await;
+    assert_passes_with(&night.diagnose().await, Level::Ok, "voice", "calls are off");
+}
+
+#[tokio::test]
+async fn calls_missing_a_secret_say_which() {
+    let night =
+        Night::ready_with(|state| state.with_voice_config(voice_config("ws://127.0.0.1:1"))).await;
+    assert_only_failure(
+        &night.diagnose().await,
+        "voice",
+        "BRIDGE_DOCTOR_TEST_UNSET_WORKER is not set",
+    );
+}
+
+#[tokio::test]
+async fn working_calls_pass_and_no_secret_is_shown() {
+    let night = night_with_voice(&livekit().await).await;
+    let report = night.diagnose().await;
+    assert_passes_with(&report, Level::Ok, "voice", "accepts the hub's key");
+    assert_passes_with(&report, Level::Ok, "voice", "answers from the hub machine");
+    assert_passes_with(&report, Level::Warn, "voice", "no voice worker");
+    let shown = format!("{report:?}");
+    assert!(!shown.contains("doctor-test-secret"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_livekit_that_is_down_fails_both_checks() {
+    let night = night_with_voice("ws://127.0.0.1:1").await;
+    let report = night.diagnose().await;
+    let failed: Vec<&str> = report
+        .lines
+        .iter()
+        .filter(|(level, ..)| *level == Level::Fail)
+        .map(|(_, area, _)| *area)
+        .collect();
+    assert_eq!(failed, ["voice", "voice"], "{:#?}", report.lines);
 }
 
 #[tokio::test]

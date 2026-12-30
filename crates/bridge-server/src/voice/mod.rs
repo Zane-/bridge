@@ -3,10 +3,12 @@
 //! The protocol is in `docs/voice-protocol.md`.
 
 pub mod sessions;
+pub mod setup;
 pub mod token;
 pub mod worker;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bridge_core::{Call, VoiceConfig, now_utc};
@@ -30,6 +32,8 @@ pub struct VoiceRuntime {
     api_key: String,
     api_secret: String,
     worker_digest: [u8; 32],
+    /// Open event streams of the voice worker.
+    worker_streams: AtomicUsize,
     /// Credentials of the agents' sessions in calls.
     pub sessions: CallSessions,
 }
@@ -53,6 +57,16 @@ pub struct Ticket {
     pub token: String,
     /// RFC 3339 time after which the token no longer connects.
     pub expires_at: String,
+}
+
+/// One of the voice worker's event streams.
+#[derive(Debug)]
+pub struct WorkerConnection(Arc<VoiceRuntime>);
+
+impl Drop for WorkerConnection {
+    fn drop(&mut self) {
+        self.0.worker_streams.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The LiveKit room of a call.
@@ -119,6 +133,7 @@ impl VoiceRuntime {
             api_key: secret(&config.api_key_env)?,
             api_secret: secret(&config.api_secret_env)?,
             worker_digest: Sha256::digest(worker_token.as_bytes()).into(),
+            worker_streams: AtomicUsize::new(0),
             sessions: CallSessions::default(),
         }))
     }
@@ -129,6 +144,19 @@ impl VoiceRuntime {
         // Comparing digests keeps the timing independent of how much of the secret matched.
         let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
         digest == self.worker_digest
+    }
+
+    /// Counts the worker as connected for as long as the returned value lives.
+    #[must_use]
+    pub fn connect_worker(self: &Arc<Self>) -> WorkerConnection {
+        self.worker_streams.fetch_add(1, Ordering::Relaxed);
+        WorkerConnection(Arc::clone(self))
+    }
+
+    /// Whether a voice worker is listening for calls.
+    #[must_use]
+    pub fn worker_connected(&self) -> bool {
+        self.worker_streams.load(Ordering::Relaxed) > 0
     }
 
     /// A token for one identity in one call's room.

@@ -6,7 +6,8 @@ use std::sync::{Arc, RwLock};
 
 use bridge_core::{
     BridgeStore, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse, LocalProjectDispatch,
-    ProjectDispatchSettings, ToolchainPreset, detect_toolchains_in_dir, normalize_toolchains,
+    ProjectDispatchSettings, ToolchainPreset, VoiceConfig, detect_toolchains_in_dir,
+    normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
 use bridge_mcp::{BridgeHooks, McpState};
@@ -46,6 +47,8 @@ pub struct AppState {
     pub task_sync: Arc<TaskSyncRunner>,
     /// Voice call settings and secrets; `None` when calls are off.
     pub voice: Option<Arc<VoiceRuntime>>,
+    /// The `[voice]` config as written, to explain why calls are off.
+    pub voice_config: Arc<VoiceConfig>,
 }
 
 #[derive(Debug, Default)]
@@ -264,6 +267,7 @@ impl AppState {
             work_queue_wake: Arc::default(),
             task_sync: Arc::default(),
             voice: None,
+            voice_config: Arc::default(),
         }
     }
 
@@ -271,6 +275,13 @@ impl AppState {
     #[must_use]
     pub fn with_voice(mut self, voice: Option<Arc<VoiceRuntime>>) -> Self {
         self.voice = voice;
+        self
+    }
+
+    /// Keeps the `[voice]` config so the owner can be told what is missing.
+    #[must_use]
+    pub fn with_voice_config(mut self, config: VoiceConfig) -> Self {
+        self.voice_config = Arc::new(config);
         self
     }
 

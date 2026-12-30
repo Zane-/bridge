@@ -12,10 +12,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bridge_core::{BridgeError, Call, HubEvent, ParticipantKind};
+use bridge_core::{BridgeError, Call, Caption, HubEvent, ParticipantKind, Speech, SpeechState};
 use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::error::{ApiError, ApiResult};
@@ -35,6 +35,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/voice/worker/calls/{id}/participants/{handle}/left",
             post(participant_left),
+        )
+        .route("/api/voice/worker/calls/{id}/transcript", post(transcript))
+        .route(
+            "/api/voice/worker/calls/{id}/speech/{speech_id}",
+            post(speech_report),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -155,4 +160,59 @@ async fn participant_left(
         voice.close_room(&call.id);
     }
     Ok(Json(call))
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptRequest {
+    identity: String,
+    utterance_id: String,
+    text: String,
+    #[serde(rename = "final")]
+    is_final: bool,
+    started_at_ms: i64,
+}
+
+/// `POST /api/voice/worker/calls/{id}/transcript`: what a person has said so far.
+async fn transcript(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TranscriptRequest>,
+) -> ApiResult<Json<Value>> {
+    // Only people are transcribed. An agent's words reach the transcript through its speech.
+    let handle = body
+        .identity
+        .strip_prefix("user:")
+        .ok_or_else(|| ApiError::bad_request("identity must be 'user:<handle>'"))?;
+    let line = state
+        .store
+        .add_caption(Caption {
+            call_id: id,
+            handle: handle.to_string(),
+            utterance_id: body.utterance_id,
+            text: body.text,
+            is_final: body.is_final,
+            started_at_ms: body.started_at_ms,
+        })
+        .await?;
+    Ok(Json(json!({ "line": line })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpeechReport {
+    state: SpeechState,
+    played_chars: Option<u32>,
+}
+
+/// `POST /api/voice/worker/calls/{id}/speech/{speech_id}`: how much of an agent's line was played.
+async fn speech_report(
+    State(state): State<AppState>,
+    Path((id, speech_id)): Path<(String, String)>,
+    Json(body): Json<SpeechReport>,
+) -> ApiResult<Json<Speech>> {
+    Ok(Json(
+        state
+            .store
+            .report_speech(&id, &speech_id, body.state, body.played_chars)
+            .await?,
+    ))
 }

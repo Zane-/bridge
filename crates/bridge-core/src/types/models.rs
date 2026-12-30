@@ -818,6 +818,8 @@ pub enum HubEvent {
     ProjectUpdated(Project),
     /// A voice call started or ended, or someone joined or left it.
     CallUpdated(crate::voice::Call),
+    /// Speech in a call: an unfinished line being revised, or a finished one.
+    Caption(crate::voice::CallLine),
 }
 
 impl HubEvent {
@@ -851,6 +853,7 @@ impl HubEvent {
             Self::UserProfileUpdated(_) => "user_profile_updated",
             Self::ProjectUpdated(_) => "project_updated",
             Self::CallUpdated(_) => "call_updated",
+            Self::Caption(_) => "caption",
         }
     }
 
@@ -879,6 +882,7 @@ impl HubEvent {
             Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
             Self::ProjectUpdated(project) => Some(project.slug.as_str()),
             Self::CallUpdated(call) => Some(call.project_slug.as_str()),
+            Self::Caption(line) => Some(line.project_slug.as_str()),
             Self::ReviewSubmitted(_)
             | Self::AgentUpdated(_)
             | Self::DispatchControlUpdated(_)

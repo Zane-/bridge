@@ -1,16 +1,17 @@
-//! Voice calls: who may start and join one, what the tokens allow, and what the worker's secret
-//! opens.
+//! Voice calls: who may start and join one, what the tokens allow, what the worker's secret opens,
+//! and what reaches the transcript.
 
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
-    AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HubEvent, MemberRole, RedeemInvite,
-    VoiceConfig,
+    AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HubEvent, MemberRole, ParticipantKind,
+    RedeemInvite, VoiceConfig,
 };
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
@@ -231,9 +232,8 @@ async fn agents_and_dispatched_sessions_cannot_change_calls() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_member_ends_only_a_call_they_are_in() -> Result<()> {
-    let hub = hub().await?;
+/// Signs `handle` in as a member of alpha and returns their token.
+async fn member(hub: &Hub, handle: &str) -> Result<String> {
     let store = &hub.server.store;
     let invite = store
         .create_invite(CreateInvite {
@@ -243,15 +243,20 @@ async fn a_member_ends_only_a_call_they_are_in() -> Result<()> {
             expires_in_secs: None,
         })
         .await?;
-    let kim = store
+    let redeemed = store
         .redeem_invite(RedeemInvite {
             code: invite.code,
-            handle: "kim".to_string(),
+            handle: handle.to_string(),
             display_name: None,
         })
-        .await?
-        .token
-        .plaintext;
+        .await?;
+    Ok(redeemed.token.plaintext)
+}
+
+#[tokio::test]
+async fn a_member_ends_only_a_call_they_are_in() -> Result<()> {
+    let hub = hub().await?;
+    let kim = member(&hub, "kim").await?;
     let id = start(&hub).await?;
     let end = format!("/api/calls/{id}/end");
 
@@ -271,10 +276,14 @@ async fn the_worker_secret_opens_the_worker_routes_and_nothing_else() -> Result<
     let id = start(&hub).await?;
     let token_path = format!("/api/voice/worker/calls/{id}/token");
     let left_path = format!("/api/voice/worker/calls/{id}/participants/owner/left");
+    let transcript_path = format!("/api/voice/worker/calls/{id}/transcript");
+    let speech_path = format!("/api/voice/worker/calls/{id}/speech/any");
     let routes = [
         (Method::GET, "/api/voice/worker/events"),
         (Method::POST, token_path.as_str()),
         (Method::POST, left_path.as_str()),
+        (Method::POST, transcript_path.as_str()),
+        (Method::POST, speech_path.as_str()),
     ];
     for (method, path) in &routes {
         for credential in [None, Some(hub.person.as_str()), Some("wrong")] {
@@ -329,5 +338,180 @@ async fn the_worker_secret_opens_the_worker_routes_and_nothing_else() -> Result<
     assert!(call["ended_at"].is_string(), "{call}");
     let (status, _) = post(&hub, &token_path, WORKER, json!({ "identity": "worker" })).await?;
     assert_eq!(status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+/// Posts the owner's speech as the worker hears it, and returns the line the hub kept.
+async fn say(hub: &Hub, id: &str, utterance: &str, text: &str, done: bool) -> Result<Value> {
+    let (status, body) = post(
+        hub,
+        &format!("/api/voice/worker/calls/{id}/transcript"),
+        WORKER,
+        json!({ "identity": "user:owner", "utterance_id": utterance, "text": text,
+                "final": done, "started_at_ms": 1_000 }),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    Ok(body["line"].clone())
+}
+
+async fn transcript(hub: &Hub, id: &str) -> Result<Value> {
+    let path = format!("/api/calls/{id}/transcript");
+    let (status, body) = send(&hub.server, Method::GET, &path, Some(&hub.person), None).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    Ok(body)
+}
+
+async fn join(hub: &Hub, id: &str) -> Result<()> {
+    let path = format!("/api/calls/{id}/join");
+    let (status, body) = post(hub, &path, &hub.person, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn captions_reach_the_app_and_only_finished_lines_are_stored_masked() -> Result<()> {
+    let hub = hub().await?;
+    let id = start(&hub).await?;
+    join(&hub, &id).await?;
+    let mut events = hub.server.store.subscribe();
+    let secret = format!("gh{}{}", "p_", "a1B2".repeat(9));
+
+    say(&hub, &id, "u1", "the token is", false).await?;
+    let line = say(&hub, &id, "u1", &format!("the token is {secret}"), true).await?;
+    assert_eq!(line["handle"], "owner");
+    // A revision that arrives after the line finished changes nothing.
+    assert_eq!(say(&hub, &id, "u1", "the token", false).await?, Value::Null);
+    // An empty final line clears a caption and stores nothing.
+    say(&hub, &id, "u2", "um", false).await?;
+    say(&hub, &id, "u2", "", true).await?;
+
+    let stored = transcript(&hub, &id).await?;
+    assert_eq!(stored.as_array().map(Vec::len), Some(1), "{stored}");
+    let text = stored[0]["text"].as_str().context("no text")?;
+    assert!(text.starts_with("the token is "), "{text}");
+    assert!(!text.contains(&secret), "{text}");
+    assert_eq!(stored[0]["final"], true);
+
+    let mut captions = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            HubEvent::Caption(line) => {
+                assert!(!line.text.contains(&secret), "{}", line.text);
+                captions.push((line.utterance_id, line.is_final));
+            }
+            // Speech is not a message, so it can't wake an agent or reach Discord.
+            other => anyhow::bail!("unexpected event {}", other.event_name()),
+        }
+    }
+    let seen: Vec<_> = captions.iter().map(|(u, f)| (u.as_str(), *f)).collect();
+    assert_eq!(
+        seen,
+        [("u1", false), ("u1", true), ("u2", false), ("u2", true)]
+    );
+
+    let path = format!("/api/voice/worker/calls/{id}/transcript");
+    for identity in ["agent:builder", "user:stranger", "owner"] {
+        let line = json!({ "identity": identity, "utterance_id": "u3", "text": "hi",
+                           "final": true, "started_at_ms": 0 });
+        let (status, _) = post(&hub, &path, WORKER, line).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{identity}");
+    }
+
+    // The last person's last words arrive just after the call ends.
+    let leave = format!("/api/calls/{id}/leave");
+    let (status, _) = post(&hub, &leave, &hub.person, json!({})).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(say(&hub, &id, "u4", "by", false).await?, Value::Null);
+    say(&hub, &id, "u4", "bye", true).await?;
+    assert_eq!(transcript(&hub, &id).await?[1]["text"], "bye");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_agent_line_is_stored_cut_off_where_playback_stopped() -> Result<()> {
+    let hub = hub().await?;
+    let id = start(&hub).await?;
+    let store = &hub.server.store;
+    let uninvited = store.create_speech(&id, "builder", "hi").await;
+    assert!(uninvited.is_err(), "{uninvited:?}");
+    store
+        .join_call(&id, "builder", ParticipantKind::Agent)
+        .await?;
+    let report = |speech: &str| format!("/api/voice/worker/calls/{id}/speech/{speech}");
+
+    let cut = store
+        .create_speech(&id, "builder", "naïve — but it works well")
+        .await?;
+    let started = json!({ "state": "started" });
+    let (status, _) = post(&hub, &report(&cut.id), WORKER, started).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(transcript(&hub, &id).await?, json!([]));
+    let unmeasured = json!({ "state": "interrupted" });
+    let (status, _) = post(&hub, &report(&cut.id), WORKER, unmeasured).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no played_chars");
+    let stopped = json!({ "state": "interrupted", "played_chars": 11 });
+    let (status, speech) = post(&hub, &report(&cut.id), WORKER, stopped).await?;
+    assert_eq!(status, StatusCode::OK, "{speech}");
+    // A later report can't put words back.
+    let finished = json!({ "state": "finished" });
+    let (status, again) = post(&hub, &report(&cut.id), WORKER, finished.clone()).await?;
+    assert_eq!(
+        (status, &again["state"]),
+        (StatusCode::OK, &json!("interrupted"))
+    );
+
+    let whole = store.create_speech(&id, "builder", "All done.").await?;
+    let (status, _) = post(&hub, &report(&whole.id), WORKER, finished.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let silent = store.create_speech(&id, "builder", "Never heard.").await?;
+    let failed = json!({ "state": "failed" });
+    let (status, _) = post(&hub, &report(&silent.id), WORKER, failed).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(&hub, &report("nope"), WORKER, finished).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let lines = transcript(&hub, &id).await?;
+    let lines: Vec<_> = lines
+        .as_array()
+        .context("not a list")?
+        .iter()
+        .map(|line| (line["text"].as_str(), line["interrupted"].as_bool()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Some("naïve — but"), Some(true)),
+            (Some("All done."), Some(false)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_member_hears_only_their_own_projects_captions() -> Result<()> {
+    let hub = hub().await?;
+    let beta = json!({ "slug": "beta", "name": "beta" });
+    let project = hub
+        .server
+        .post_json("/api/projects", Some(&hub.person), beta)
+        .await?;
+    ensure!(project.status().is_success(), "{}", project.status());
+    let kim = member(&hub, "kim").await?;
+    let mut live = hub.server.open_sse("/api/events", &kim).await?;
+
+    for (slug, words) in [("beta", "not for kim"), ("alpha", "for kim")] {
+        let (call, _) = hub.server.store.start_call(slug, "", "owner").await?;
+        join(&hub, &call.id).await?;
+        say(&hub, &call.id, slug, words, true).await?;
+    }
+
+    let seen = TestServer::read_sse_until(
+        &mut live,
+        &["event: caption", "\"for kim\""],
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!seen.contains("not for kim"), "{seen}");
     Ok(())
 }

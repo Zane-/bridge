@@ -64,7 +64,7 @@ pub(crate) fn get_call(conn: &Connection, id: &str) -> BridgeResult<Option<Call>
     .transpose()
 }
 
-fn require_call(conn: &Connection, id: &str) -> BridgeResult<Call> {
+pub(crate) fn require_call(conn: &Connection, id: &str) -> BridgeResult<Call> {
     get_call(conn, id)?.ok_or_else(|| BridgeError::NotFound(format!("call '{id}'")))
 }
 

@@ -11,6 +11,7 @@ use std::time::Duration;
 use bridge_core::{Call, VoiceConfig, now_utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
 use crate::voice::token::{VideoGrant, mint};
@@ -99,8 +100,14 @@ impl VoiceRuntime {
             .ok_or("voice.livekit_url is not set")?;
         let api_url = match config.livekit_api_url.as_deref().map(str::trim) {
             Some(api) if !api.is_empty() => api.trim_end_matches('/').to_string(),
-            // `ws://` becomes `http://` and `wss://` becomes `https://`.
-            _ => url.replacen("ws", "http", 1),
+            _ => url
+                .strip_prefix("wss://")
+                .map(|rest| format!("https://{rest}"))
+                .or_else(|| {
+                    url.strip_prefix("ws://")
+                        .map(|rest| format!("http://{rest}"))
+                })
+                .ok_or("voice.livekit_url must start with ws:// or wss://")?,
         };
         let worker_token = secret(&config.worker_token_env)?;
         if worker_token.len() < MIN_WORKER_TOKEN_CHARS {
@@ -123,7 +130,7 @@ impl VoiceRuntime {
     pub fn is_worker(&self, presented: &str) -> bool {
         // Comparing digests keeps the timing independent of how much of the secret matched.
         let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-        digest == self.worker_digest
+        digest.ct_eq(&self.worker_digest).into()
     }
 
     /// A token for one identity in one call's room.

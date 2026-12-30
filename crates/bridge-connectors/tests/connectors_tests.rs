@@ -1450,3 +1450,49 @@ async fn github_sync_keeps_githubs_last_definite_answer_on_conflicts() {
     assert_eq!(item.status, ItemStatus::Merged);
     assert_eq!(item.has_conflicts, Some(false));
 }
+
+#[tokio::test]
+async fn create_pr_with_draft_false_marks_existing_draft_pr_ready() {
+    let existing_draft = ok_out(
+        r#"[{
+            "number": 12,
+            "url": "https://github.com/org/demo/pull/12",
+            "headRefName": "bridge/opus-mac/item-1",
+            "baseRefName": "main",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "isDraft": true
+        }]"#
+        .to_string(),
+    );
+    let runner = FakeCommandRunner::new(vec![Ok(existing_draft), Ok(ok_out(String::new()))]);
+    let bridge = GitHubBridge::new(InMemoryStore::new(), runner.clone());
+
+    let pr = bridge
+        .create_pr(
+            "org/demo",
+            "bridge/opus-mac/item-1",
+            "main",
+            "Ready PR",
+            "Body",
+            false,
+        )
+        .await
+        .expect("mark existing draft ready");
+    assert_eq!(pr.pr_number, 12);
+    assert!(!pr.is_draft);
+    assert!(!pr.created);
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].program, "gh");
+    assert_eq!(
+        calls[1].args,
+        vec![
+            "pr".to_string(),
+            "ready".to_string(),
+            "12".to_string(),
+            "--repo".to_string(),
+            "org/demo".to_string(),
+        ]
+    );
+}

@@ -444,13 +444,12 @@ async fn link_or_seed_pr_item(
         }
     }
 
-    if state
+    if let Some(existing) = state
         .store
         .find_item_by_pr(project_slug, pr.pr_number)
         .await?
-        .is_some()
     {
-        return Ok(false);
+        return sync_existing_pr_draft_state(state, &existing, pr).await;
     }
 
     // Pre-seed the PR work item with the verified token-bound caller identity (falling back to
@@ -488,6 +487,39 @@ async fn link_or_seed_pr_item(
             milestone_id: None,
             from_github_sync: false,
         })
+        .await?;
+    Ok(true)
+}
+
+async fn sync_existing_pr_draft_state(
+    state: &McpState,
+    existing: &WorkItem,
+    pr: &CreatedPullRequest,
+) -> BridgeResult<bool> {
+    if existing.is_draft == pr.is_draft {
+        return Ok(false);
+    }
+    let next_status = if !pr.is_draft
+        && matches!(
+            existing.status,
+            ItemStatus::Backlog | ItemStatus::Ready | ItemStatus::InProgress
+        ) {
+        Some(ItemStatus::InReview)
+    } else {
+        None
+    };
+    let _ = state
+        .store
+        .update_item(
+            &existing.id,
+            UpdateItem {
+                status: next_status,
+                head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
+                is_draft: Some(pr.is_draft),
+                from_github_sync: existing.external_readonly,
+                ..Default::default()
+            },
+        )
         .await?;
     Ok(true)
 }

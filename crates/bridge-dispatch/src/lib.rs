@@ -26,7 +26,7 @@ pub use config::{
     DEFAULT_MAX_CONCURRENT, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS,
     DEFAULT_ROTATE_AFTER_TURNS, DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime,
     EffectiveProjectPolicy, PERMITTED_READ_REVIEW_TOOLS, PERMITTED_WORKTREE_EDIT_TOOLS,
-    ProjectDispatchConfig, starter_config_toml,
+    ProjectDispatchConfig, ProjectMergePolicy, starter_config_toml,
 };
 pub use driver::{
     AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
@@ -56,8 +56,8 @@ pub use router::{
 pub use run_stream::{claude_stream_events, final_usage};
 pub use runner::{
     AgentMessageProgress, DispatchReloader, DispatchStats, DispatcherRunner, ReloadOutcome,
-    RunOptions, classify_agent_message_progress, effective_agent_config, has_fresh_custom_typing,
-    post_ack_typing_status, validate_token_files,
+    RunOptions, build_tool_command_approval_options, classify_agent_message_progress,
+    effective_agent_config, has_fresh_custom_typing, post_ack_typing_status, validate_token_files,
 };
 pub use worktree::{
     PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,

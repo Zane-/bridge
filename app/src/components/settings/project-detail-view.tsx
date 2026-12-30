@@ -26,6 +26,7 @@ import type {
 } from '@/types/bridge';
 
 import { ProjectIconEditorModal } from './project-icon-editor-modal';
+import { ProjectToolchainsCard, resolveEffectiveToolchains } from './project-toolchains-card';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 import { TaskSyncCard } from './task-sync-card';
 import { VerifySuitesEditor } from './verify-suites-editor';
@@ -386,6 +387,11 @@ export function ProjectDetailView({
     isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localAutonomous);
   const effectiveAutoMerge = settings?.auto_merge === true;
 
+  const effectiveToolchains = useMemo(
+    () => resolveEffectiveToolchains(settings).active,
+    [settings],
+  );
+
   const hasAnyOverride =
     settings?.enabled != null ||
     settings?.allow_agent_worktree_edit != null ||
@@ -393,7 +399,9 @@ export function ProjectDetailView({
     settings?.allowed_agents != null ||
     Boolean(settings?.lead_agent) ||
     settings?.auto_merge != null ||
-    settings?.verify_suites != null;
+    settings?.verify_suites != null ||
+    settings?.toolchains != null ||
+    settings?.allowed_commands != null;
 
   return (
     <View style={{ gap: spacing.md }}>
@@ -1012,6 +1020,16 @@ export function ProjectDetailView({
         ) : null}
       </SettingsSectionCard>
 
+      {/* Per-Project Toolchains & Allowed Commands */}
+      <ProjectToolchainsCard
+        projectName={project.name}
+        settings={settings}
+        isAdmin={isAdmin}
+        saving={savingPerms}
+        hasVerifySuites={(settings?.verify_suites?.length ?? 0) > 0}
+        onPatch={patchPerms}
+      />
+
       {/* Project Model Routing & Autopilots Submenu Entries */}
       <SettingsGroup
         title="Automation & Models"
@@ -1077,6 +1095,8 @@ export function ProjectDetailView({
       {/* Admin-Defined Hub Verification Suites */}
       <VerifySuitesEditor
         suites={settings?.verify_suites ?? []}
+        projectName={project.name}
+        activeToolchains={effectiveToolchains}
         isAdmin={isAdmin}
         saving={savingPerms}
         onSaveSuites={(next) => patchPerms({ verify_suites: next })}

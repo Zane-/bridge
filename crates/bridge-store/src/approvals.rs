@@ -1078,9 +1078,11 @@ fn check_member_decider(
     let Some(member) = crate::origin::member_of(conn, handle)? else {
         return Ok(());
     };
-    if card.kind != ApprovalKind::Approval {
+    if card.kind != ApprovalKind::Approval
+        || card.action_kind == bridge_core::TOOL_COMMAND_APPROVAL_ACTION_KIND
+    {
         return Err(BridgeError::Conflict(
-            "only the hub owner answers decision cards".to_string(),
+            "only the hub owner can decide this card".to_string(),
         ));
     }
     if !crate::members::approval_projects(conn, &member)?.contains(&card.project_slug) {

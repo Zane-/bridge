@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bridge_core::{
-    BridgeStore, DispatchModelCatalogResponse, LocalProjectDispatch, ProjectDispatchSettings,
+    BridgeStore, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse, LocalProjectDispatch,
+    ProjectDispatchSettings, ToolchainPreset, detect_toolchains_in_dir, normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
 use bridge_mcp::{BridgeHooks, McpState};
@@ -123,6 +124,8 @@ impl DispatchBaseline {
                             .map(str::trim)
                             .filter(|l| !l.is_empty())
                             .map(str::to_ascii_lowercase),
+                        toolchains: p.toolchains.clone().map(normalize_toolchains),
+                        detected_toolchains: detect_toolchains_in_dir(&p.cwd),
                     },
                 )
             })
@@ -167,6 +170,34 @@ impl DispatchBaseline {
             .read()
             .ok()
             .and_then(|g| g.repo_paths.get(&key).cloned())
+    }
+
+    /// Returns the effective toolchains currently active for `project_slug` given an optional
+    /// stored settings row (live override → `dispatch.toml` → repo auto-detect → fallback).
+    #[must_use]
+    pub fn effective_toolchains_for(
+        &self,
+        project_slug: &str,
+        settings: Option<&ProjectDispatchSettings>,
+    ) -> Vec<ToolchainPreset> {
+        if let Some(live) = settings.and_then(|s| s.toolchains.as_ref()) {
+            return normalize_toolchains(live.iter().copied());
+        }
+        let key = project_slug.trim().to_ascii_lowercase();
+        let baseline = self
+            .0
+            .read()
+            .ok()
+            .and_then(|g| g.projects.get(&key).cloned());
+        if let Some(local) = baseline {
+            if let Some(configured) = local.toolchains {
+                return normalize_toolchains(configured);
+            }
+            if !local.detected_toolchains.is_empty() {
+                return normalize_toolchains(local.detected_toolchains);
+            }
+        }
+        DEFAULT_FALLBACK_TOOLCHAINS.to_vec()
     }
 
     fn snapshot(&self) -> BTreeMap<String, LocalProjectDispatch> {
@@ -283,6 +314,8 @@ mod tests {
             enabled: true,
             allow_agent_worktree_edit: edit,
             lead_agent: None,
+            toolchains: None,
+            detected_toolchains: Vec::new(),
         };
         baseline.set(BTreeMap::from([
             ("bridge".to_string(), local(true)),

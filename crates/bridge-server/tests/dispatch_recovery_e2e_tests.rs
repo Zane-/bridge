@@ -131,6 +131,7 @@ mv "args-$n.tmp" "args-$n"
                     allow_agent_worktree_edit: false,
                     allow_approval_gated_merge: false,
                     lead_agent: None,
+                    ..ProjectDispatchConfig::default()
                 },
             )]),
             agents: vec![AgentDispatchConfig {

@@ -33,6 +33,7 @@ fn make_test_config(hub_url: &str, max_bounces: i64) -> DispatchConfig {
             allow_agent_worktree_edit: false,
             allow_approval_gated_merge: false,
             lead_agent: None,
+            ..ProjectDispatchConfig::default()
         },
     );
     DispatchConfig {
@@ -1399,6 +1400,7 @@ async fn runner_post_claim_rotation_and_setup_failure_sync_workspace_to_hub() ->
             allow_agent_worktree_edit: false,
             allow_approval_gated_merge: false,
             lead_agent: None,
+            ..ProjectDispatchConfig::default()
         },
     );
     cfg.agents[0].permission_profile = PermissionProfile::WorktreeEdit;

@@ -9,13 +9,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bridge_core::{
-    ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
+    ActiveWaiter, AgentDispatchSettings, AgentRole, ApprovalKind, ApprovalOptionInput,
+    ClaimDispatch, CompleteDispatchRun, DEFAULT_FALLBACK_TOOLCHAINS,
     DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
     MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, NotStartedReason, PermissionProfile,
     Project, RunEventData, RunEventInput, SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState,
-    TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadWakeMode, TypingIndicator,
-    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
-    select_skills_for_mode,
+    TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
+    TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND,
+    ThreadWakeMode, ToolchainPreset, TypingIndicator, UpdateDispatchRunWorkspace,
+    WORK_BUSY_CLAIM_REASON, extract_approvable_command, now_rfc3339, now_utc,
+    select_skills_for_mode, validate_allowed_command,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -1966,6 +1969,8 @@ struct Admitted {
     snapshot: crate::hub_client::DispatchSnapshot,
     permit: DynamicPermit,
     effective: AgentDispatchConfig,
+    toolchains: Vec<ToolchainPreset>,
+    allowed_commands: Vec<String>,
 }
 
 /// Waits until `trigger` may be claimed.
@@ -2067,7 +2072,7 @@ async fn admit_turn(
                     hold.held = true;
                 } else {
                     let mut trigger = trigger.clone();
-                    if let Some(project) = project {
+                    let (toolchains, allowed_commands) = if let Some(project) = project {
                         let policy = EffectiveProjectPolicy::resolve(
                             &project,
                             project_slug,
@@ -2084,7 +2089,10 @@ async fn admit_turn(
                             return Err(TriggerOutcome::Done);
                         }
                         narrow_permissions(&hold.hub, &agent, &mut trigger, &policy).await;
-                    }
+                        (policy.toolchains, policy.allowed_commands)
+                    } else {
+                        (DEFAULT_FALLBACK_TOOLCHAINS.to_vec(), Vec::new())
+                    };
                     return Ok(Admitted {
                         agent,
                         trigger,
@@ -2092,6 +2100,8 @@ async fn admit_turn(
                         snapshot,
                         permit,
                         effective,
+                        toolchains,
+                        allowed_commands,
                     });
                 }
             }
@@ -2149,6 +2159,8 @@ async fn execute_single_trigger(
         snapshot,
         mut permit,
         effective,
+        toolchains,
+        allowed_commands,
     } = {
         let mut stopping = hold.stopping.clone();
         let admitted = tokio::select! {
@@ -2326,7 +2338,10 @@ async fn execute_single_trigger(
     let worktree_branch = workspace.branch;
     let worktree_rotated_from = workspace.rotated_from;
     let worktree_dirty_warning = workspace.dirty_warning;
-    let shared_cargo_target_dir = workspace.shared_cargo_target_dir;
+    let shared_cargo_target_dir = toolchains
+        .contains(&ToolchainPreset::Rust)
+        .then_some(workspace.shared_cargo_target_dir)
+        .flatten();
 
     // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
     // persist the actual workspace on both the run and route BEFORE starting the driver so live
@@ -2599,6 +2614,39 @@ async fn execute_single_trigger(
         prompt_with(resume_existing, &prior_context)
     };
 
+    // 6b. Collect any unconsumed one-time tool-command approvals for this scope and consume them
+    //     immediately so each "Allow once" grant applies to strictly one turn.
+    let mut effective_extra_commands = allowed_commands;
+    if turn_profile == PermissionProfile::WorktreeEdit
+        && let Ok(approved_cards) = agent
+            .client
+            .list_approvals(project_slug, Some(&scope.reply_channel), Some("approved"))
+            .await
+    {
+        for card in approved_cards {
+            if card.action_kind != TOOL_COMMAND_APPROVAL_ACTION_KIND
+                || card.used_at.is_some()
+                || !card.requester_id.eq_ignore_ascii_case(agent_id)
+                || card.decision.as_deref() != Some(TOOL_APPROVAL_ALLOW_ONCE)
+            {
+                continue;
+            }
+            if let Ok(valid) = validate_allowed_command(&card.target)
+                && agent.client.consume_approval(&card.id).await.is_ok()
+                && !effective_extra_commands.contains(&valid)
+            {
+                info!(
+                    agent = %agent_id,
+                    project = %project_slug,
+                    command = %valid,
+                    approval_id = %card.id,
+                    "applied one-time tool command approval for this turn"
+                );
+                effective_extra_commands.push(valid);
+            }
+        }
+    }
+
     // 7-8. Run the turn, again if it fails in a way that may pass.
     let mut turn_req = DriverTurnRequest {
         agent_id: agent_id.clone(),
@@ -2617,7 +2665,13 @@ async fn execute_single_trigger(
         timeout_secs: effective.turn_timeout_secs,
         model: turn_model,
         effort: turn_effort,
-        allowed_tools: effective.effective_allowed_tools_for_profile(turn_profile),
+        allowed_tools: effective.effective_allowed_tools_for_project(
+            turn_profile,
+            &toolchains,
+            &effective_extra_commands,
+        ),
+        toolchains: toolchains.clone(),
+        extra_allowed_commands: effective_extra_commands,
         extra_args: effective.extra_args.clone(),
         shared_cargo_target_dir,
         hooks: TurnHooks::default(),
@@ -2804,6 +2858,20 @@ async fn execute_single_trigger(
             }
         }
         Ok(mut output) => {
+            if turn_profile == PermissionProfile::WorktreeEdit && !output.denied_commands.is_empty()
+            {
+                maybe_request_tool_command_approvals(
+                    &agent.client,
+                    project_slug,
+                    project_meta
+                        .as_ref()
+                        .map_or(project_slug.as_str(), |p| p.name.as_str()),
+                    &scope.reply_channel,
+                    agent_id,
+                    &output.denied_commands,
+                )
+                .await;
+            }
             // The last attempt's own figures leave out the earlier ones, unless it reports the
             // total of a session they all shared. No cost is better than one that is too low.
             if attempt > 1
@@ -2907,6 +2975,118 @@ async fn execute_single_trigger(
 
 /// Starts the `external_ref` of the note below.
 const BOUNCE_CAP_REF: &str = "bounce-cap:";
+
+/// Surfaces one-tap "Allow always" / "Allow once" / "Deny" approval cards in Needs You for any
+/// safe, approvable commands blocked by the CLI sandbox during a `WorktreeEdit` turn.
+async fn maybe_request_tool_command_approvals(
+    client: &HubClient,
+    project_slug: &str,
+    project_name: &str,
+    channel: &str,
+    agent_id: &str,
+    raw_denied_commands: &[String],
+) {
+    let mut candidates: BTreeMap<String, String> = BTreeMap::new();
+    for raw in raw_denied_commands {
+        if let Some(prefix) = extract_approvable_command(raw) {
+            candidates
+                .entry(prefix)
+                .or_insert_with(|| raw.trim().chars().take(180).collect());
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let existing_pending: BTreeSet<String> = client
+        .list_approvals(project_slug, Some(channel), Some("pending"))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.action_kind == TOOL_COMMAND_APPROVAL_ACTION_KIND)
+        .map(|a| a.target.trim().to_ascii_lowercase())
+        .collect();
+
+    for (prefix, raw_sample) in candidates {
+        if existing_pending.contains(&prefix.to_ascii_lowercase()) {
+            continue;
+        }
+        let preset = ToolchainPreset::for_command(&prefix);
+        let allow_always_label = match preset {
+            Some(tc) => format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})", tc.label()),
+            None => TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX.to_string(),
+        };
+        let title = match preset {
+            Some(tc) => format!("Allow `{prefix}` ({}) in {project_name}?", tc.label()),
+            None => format!("Allow `{prefix}` in {project_name}?"),
+        };
+        let always_desc = match preset {
+            Some(tc) => format!(
+                "enables the **{}** toolchain for {project_name}",
+                tc.label()
+            ),
+            None => format!("adds `{prefix}` to {project_name}'s allowed commands"),
+        };
+        let details = format!(
+            "@{agent_id} tried to run:\n`{raw_sample}`\n\n\
+             • **{allow_always_label}** — {always_desc} and resumes this session.\n\
+             • **{TOOL_APPROVAL_ALLOW_ONCE}** — permits `{prefix}` for the next resumed turn only.\n\
+             • **{TOOL_APPROVAL_DENY}** — keeps it blocked and notifies @{agent_id}."
+        );
+        let options = vec![
+            ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+                label: allow_always_label,
+                approves: Some(true),
+                description: None,
+                recommended: true,
+            }),
+            ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+                label: TOOL_APPROVAL_ALLOW_ONCE.to_string(),
+                approves: Some(true),
+                description: None,
+                recommended: false,
+            }),
+            ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+                label: TOOL_APPROVAL_DENY.to_string(),
+                approves: Some(false),
+                description: None,
+                recommended: false,
+            }),
+        ];
+        match client
+            .create_approval(
+                project_slug,
+                channel,
+                ApprovalKind::Approval,
+                TOOL_COMMAND_APPROVAL_ACTION_KIND,
+                &title,
+                &prefix,
+                &details,
+                &options,
+            )
+            .await
+        {
+            Ok(card) => {
+                info!(
+                    agent = %agent_id,
+                    project = %project_slug,
+                    command = %prefix,
+                    approval_id = %card.id,
+                    "created tool-command approval card in Needs You"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    agent = %agent_id,
+                    project = %project_slug,
+                    command = %prefix,
+                    error = %err,
+                    "failed to create tool-command approval card"
+                );
+            }
+        }
+    }
+}
 
 /// Says in the conversation that the agent has stopped answering other agents there. It mentions
 /// nobody, so it starts no turn.
@@ -3471,6 +3651,7 @@ mod reloader_tests {
                     allow_agent_worktree_edit: allow_edit,
                     allow_approval_gated_merge: false,
                     lead_agent: None,
+                    ..ProjectDispatchConfig::default()
                 },
             )]),
             agents: vec![AgentDispatchConfig {

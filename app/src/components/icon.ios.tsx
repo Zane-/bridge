@@ -56,7 +56,16 @@ export type IconName =
   | 'pause'
   | 'bug'
   | 'layers'
-  | 'paperplane';
+  | 'paperplane'
+  | 'mic'
+  | 'mic-off'
+  | 'phone'
+  | 'phone-down'
+  | 'waveform'
+  | 'ptt'
+  | 'stop-square'
+  | 'info'
+  | 'expand';
 
 export interface IconProps {
   name: IconName;
@@ -121,6 +130,15 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   bug: { default: 'ant.fill' },
   layers: { default: 'square.stack.3d.up', filled: 'square.stack.3d.up.fill' },
   paperplane: { default: 'paperplane', filled: 'paperplane.fill' },
+  mic: { default: 'mic', filled: 'mic.fill' },
+  'mic-off': { default: 'mic.slash', filled: 'mic.slash.fill' },
+  phone: { default: 'phone', filled: 'phone.fill' },
+  'phone-down': { default: 'phone.down', filled: 'phone.down.fill' },
+  waveform: { default: 'waveform' },
+  ptt: { default: 'hand.tap', filled: 'hand.tap.fill' },
+  'stop-square': { default: 'stop.fill' },
+  info: { default: 'info.circle', filled: 'info.circle.fill' },
+  expand: { default: 'arrow.up.left.and.arrow.down.right' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

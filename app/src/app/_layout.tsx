@@ -30,6 +30,7 @@ import {
   resolveNotificationDeepLink,
 } from '@/lib/notifications';
 import { BridgeStoreProvider, useBridgeStore } from '@/state/bridge-store';
+import { VoiceStoreProvider } from '@/state/voice-store';
 import { AppThemeProvider, useAppTheme } from '@/theme';
 
 const SPLASH_LOGO = require('@/assets/images/splash-icon.png');
@@ -212,6 +213,8 @@ function AppNavigator() {
               name="hub"
               options={{ presentation: 'modal' }}
             />
+            <Stack.Screen name="call/index" />
+            <Stack.Screen name="call/[id]" />
           </Stack>
           <QuickRefSheet />
           <WhatsNewModal />
@@ -239,11 +242,13 @@ export default function RootLayout() {
         <SafeAreaProvider>
           <AppThemeProvider>
             <BridgeStoreProvider>
-              <ComposerBubbleMenuProvider>
-                <SelectTextProvider>
-                  <AppNavigator />
-                </SelectTextProvider>
-              </ComposerBubbleMenuProvider>
+              <VoiceStoreProvider>
+                <ComposerBubbleMenuProvider>
+                  <SelectTextProvider>
+                    <AppNavigator />
+                  </SelectTextProvider>
+                </ComposerBubbleMenuProvider>
+              </VoiceStoreProvider>
             </BridgeStoreProvider>
           </AppThemeProvider>
         </SafeAreaProvider>

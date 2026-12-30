@@ -392,6 +392,7 @@ interface BridgeStoreValue {
   deleteAutopilot: (id: string) => Promise<void>;
   runAutopilotNow: (id: string) => Promise<{ run: AutopilotRun; rule: AutopilotRule }>;
   listAutopilotRuns: (id: string, limit?: number) => Promise<AutopilotRun[]>;
+  subscribeHubEvents: (listener: (event: HubEvent) => void) => () => void;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -876,6 +877,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
   const [inspectedRunNonce, setInspectedRunNonce] = useState<number>(0);
+  const hubEventListenersRef = useRef<Set<(event: HubEvent) => void>>(new Set());
+  const subscribeHubEvents = useCallback((listener: (event: HubEvent) => void) => {
+    hubEventListenersRef.current.add(listener);
+    return () => {
+      hubEventListenersRef.current.delete(listener);
+    };
+  }, []);
   const [verifications, setVerifications] = useState<VerificationRun[]>([]);
   const [autopilots, setAutopilots] = useState<AutopilotRule[]>([]);
   const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
@@ -1273,6 +1281,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   // Apply one live HubEvent
   const applyHubEvent = useCallback(
     (event: HubEvent) => {
+      if (hubEventListenersRef.current.size > 0) {
+        for (const listener of hubEventListenersRef.current) {
+          listener(event);
+        }
+      }
+      if (
+        event.type === 'caption' ||
+        event.type === 'call_updated' ||
+        event.type === 'proposal_updated'
+      ) {
+        return;
+      }
       markSynced(false);
       switch (event.type) {
         case 'message_posted': {
@@ -3453,6 +3473,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       deleteAutopilot: deleteAutopilotAction,
       runAutopilotNow: runAutopilotNowAction,
       listAutopilotRuns: listAutopilotRunsAction,
+      subscribeHubEvents,
     }),
     [
       api,
@@ -3590,6 +3611,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       deleteAutopilotAction,
       runAutopilotNowAction,
       listAutopilotRunsAction,
+      subscribeHubEvents,
     ],
   );
 

@@ -24,7 +24,8 @@ use crate::driver::{
 /// The built-in tools a call session has.
 const TOOLS: &str = "Read,Grep,Glob";
 
-/// Tools a call session must never have, whatever the CLI makes of [`TOOLS`].
+/// Tools denied by name, whatever the CLI makes of [`TOOLS`]. What a session may start with is
+/// the narrower question [`check_tools`] asks.
 const FORBIDDEN_TOOLS: &[&str] = &[
     "Bash",
     "Write",
@@ -43,6 +44,9 @@ const CALL_TOKEN_PREFIX: &str = "bcall_";
 
 /// Longest piece of stderr or CLI error text kept in an error.
 const ERROR_CHARS: usize = 400;
+
+/// How long the stderr of a process that has exited is waited for.
+const STDERR_GRACE: Duration = Duration::from_secs(2);
 
 /// What a call session is started with.
 #[derive(Clone)]
@@ -94,6 +98,8 @@ pub struct ClaudeCallSession {
     stderr: JoinHandle<String>,
     /// Cleared while a turn is in flight, so a dropped or failed turn ends the session.
     ready: bool,
+    /// Set once the CLI has listed its tools and they passed [`check_tools`].
+    init_checked: bool,
     mcp_config: Option<TempFileGuard>,
 }
 
@@ -164,19 +170,23 @@ fn command_spec(config: &CallSessionConfig, mcp_config_path: &Path) -> CommandSp
     }
 }
 
-/// Fails closed if the CLI started with a tool a call session must not have.
+/// Fails closed if the CLI started with any tool but [`TOOLS`] and the hub's own.
 fn check_tools(init: &Value) -> Result<(), DriverError> {
     let Some(tools) = init["tools"].as_array() else {
         return Err(DriverError::Precondition(
             "claude listed no tools at startup, so they can't be checked".to_string(),
         ));
     };
-    let extra: Vec<&str> = tools
+    let extra: Vec<String> = tools
         .iter()
-        .filter_map(Value::as_str)
         .filter(|tool| {
-            FORBIDDEN_TOOLS.contains(tool)
-                || (tool.starts_with("mcp__") && !tool.starts_with("mcp__bridge__"))
+            !tool.as_str().is_some_and(|name| {
+                TOOLS.split(',').any(|own| own == name) || name.starts_with("mcp__bridge__")
+            })
+        })
+        .map(|tool| {
+            tool.as_str()
+                .map_or_else(|| tool.to_string(), str::to_string)
         })
         .collect();
     if extra.is_empty() {
@@ -239,6 +249,7 @@ impl ClaudeCallSession {
             stdout: BufReader::new(stdout).lines(),
             stderr: tokio::spawn(read_bounded(stderr)),
             ready: true,
+            init_checked: false,
             mcp_config: None,
         })
     }
@@ -275,10 +286,18 @@ impl ClaudeCallSession {
     /// Stops the process and removes its config file.
     pub async fn close(&mut self) {
         self.ready = false;
-        if let Some(pgid) = self.pgid.take() {
-            terminate_process_group(&mut self.child, Some(pgid)).await;
-        }
+        self.end_group().await;
+        self.stderr.abort();
         self.mcp_config = None;
+    }
+
+    /// Kills whatever is left of the process group.
+    async fn end_group(&mut self) {
+        if let Some(pgid) = self.pgid {
+            terminate_process_group(&mut self.child, Some(pgid)).await;
+            // Cleared only now, so that dropping this half way through still kills the group.
+            self.pgid = None;
+        }
     }
 
     async fn turn(
@@ -316,7 +335,10 @@ impl ClaudeCallSession {
                 continue;
             };
             match event["type"].as_str() {
-                Some("system") if event["subtype"] == "init" => check_tools(&event)?,
+                Some("system") if event["subtype"] == "init" => {
+                    check_tools(&event)?;
+                    self.init_checked = true;
+                }
                 Some("rate_limit_event") => limits = line,
                 Some("result") => {
                     let text = event["result"].as_str().unwrap_or_default();
@@ -325,12 +347,21 @@ impl ClaudeCallSession {
                         if let Some(limit) = refused_by_limit(&seen, now_utc()) {
                             return Err(DriverError::UsageLimited(limit));
                         }
-                        // An interrupted turn can end as an error.
-                        if !interrupted {
+                        // An interrupted turn can end as an error. Any other kind of error is
+                        // still a failure, interrupted or not.
+                        if !(interrupted && event["subtype"] == "error_during_execution") {
                             let why = event["subtype"].as_str().unwrap_or("error");
                             return Err(DriverError::TurnFailed(excerpt(&format!("{why} {text}"))));
                         }
                     }
+                    if !self.init_checked {
+                        return Err(DriverError::Precondition(
+                            "claude answered before listing its tools, so they weren't checked"
+                                .to_string(),
+                        ));
+                    }
+                    // An error's text is the CLI's own, not something to read aloud.
+                    let text = if event["is_error"] == true { "" } else { text };
                     return Ok(CallReply {
                         text: text.to_string(),
                         interrupted,
@@ -362,11 +393,35 @@ impl ClaudeCallSession {
             .await
             .ok()
             .and_then(|status| status.code());
-        self.pgid = None;
-        let stderr = (&mut self.stderr).await.unwrap_or_default();
+        // Anything the CLI started can outlive it and hold stderr open.
+        self.end_group().await;
+        let stderr = if let Ok(read) = tokio::time::timeout(STDERR_GRACE, &mut self.stderr).await {
+            read.unwrap_or_default()
+        } else {
+            self.stderr.abort();
+            String::new()
+        };
         DriverError::NonZeroExit {
             code,
             stderr: excerpt(&stderr),
+        }
+    }
+}
+
+impl Drop for ClaudeCallSession {
+    /// For a session let go of without [`close`](Self::close): `kill_on_drop` reaches only the
+    /// CLI itself, not what it started.
+    fn drop(&mut self) {
+        self.stderr.abort();
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // Waited for, so that the group is signalled while its leader still holds the id.
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 }
@@ -382,7 +437,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"subtype":"interrupt"'*)
       printf '%s\n' '{"type":"control_response","response":{"subtype":"success"}}'
-      printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true}' ;;
+      printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Request was aborted."}' ;;
     *count*) ;;
     *die*) echo boom >&2; exit 3 ;;
     *oops*) printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"overloaded"}' ;;
@@ -396,9 +451,13 @@ done
 "#;
 
     fn fake(tools: &str) -> Result<ClaudeCallSession, DriverError> {
+        script(&FAKE.replace("$TOOLS", tools))
+    }
+
+    fn script(script: &str) -> Result<ClaudeCallSession, DriverError> {
         let spec = CommandSpec {
             program: PathBuf::from("/bin/sh"),
-            args: vec!["-c".to_string(), FAKE.replace("$TOOLS", tools)],
+            args: vec!["-c".to_string(), script.to_string()],
             cwd: std::env::temp_dir(),
             stdin_prompt: String::new(),
             env_overrides: std::collections::BTreeMap::new(),
@@ -446,7 +505,9 @@ done
             tokio::time::sleep(Duration::from_millis(100)).await;
             stop.send_replace(true);
         });
-        assert!(reply?.interrupted);
+        let reply = reply?;
+        assert!(reply.interrupted);
+        assert_eq!(reply.text, "");
         let next = session.ask("[zane] still there?", PATIENCE, None).await?;
         assert_eq!(next.text, "heard you");
         Ok(())
@@ -489,8 +550,101 @@ done
     }
 
     #[tokio::test]
+    async fn an_interrupt_does_not_hide_another_kind_of_error() -> Result<(), DriverError> {
+        let mut session = script(
+            r#"
+read -r turn
+read -r interrupt
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read"]}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"please sign in"}'
+"#,
+        )?;
+        let (_stop, interrupt) = watch::channel(true);
+        let err = session.ask("hello", PATIENCE, Some(interrupt)).await;
+        assert!(
+            matches!(&err, Err(DriverError::TurnFailed(why)) if why.contains("sign in")),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_unchecked_tools_is_refused() -> Result<(), DriverError> {
+        let mut session = script(
+            r#"
+read -r turn
+printf '%s\n' '{"type":"result","is_error":false,"result":"heard you"}'
+"#,
+        )?;
+        let err = session.ask("hello", PATIENCE, None).await;
+        assert!(matches!(err, Err(DriverError::Precondition(_))), "{err:?}");
+        Ok(())
+    }
+
+    /// Stands in for a CLI that starts a process of its own, which keeps stderr open.
+    fn with_a_straggler(pid_file: &Path, then: &str) -> Result<ClaudeCallSession, DriverError> {
+        script(&format!(
+            "sleep 60 >/dev/null &\necho $! > '{}'\n{then}",
+            pid_file.display()
+        ))
+    }
+
+    async fn straggler(pid_file: &Path) -> String {
+        for _ in 0..200 {
+            let pid = std::fs::read_to_string(pid_file).unwrap_or_default();
+            if pid.ends_with('\n') {
+                return pid.trim().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        String::new()
+    }
+
+    async fn is_gone(pid: &str) -> bool {
+        for _ in 0..200 {
+            let alive = std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !alive {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn an_exit_is_reported_while_a_straggler_holds_stderr() -> Result<(), DriverError> {
+        let pid_file = std::env::temp_dir().join(format!("bridge-call-{}", Uuid::new_v4()));
+        let mut session = with_a_straggler(&pid_file, "read -r turn\necho boom >&2\nexit 3")?;
+        let err = session.ask("hello", PATIENCE, None).await;
+        assert!(
+            matches!(&err, Err(DriverError::NonZeroExit { code: Some(3), stderr }) if stderr == "boom"),
+            "{err:?}"
+        );
+        let pid = straggler(&pid_file).await;
+        assert!(!pid.is_empty() && is_gone(&pid).await, "{pid}");
+        let _ = std::fs::remove_file(pid_file);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_a_session_kills_what_it_started() -> Result<(), DriverError> {
+        let pid_file = std::env::temp_dir().join(format!("bridge-call-{}", Uuid::new_v4()));
+        let session = with_a_straggler(&pid_file, "wait")?;
+        let pid = straggler(&pid_file).await;
+        assert!(!pid.is_empty(), "the straggler never started");
+        drop(session);
+        assert!(is_gone(&pid).await, "{pid}");
+        let _ = std::fs::remove_file(pid_file);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_session_with_a_tool_it_must_not_have_is_ended() -> Result<(), DriverError> {
-        for tool in ["Bash", "Task", "mcp__other__send"] {
+        for tool in ["Bash", "Task", "PowerShell", "Skill", "mcp__other__send"] {
             let mut session = fake(&format!(r#"\"Read\",\"{tool}\""#))?;
             let err = session.ask("hello", PATIENCE, None).await;
             assert!(
@@ -498,6 +652,13 @@ done
                 "{err:?}"
             );
         }
+        let unnamed = fake(r#"{\"name\":\"Read\"}"#)?
+            .ask("hello", PATIENCE, None)
+            .await;
+        assert!(
+            matches!(unnamed, Err(DriverError::Precondition(_))),
+            "{unnamed:?}"
+        );
         Ok(())
     }
 
@@ -520,7 +681,15 @@ done
         assert_eq!(after("--tools"), TOOLS);
         assert_eq!(after("--input-format"), "stream-json");
         assert!(spec.args.iter().any(|a| a == "--strict-mcp-config"));
-        for denied in ["Bash", "Agent", "Task", "Grep(**/*.token)", "Read(**/.env)"] {
+        for denied in [
+            "Bash",
+            "Agent",
+            "Task",
+            "Grep(**/*.token)",
+            "Read(**/.env)",
+            "Grep(**/.env)",
+            "Grep(**/.env.*)",
+        ] {
             assert!(
                 after("--disallowedTools").split(',').any(|d| d == denied),
                 "{denied}"

@@ -132,6 +132,8 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "Read(**/*.local.toml)",
     "Grep(.env)",
     "Grep(.env.*)",
+    "Grep(**/.env)",
+    "Grep(**/.env.*)",
     "Grep(*.local.toml)",
     "Grep(**/*.local.toml)",
 ];

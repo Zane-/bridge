@@ -685,6 +685,7 @@ def run_cli_benchmark(
                         stderr_fh=stderr_fh,
                     )
                     results.append(asdict(s1))
+                    sigint_sent = False
                     if s1.error is None and proc.poll() is None:
                         s2 = _run_stream_turn(
                             proc,
@@ -713,19 +714,39 @@ def run_cli_benchmark(
                                     s1.conversation_id,
                                 )
                                 results.append(asdict(cancel_metrics))
+                                sigint_sent = (cancel_metrics.status or "").startswith(
+                                    (
+                                        "sigint_exit:",
+                                        "sigkill_fallback",
+                                        "no_delta_sigint_exit:",
+                                        "no_delta_sigkill_fallback",
+                                    )
+                                )
                     if s1.conversation_id:
-                        after = _run_single_cli_resume_turn(
-                            agy_bin,
-                            cwd,
-                            settings_path,
-                            "Reply 'resumed ok' in two words.",
-                            "resume_after_sigint",
-                            conversation_id=s1.conversation_id,
-                            resume_flag=resume_flag,
-                            model=model,
-                            schema_path=schema_path,
-                        )
-                        results.append(asdict(after))
+                        if sigint_sent:
+                            after = _run_single_cli_resume_turn(
+                                agy_bin,
+                                cwd,
+                                settings_path,
+                                "Reply 'resumed ok' in two words.",
+                                "resume_after_sigint",
+                                conversation_id=s1.conversation_id,
+                                resume_flag=resume_flag,
+                                model=model,
+                                schema_path=schema_path,
+                            )
+                            results.append(asdict(after))
+                        else:
+                            results.append(
+                                asdict(
+                                    TurnMetrics(
+                                        label="resume_after_sigint",
+                                        mode="cli_resume",
+                                        conversation_id=s1.conversation_id,
+                                        status="skipped_no_sigint",
+                                    )
+                                )
+                            )
                 finally:
                     if proc.stdin is not None:
                         try:
@@ -795,6 +816,7 @@ async def _run_sdk_benchmark_async(cwd: Path) -> dict[str, Any]:
         )
 
         # Native turn cancellation test (start clock right before cancel()).
+        # Fixed 0.5s wait does not verify that a streamed chunk arrived first.
         r_cancel = await agent.chat("Write a long essay explaining every line of this repository.")
         await asyncio.sleep(0.5)
         tc = time.monotonic()
@@ -811,7 +833,8 @@ async def _run_sdk_benchmark_async(cwd: Path) -> dict[str, Any]:
                     mode="sdk",
                     conversation_id=getattr(agent, "conversation_id", None),
                     total_ms=(time.monotonic() - tc) * 1000.0,
-                    status="cancelled" if cancelled else "completed_before_cancel",
+                    status="cancelled_after_fixed_wait" if cancelled else "completed_before_cancel",
+                    text_preview="first streamed output not verified before cancel()",
                 )
             )
         )

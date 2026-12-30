@@ -199,6 +199,7 @@ class VoiceSpike0cAgyTests(unittest.TestCase):
 
         proc = _FakeCancelProc()
         reader = spike._LineStreamReader(_DelayedDeltaStream())
+        call_start = time.monotonic()
         metrics = spike._cancel_stream_turn_after_first_delta(
             proc,  # type: ignore[arg-type]
             reader,
@@ -207,12 +208,14 @@ class VoiceSpike0cAgyTests(unittest.TestCase):
             first_delta_timeout_secs=2.0,
             exit_timeout_secs=2.0,
         )
+        elapsed_ms = (time.monotonic() - call_start) * 1000.0
         self.assertEqual(proc.signals, [signal.SIGINT])
         self.assertEqual(metrics.status, f"sigint_exit:{-int(signal.SIGINT)}")
         assert metrics.ttft_ms is not None and metrics.total_ms is not None
         self.assertGreaterEqual(metrics.ttft_ms, 200.0)
-        # Cancel duration starts at send_signal, so it must exclude the 250ms pre-delta wait.
-        self.assertLess(metrics.total_ms, 150.0)
+        # Cancel duration starts at send_signal after the first delta, so ttft + cancel never
+        # double-counts the pre-delta wait regardless of machine load.
+        self.assertLessEqual(metrics.ttft_ms + metrics.total_ms, elapsed_ms)
 
     def test_cancel_stream_turn_reports_completed_before_delta(self) -> None:
         class _ImmediateResultProc:
@@ -307,12 +310,14 @@ class VoiceSpike0cAgyTests(unittest.TestCase):
             report = spike.run_cli_benchmark("agy", Path("/tmp/repo"), model=None, use_json_schema=False)
 
         self.assertFalse(report["json_schema_applied"])
-        self.assertGreaterEqual(len(spawned_cmds), 3)
+        self.assertEqual(len(spawned_cmds), 3)
         for cmd in spawned_cmds:
             self.assertNotIn("--json-schema", cmd)
         for stderr in spawned_stderrs:
             self.assertNotEqual(stderr, subprocess.PIPE)
             self.assertTrue(hasattr(stderr, "fileno") or isinstance(stderr, tempfile.SpooledTemporaryFile))
+        by_label = {entry["label"]: entry for entry in report["results"]}
+        self.assertEqual(by_label["resume_after_sigint"]["status"], "skipped_no_sigint")
 
 
 if __name__ == "__main__":

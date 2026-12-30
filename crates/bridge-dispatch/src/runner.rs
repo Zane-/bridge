@@ -965,7 +965,7 @@ impl DispatcherRunner {
                     kept_unmerged = report.kept_unmerged,
                     kept_active = report.kept_active,
                     kept_recent = report.kept_recent,
-                    "pruned clean merged ephemeral worktrees"
+                    "pruned clean merged ephemeral worktrees and idle cargo target dirs"
                 );
             }
         }

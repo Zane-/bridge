@@ -60,9 +60,10 @@ pub use runner::{
     post_ack_typing_status, validate_token_files,
 };
 pub use worktree::{
-    PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation, cargo_target_dir_for_worktree_path,
-    cleanup_worktree_if_clean, default_worktree_root, ensure_worktree,
-    ensure_worktree_cargo_target_dir, ensure_worktree_for_branch, existing_worktree,
-    prune_merged_ephemeral_worktrees, resolve_git_common_dir, resolve_symlinked_node_modules_dirs,
-    resolve_worktree_cargo_target_dir, resolve_worktree_location,
+    CARGO_TARGET_LAST_USED_MARKER, PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation,
+    cargo_target_dir_for_worktree_path, cleanup_worktree_if_clean, default_worktree_root,
+    ensure_worktree, ensure_worktree_cargo_target_dir, ensure_worktree_for_branch,
+    existing_worktree, prune_merged_ephemeral_worktrees, resolve_git_common_dir,
+    resolve_symlinked_node_modules_dirs, resolve_worktree_cargo_target_dir,
+    resolve_worktree_location,
 };

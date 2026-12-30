@@ -2934,6 +2934,20 @@ fn make_worktree_target_dir(wt_root: &Path, wt_path: &Path) -> PathBuf {
     target
 }
 
+fn set_target_last_used_age(target_dir: &Path, age: std::time::Duration) {
+    let marker = target_dir.join(bridge_dispatch::CARGO_TARGET_LAST_USED_MARKER);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&marker)
+        .expect("open last-used marker");
+    let ts = std::time::SystemTime::now()
+        .checked_sub(age)
+        .expect("valid past timestamp");
+    file.set_modified(ts).expect("set marker mtime");
+}
+
 #[test]
 fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_scopes() {
     use bridge_dispatch::{ensure_worktree_for_branch, prune_merged_ephemeral_worktrees};
@@ -3008,6 +3022,8 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     );
     assert!(wt_merged_path.exists() && target_merged.exists());
 
+    // With Duration::ZERO, only wt_merged is deleted as a worktree, while idle build folders for
+    // dirty, unmerged, and persistent scopes are also reclaimed (active scope stays untouched).
     let report = prune_merged_ephemeral_worktrees(
         &wt_root,
         &repo,
@@ -3025,19 +3041,130 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
             report.kept_active,
             report.kept_persistent,
         ),
-        (1, 1, 1, 1, 1, 1)
+        (1, 4, 1, 1, 1, 1)
     );
     assert!(!wt_merged_path.exists() && !target_merged.exists());
-    assert!(wt_dirty.path.exists() && target_dirty.exists());
-    assert!(wt_unmerged.path.exists() && target_unmerged.exists());
+    assert!(wt_dirty.path.exists() && !target_dirty.exists());
+    assert!(wt_unmerged.path.exists() && !target_unmerged.exists());
+    assert!(wt_channel.path.exists() && !target_channel.exists());
     assert!(wt_active.path.exists() && target_active.exists());
-    assert!(wt_channel.path.exists() && target_channel.exists());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn prune_removes_only_idle_orphaned_ephemeral_cargo_targets() {
+fn prune_reclaims_idle_target_dirs_by_last_used_marker_and_keeps_recent_and_active() {
+    use bridge_dispatch::{
+        CARGO_TARGET_LAST_USED_MARKER, ensure_worktree_cargo_target_dir,
+        ensure_worktree_for_branch, prune_merged_ephemeral_worktrees,
+    };
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-prune-idle-{}", uuid::Uuid::new_v4()));
+    let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let wt_dirty = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:dirty222",
+        "main",
+    )
+    .expect("dirty wt");
+    std::fs::write(wt_dirty.path.join("wip.txt"), "uncommitted\n").unwrap();
+    let target_dirty =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_dirty.path).expect("dirty target");
+
+    let wt_unmerged = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "opus-mac",
+        "item:unmrg333",
+        "main",
+    )
+    .expect("unmerged wt");
+    std::fs::write(wt_unmerged.path.join("unmerged.txt"), "wip\n").unwrap();
+    run_git_fixture(&wt_unmerged.path, &["add", "."]);
+    run_git_fixture(&wt_unmerged.path, &["commit", "-m", "unmerged work"]);
+    let target_unmerged = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_unmerged.path)
+        .expect("unmerged target");
+
+    let wt_thread = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "thread:11111111",
+        "main",
+    )
+    .expect("thread wt");
+    let target_thread =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_thread.path).expect("thread target");
+
+    let wt_recent = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "thread:22222222",
+        "main",
+    )
+    .expect("recent thread wt");
+    let target_recent =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_recent.path).expect("recent target");
+
+    let wt_active = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "opus-mac",
+        "thread:33333333",
+        "main",
+    )
+    .expect("active thread wt");
+    let target_active =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_active.path).expect("active target");
+
+    let two_hours = Duration::from_hours(2);
+    for dir in [
+        &target_dirty,
+        &target_unmerged,
+        &target_thread,
+        &target_active,
+    ] {
+        set_target_last_used_age(dir, two_hours);
+    }
+    // Calling ensure_worktree_cargo_target_dir refreshes `.bridge-last-used` to now.
+    set_target_last_used_age(&target_recent, two_hours);
+    let _ = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_recent.path)
+        .expect("refresh recent target");
+    assert!(target_recent.join(CARGO_TARGET_LAST_USED_MARKER).is_file());
+
+    let active_paths = BTreeSet::from([wt_active.path.clone()]);
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::from_hours(1),
+    );
+    assert_eq!((report.pruned, report.pruned_target_dirs), (0, 3));
+    assert!(wt_dirty.path.exists() && !target_dirty.exists());
+    assert!(wt_unmerged.path.exists() && !target_unmerged.exists());
+    assert!(wt_thread.path.exists() && !target_thread.exists());
+    assert!(wt_recent.path.exists() && target_recent.exists());
+    assert!(wt_active.path.exists() && target_active.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn prune_removes_idle_orphaned_cargo_targets_for_all_scopes_and_clears_trash() {
     use bridge_dispatch::prune_merged_ephemeral_worktrees;
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -3046,12 +3173,21 @@ fn prune_removes_only_idle_orphaned_ephemeral_cargo_targets() {
     let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
     let wt_targets = tmp.join("cargo-target/bridge/worktrees/neon-mac");
 
-    let target_orphan_ephemeral = wt_targets.join("item-orphan11");
-    let target_orphan_persistent = wt_targets.join("thread-keepme11");
+    let target_orphan_item = wt_targets.join("item-orphan11");
+    let target_orphan_thread = wt_targets.join("thread-orphan22");
+    let target_orphan_channel = wt_targets.join("ch-orphan33");
+    let leftover_trash = tmp.join("cargo-target/bridge/.trash/leftover-1");
     let legacy_flat_debug = tmp.join("cargo-target/bridge/debug");
-    std::fs::create_dir_all(&target_orphan_ephemeral).unwrap();
-    std::fs::create_dir_all(&target_orphan_persistent).unwrap();
-    std::fs::create_dir_all(&legacy_flat_debug).unwrap();
+    for dir in [
+        &target_orphan_item,
+        &target_orphan_thread,
+        &target_orphan_channel,
+        &leftover_trash,
+        &legacy_flat_debug,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(leftover_trash.join("stale.bin"), "trash").unwrap();
     std::fs::write(legacy_flat_debug.join("sentinel.bin"), "legacy").unwrap();
 
     let active_paths = BTreeSet::new();
@@ -3064,7 +3200,10 @@ fn prune_removes_only_idle_orphaned_ephemeral_cargo_targets() {
         Duration::from_secs(3600),
     );
     assert_eq!(recent.pruned_target_dirs, 0);
-    assert!(target_orphan_ephemeral.exists());
+    assert!(target_orphan_item.exists());
+    assert!(target_orphan_thread.exists());
+    assert!(target_orphan_channel.exists());
+    assert!(leftover_trash.exists());
 
     let report = prune_merged_ephemeral_worktrees(
         &wt_root,
@@ -3074,10 +3213,19 @@ fn prune_removes_only_idle_orphaned_ephemeral_cargo_targets() {
         &active_paths,
         Duration::ZERO,
     );
-    assert_eq!(report.pruned_target_dirs, 1);
-    assert!(!target_orphan_ephemeral.exists());
-    assert!(target_orphan_persistent.exists());
+    assert_eq!(report.pruned_target_dirs, 3);
+    assert!(!target_orphan_item.exists());
+    assert!(!target_orphan_thread.exists());
+    assert!(!target_orphan_channel.exists());
     assert!(legacy_flat_debug.join("sentinel.bin").exists());
+
+    for _ in 0..40 {
+        if !leftover_trash.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!leftover_trash.exists(), "leftover trash should be cleared");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -3117,11 +3265,21 @@ fn cleanup_worktree_if_clean_removes_only_matching_cargo_target_dir() {
     assert!(!cleanup_worktree_if_clean(&wt_root, &wt_a.path).expect("skip dirty"));
     assert!(target_a.exists());
 
-    // Clean wt_b is removed along with its target dir, leaving wt_a untouched.
+    // Clean wt_b is removed along with its target dir (atomically moved to trash), leaving wt_a untouched.
     assert!(cleanup_worktree_if_clean(&wt_root, &wt_b.path).expect("remove clean"));
     assert!(!wt_b.path.exists());
     assert!(!target_b.exists());
     assert!(target_a.exists());
+
+    // Recreating target_b immediately after cleanup works cleanly with a fresh last-used marker.
+    let recreated_b =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_b.path).expect("recreated target_b");
+    assert_eq!(recreated_b, target_b);
+    assert!(
+        recreated_b
+            .join(bridge_dispatch::CARGO_TARGET_LAST_USED_MARKER)
+            .is_file()
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

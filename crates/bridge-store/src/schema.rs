@@ -847,6 +847,28 @@ CREATE TABLE IF NOT EXISTS call_speeches (
     started_at_ms INTEGER,
     created_at TEXT NOT NULL
 );
+
+-- Tasks and bugs proposed in a call. Approving one files a work item.
+CREATE TABLE IF NOT EXISTS call_proposals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    proposed_by TEXT NOT NULL COLLATE NOCASE,
+    proposed_by_kind TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL,
+    feedback TEXT,
+    feedback_by TEXT,
+    item_id TEXT,
+    decided_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_proposals_call ON call_proposals (call_id, seq);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

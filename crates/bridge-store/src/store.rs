@@ -10,26 +10,26 @@ use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
     AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
-    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, ChatSearchHit,
-    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
+    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, CallProposal,
+    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
     DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole,
-    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
-    Origin, ParticipantKind, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, Speech, SpeechReport, SteerMode,
-    StoredAttachment, StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
-    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    UpsertUserProfile, UserProfile, VoiceEvent, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
-    WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc,
-    rfc3339_after_secs_from,
+    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NewProposal,
+    NotificationPreferences, Origin, ParticipantKind, PostMessage, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership,
+    ProposalChange, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ResourceLock,
+    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
+    SetTyping, Speech, SpeechReport, SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview,
+    TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
+    VoiceEvent, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -41,8 +41,8 @@ use crate::messages::Mentions;
 use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
-    notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
-    task_sync, threads, tokens, transcript, verifications, work_queue,
+    notifications, origin, profiles, projects, proposals, releases, reviews, runs, schema, search,
+    skills, task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -431,6 +431,49 @@ impl BridgeStore for SqliteStore {
         let id = call_id.to_string();
         self.with_conn(move |conn| transcript::list_call_lines(conn, &id, after, limit))
             .await
+    }
+
+    async fn add_call_proposal(
+        &self,
+        call_id: &str,
+        proposal: NewProposal,
+    ) -> BridgeResult<CallProposal> {
+        let id = call_id.to_string();
+        let proposal = self
+            .with_conn(move |conn| proposals::add_proposal(conn, &id, &proposal))
+            .await?;
+        self.emit(HubEvent::ProposalUpdated(proposal.clone()));
+        Ok(proposal)
+    }
+
+    async fn list_call_proposals(&self, call_id: &str) -> BridgeResult<Vec<CallProposal>> {
+        let id = call_id.to_string();
+        self.with_conn(move |conn| proposals::list_proposals(conn, &id))
+            .await
+    }
+
+    async fn change_call_proposal(
+        &self,
+        call_id: &str,
+        proposal_id: &str,
+        version: i64,
+        actor: &str,
+        change: ProposalChange,
+    ) -> BridgeResult<CallProposal> {
+        let (call, id) = (call_id.to_string(), proposal_id.to_string());
+        let actor = actor.to_string();
+        let changed = self
+            .with_conn(move |conn| {
+                proposals::change_proposal(conn, &call, &id, version, &actor, change)
+            })
+            .await?;
+        if changed.changed {
+            self.emit(HubEvent::ProposalUpdated(changed.proposal.clone()));
+        }
+        if let Some(item) = changed.filed {
+            self.emit(HubEvent::ItemUpdated(item));
+        }
+        Ok(changed.proposal)
     }
 
     fn subscribe_voice(&self) -> broadcast::Receiver<VoiceEvent> {

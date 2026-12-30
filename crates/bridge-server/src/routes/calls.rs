@@ -44,7 +44,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/calls/{id}/session", post(start_session))
 }
 
-fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
+pub(super) fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
     state.voice.as_ref().ok_or_else(|| {
         ApiError(BridgeError::Conflict(
             "voice calls are not configured".to_string(),
@@ -54,7 +54,7 @@ fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
 
 /// Who is changing a call. It must be a person: agents and dispatched sessions do not start,
 /// join or end calls.
-fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
+pub(super) fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     if request_by_person() {
@@ -64,7 +64,7 @@ fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
     }
 }
 
-async fn find(state: &AppState, id: &str) -> ApiResult<Call> {
+pub(super) async fn find(state: &AppState, id: &str) -> ApiResult<Call> {
     state
         .store
         .get_call(id)

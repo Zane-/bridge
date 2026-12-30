@@ -19,6 +19,7 @@ mod me;
 mod members;
 mod milestones;
 mod notifications;
+mod proposals;
 mod releases;
 mod repos;
 mod runs;
@@ -64,6 +65,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(runs::routes())
         .merge(milestones::routes())
         .merge(calls::routes())
+        .merge(proposals::routes())
         .merge(members::routes())
         .merge(me::routes())
         .merge(verifications::routes())

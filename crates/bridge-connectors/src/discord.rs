@@ -309,7 +309,8 @@ impl DiscordBridge {
             | HubEvent::DispatchControlUpdated(_)
             | HubEvent::UserProfileUpdated(_)
             | HubEvent::ProjectUpdated(_)
-            | HubEvent::CallUpdated(_) => Ok(None),
+            | HubEvent::CallUpdated(_)
+            | HubEvent::ProposalUpdated(_) => Ok(None),
         }
     }
 

@@ -16,11 +16,13 @@ import {
   getDisclosureSummary,
   hasProposalVersionDrift,
   isCallParticipantPresent,
-  isDefiniteVoiceUnavailable,
+  isCallRouteVoiceDisabled,
+  isVoiceStatusRouteDisabled,
   lastTranscriptSeq,
   mergeCallCaption,
   mergeSavedTranscript,
   pruneStaleLiveCaptions,
+  reconcileLiveCaptionsWithCall,
   splitRedactedSegments,
   upsertCall,
   upsertCallProposal,
@@ -267,21 +269,75 @@ test('fetchTranscriptPages paginates across multiple 500-line pages and guards c
   assert.equal(stalled.fetchedSeq, 3);
 });
 
-test('dropNonFinalCaptions and stale caption expiry clear stuck speakers', () => {
-  const live = line({ seq: null, utterance_id: 'u-live', text: 'uhh...', final: false });
+test('dropNonFinalCaptions and stale caption expiry clear human captions only, keeping long agent replies', () => {
+  const humanLive = line({ seq: null, utterance_id: 'u-human', speaker: 'zane', kind: 'human', text: 'uhh...', final: false });
+  const agentLive = line({ seq: null, utterance_id: 'u-agent', speaker: 'opus-mac', kind: 'agent', text: 'Long spoken reply...', final: false });
   const saved = line({ seq: 1, utterance_id: 'u-1', text: 'done', final: true });
-  const updatedAt = { [utteranceKey(live)]: 10_000 };
+  const updatedAt = {
+    [utteranceKey(humanLive)]: 10_000,
+    [utteranceKey(agentLive)]: 10_000,
+  };
 
-  assert.equal(getActiveSpeakerLine([saved, live], updatedAt, 10_000 + CAPTION_STALE_MS - 1)?.utterance_id, 'u-live');
-  assert.equal(getActiveSpeakerLine([saved, live], updatedAt, 10_000 + CAPTION_STALE_MS), null);
+  // Human caption expires at CAPTION_STALE_MS.
+  assert.equal(getActiveSpeakerLine([saved, humanLive], updatedAt, 10_000 + CAPTION_STALE_MS - 1)?.utterance_id, 'u-human');
+  assert.equal(getActiveSpeakerLine([saved, humanLive], updatedAt, 10_000 + CAPTION_STALE_MS), null);
   assert.deepEqual(
-    pruneStaleLiveCaptions([saved, live], updatedAt, 10_000 + CAPTION_STALE_MS).map((l) => l.utterance_id),
+    pruneStaleLiveCaptions([saved, humanLive], updatedAt, 10_000 + CAPTION_STALE_MS).map((l) => l.utterance_id),
     ['u-1'],
   );
+
+  // Agent caption older than 15s (e.g. 45s) stays visible and speaking.
+  const later = 10_000 + CAPTION_STALE_MS * 3;
+  assert.equal(getActiveSpeakerLine([saved, agentLive], updatedAt, later)?.utterance_id, 'u-agent');
   assert.deepEqual(
-    dropNonFinalCaptions([saved, live]).map((l) => l.utterance_id),
+    pruneStaleLiveCaptions([saved, humanLive, agentLive], updatedAt, later).map((l) => l.utterance_id),
+    ['u-1', 'u-agent'],
+  );
+
+  // Reconnect / call end still clears both human and agent unfinished captions.
+  assert.deepEqual(
+    dropNonFinalCaptions([saved, humanLive, agentLive]).map((l) => l.utterance_id),
     ['u-1'],
   );
+});
+
+test('reconcileLiveCaptionsWithCall clears unfinished agent captions on leave, worker down, or call end', () => {
+  const saved = line({ seq: 1, utterance_id: 'u-saved', speaker: 'opus-mac', kind: 'agent', text: 'earlier', final: true });
+  const opusLive = line({ seq: null, utterance_id: 'u-opus', speaker: 'opus-mac', kind: 'agent', text: 'speaking...', final: false });
+  const neonLive = line({ seq: null, utterance_id: 'u-neon', speaker: 'neon-mac', kind: 'agent', text: 'also speaking', final: false });
+  const humanLive = line({ seq: null, utterance_id: 'u-zane', speaker: 'zane', kind: 'human', text: 'hi', final: false });
+  const all = [saved, opusLive, neonLive, humanLive];
+
+  // When opus-mac leaves, only opus-mac's unfinished caption is cleared.
+  const afterLeave = reconcileLiveCaptionsWithCall(all, {
+    ended_at: null,
+    participants: [
+      { handle: 'zane', kind: 'human', joined_at: '2026-12-30T10:00:00Z', left_at: null },
+      { handle: 'opus-mac', kind: 'agent', joined_at: '2026-12-30T10:00:00Z', left_at: '2026-12-30T10:05:00Z' },
+      { handle: 'neon-mac', kind: 'agent', joined_at: '2026-12-30T10:00:00Z', left_at: null },
+    ],
+    health: { worker: 'ok', stt: 'ok', tts: 'ok' },
+  });
+  assert.deepEqual(afterLeave.map((l) => l.utterance_id), ['u-saved', 'u-neon', 'u-zane']);
+
+  // When the worker goes down, all unfinished agent captions are cleared, keeping saved + human.
+  const afterWorkerDown = reconcileLiveCaptionsWithCall(all, {
+    ended_at: null,
+    participants: [
+      { handle: 'opus-mac', kind: 'agent', joined_at: '2026-12-30T10:00:00Z', left_at: null },
+      { handle: 'neon-mac', kind: 'agent', joined_at: '2026-12-30T10:00:00Z', left_at: null },
+    ],
+    health: { worker: 'down', stt: 'down', tts: 'down' },
+  });
+  assert.deepEqual(afterWorkerDown.map((l) => l.utterance_id), ['u-saved', 'u-zane']);
+
+  // When the call ends, all unfinished captions (human + agent) are cleared.
+  const afterEnd = reconcileLiveCaptionsWithCall(all, {
+    ended_at: '2026-12-30T10:10:00Z',
+    participants: [],
+    health: null,
+  });
+  assert.deepEqual(afterEnd.map((l) => l.utterance_id), ['u-saved']);
 });
 
 test('getDisclosureSummary reflects call/worker state without Tailscale claims and distinguishes audio vs masked text', () => {
@@ -315,13 +371,18 @@ test('getDisclosureSummary reflects call/worker state without Tailscale claims a
   assert.match(unknown.headline, /When connected/);
 });
 
-test('proposal version drift and definite voice unavailability helpers', () => {
+test('proposal version drift and route-specific voice-off status helpers', () => {
   assert.equal(hasProposalVersionDrift(null, 1), false);
   assert.equal(hasProposalVersionDrift(1, 1), false);
   assert.equal(hasProposalVersionDrift(1, 2), true);
-  assert.equal(isDefiniteVoiceUnavailable(404), true);
-  assert.equal(isDefiniteVoiceUnavailable(409), true);
-  assert.equal(isDefiniteVoiceUnavailable(500), false);
-  assert.equal(isDefiniteVoiceUnavailable(503), false);
-  assert.equal(isDefiniteVoiceUnavailable(undefined), false);
+  // GET /api/voice: 404 (older hub) and 409 mean voice is off.
+  assert.equal(isVoiceStatusRouteDisabled(404), true);
+  assert.equal(isVoiceStatusRouteDisabled(409), true);
+  assert.equal(isVoiceStatusRouteDisabled(500), false);
+  assert.equal(isVoiceStatusRouteDisabled(undefined), false);
+  // Call and project routes: only 409 means voice is off; 404 means missing call/project.
+  assert.equal(isCallRouteVoiceDisabled(409), true);
+  assert.equal(isCallRouteVoiceDisabled(404), false);
+  assert.equal(isCallRouteVoiceDisabled(500), false);
+  assert.equal(isCallRouteVoiceDisabled(undefined), false);
 });

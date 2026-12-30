@@ -1,6 +1,7 @@
 import { usePathname, useRouter } from 'expo-router';
 import React from 'react';
-import { Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { Platform, Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   countOpenProposals,
@@ -12,6 +13,7 @@ import {
 import { useBridgeStore } from '@/state/bridge-store';
 import {
   useCallNowTick,
+  useVoiceAvailability,
   useVoiceCaptions,
   useVoiceStore,
 } from '@/state/voice-store';
@@ -20,12 +22,24 @@ import { radius, spacing, typography, useAppTheme } from '@/theme';
 import { CallControlsCapsule } from './call-controls-capsule';
 
 /**
+ * Lightweight visibility hook backed by `VoiceAvailabilityContext` (never re-renders on captions).
+ */
+export function useIsCallBarVisible(): boolean {
+  const pathname = usePathname();
+  const { voiceEnabled, activeCall } = useVoiceAvailability();
+  if (Platform.OS !== 'web') return false;
+  const onCallRoute = pathname === '/call' || pathname.startsWith('/call/');
+  return Boolean(voiceEnabled && activeCall && !onCallRoute);
+}
+
+/**
  * Persistent mini Call Bar shown while browsing Activity, Chat, Reviews, or Work.
  * Matches approved Mockup v4 (`voice-huddles-mockup-v4.html`) and stays crisp at 375px.
  */
 export function PersistentCallBar() {
   const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const pathname = usePathname();
   const router = useRouter();
   const { caller, showToast } = useBridgeStore();
@@ -92,8 +106,10 @@ export function PersistentCallBar() {
   return (
     <View
       style={{
-        paddingHorizontal: spacing.md,
-        paddingVertical: spacing.xs + 2,
+        paddingTop: insets.top + spacing.xs + 2,
+        paddingBottom: spacing.xs + 2,
+        paddingLeft: Math.max(spacing.md, insets.left),
+        paddingRight: Math.max(spacing.md, insets.right),
         backgroundColor: colors.canvas,
         borderBottomWidth: 1,
         borderBottomColor: colors.borderSubtle,

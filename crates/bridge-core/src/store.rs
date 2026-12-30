@@ -932,6 +932,9 @@ pub struct ProjectDispatchSettingsPatch {
     /// Extra validated project-level command prefixes (`null` clears all custom commands).
     #[serde(default, deserialize_with = "tri_state")]
     pub allowed_commands: Option<Option<Vec<String>>>,
+    /// Build-lease queue priority override (`null` clears to inherit `dispatch.toml` / `normal`).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub build_priority: Option<Option<crate::build_lease::BuildPriority>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -970,6 +973,9 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.allowed_commands {
             current.allowed_commands = v;
+        }
+        if let Some(v) = self.build_priority {
+            current.build_priority = v;
         }
         current
     }
@@ -1958,6 +1964,17 @@ pub trait BridgeStore: Send + Sync {
         Ok((Vec::new(), false))
     }
 
+    /// Lists up to `limit` newest events for `run_id` in ascending `seq` order, returning
+    /// `(events, has_earlier)` where `has_earlier` is `true` when older events precede the tail.
+    async fn list_run_events_tail(
+        &self,
+        run_id: &str,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let _ = (run_id, limit);
+        Ok((Vec::new(), false))
+    }
+
     /// Records an operator's cancel request on an unfinished run (idempotent). Finished runs
     /// return [`crate::BridgeError::Conflict`].
     async fn request_run_cancel(
@@ -2241,6 +2258,27 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "cancel_approval is not implemented for this store".to_string(),
         ))
+    }
+
+    /// System-cancels a still-pending approval card with a human-readable `note` (e.g. when the
+    /// target PR was already merged or closed). Returns `Ok(None)` if no longer pending.
+    async fn auto_cancel_approval(
+        &self,
+        id: &str,
+        note: &str,
+    ) -> BridgeResult<Option<ApprovalRequest>> {
+        let _ = (id, note);
+        Ok(None)
+    }
+
+    /// Cancels any pending PR-merge approval cards whose target PR is already marked `merged` or
+    /// `closed` in Bridge's work-item table, returning the updated cards.
+    async fn reconcile_stale_merge_approvals(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<ApprovalRequest>> {
+        let _ = project_slug;
+        Ok(Vec::new())
     }
 
     // --- Push notifications & per-user preferences ---
@@ -3278,11 +3316,39 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
-    /// Subscribes to captions and speech requests. They are kept off [`Self::subscribe`] so that a
-    /// talkative call cannot crowd out other events, and nothing that wakes agents or mirrors
-    /// messages ever sees them.
-    fn subscribe_voice(&self) -> broadcast::Receiver<crate::VoiceEvent> {
+    /// Subscribes to captions. They are kept off [`Self::subscribe`] so that a talkative call
+    /// cannot crowd out other events, and nothing that wakes agents or mirrors messages ever sees
+    /// them.
+    fn subscribe_captions(&self) -> broadcast::Receiver<crate::CallLine> {
         broadcast::channel(1).1
+    }
+
+    /// Subscribes to what the voice worker is to say and stop saying. It is apart from
+    /// [`Self::subscribe_captions`] so that captions cannot push one of these out.
+    fn subscribe_speech(&self) -> broadcast::Receiver<crate::SpeechCommand> {
+        broadcast::channel(1).1
+    }
+
+    /// Records that a voice worker's events stream is open, until the returned guard is dropped.
+    /// Running calls show the worker as down while there is none.
+    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(())
+    }
+
+    /// Whether a voice worker's events stream is open.
+    fn voice_worker_connected(&self) -> bool {
+        false
+    }
+
+    /// Takes the voice worker's report on its speech vendors in a running call, and broadcasts
+    /// [`HubEvent::CallUpdated`] when it changes what the call shows.
+    async fn report_voice_status(
+        &self,
+        call_id: &str,
+        status: crate::VendorStatus,
+    ) -> BridgeResult<()> {
+        let _ = (call_id, status);
+        Err(calls_unsupported())
     }
 
     // --- User profiles ---
@@ -3316,6 +3382,82 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "upsert_user_profile is not implemented for this store".to_string(),
         ))
+    }
+
+    // --- Cross-model subagents ---
+
+    /// Creates a new subagent task record in `queued` status and broadcasts
+    /// [`HubEvent::SubagentUpdated`].
+    async fn create_subagent(
+        &self,
+        input: crate::CreateSubagentTask,
+    ) -> BridgeResult<crate::SubagentTask> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_subagent is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Fetches a single subagent task by ID.
+    async fn get_subagent(&self, id: &str) -> BridgeResult<Option<crate::SubagentTask>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Fetches a single subagent task by its dedicated channel (`"subagent:<id>"`).
+    async fn get_subagent_by_channel(
+        &self,
+        channel: &str,
+    ) -> BridgeResult<Option<crate::SubagentTask>> {
+        let _ = channel;
+        Ok(None)
+    }
+
+    /// Lists subagent tasks matching `filter`, newest first.
+    async fn list_subagents(
+        &self,
+        filter: crate::SubagentFilter,
+    ) -> BridgeResult<Vec<crate::SubagentTask>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Applies a partial update to an existing subagent task and broadcasts
+    /// [`HubEvent::SubagentUpdated`].
+    async fn update_subagent(
+        &self,
+        id: &str,
+        patch: crate::UpdateSubagentTask,
+    ) -> BridgeResult<crate::SubagentTask> {
+        let _ = (id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_subagent is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Atomically cancels a non-terminal subagent task and, when a non-terminal child dispatch run
+    /// is linked, records a cancel request on that run inside the same transaction.
+    async fn cancel_subagent(
+        &self,
+        id: &str,
+        cancelled_by: &str,
+        reason: Option<&str>,
+    ) -> BridgeResult<crate::SubagentTask> {
+        let _ = (id, cancelled_by, reason);
+        Err(crate::BridgeError::Storage(
+            "cancel_subagent is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Counts active (`queued` or `running`) subagents spawned by a parent run (when
+    /// `parent_run_id` is `Some` and non-empty) or by `parent_agent_id` otherwise.
+    async fn count_active_subagents_for_parent(
+        &self,
+        parent_run_id: Option<&str>,
+        parent_agent_id: &str,
+    ) -> BridgeResult<usize> {
+        let _ = (parent_run_id, parent_agent_id);
+        Ok(0)
     }
 
     // --- Live event stream ---

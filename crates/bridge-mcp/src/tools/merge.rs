@@ -660,7 +660,7 @@ async fn auto_merge(
 }
 
 async fn sync_after_merge(state: &McpState, project: &str, pr_number: u64) -> Value {
-    match state
+    let report = match state
         .hooks
         .sync_github(project, Some(vec![pr_number]))
         .await
@@ -670,7 +670,15 @@ async fn sync_after_merge(state: &McpState, project: &str, pr_number: u64) -> Va
             warn!(error = %err, pr = pr_number, "post-merge GitHub sync failed");
             json!({ "error": err.to_string() })
         }
+    };
+    if let Err(err) = state
+        .store
+        .reconcile_stale_merge_approvals(Some(project))
+        .await
+    {
+        warn!(error = %err, project, pr = pr_number, "failed to reconcile stale merge approvals after merge");
     }
+    report
 }
 
 async fn post_audit(

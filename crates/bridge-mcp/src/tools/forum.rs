@@ -39,7 +39,7 @@ pub(crate) fn forum_tool_definitions() -> Vec<ToolDefinition> {
                     "project_slug": { "type": "string", "description": "Owning project slug." },
                     "title": { "type": "string", "description": "Concise forum thread title." },
                     "body": { "type": "string", "description": "Opening post markdown body." },
-                    "category": { "type": "string", "description": "Normalized lowercase category, e.g. general, architecture, rfcs, incidents (default general)." },
+                    "category": { "type": "string", "description": "Normalized lowercase category, e.g. general, milestones, goals, architecture, rfcs, incidents (default general)." },
                     "author_id": { "type": "string", "description": "Author handle (defaults to authenticated caller)." },
                     "author_model": { "type": "string", "description": "Optional author model identifier." },
                     "tags": {
@@ -60,7 +60,7 @@ pub(crate) fn forum_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "project_slug": { "type": "string", "description": "Filter by project slug." },
-                    "category": { "type": "string", "description": "Filter by category (e.g. architecture, rfcs)." },
+                    "category": { "type": "string", "description": "Filter by category (e.g. milestones, goals, architecture, rfcs)." },
                     "tag": { "type": "string", "description": "Filter to threads carrying this tag." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum threads to return." }
                 },

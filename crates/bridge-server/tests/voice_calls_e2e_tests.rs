@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
-    AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HubEvent, MemberRole, ParticipantKind,
-    RedeemInvite, VoiceConfig,
+    AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HeardLine, HubEvent, MemberRole,
+    ParticipantKind, RedeemInvite, VoiceConfig,
 };
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
@@ -711,6 +711,179 @@ async fn the_check_says_when_livekit_refuses_the_key() -> Result<()> {
 }
 
 #[tokio::test]
+async fn played_chars_past_the_end_of_a_reply_is_refused() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.server.store;
+    let id = start(&hub).await?;
+    store
+        .join_call(&id, "builder", ParticipantKind::Agent)
+        .await?;
+    // Three characters in five bytes.
+    let speech = store.request_speech(&id, "builder", "né€").await?;
+    let path = format!("/api/voice/worker/calls/{id}/speech/{}", speech.speech_id);
+    for (state, played) in [("interrupted", json!(4)), ("failed", json!(4))] {
+        let body = json!({ "state": state, "played_chars": played });
+        let (status, _) = post(&hub, &path, WORKER, body).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{state}");
+    }
+    let negative = json!({ "state": "interrupted", "played_chars": -1 });
+    let (status, _) = post(&hub, &path, WORKER, negative).await?;
+    assert!(status.is_client_error(), "{status}");
+    assert_eq!(transcript(&hub, &id, "").await?, Vec::<Value>::new());
+
+    // A reply cut off before a word was heard was never said.
+    let none = json!({ "state": "interrupted", "played_chars": 0 });
+    let (status, _) = post(&hub, &path, WORKER, none).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(transcript(&hub, &id, "").await?, Vec::<Value>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn taking_an_agent_out_stops_what_it_has_not_finished_saying() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.server.store;
+    let id = start(&hub).await?;
+    store
+        .join_call(&id, "builder", ParticipantKind::Agent)
+        .await?;
+    let mut worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
+
+    let finished = store.request_speech(&id, "builder", "said already").await?;
+    let (status, _) = post(
+        &hub,
+        &format!("/api/voice/worker/calls/{id}/speech/{}", finished.speech_id),
+        WORKER,
+        json!({ "state": "finished" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let pending = store.request_speech(&id, "builder", "still going").await?;
+    let (status, call) = send(
+        &hub.server,
+        Method::DELETE,
+        &format!("/api/calls/{id}/agents/BUILDER"),
+        Some(&hub.person),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{call}");
+
+    let stopped = frames(&mut worker, "stop_speech", &pending.speech_id).await?;
+    assert_eq!(stopped, [json!({ "speech_id": pending.speech_id })]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn captions_cannot_crowd_out_a_reply_to_speak() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.server.store;
+    let id = start(&hub).await?;
+    join(&hub, &id, &hub.person).await?;
+    store
+        .join_call(&id, "builder", ParticipantKind::Agent)
+        .await?;
+    // Not read until everything has been sent.
+    let mut worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
+    let speech = store.request_speech(&id, "builder", "before").await?;
+    for n in 0..bridge_store::EVENT_CHANNEL_CAPACITY + 100 {
+        store
+            .heard_call_line(
+                &id,
+                HeardLine {
+                    speaker: "owner".to_string(),
+                    utterance_id: "u1".to_string(),
+                    text: format!("word {n}"),
+                    is_final: false,
+                    started_at_ms: 0,
+                },
+            )
+            .await?;
+    }
+    let asked = frames(&mut worker, "speak", &speech.speech_id).await?;
+    assert_eq!(asked[0]["text"], "before");
+    let after = store.request_speech(&id, "builder", "after").await?;
+    frames(&mut worker, "speak", &after.speech_id).await?;
+    Ok(())
+}
+
+/// Waits until the call shows `health`, which follows the worker's stream a moment later.
+async fn shows(hub: &Hub, id: &str, health: Value) -> Result<()> {
+    let path = format!("/api/calls/{id}");
+    let mut last = Value::Null;
+    for _ in 0..500 {
+        let (status, call) = send(&hub.server, Method::GET, &path, Some(&hub.person), None).await?;
+        ensure!(status == StatusCode::OK, "{status}: {call}");
+        last = call["health"].clone();
+        if last == health {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    anyhow::bail!("the call shows {last}, not {health}")
+}
+
+#[tokio::test]
+async fn a_call_shows_a_missing_worker_and_vendor_outages() -> Result<()> {
+    let hub = hub().await?;
+    let id = start(&hub).await?;
+    let gone = json!({ "worker": "down", "stt": "down", "tts": "down" });
+    let fine = json!({ "worker": "ok", "stt": "ok", "tts": "ok" });
+    let deaf = json!({ "worker": "ok", "stt": "down", "tts": "ok" });
+    let path = format!("/api/voice/worker/calls/{id}/status");
+    shows(&hub, &id, gone.clone()).await?;
+
+    let mut app = listen(&hub, "/api/events", &hub.person).await?;
+    let worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
+    shows(&hub, &id, fine.clone()).await?;
+
+    for (stt, expected) in [("down", &deaf), ("ok", &fine)] {
+        let (status, body) = post(&hub, &path, WORKER, json!({ "stt": stt, "tts": "ok" })).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        shows(&hub, &id, expected.clone()).await?;
+    }
+    let (status, _) = post(&hub, &path, WORKER, json!({ "stt": "down", "tts": "ok" })).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    drop(worker);
+    shows(&hub, &id, gone).await?;
+    // The app is told of each change, ending with the worker gone.
+    let updates = frames(&mut app, "call_updated", r#""worker":"down""#).await?;
+    let seen: Vec<_> = updates
+        .iter()
+        .map(|u| u["data"]["health"].clone())
+        .collect();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen[..4], [fine.clone(), deaf.clone(), fine.clone(), deaf]);
+
+    // What a worker said before it left no longer holds, even if it only arrives now.
+    let (status, _) = post(&hub, &path, WORKER, json!({ "stt": "down", "tts": "ok" })).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let _worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
+    shows(&hub, &id, fine).await?;
+
+    for bad in [
+        json!({ "stt": "ok" }),
+        json!({ "stt": "ok", "tts": "maybe" }),
+    ] {
+        let (status, _) = post(&hub, &path, WORKER, bad).await?;
+        assert!(status.is_client_error(), "{status}");
+    }
+    let (status, ended) = post(
+        &hub,
+        &format!("/api/calls/{id}/end"),
+        &hub.person,
+        json!({}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ended.get("health").is_none(), "{ended}");
+    let (status, _) = post(&hub, &path, WORKER, json!({ "stt": "ok", "tts": "ok" })).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_worker_secret_opens_the_worker_routes_and_nothing_else() -> Result<()> {
     let hub = hub().await?;
     let id = start(&hub).await?;
@@ -718,7 +891,9 @@ async fn the_worker_secret_opens_the_worker_routes_and_nothing_else() -> Result<
     let left_path = format!("/api/voice/worker/calls/{id}/participants/owner/left");
     let transcript_path = format!("/api/voice/worker/calls/{id}/transcript");
     let speech_path = format!("/api/voice/worker/calls/{id}/speech/any");
+    let status_path = format!("/api/voice/worker/calls/{id}/status");
     let routes = [
+        (Method::POST, status_path.as_str()),
         (Method::GET, "/api/voice/worker/events"),
         (Method::POST, token_path.as_str()),
         (Method::POST, left_path.as_str()),

@@ -21,6 +21,7 @@ fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
         ended_at: row.get(5)?,
         ended_by: row.get(6)?,
         participants: Vec::new(),
+        health: None,
     })
 }
 

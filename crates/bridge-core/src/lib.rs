@@ -3,6 +3,7 @@
 pub mod access;
 pub mod auth;
 pub mod autopilot;
+pub mod build_lease;
 pub mod checks;
 pub mod config;
 pub mod diff;
@@ -21,6 +22,7 @@ pub mod pr_refs;
 pub mod runs;
 pub mod skill;
 pub mod store;
+pub mod subagent;
 pub mod task_sync;
 pub mod time;
 pub mod toolchains;
@@ -45,6 +47,14 @@ pub use autopilot::{
     MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS,
     RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
     all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
+};
+pub use build_lease::{
+    AcquireBuildLeaseRequest, AcquireBuildLeaseResponse, ActiveBuildLease,
+    BUILD_LEASE_AGING_BUMP_SECS, BUILD_LEASE_BACKFILL_HEAD_GRACE_SECS, BuildLeaseAcquireStatus,
+    BuildLeaseScheduler, BuildLeaseSnapshot, BuildLeaseWaitReason, BuildPriority,
+    DEFAULT_BUILD_LEASE_TTL_SECS, DEFAULT_BUILD_LEASE_UNITS, HostLoadMetrics,
+    MAX_BUILD_LEASE_TTL_SECS, MIN_BUILD_LEASE_TTL_SECS, QUEUED_WAITER_STALE_SECS, QueuedBuildLease,
+    default_load_high_watermark, default_pool_capacity,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig, VoiceConfig};
@@ -136,6 +146,14 @@ pub use store::{
     WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref, validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
+pub use subagent::{
+    CreateSubagentTask, DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_ACTIVE_SUBAGENTS_PER_PARENT,
+    MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_PROMPT_CHARS, MAX_SUBAGENT_RESULT_SUMMARY_CHARS,
+    MAX_SUBAGENT_ROLE_CHARS, MAX_SUBAGENT_WAIT_TIMEOUT_SECS, ORCH_STEER_EXTERNAL_REF_PREFIX,
+    SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+    SubagentFilter, SubagentStatus, SubagentTask, SubagentWorktreeMode, UpdateSubagentTask,
+    subagent_channel, subagent_external_ref, subagent_id_from_channel,
+};
 pub use task_sync::{
     ApplyTaskExport, DEFAULT_TASK_SYNC_TIMEOUT_SECS, DroppedBlocker, EXTERNAL_ID_TITLE_SEPARATOR,
     ExportedMilestone, ExportedTask, TASK_EXPORT_FORMAT, TaskExport, TaskSyncConfig,
@@ -146,11 +164,11 @@ pub use time::{
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
 };
 pub use toolchains::{
-    DEFAULT_FALLBACK_TOOLCHAINS, MAX_ALLOWED_COMMAND_CHARS, MAX_PROJECT_ALLOWED_COMMANDS,
-    TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY,
-    TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolchainPreset, detect_toolchains_in_dir,
-    extract_approvable_command, normalize_allowed_commands, normalize_toolchains,
-    validate_allowed_command,
+    CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS, MAX_ALLOWED_COMMAND_CHARS,
+    MAX_PROJECT_ALLOWED_COMMANDS, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE,
+    TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolchainPreset,
+    detect_toolchains_in_dir, extract_approvable_command, is_core_read_only_command,
+    normalize_allowed_commands, normalize_toolchains, validate_allowed_command,
 };
 pub use turn_reason::{TurnReason, TurnReasonStats, TurnTrigger};
 pub use types::{
@@ -163,14 +181,16 @@ pub use types::{
     FindingUpdate, ForumThread, HUB_OWNER_GRANTEE, HandoffPacket, HubEvent, ItemKind, ItemStatus,
     LocalProjectDispatch, MAX_FINDING_NOTE_CHARS, MAX_INVITE_TTL_SECS, MAX_MEMBER_HANDLE_LEN,
     MAX_MEMBER_HANDLES, MAX_MEMBER_NAME_LEN, MAX_MEMBER_TOKENS, MAX_PROFILE_AVATAR_BYTES,
-    MAX_PROFILE_DISPLAY_NAME_LEN, MAX_PROJECT_ICON_BYTES, MIN_INVITE_TTL_SECS, Member, MemberRole,
-    MemberWorkGrant, Message, MessageRead, MessageReadEvent, MessageSource, Milestone,
-    MilestoneCounts, MilestoneStatus, NotificationPreferences, PermissionProfile, PrMergeMethod,
-    Priority, Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership,
-    PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
-    ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment,
-    StoredProjectIcon, StoredUserAvatar, ThreadFollow, ThreadWakeMode, TokenRecord,
-    TypingIndicator, UserProfile, WorkItem,
+    MAX_PROFILE_DISPLAY_NAME_LEN, MAX_PROJECT_ICON_BYTES, MERGE_APPROVAL_ACTION_KINDS,
+    MIN_INVITE_TTL_SECS, Member, MemberRole, MemberWorkGrant, Message, MessageRead,
+    MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
+    NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, RedeemInvite,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind,
+    SearchScope, SessionRoute, SessionState, StoredAttachment, StoredProjectIcon, StoredUserAvatar,
+    THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES, ThreadFollow, ThreadWakeMode, TokenRecord,
+    TypingIndicator, UserProfile, WorkItem, extract_merge_approval_pr_number,
+    is_merge_approval_action_kind,
 };
 pub use usage_limit::UsageLimit;
 pub use verify::{
@@ -179,11 +199,11 @@ pub use verify::{
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
 pub use voice::{
-    Call, CallLine, CallParticipant, CallProposal, HeardLine, LATE_LINE_SECS, MAX_CALL_LINE_CHARS,
-    MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS, MAX_PROPOSAL_DESCRIPTION_CHARS,
+    Call, CallHealth, CallLine, CallParticipant, CallProposal, HeardLine, LATE_LINE_SECS,
+    MAX_CALL_LINE_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS, MAX_PROPOSAL_DESCRIPTION_CHARS,
     MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, NewProposal,
-    ParticipantKind, ProposalChange, ProposalKind, ProposalState, Speech, SpeechReport,
-    SpeechState, VoiceEvent,
+    ParticipantKind, ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech,
+    SpeechCommand, SpeechReport, SpeechState, VendorStatus,
 };
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,

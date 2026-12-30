@@ -5,7 +5,7 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, Call, CallLine, HeardLine, LATE_LINE_SECS, MAX_CALL_LINE_CHARS,
-    MAX_UTTERANCE_ID_CHARS, ParticipantKind, Speech, SpeechReport, SpeechState, VoiceEvent,
+    MAX_UTTERANCE_ID_CHARS, ParticipantKind, Speech, SpeechCommand, SpeechReport, SpeechState,
     now_rfc3339, now_utc, redact_secrets,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -96,7 +96,7 @@ fn insert_line(conn: &Connection, line: &CallLine) -> BridgeResult<i64> {
     Ok(conn.last_insert_rowid())
 }
 
-fn send(events: &broadcast::Sender<VoiceEvent>, event: VoiceEvent) {
+fn send<T>(events: &broadcast::Sender<T>, event: T) {
     // Nobody listening is fine: the transcript is saved either way.
     let _ = events.send(event);
 }
@@ -105,7 +105,7 @@ fn send(events: &broadcast::Sender<VoiceEvent>, event: VoiceEvent) {
 /// for an utterance that is already over.
 pub(crate) fn heard_line(
     conn: &mut Connection,
-    events: &broadcast::Sender<VoiceEvent>,
+    events: &broadcast::Sender<CallLine>,
     call_id: &str,
     heard: &HeardLine,
 ) -> BridgeResult<Option<CallLine>> {
@@ -160,14 +160,14 @@ pub(crate) fn heard_line(
     }
     tx.commit()
         .map_err(|err| map_sqlite_err("commit transcript line", &err))?;
-    send(events, VoiceEvent::Caption(line.clone()));
+    send(events, line.clone());
     Ok(Some(line))
 }
 
 /// Hands an agent's reply to the worker to speak.
 pub(crate) fn request_speech(
     conn: &mut Connection,
-    events: &broadcast::Sender<VoiceEvent>,
+    events: &broadcast::Sender<SpeechCommand>,
     call_id: &str,
     agent_id: &str,
     text: &str,
@@ -210,15 +210,40 @@ pub(crate) fn request_speech(
     .map_err(|err| map_sqlite_err("insert speech", &err))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit speech", &err))?;
-    send(events, VoiceEvent::Speak(speech.clone()));
+    send(events, SpeechCommand::Speak(speech.clone()));
     Ok(speech)
+}
+
+/// Tells the worker to stop whatever an agent has not finished saying in a call. Its reports on
+/// those speeches are still taken.
+pub(crate) fn stop_speeches(
+    conn: &Connection,
+    events: &broadcast::Sender<SpeechCommand>,
+    call_id: &str,
+    agent_id: &str,
+) -> BridgeResult<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM call_speeches \
+             WHERE call_id = ?1 AND agent_id = ?2 COLLATE NOCASE AND state <> ?3 \
+             ORDER BY rowid",
+        )
+        .map_err(|err| map_sqlite_err("prepare unfinished speech", &err))?;
+    let unfinished: Vec<String> = stmt
+        .query_map(params![call_id, agent_id, DONE], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("read unfinished speech", &err))?;
+    for speech_id in unfinished {
+        send(events, SpeechCommand::Stop { speech_id });
+    }
+    Ok(())
 }
 
 /// Takes the worker's report on a speech. A finished or cut-off one joins the transcript with only
 /// what was played. Returns the caption sent, or `None` when the report changed nothing.
 pub(crate) fn report_speech(
     conn: &mut Connection,
-    events: &broadcast::Sender<VoiceEvent>,
+    events: &broadcast::Sender<CallLine>,
     call_id: &str,
     speech_id: &str,
     report: SpeechReport,
@@ -249,6 +274,12 @@ pub(crate) fn report_speech(
         })?),
         SpeechState::Failed => Some(report.played_chars.unwrap_or(0)),
     };
+    let length = text.chars().count();
+    if played.is_some_and(|chars| chars > length) {
+        return Err(BridgeError::InvalidInput(format!(
+            "played_chars exceeds the {length} characters of the speech"
+        )));
+    }
     let started_at_ms = match started_at_ms {
         Some(at) => at,
         None => millis_into(&call)?,
@@ -275,14 +306,14 @@ pub(crate) fn report_speech(
         ],
     )
     .map_err(|err| map_sqlite_err("update speech", &err))?;
-    // Speech that failed before a word was heard was never said.
-    let never_said = report.state == SpeechState::Failed && line.text.is_empty();
+    // Speech cut off or failed before a word was heard was never said.
+    let never_said = line.interrupted && line.text.is_empty();
     if is_final && !never_said {
         line.seq = Some(insert_line(&tx, &line)?);
     }
     tx.commit()
         .map_err(|err| map_sqlite_err("commit speech report", &err))?;
-    send(events, VoiceEvent::Caption(line.clone()));
+    send(events, line.clone());
     Ok(Some(line))
 }
 

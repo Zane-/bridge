@@ -1988,8 +1988,6 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       </Pressable>
                     </View>
                   </View>
-                ) : !isPrItem && item.status === 'blocked' ? (
-                  renderBlockedTaskCard()
                 ) : null}
 
                 {/* At-a-glance Merge Gate Summary Card (PRs) or Blocked Action Card (non-PR tasks) */}
@@ -2139,8 +2137,6 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       <RichText content={item.description} />
                     </View>
                   </View>
-                ) : !isPrItem && item.status === 'blocked' ? (
-                  renderBlockedTaskCard()
                 ) : null}
 
                 {/* Lease / Ownership Bar */}

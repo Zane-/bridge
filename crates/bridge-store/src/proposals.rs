@@ -124,6 +124,32 @@ fn present<'a>(call: &'a Call, handle: &str, kind: ParticipantKind) -> Option<&'
         .map(|p| p.handle.as_str())
 }
 
+/// Refuses `agent` a title that is already open. It is told to revise only a proposal of its own,
+/// since nobody else may.
+fn refuse_repeat(open: &[CallProposal], title: &str, agent: &str) -> BridgeResult<()> {
+    let title = title.to_lowercase();
+    let mut same = open
+        .iter()
+        .filter(|proposal| proposal.title.to_lowercase() == title);
+    let own = |proposal: &&CallProposal| {
+        proposal.proposed_by_kind == ParticipantKind::Agent
+            && proposal.proposed_by.eq_ignore_ascii_case(agent)
+    };
+    if let Some(mine) = same.clone().find(own) {
+        return Err(BridgeError::Conflict(format!(
+            "proposal '{}' (version {}) already has this title: revise it instead",
+            mine.id, mine.version
+        )));
+    }
+    match same.next() {
+        Some(theirs) => Err(BridgeError::Conflict(format!(
+            "this title is already proposed, as proposal '{}'",
+            theirs.id
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Adds a proposal from someone in a running call.
 pub(crate) fn add_proposal(
     conn: &mut Connection,
@@ -146,16 +172,9 @@ pub(crate) fn add_proposal(
         .into_iter()
         .filter(|proposal| proposal.state.is_open())
         .collect();
-    // An agent that says the same thing twice, or retries a post, is told what to revise.
-    if new.proposed_by_kind == ParticipantKind::Agent
-        && let Some(same) = open
-            .iter()
-            .find(|proposal| proposal.title.to_lowercase() == title.to_lowercase())
-    {
-        return Err(BridgeError::Conflict(format!(
-            "proposal '{}' (version {}) already has this title: revise it instead",
-            same.id, same.version
-        )));
+    // An agent that says the same thing twice, or retries a post, is refused.
+    if new.proposed_by_kind == ParticipantKind::Agent {
+        refuse_repeat(&open, &title, proposer)?;
     }
     if open.len() >= MAX_OPEN_PROPOSALS {
         return Err(BridgeError::Conflict(format!(

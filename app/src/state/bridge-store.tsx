@@ -32,7 +32,12 @@ import {
 import { composerDrafts } from '@/lib/composer-drafts';
 import { sameNotStarted } from '@/lib/not-started';
 import { readPref, writePref } from '@/lib/prefs-storage';
-import { reconcileAuthoritativeRuns } from '@/lib/run-lifecycle';
+import {
+  isSubagentActiveStatus,
+  mergeSubagentList,
+  reconcileAuthoritativeRuns,
+  sortSubagents,
+} from '@/lib/run-lifecycle';
 import { startWebSseStream } from '@/lib/sse';
 import { reconcileAgentProfilesMap } from '@/lib/thread-window';
 import type {
@@ -49,6 +54,7 @@ import type {
   AutopilotRun,
   BootstrapResponse,
   BridgesStatusResponse,
+  BuildLeaseSnapshot,
   CallerInfo,
   ConnectionState,
   CreateAutopilotRuleInput,
@@ -89,6 +95,7 @@ import type {
   SessionRoute,
   SetProjectIconInput,
   SteerMode,
+  SubagentTask,
   TestPushReport,
   ThreadWakeMode,
   TriggerVerificationsResponse,
@@ -154,6 +161,8 @@ interface BridgeStoreValue {
   verifications: VerificationRun[];
   autopilots: AutopilotRule[];
   agentTelemetry: AgentTelemetry[];
+  buildLeases: BuildLeaseSnapshot | null;
+  subagents: SubagentTask[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -352,6 +361,16 @@ interface BridgeStoreValue {
   openWhatsNew: (version?: string) => void;
   closeWhatsNew: (markSeen?: boolean, version?: string) => Promise<void>;
   refreshAgentTelemetry: () => Promise<void>;
+  refreshBuildLeases: () => Promise<BuildLeaseSnapshot | null>;
+  releaseBuildLease: (
+    id: string,
+  ) => Promise<{ released: boolean; snapshot: BuildLeaseSnapshot }>;
+  refreshSubagents: (params?: {
+    project?: string;
+    active_only?: boolean;
+    limit?: number;
+  }) => Promise<SubagentTask[]>;
+  cancelSubagent: (id: string, reason?: string) => Promise<SubagentTask>;
   openRunInspector: (runId: string) => void;
   closeRunInspector: () => void;
   openedFileAttachment: OpenedFileAttachment | null;
@@ -392,6 +411,7 @@ interface BridgeStoreValue {
   deleteAutopilot: (id: string) => Promise<void>;
   runAutopilotNow: (id: string) => Promise<{ run: AutopilotRun; rule: AutopilotRule }>;
   listAutopilotRuns: (id: string, limit?: number) => Promise<AutopilotRun[]>;
+  subscribeHubEvents: (listener: (event: HubEvent) => void) => () => void;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
@@ -703,12 +723,16 @@ function mergeSingleMessage(prev: Message | undefined, incoming: Message): Messa
   return sameMessage(prev, candidate) ? prev : candidate;
 }
 
+function isHiddenInternalMessage(msg: Message): boolean {
+  return isHiddenSendToMessage(msg) || msg.channel.startsWith('subagent:');
+}
+
 function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
-  const visibleIncoming = incoming.filter((m) => !isHiddenSendToMessage(m));
+  const visibleIncoming = incoming.filter((m) => !isHiddenInternalMessage(m));
   if (visibleIncoming.length === 0) return existing;
   const bySeq = new Map<number, Message>();
   for (const m of existing) {
-    if (!isHiddenSendToMessage(m)) bySeq.set(m.seq, m);
+    if (!isHiddenInternalMessage(m)) bySeq.set(m.seq, m);
   }
   for (const m of visibleIncoming) {
     bySeq.set(m.seq, mergeSingleMessage(bySeq.get(m.seq), m));
@@ -724,22 +748,26 @@ function reconcileBootstrapMessages(
 ): Message[] {
   const existingBySeq = new Map<number, Message>();
   for (const m of existing) {
-    if (!isHiddenSendToMessage(m)) existingBySeq.set(m.seq, m);
+    if (!isHiddenInternalMessage(m)) existingBySeq.set(m.seq, m);
   }
 
   const bySeq = new Map<number, Message>();
-  let minIncomingSeq = Number.POSITIVE_INFINITY;
+  const minIncomingByChannel = new Map<string, number>();
   for (const m of incoming) {
-    if (isHiddenSendToMessage(m)) continue;
-    if (m.seq < minIncomingSeq) minIncomingSeq = m.seq;
+    if (isHiddenInternalMessage(m)) continue;
+    const prevMin = minIncomingByChannel.get(m.channel);
+    if (prevMin === undefined || m.seq < prevMin) {
+      minIncomingByChannel.set(m.channel, m.seq);
+    }
     bySeq.set(m.seq, mergeSingleMessage(existingBySeq.get(m.seq), m));
   }
 
   if (preserveOlderForProject !== null) {
     for (const m of existing) {
+      const chMin = minIncomingByChannel.get(m.channel);
       if (
         m.project_slug === preserveOlderForProject &&
-        (incoming.length === 0 || m.seq < minIncomingSeq) &&
+        (chMin === undefined || m.seq < chMin) &&
         !bySeq.has(m.seq)
       ) {
         bySeq.set(m.seq, m);
@@ -876,6 +904,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
   const [inspectedRunNonce, setInspectedRunNonce] = useState<number>(0);
+  const hubEventListenersRef = useRef<Set<(event: HubEvent) => void>>(new Set());
+  const subscribeHubEvents = useCallback((listener: (event: HubEvent) => void) => {
+    hubEventListenersRef.current.add(listener);
+    return () => {
+      hubEventListenersRef.current.delete(listener);
+    };
+  }, []);
   const [verifications, setVerifications] = useState<VerificationRun[]>([]);
   const [autopilots, setAutopilots] = useState<AutopilotRule[]>([]);
   const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
@@ -883,6 +918,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const inspectedRunIdRef = useRef<string | null>(inspectedRunId);
   inspectedRunIdRef.current = inspectedRunId;
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
+  const [buildLeases, setBuildLeases] = useState<BuildLeaseSnapshot | null>(null);
+  const buildLeasesRef = useRef<BuildLeaseSnapshot | null>(buildLeases);
+  buildLeasesRef.current = buildLeases;
+  const [subagents, setSubagents] = useState<SubagentTask[]>([]);
+  const subagentsRef = useRef<SubagentTask[]>(subagents);
+  subagentsRef.current = subagents;
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -1043,12 +1084,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         latestReadAtRef.current = newestMsgCreated;
       }
       setMessages((prev) =>
-        reconcileBootstrapMessages(prev, incomingMessages, sameProject ? resolvedProject : null),
+        reconcileBootstrapMessages(prev, incomingMessages, resolvedProject || null),
       );
 
-      if (resolvedProject && incomingMessages.length < BOOTSTRAP_FULL_THRESHOLD) {
+      if (resolvedProject) {
+        const exhausted = incomingMessages.length < BOOTSTRAP_FULL_THRESHOLD;
         setProjectHistoryExhausted((prev) =>
-          prev[resolvedProject] ? prev : { ...prev, [resolvedProject]: true },
+          Boolean(prev[resolvedProject]) === exhausted
+            ? prev
+            : { ...prev, [resolvedProject]: exhausted },
         );
       }
 
@@ -1131,6 +1175,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
       if (data.agent_telemetry) {
         setAgentTelemetry((prev) => reconcileByJson(prev, data.agent_telemetry ?? []));
+      }
+      if (data.build_leases !== undefined) {
+        setBuildLeases((prev) => reconcileByJson(prev, data.build_leases ?? null));
+      }
+      if (data.subagents !== undefined) {
+        const nextSubagents = sortSubagents(data.subagents ?? []);
+        setSubagents((prev) => reconcileByJson(prev, nextSubagents));
+      } else if (!sameProject) {
+        setSubagents([]);
       }
       const seq = Number(data.latest_seq ?? 0);
       setLatestSeq((prev) => (prev === seq ? prev : seq));
@@ -1273,6 +1326,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   // Apply one live HubEvent
   const applyHubEvent = useCallback(
     (event: HubEvent) => {
+      if (hubEventListenersRef.current.size > 0) {
+        for (const listener of hubEventListenersRef.current) {
+          listener(event);
+        }
+      }
+      if (
+        event.type === 'caption' ||
+        event.type === 'call_updated' ||
+        event.type === 'proposal_updated'
+      ) {
+        return;
+      }
       markSynced(false);
       switch (event.type) {
         case 'message_posted': {
@@ -1282,8 +1347,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             latestSeqRef.current = msg.seq;
             setLatestSeq(msg.seq);
           }
-          // Synthetic "Send To..." wakeups wake agents on the hub without cluttering human chat.
-          if (isHiddenSendToMessage(msg)) {
+          // Synthetic "Send To..." wakeups and internal subagent channels stay out of human chat.
+          if (isHiddenInternalMessage(msg)) {
             return;
           }
           const sameProject =
@@ -1311,7 +1376,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             if (joinedMember) {
               setProjectMembers((prev) => mergeProjectMembers(prev, [joinedMember]));
             }
-            if (!msg.channel.startsWith('item:') && !msg.channel.startsWith('thread:')) {
+            if (
+              !msg.channel.startsWith('item:') &&
+              !msg.channel.startsWith('thread:') &&
+              !msg.channel.startsWith('subagent:')
+            ) {
               const isViewing =
                 viewingChatRef.current && activeChannelRef.current === msg.channel;
               if (!isViewing) {
@@ -1343,7 +1412,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         }
         case 'message_updated': {
           const msg = event.data;
-          if (!msg) return;
+          if (!msg || isHiddenInternalMessage(msg)) return;
           if (activeProjectRef.current && msg.project_slug !== activeProjectRef.current) return;
           setMessages((prev) => mergeMessages(prev, [msg]));
           break;
@@ -1587,6 +1656,19 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           setProjects((prev) => upsertByKey(prev, updated, (p) => p.slug.toLowerCase()));
           break;
         }
+        case 'build_leases_updated': {
+          const snapshot = event.data;
+          if (!snapshot) return;
+          setBuildLeases((prev) => reconcileByJson(prev, snapshot));
+          break;
+        }
+        case 'subagent_updated': {
+          const subagent = event.data;
+          if (!subagent?.id) return;
+          if (activeProjectRef.current && subagent.project_slug !== activeProjectRef.current) return;
+          setSubagents((prev) => reconcileByJson(prev, mergeSubagentList(prev, [subagent])));
+          break;
+        }
         case 'user_profile_updated': {
           const profile = event.data;
           if (!profile?.handle) return;
@@ -1674,8 +1756,24 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         } else {
           const proj = activeProjectRef.current || undefined;
           const hasLiveRuns = activeRunsRef.current.some((r) => isRunActiveState(r.state));
+          const hasActiveBuilds =
+            (buildLeasesRef.current?.active.length ?? 0) > 0 ||
+            (buildLeasesRef.current?.queued.length ?? 0) > 0;
+          const hasActiveSubagents = subagentsRef.current.some((s) =>
+            isSubagentActiveStatus(s.status),
+          );
           const shouldPollRuns = hasLiveRuns || tickCount % 2 === 0;
-          const [newMsgs, newReads, activeTyping, liveRunsRes, recentRunsRes] = await Promise.all([
+          const shouldPollLeases = hasActiveBuilds || tickCount % 4 === 0;
+          const shouldPollSubagents = hasActiveSubagents || shouldPollRuns;
+          const [
+            newMsgs,
+            newReads,
+            activeTyping,
+            liveRunsRes,
+            recentRunsRes,
+            leasesRes,
+            subagentsRes,
+          ] = await Promise.all([
             api.listMessages({
               project: proj,
               since_seq: latestSeqRef.current,
@@ -1697,9 +1795,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             shouldPollRuns
               ? api.listRuns({ project: proj, limit: 20 }).catch(() => null)
               : Promise.resolve(null),
+            shouldPollLeases ? api.getBuildLeases().catch(() => null) : Promise.resolve(null),
+            shouldPollSubagents
+              ? api.listSubagents({ project: proj, limit: 50 }).catch(() => null)
+              : Promise.resolve(null),
           ]);
           if (cancelled) return;
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
+          if (leasesRes !== null) {
+            setBuildLeases((prev) => reconcileByJson(prev, leasesRes));
+          }
+          if (subagentsRes !== null && (!proj || activeProjectRef.current === proj)) {
+            setSubagents((prev) =>
+              reconcileByJson(prev, sortSubagents(subagentsRes.subagents ?? [])),
+            );
+          }
           if (activeTyping !== null) {
             setTypingIndicators((prev) => pruneAndReconcileTyping(prev, activeTyping));
           }
@@ -1842,6 +1952,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       account: callerRef.current?.agent_id ?? '',
     });
     setCaller(null);
+    setBuildLeases(null);
+    setSubagents([]);
     setTypingIndicators([]);
     setPushDevices([]);
     setAuthPhase('unauthenticated');
@@ -1852,6 +1964,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const selectProject = useCallback(
     async (slug: string) => {
+      setLoading(true);
       setActiveProjectSlug(slug);
       activeProjectRef.current = slug;
       latestReadAtRef.current = '';
@@ -1870,6 +1983,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setCustomChannels([]);
       setSessionRoutes([]);
       setActiveRuns([]);
+      setSubagents([]);
       setAgentTelemetry([]);
       setOpenedFileAttachment(null);
       setUnreadByChannel({});
@@ -3306,6 +3420,95 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }
   }, [api]);
 
+  const refreshBuildLeases = useCallback(async (): Promise<BuildLeaseSnapshot | null> => {
+    try {
+      const snapshot = await api.getBuildLeases();
+      setBuildLeases((prev) => reconcileByJson(prev, snapshot));
+      return snapshot;
+    } catch {
+      // Non-fatal; older hubs without /api/leases or transient failures degrade gracefully.
+      return null;
+    }
+  }, [api]);
+
+  const releaseBuildLeaseAction = useCallback(
+    async (id: string): Promise<{ released: boolean; snapshot: BuildLeaseSnapshot }> => {
+      const res = await api.releaseBuildLease(id);
+      if (res.snapshot) {
+        setBuildLeases((prev) => reconcileByJson(prev, res.snapshot));
+      }
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      showToast(
+        res.released ? 'Released build lease' : 'Build lease already completed',
+        'info',
+      );
+      return res;
+    },
+    [api, showToast],
+  );
+
+  const refreshSubagents = useCallback(
+    async (params?: {
+      project?: string;
+      active_only?: boolean;
+      limit?: number;
+    }): Promise<SubagentTask[]> => {
+      const startedProject = activeProjectRef.current;
+      const targetProject = (params?.project ?? startedProject) || undefined;
+      try {
+        const res = await api.listSubagents({
+          project: targetProject,
+          active_only: params?.active_only,
+          limit: params?.limit ?? 50,
+        });
+        const fetched = res.subagents ?? [];
+        if (
+          activeProjectRef.current &&
+          (targetProject
+            ? activeProjectRef.current !== targetProject
+            : startedProject !== activeProjectRef.current)
+        ) {
+          return fetched;
+        }
+        if (params?.active_only) {
+          setSubagents((prev) => reconcileByJson(prev, mergeSubagentList(prev, fetched)));
+        } else {
+          setSubagents((prev) => reconcileByJson(prev, sortSubagents(fetched)));
+        }
+        return fetched;
+      } catch {
+        // Non-fatal; older hubs without /api/subagents or transient failures degrade gracefully.
+        return [];
+      }
+    },
+    [api],
+  );
+
+  const cancelSubagentAction = useCallback(
+    async (id: string, reason?: string): Promise<SubagentTask> => {
+      const res = await api.cancelSubagent(id, reason);
+      const updated = res.subagent;
+      if (updated?.id) {
+        if (!activeProjectRef.current || updated.project_slug === activeProjectRef.current) {
+          setSubagents((prev) => reconcileByJson(prev, mergeSubagentList(prev, [updated])));
+        }
+      }
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
+      showToast(
+        updated?.status === 'cancelled'
+          ? 'Subagent cancelled'
+          : 'Cancel requested — stopping subagent…',
+        'info',
+      );
+      return updated;
+    },
+    [api, showToast],
+  );
+
   const humanMembersById = useMemo(() => {
     const map = new Map<string, ProjectMemberProfile>();
     for (const m of projectMembers) {
@@ -3353,6 +3556,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       verifications,
       autopilots,
       agentTelemetry,
+      buildLeases,
+      subagents,
       latestSeq,
       bridges,
       connectionState,
@@ -3435,6 +3640,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      refreshBuildLeases,
+      releaseBuildLease: releaseBuildLeaseAction,
+      refreshSubagents,
+      cancelSubagent: cancelSubagentAction,
       openRunInspector,
       closeRunInspector,
       openedFileAttachment,
@@ -3453,6 +3662,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       deleteAutopilot: deleteAutopilotAction,
       runAutopilotNow: runAutopilotNowAction,
       listAutopilotRuns: listAutopilotRunsAction,
+      subscribeHubEvents,
     }),
     [
       api,
@@ -3492,6 +3702,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       verifications,
       autopilots,
       agentTelemetry,
+      buildLeases,
+      subagents,
       latestSeq,
       bridges,
       connectionState,
@@ -3572,6 +3784,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      refreshBuildLeases,
+      releaseBuildLeaseAction,
+      refreshSubagents,
+      cancelSubagentAction,
       openRunInspector,
       closeRunInspector,
       openedFileAttachment,
@@ -3590,6 +3806,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       deleteAutopilotAction,
       runAutopilotNowAction,
       listAutopilotRunsAction,
+      subscribeHubEvents,
     ],
   );
 

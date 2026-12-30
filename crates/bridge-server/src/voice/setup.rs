@@ -63,6 +63,7 @@ pub struct CheckReport {
 pub fn status(
     config: &VoiceConfig,
     voice: Option<&VoiceRuntime>,
+    worker_connected: bool,
     env: impl Fn(&str) -> Option<String>,
 ) -> SetupStatus {
     let secrets = [
@@ -90,7 +91,7 @@ pub fn status(
             .map(|voice| voice.url.clone())
             .or_else(|| config.livekit_url.clone()),
         secrets,
-        worker_connected: voice.is_some_and(VoiceRuntime::worker_connected),
+        worker_connected,
     }
 }
 
@@ -180,7 +181,7 @@ mod tests {
         let env = |name: &str| {
             (name != config.api_secret_env).then(|| format!("{name}-hidden-value-0123456789abcdef"))
         };
-        let status = status(&config, None, env);
+        let status = status(&config, None, false, env);
         assert!(!status.enabled);
         assert!(status.requested);
         assert_eq!(
@@ -195,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_hub_that_was_not_asked_for_calls_has_no_problem() {
-        let status = status(&VoiceConfig::default(), None, |_| None);
+        let status = status(&VoiceConfig::default(), None, false, |_| None);
         assert!(!status.requested);
         assert_eq!(status.problem, None);
     }

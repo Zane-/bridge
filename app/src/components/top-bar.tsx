@@ -4,6 +4,7 @@ import { Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useBridgeStore } from '@/state/bridge-store';
+import { useOptionalVoiceAvailability } from '@/state/voice-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
 import { Avatar } from './avatar';
@@ -29,6 +30,7 @@ export function TopBar({
     connectionState,
     projects,
   } = useBridgeStore();
+  const voice = useOptionalVoiceAvailability();
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const pathname = usePathname();
@@ -168,8 +170,45 @@ export function TopBar({
               ) : null}
             </View>
 
-            {/* Right: Contextual Chat Search + Notification Bell + Hub & Settings Avatar Pill (with live status dot) */}
+            {/* Right: Contextual Chat Search + Voice Calls (when enabled) + Notification Bell + Hub & Settings Avatar Pill (with live status dot) */}
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+              {voice?.voiceEnabled ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    voice.activeCall ? 'Open active voice call' : 'Open voice calls'
+                  }
+                  onPress={() =>
+                    router.push(
+                      (voice.activeCall
+                        ? `/call/${encodeURIComponent(voice.activeCall.id)}`
+                        : '/call') as never,
+                    )
+                  }
+                  style={({ pressed }) => ({
+                    width: 38,
+                    height: 38,
+                    flexShrink: 0,
+                    borderRadius: radius.full,
+                    backgroundColor: voice.activeCall
+                      ? colors.accentSoft
+                      : colors.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: voice.activeCall
+                      ? colors.accentBorder
+                      : colors.border,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    opacity: pressed ? 0.75 : 1,
+                  })}
+                >
+                  <Icon
+                    name="phone"
+                    size={16}
+                    color={voice.activeCall ? colors.accent : colors.textSecondary}
+                  />
+                </Pressable>
+              ) : null}
               {chatSearchEnabled ? (
                 <ChatSearchTriggerButton
                   active={searchOpen}

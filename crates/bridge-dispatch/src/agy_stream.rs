@@ -990,6 +990,8 @@ mod tests {
             extra_allowed_commands: Vec::new(),
             extra_args: Vec::new(),
             cargo_target_dir: None,
+            nice_level: None,
+            lease_env: None,
             hooks: TurnHooks {
                 cancel: None,
                 stdout_lines: None,

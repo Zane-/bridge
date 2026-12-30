@@ -159,6 +159,7 @@ async fn run(program: &Path, args: &[&str], path: &str) -> (String, Result<Strin
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: BTreeMap::from([("PATH".to_string(), path.to_string())]),
+        nice_level: None,
     };
     let (lines, mut printed) = mpsc::unbounded_channel();
     let hooks = TurnHooks {

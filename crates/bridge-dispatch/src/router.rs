@@ -5,9 +5,11 @@ pub use bridge_core::extract_pr_numbers;
 
 use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActiveWaiter,
-    AgentRole, Message, MessageSource, ModelSelection, PermissionProfile, ProjectDispatchSettings,
-    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, ThreadWakeMode,
-    TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
+    AgentRole, Message, MessageSource, ModelSelection, ORCH_STEER_EXTERNAL_REF_PREFIX,
+    PermissionProfile, ProjectDispatchSettings, SENDTO_EXTERNAL_REF_PREFIX,
+    SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, ThreadWakeMode, TurnPhase,
+    WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
 };
 use jiff::Timestamp;
 
@@ -16,7 +18,8 @@ use crate::config::AgentDispatchConfig;
 /// Deterministic session scope derived from a message's channel and body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedScope {
-    /// Persistent routing key (`thread:<id>`, `item:<id>`, `pr:<num>`, or `channel:<name>`).
+    /// Persistent routing key (`thread:<id>`, `item:<id>`, `subagent:<id>`, `pr:<num>`, or
+    /// `channel:<name>`).
     pub scope_key: String,
     /// Channel where replies must be posted back.
     pub reply_channel: String,
@@ -160,10 +163,12 @@ fn body_looks_like_plan_request(body: &str) -> bool {
 ///
 /// Priority order:
 /// 1. Explicit composer directive (`[mode: plan]`, `[mode: build]`, `[mode: discuss]`).
-/// 2. Review scope/channel (`#reviews`, `pr:*`) or explicit review/re-review request phrase.
-/// 3. Lead triage or explicit planning thread/request (`rfcs` / `architecture` when read-only).
-/// 4. Worktree editing turn (`PermissionProfile::WorktreeEdit`) -> `Implement`.
-/// 5. Otherwise `Default`.
+/// 2. Subagent scopes (`subagent:<id>`): `WorktreeEdit` -> `Implement`, `ReadReviewReply` -> `Review`.
+/// 3. Hub-generated work wakeups in `worktree_edit` (except `:vpass:`) -> `Implement`.
+/// 4. Review scope/channel (`#reviews`, `pr:*`) or explicit review/re-review request phrase.
+/// 5. Lead triage or explicit planning thread/request (`rfcs` / `architecture` when read-only).
+/// 6. Worktree editing turn (`PermissionProfile::WorktreeEdit`) -> `Implement`.
+/// 7. Otherwise `Default`.
 #[must_use]
 pub fn resolve_turn_phase(
     trigger_message: &Message,
@@ -176,10 +181,23 @@ pub fn resolve_turn_phase(
         return explicit;
     }
 
+    if scope.scope_key.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return match turn_profile {
+            PermissionProfile::WorktreeEdit => TurnPhase::Implement,
+            PermissionProfile::ReadReviewReply => TurnPhase::Review,
+        };
+    }
+
     // Hub-generated work wakeups (`changes_requested`, `verification_failed`, blocker unblocked)
     // executing in `worktree_edit` are always implementation turns even when an untrusted PR title
-    // mentions "review".
+    // mentions "review". Verified-PR wakeups (`:vpass:`) keep `TurnPhase::Review` so opposite-model
+    // reviewers use the review phase while still having `worktree_edit` access to call
+    // `bridge_review_submit`.
     if is_bridge_system_work_wakeup(trigger_message)
+        && !trigger_message
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.contains(":vpass:"))
         && matches!(turn_profile, PermissionProfile::WorktreeEdit)
     {
         return TurnPhase::Implement;
@@ -362,13 +380,19 @@ pub const fn resolve_turn_permission_profile(
 /// Resolves the effective [`PermissionProfile`] for a specific triggering [`Message`] on a
 /// project.
 ///
-/// Extends [`resolve_turn_permission_profile_for_project`] so hub-generated work wakeups
-/// ([`is_bridge_system_work_wakeup`]: authenticated Bridge `changes_requested` reviews,
-/// hub-executed `verification_failed` runs, and blocker-unblocked `wakeup:` notifications)
-/// escalate to [`PermissionProfile::WorktreeEdit`] when the agent, driver, and project
-/// (`allow_agent_worktree_edit = true`) all opt in. Review wakeups (`PrHeadUpdated`,
-/// `VerificationPassed`), scheduled health checks (`autopilot-health:`), GitHub-synced reviews,
-/// and all other `System` messages stay strictly [`PermissionProfile::ReadReviewReply`].
+/// Extends [`resolve_turn_permission_profile_for_project`] so:
+/// - Hub-generated authorized orchestrator steers ([`is_bridge_system_orch_steer`]: `orch-steer:`)
+///   preserve [`PermissionProfile::WorktreeEdit`] whenever the agent and driver support it (even
+///   when `allow_agent_worktree_edit = false`, because the Hub already verified human-origin owner
+///   authority).
+/// - Other hub-generated work wakeups ([`is_bridge_system_work_wakeup`]: authenticated Bridge
+///   `changes_requested` reviews, hub-executed `verification_failed` runs, blocker-unblocked
+///   `wakeup:` notifications, `work-queue:` handouts, and `subagent-work:` kickoffs) escalate to
+///   [`PermissionProfile::WorktreeEdit`] when the agent, driver, and project
+///   (`allow_agent_worktree_edit = true`) all opt in.
+/// - Review wakeups (`PrHeadUpdated`, `VerificationPassed`), read-only subagent kickoffs
+///   (`subagent-read:`), scheduled health checks (`autopilot-health:`), GitHub-synced reviews,
+///   and all other `System` messages stay strictly [`PermissionProfile::ReadReviewReply`].
 #[must_use]
 pub fn resolve_turn_permission_profile_for_message(
     configured: PermissionProfile,
@@ -381,6 +405,12 @@ pub fn resolve_turn_permission_profile_for_message(
         || !matches!(driver_max, PermissionProfile::WorktreeEdit)
     {
         return PermissionProfile::ReadReviewReply;
+    }
+    if is_bridge_system_subagent_read_wakeup(msg) {
+        return PermissionProfile::ReadReviewReply;
+    }
+    if is_bridge_system_orch_steer(msg) {
+        return PermissionProfile::WorktreeEdit;
     }
     if allow_agent_worktree_edit && is_bridge_system_work_wakeup(msg) {
         return PermissionProfile::WorktreeEdit;
@@ -395,12 +425,12 @@ pub fn resolve_turn_permission_profile_for_message(
     )
 }
 
-/// Returns `true` for hub-generated system messages (e.g. blocker/autopilot wakeups): `System`
-/// source, authored by the reserved `bridge` handle with role `Agent`. REST and MCP reject clients
-/// posting as `System` or `bridge`, so only the hub can produce these. They may trigger a dispatch;
-/// only hub work wakeups ([`is_bridge_system_work_wakeup`]) may escalate to `WorktreeEdit` when
-/// the project enables `allow_agent_worktree_edit`, and all other `System` messages resolve to
-/// `ReadReviewReply`.
+/// Returns `true` for hub-generated system messages (e.g. blocker/autopilot/subagent wakeups):
+/// `System` source, authored by the reserved `bridge` handle with role `Agent`. REST and MCP
+/// reject clients posting as `System` or `bridge`, so only the hub can produce these. They may
+/// trigger a dispatch; only hub work wakeups ([`is_bridge_system_work_wakeup`]) may escalate to
+/// `WorktreeEdit` when the project enables `allow_agent_worktree_edit`, and all other `System`
+/// messages resolve to `ReadReviewReply`.
 #[must_use]
 pub fn is_bridge_system_message(msg: &Message) -> bool {
     msg.source == MessageSource::System
@@ -408,12 +438,36 @@ pub fn is_bridge_system_message(msg: &Message) -> bool {
         && msg.author_role == Some(AgentRole::Agent)
 }
 
+/// Returns `true` strictly for hub-generated read-only subagent kickoff messages
+/// (`subagent-read:...`), which must always stay [`PermissionProfile::ReadReviewReply`].
+#[must_use]
+pub fn is_bridge_system_subagent_read_wakeup(msg: &Message) -> bool {
+    is_bridge_system_message(msg)
+        && msg.external_ref.as_deref().is_some_and(|raw| {
+            raw.trim_start()
+                .starts_with(SUBAGENT_READ_EXTERNAL_REF_PREFIX)
+        })
+}
+
+/// Returns `true` strictly for hub-generated authorized orchestrator steer messages
+/// (`orch-steer:...`), which carry human-origin owner authority verified by the Hub and therefore
+/// preserve `worktree_edit` and bypass agent bounce caps.
+#[must_use]
+pub fn is_bridge_system_orch_steer(msg: &Message) -> bool {
+    is_bridge_system_message(msg)
+        && msg
+            .external_ref
+            .as_deref()
+            .is_some_and(|raw| raw.trim_start().starts_with(ORCH_STEER_EXTERNAL_REF_PREFIX))
+}
+
 /// Returns `true` strictly for hub-generated system **work** wakeups whose reserved
-/// `external_ref` prefix authorizes `worktree_edit` when the project enables
-/// `allow_agent_worktree_edit`:
+/// `external_ref` prefix authorizes `worktree_edit`:
 /// - `autopilot-work:...` (internal `changes_requested` or `verification_failed` autopilot wakeups)
 /// - `wakeup:...` (in-transaction blocker-unblocked task wakeups)
 /// - `work-queue:...` (tasks the hub hands out during a shift the owner started)
+/// - `subagent-work:...` (isolated-worktree subagent tasks spawned by an authorized orchestrator)
+/// - `orch-steer:...` (authorized human-origin orchestrator steer messages)
 #[must_use]
 pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
     is_bridge_system_message(msg)
@@ -422,6 +476,8 @@ pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
             trimmed.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(WAKEUP_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(SUBAGENT_WORK_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(ORCH_STEER_EXTERNAL_REF_PREFIX)
         })
 }
 
@@ -549,7 +605,8 @@ pub fn evaluate_trigger_with_wake_mode(
     }
 
     let scope = resolve_scope(&msg.channel, &msg.body);
-    let human_triggered = msg.author_role == Some(AgentRole::Admin);
+    let human_triggered =
+        msg.author_role == Some(AgentRole::Admin) || is_bridge_system_orch_steer(msg);
     TriggerDecision::Dispatch {
         scope,
         human_triggered,
@@ -561,13 +618,17 @@ pub fn evaluate_trigger_with_wake_mode(
 /// Rules:
 /// - `thread:<id>` -> `scope_key = "thread:<id>"`, `reply_channel = "thread:<id>"`
 /// - `item:<id>` -> `scope_key = "item:<id>"`, `reply_channel = "item:<id>"`
+/// - `subagent:<id>` -> `scope_key = "subagent:<id>"`, `reply_channel = "subagent:<id>"`
 /// - `reviews` with **exactly one** distinct PR number (`#1548`) -> `scope_key = "pr:1548"`, `reply_channel = "reviews"`
 /// - `reviews` with 0 or 2+ PR numbers -> `scope_key = "channel:reviews"`, `reply_channel = "reviews"`
 /// - Any other channel `<name>` -> `scope_key = "channel:<name>"`, `reply_channel = "<name>"`
 #[must_use]
 pub fn resolve_scope(channel: &str, body: &str) -> ResolvedScope {
     let ch = channel.trim();
-    if ch.starts_with("thread:") || ch.starts_with("item:") {
+    if ch.starts_with("thread:")
+        || ch.starts_with("item:")
+        || ch.starts_with(SUBAGENT_CHANNEL_PREFIX)
+    {
         return ResolvedScope {
             scope_key: ch.to_string(),
             reply_channel: ch.to_string(),
@@ -610,6 +671,9 @@ pub enum WaiterStandDown {
 
 /// Evaluates whether an interactive `bridge_wait` listener is active or in its grace window for
 /// `(agent_id, project_slug, channel)` at `now`.
+///
+/// Subagent channels (`subagent:<id>`) never stand down to interactive `bridge_wait` listeners so
+/// an interactive listener on the target agent cannot hijack or strand a spawned subagent.
 #[must_use]
 pub fn evaluate_waiter_standdown(
     waiters: &[ActiveWaiter],
@@ -618,6 +682,9 @@ pub fn evaluate_waiter_standdown(
     channel: &str,
     now: Timestamp,
 ) -> WaiterStandDown {
+    if channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return WaiterStandDown::None;
+    }
     let mut latest_grace: Option<Timestamp> = None;
     for w in waiters {
         if !w.agent_id.eq_ignore_ascii_case(agent_id) {

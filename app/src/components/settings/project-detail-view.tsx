@@ -442,25 +442,13 @@ export function ProjectDetailView({
             {isAdmin ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`Project icon for ${project.name}`}
-                accessibilityHint={
-                  Platform.OS === 'web'
-                    ? 'Click or hold to change or generate a project icon'
-                    : 'Press and hold to change or generate a project icon'
-                }
-                delayLongPress={320}
-                onLongPress={() => {
+                accessibilityLabel={`Edit project icon for ${project.name}`}
+                accessibilityHint="Tap to change or generate a project icon"
+                onPress={() => {
                   if (Platform.OS !== 'web') {
-                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                    void Haptics.selectionAsync().catch(() => {});
                   }
                   setIconEditorOpen(true);
-                }}
-                onPress={() => {
-                  if (Platform.OS === 'web') {
-                    setIconEditorOpen(true);
-                  } else {
-                    showToast('Press and hold the icon to edit or generate a new one', 'info');
-                  }
                 }}
                 style={({ pressed }) => ({
                   position: 'relative',

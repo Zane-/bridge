@@ -2206,6 +2206,7 @@ async fn non_held_turn_resolves_detected_swift_toolchain_extra_commands_and_auto
             lead_agent: None,
             toolchains: None,
             allowed_commands: Vec::new(),
+            build_priority: None,
         },
     );
     for agent in &mut cfg.agents {
@@ -2222,7 +2223,8 @@ async fn non_held_turn_resolves_detected_swift_toolchain_extra_commands_and_auto
     let mut agent_tokens = BTreeMap::new();
     agent_tokens.insert("opus-mac".to_string(), opus_tok);
     let runner =
-        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &agent_tokens, &drivers, false)?;
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &agent_tokens, &drivers, false)?
+            .with_worktree_root(tmp.join("worktrees"));
 
     server
         .store

@@ -438,6 +438,8 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let spec = claude
@@ -519,6 +521,8 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let mut resume_req = req.clone();
@@ -589,6 +593,7 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
         cwd: std::env::temp_dir(),
         stdin_prompt: "hello".to_string(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let start = std::time::Instant::now();
     let res = bridge_dispatch::execute_command_spec(&spec, 1).await;
@@ -616,6 +621,7 @@ async fn run_with_unread_prompt(script: &str) -> Result<String, bridge_dispatch:
         cwd: std::env::temp_dir(),
         stdin_prompt: "x".repeat(1024 * 1024),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     bridge_dispatch::execute_command_spec(&spec, 30).await
 }
@@ -660,6 +666,7 @@ async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group()
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -706,6 +713,7 @@ async fn execute_command_spec_scrubs_parent_secrets_from_child_env() {
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let out = bridge_dispatch::execute_command_spec(&spec, 5)
         .await
@@ -822,6 +830,8 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let out = driver
@@ -1235,6 +1245,8 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let cspec = claude
@@ -1584,6 +1596,8 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let cspec_merge = claude
@@ -2037,6 +2051,8 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
             "--verbose".to_string(),
         ],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
 
@@ -2132,6 +2148,8 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let spec = agy
@@ -2687,6 +2705,8 @@ fn make_shared_target_request(
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: Some(target_dir),
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     }
 }
@@ -2864,6 +2884,7 @@ async fn execute_command_spec_forwards_env_overrides_after_env_clear() {
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: overrides,
+        nice_level: None,
     };
     let out = bridge_dispatch::execute_command_spec(&env_spec, 10)
         .await
@@ -3807,4 +3828,269 @@ fn verified_pr_autopilot_wakeup_grants_worktree_edit_in_review_phase() {
     };
     let phase = resolve_turn_phase(&msg, &scope, profile, None, false);
     assert_eq!(phase, TurnPhase::Review);
+}
+
+#[test]
+fn effective_project_policy_resolves_build_priority_live_then_toml_then_normal() {
+    use bridge_core::BuildPriority;
+
+    // Default (neither TOML nor live set) -> Normal.
+    let base_default = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/demo"),
+        ..ProjectDispatchConfig::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_default, "demo", &[]);
+    assert_eq!(policy.build_priority, BuildPriority::Normal);
+
+    // TOML baseline applies when live override is None.
+    let base_high = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/demo"),
+        build_priority: Some(BuildPriority::High),
+        ..ProjectDispatchConfig::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_high, "demo", &[]);
+    assert_eq!(policy.build_priority, BuildPriority::High);
+
+    // Live override wins over TOML baseline (case-insensitive project slug match).
+    let live_low = ProjectDispatchSettings {
+        project_slug: "Demo".to_string(),
+        build_priority: Some(BuildPriority::Low),
+        ..Default::default()
+    };
+    let policy =
+        EffectiveProjectPolicy::resolve(&base_high, "demo", std::slice::from_ref(&live_low));
+    assert_eq!(policy.build_priority, BuildPriority::Low);
+
+    // Live override with build_priority = None falls back to TOML baseline.
+    let live_none = ProjectDispatchSettings {
+        project_slug: "demo".to_string(),
+        enabled: Some(true),
+        build_priority: None,
+        ..Default::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_high, "demo", &[live_none]);
+    assert_eq!(policy.build_priority, BuildPriority::High);
+
+    // Unrelated project row is ignored.
+    let policy = EffectiveProjectPolicy::resolve(&base_default, "other", &[live_low]);
+    assert_eq!(policy.build_priority, BuildPriority::Normal);
+}
+
+fn assert_lease_env_overrides(spec: &bridge_dispatch::CommandSpec) {
+    let path = spec.env_overrides.get("PATH").expect("PATH override");
+    assert!(
+        path == "/tmp/bridge-test-shims" || path.starts_with("/tmp/bridge-test-shims:"),
+        "expected shim_dir prepended to PATH, got: {path}"
+    );
+    for (key, expected) in [
+        ("BRIDGE_LEASE_URL", "http://127.0.0.1:7777"),
+        ("BRIDGE_LEASE_TOKEN", "blt_turn_token_abc"),
+        ("BRIDGE_LEASE_PROJECT", "demo"),
+        ("BRIDGE_LEASE_AGENT", "agent-1"),
+        ("BRIDGE_LEASE_SKIP_NICE", "1"),
+        ("BRIDGE_LEASE_BIN", "/usr/local/bin/bridge"),
+        ("BRIDGE_LEASE_SOCK", "/tmp/bridge-test/lease.sock"),
+    ] {
+        assert_eq!(
+            spec.env_overrides.get(key).map(String::as_str),
+            Some(expected),
+            "mismatch for {key}"
+        );
+    }
+    assert!(!spec.env_overrides.contains_key("BRIDGE_TOKEN"));
+}
+
+#[test]
+fn command_spec_propagates_nice_level_and_lease_env_without_mutating_program_or_args() {
+    use bridge_core::BuildPriority;
+    use bridge_dispatch::TurnLeaseEnv;
+
+    let lease_env = TurnLeaseEnv {
+        shim_dir: PathBuf::from("/tmp/bridge-test-shims"),
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        lease_token: "blt_turn_token_abc".to_string(),
+        project_slug: "demo".to_string(),
+        agent_id: "agent-1".to_string(),
+        bridge_bin: PathBuf::from("/usr/local/bin/bridge"),
+        lease_sock: Some(PathBuf::from("/tmp/bridge-test/lease.sock")),
+    };
+
+    for (priority, expected_nice) in [
+        (BuildPriority::High, 4),
+        (BuildPriority::Normal, 10),
+        (BuildPriority::Low, 15),
+    ] {
+        let mut req = make_shared_target_request(
+            PathBuf::from("/tmp/demo-wt"),
+            PermissionProfile::WorktreeEdit,
+            PathBuf::from("/tmp/unused"),
+        );
+        req.cargo_target_dir = None;
+        req.nice_level = Some(priority.nice_level());
+        req.lease_env = Some(lease_env.clone());
+
+        let claude_spec = ClaudeDriver::new(Some(PathBuf::from("/opt/bin/claude")))
+            .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+            .expect("claude spec");
+        assert_eq!(claude_spec.program, PathBuf::from("/opt/bin/claude"));
+        assert_eq!(claude_spec.nice_level, Some(expected_nice));
+        assert!(!claude_spec.args.iter().any(|a| a.contains("/usr/bin/nice")));
+        assert_lease_env_overrides(&claude_spec);
+
+        let agy_spec = AgyDriver::new(Some(PathBuf::from("/opt/bin/agy")))
+            .build_command_spec(&req, Path::new("/tmp/agy.json"))
+            .expect("agy spec");
+        assert_eq!(agy_spec.program, PathBuf::from("/opt/bin/agy"));
+        assert_eq!(agy_spec.nice_level, Some(expected_nice));
+        assert!(!agy_spec.args.iter().any(|a| a.contains("/usr/bin/nice")));
+        assert_lease_env_overrides(&agy_spec);
+
+        // ReadReviewReply keeps nice_level but NEVER injects lease shims or lease tokens.
+        req.permission_profile = PermissionProfile::ReadReviewReply;
+        for spec in [
+            ClaudeDriver::new(None)
+                .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+                .expect("claude ro spec"),
+            AgyDriver::new(None)
+                .build_command_spec(&req, Path::new("/tmp/agy.json"))
+                .expect("agy ro spec"),
+        ] {
+            assert_eq!(spec.nice_level, Some(expected_nice));
+            assert!(spec.env_overrides.is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_applies_nice_level_and_path_override_live() {
+    let base_spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_string(), "ps -o nice= -p $$".to_string()],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
+    };
+    let base_nice: i32 = bridge_dispatch::execute_command_spec(&base_spec, 10)
+        .await
+        .expect("baseline nice check")
+        .trim()
+        .parse()
+        .expect("parse baseline nice");
+
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "PATH".to_string(),
+        "/tmp/custom-shim-dir:/usr/bin:/bin".to_string(),
+    );
+    overrides.insert(
+        "BRIDGE_LEASE_TOKEN".to_string(),
+        "blt_live_check_123".to_string(),
+    );
+    overrides.insert("BRIDGE_LEASE_SKIP_NICE".to_string(), "1".to_string());
+
+    let niced_spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            "printf 'NICE=%s\\nPATH=%s\\nLEASE=%s\\nSKIP=%s\\nTOKEN=%s\\n' \
+             \"$(ps -o nice= -p $$ | tr -d ' ')\" \
+             \"$PATH\" \"${BRIDGE_LEASE_TOKEN:-}\" \"${BRIDGE_LEASE_SKIP_NICE:-}\" \
+             \"${BRIDGE_TOKEN:-}\""
+                .to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+        env_overrides: overrides,
+        nice_level: Some(10),
+    };
+    let out = bridge_dispatch::execute_command_spec(&niced_spec, 10)
+        .await
+        .expect("niced command succeeds");
+    let child_nice: i32 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("NICE="))
+        .expect("NICE line")
+        .trim()
+        .parse()
+        .expect("parse child nice");
+
+    if Path::new("/usr/bin/nice").is_file() {
+        assert!(
+            child_nice >= (base_nice + 10).min(19),
+            "expected child nice >= min(base+10, 19), got base={base_nice}, child={child_nice}"
+        );
+    }
+    assert!(
+        out.lines()
+            .any(|l| l == "PATH=/tmp/custom-shim-dir:/usr/bin:/bin"),
+        "expected overridden PATH in child env, got:\n{out}"
+    );
+    assert!(out.lines().any(|l| l == "LEASE=blt_live_check_123"));
+    assert!(out.lines().any(|l| l == "SKIP=1"));
+    assert!(out.lines().any(|l| l == "TOKEN="));
+}
+
+#[tokio::test]
+async fn hub_client_issue_turn_lease_token_posts_contract_and_handles_errors() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        // Request 1: happy path returning blt_ token.
+        let (mut sock, _) = listener.accept().await.expect("accept 1");
+        let mut buf = vec![0_u8; 4096];
+        let n = sock.read(&mut buf).await.expect("read 1");
+        let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let body = r#"{"token":"blt_0123456789abcdef","expires_at":"2026-12-30T19:00:00Z"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.expect("write 1");
+        let _ = sock.shutdown().await;
+
+        // Request 2: 404 (older hub without endpoint).
+        let (mut sock2, _) = listener.accept().await.expect("accept 2");
+        let _ = sock2.read(&mut buf).await;
+        let resp2 =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+        sock2.write_all(resp2.as_bytes()).await.expect("write 2");
+        let _ = sock2.shutdown().await;
+
+        raw_req
+    });
+
+    let client =
+        bridge_dispatch::HubClient::new(format!("http://{addr}"), "agent-bearer-tok").unwrap();
+    let token = client
+        .issue_turn_lease_token("demo", "agent-1", 1920)
+        .await
+        .expect("issue turn lease token");
+    assert_eq!(token, "blt_0123456789abcdef");
+
+    let err = client
+        .issue_turn_lease_token("demo", "agent-1", 1920)
+        .await
+        .expect_err("404 must error");
+    assert!(err.to_string().contains("404"));
+
+    let raw_req = server.await.expect("server task");
+    let lower = raw_req.to_ascii_lowercase();
+    assert!(raw_req.starts_with("POST /api/leases/turn-token HTTP/1.1"));
+    assert!(lower.contains("authorization: bearer agent-bearer-tok"));
+    let json_body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
+    let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json body");
+    assert_eq!(parsed["project_slug"], "demo");
+    assert_eq!(parsed["agent_id"], "agent-1");
+    assert_eq!(parsed["ttl_secs"], 1920);
 }

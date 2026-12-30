@@ -17,6 +17,11 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthConfig, validate_startup_security};
+use crate::build_lease::BuildLeaseService;
+#[cfg(unix)]
+use crate::build_lease_sock::{
+    LeaseSocketContext, default_lease_socket_path, spawn_lease_socket_server,
+};
 use crate::cli::{
     CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_HOST, CLI_DEFAULT_PORT,
     CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES,
@@ -156,6 +161,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let bridges = BridgeRuntimeStatus::new(github_status, discord_status);
     let dispatch_baseline = DispatchBaseline::default();
+    let build_leases = Arc::new(BuildLeaseService::new());
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
     let hooks = Arc::new(
         GitHubBridgeHooks::new(
@@ -164,7 +170,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             cfg.github.default_repo.clone(),
             bridges.clone(),
         )
-        .with_dispatch_baseline(dispatch_baseline.clone()),
+        .with_dispatch_baseline(dispatch_baseline.clone())
+        .with_build_leases(Arc::clone(&build_leases)),
     );
 
     let bind_addr = cfg.bind_addr();
@@ -191,7 +198,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_voice(crate::voice::load(&cfg.voice))
     .with_voice_config(cfg.voice.clone())
     .with_shutdown(shutdown_rx.clone())
-    .with_dispatch_baseline(dispatch_baseline.clone());
+    .with_dispatch_baseline(dispatch_baseline.clone())
+    .with_build_leases(Arc::clone(&build_leases));
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
@@ -307,6 +315,26 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         bridge_handles.push(tokio::spawn(async move {
             crate::goal_checkins::run_goal_checkin_worker(state_for_goal_checkins, gc_rx).await;
         }));
+    }
+
+    bridge_handles.push(build_leases.spawn_reaper(shutdown_rx.clone()));
+
+    #[cfg(unix)]
+    {
+        let sock_path = default_lease_socket_path(&cfg.db_path);
+        let sock_ctx = LeaseSocketContext {
+            build_leases: Arc::clone(&build_leases),
+            store: Arc::clone(&store_dyn),
+            dispatch_baseline: dispatch_baseline.clone(),
+        };
+        match spawn_lease_socket_server(sock_path.clone(), sock_ctx, shutdown_rx.clone()) {
+            Ok(handle) => bridge_handles.push(handle),
+            Err(err) => warn!(
+                path = %sock_path.display(),
+                error = %err,
+                "failed to bind build-lease Unix socket; falling back to HTTP only"
+            ),
+        }
     }
 
     info!(

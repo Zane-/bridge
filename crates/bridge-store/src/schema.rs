@@ -413,7 +413,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     model_overrides_json TEXT,
     task_sync_json TEXT,
     toolchains_json TEXT,
-    allowed_commands_json TEXT
+    allowed_commands_json TEXT,
+    build_priority TEXT
 );
 
 CREATE TABLE IF NOT EXISTS work_queue_shift (
@@ -1212,6 +1213,13 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
                 &err,
             )
         })?;
+    }
+    if !columns.contains("build_priority") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN build_priority TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.build_priority", &err))?;
     }
     Ok(())
 }
@@ -2032,5 +2040,29 @@ mod tests {
         assert!(goal_cols.contains("checkin_reset_round"));
         let checkin_cols = table_columns(&conn, "goal_checkins").unwrap();
         assert!(checkin_cols.contains("decision_applied_at"));
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_dispatch_project_settings_build_priority() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dispatch_project_settings (
+                project_slug TEXT PRIMARY KEY NOT NULL,
+                enabled INTEGER,
+                allow_agent_worktree_edit INTEGER,
+                max_permission_profile TEXT,
+                allowed_agents_json TEXT,
+                lead_agent TEXT,
+                updated_at TEXT NOT NULL,
+                updated_by TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "dispatch_project_settings").unwrap();
+        assert!(cols.contains("build_priority"));
     }
 }

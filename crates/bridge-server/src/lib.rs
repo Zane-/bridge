@@ -7,6 +7,8 @@ pub mod assets;
 pub mod auth;
 mod autopilot_health;
 pub mod autopilots;
+pub mod build_lease;
+pub mod build_lease_sock;
 pub mod cli;
 pub mod daily_report;
 pub mod error;
@@ -31,6 +33,14 @@ pub mod voice;
 pub mod work_queue;
 
 pub use auth::{AuthConfig, is_loopback_host, validate_startup_security};
+pub use build_lease::{
+    BuildLeaseGuard, BuildLeaseService, LEASE_TOKEN_PREFIX, TurnLeaseToken, WaitLeaseOutcome,
+};
+#[cfg(unix)]
+pub use build_lease_sock::spawn_lease_socket_server;
+pub use build_lease_sock::{
+    LeaseSockRequest, LeaseSockResponse, LeaseSocketContext, default_lease_socket_path,
+};
 pub use error::ApiError;
 pub use hooks::{
     BridgeRuntimeStatus, BridgesStatusResponse, DiscordBridgeStatus, GitHubBridgeHooks,

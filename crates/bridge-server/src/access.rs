@@ -206,6 +206,15 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/{slug}/task-sync", OwnerOnly),
     (Method::POST, "/api/projects/{slug}/task-sync/reset", OwnerOnly),
 
+    // Hub build-lease pool. Only the hub owner and their local agents use host build capacity;
+    // invited remote members cannot view or hijack the build queue.
+    (Method::GET, "/api/leases", OwnerOnly),
+    (Method::POST, "/api/leases/acquire", OwnerOnly),
+    (Method::GET, "/api/leases/{id}/wait", OwnerOnly),
+    (Method::POST, "/api/leases/{id}/heartbeat", OwnerOnly),
+    (Method::DELETE, "/api/leases/{id}", OwnerOnly),
+    (Method::POST, "/api/leases/turn-token", OwnerOnly),
+
     // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
     // unsandboxed. Autopilots start agents, which is delegation.
     (Method::GET, "/api/verifications", MemberProjects(Viewer)),

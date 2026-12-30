@@ -831,12 +831,63 @@ export interface DispatchModelCatalogResponse {
 
 export type ToolchainPreset = 'rust' | 'node' | 'python' | 'swift_ios' | 'go';
 
+export type BuildPriority = 'high' | 'normal' | 'low';
+
+export type BuildLeaseWaitReason = 'pool_full' | 'host_load_high';
+
+export interface HostLoadMetrics {
+  cpu_count: number;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  load_high_watermark: number;
+  load_shedding: boolean;
+}
+
+export interface ActiveBuildLease {
+  id: string;
+  project_slug: string;
+  holder: string;
+  label: string;
+  units: number;
+  priority: BuildPriority;
+  nice_level: number;
+  pid?: number | null;
+  acquired_at: string;
+  heartbeat_at: string;
+  expires_at: string;
+}
+
+export interface QueuedBuildLease {
+  id: string;
+  project_slug: string;
+  holder: string;
+  label: string;
+  units: number;
+  priority: BuildPriority;
+  effective_priority: BuildPriority;
+  position: number;
+  enqueued_at: string;
+  wait_reason: BuildLeaseWaitReason;
+}
+
+export interface BuildLeaseSnapshot {
+  pool_capacity: number;
+  used_units: number;
+  available_units: number;
+  host: HostLoadMetrics;
+  active: ActiveBuildLease[];
+  queued: QueuedBuildLease[];
+  updated_at: string;
+}
+
 export interface ProjectDispatchLocalBaseline {
   enabled: boolean;
   allow_agent_worktree_edit: boolean;
   lead_agent?: string | null;
   toolchains?: ToolchainPreset[] | null;
   detected_toolchains?: ToolchainPreset[];
+  build_priority?: BuildPriority | null;
 }
 
 export interface ProjectDispatchSettings {
@@ -852,6 +903,7 @@ export interface ProjectDispatchSettings {
   model_overrides?: Record<string, AgentPhaseModelOverrides> | null;
   toolchains?: ToolchainPreset[] | null;
   allowed_commands?: string[] | null;
+  build_priority?: BuildPriority | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
@@ -871,6 +923,7 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'model_overrides'
     | 'toolchains'
     | 'allowed_commands'
+    | 'build_priority'
   >
 >;
 
@@ -1277,6 +1330,7 @@ export interface BootstrapResponse {
   notification_prefs?: NotificationPreferences;
   dispatch?: DispatchBootstrapSnapshot;
   agent_telemetry?: AgentTelemetry[];
+  build_leases?: BuildLeaseSnapshot | null;
   latest_seq: number;
   bridges: BridgesStatusResponse;
   auth: AuthStatus;
@@ -1562,6 +1616,10 @@ export type HubEvent =
   | {
       type: 'project_updated';
       data: Project;
+    }
+  | {
+      type: 'build_leases_updated';
+      data: BuildLeaseSnapshot;
     };
 
 export type DiffSource = 'local_git' | 'github';

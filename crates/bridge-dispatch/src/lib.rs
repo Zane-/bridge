@@ -8,6 +8,7 @@ pub mod agy_stream;
 pub mod config;
 pub mod driver;
 pub mod hub_client;
+pub mod lease_shims;
 pub mod models;
 pub mod prompt;
 pub mod router;
@@ -41,6 +42,11 @@ pub use driver::{
     execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
 };
 pub use hub_client::{DispatchSnapshot, HubClient, WORKER_ID_HEADER, parse_sse_frame};
+pub use lease_shims::{
+    LEASE_SHIM_TOOLS, LEASE_SHIM_UNITS, TurnLeaseEnv, ensure_lease_shims,
+    lease_shim_dir_for_worktree_root, lease_socket_path_for_worktree_root, prepend_path_dir,
+    resolve_bridge_binary,
+};
 pub use models::{curated_model_catalog_for_config, discover_model_catalog};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
 pub use router::{

@@ -2,7 +2,7 @@
 //! dispatch claims.
 
 use bridge_core::{
-    AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
+    AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, BuildPriority, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, MessageSource, Origin,
     PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent,
@@ -581,7 +581,8 @@ pub(crate) fn upsert_agent_dispatch_settings(
 const PROJECT_SETTINGS_COLUMNS: &str = "
     project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
     allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge, verify_suites_json,
-    model_overrides_json, task_sync_json, toolchains_json, allowed_commands_json
+    model_overrides_json, task_sync_json, toolchains_json, allowed_commands_json,
+    build_priority
 ";
 
 fn read_json_col<T: serde::de::DeserializeOwned>(
@@ -615,6 +616,12 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
             )
         })
         .transpose()?;
+    let build_priority = read_opt_str(14, "build_priority")?
+        .as_deref()
+        .map(|raw| {
+            parse_stored_enum::<BuildPriority>("dispatch_project_settings.build_priority", raw)
+        })
+        .transpose()?;
     Ok(ProjectDispatchSettings {
         project_slug: row
             .get(0)
@@ -632,6 +639,7 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
         task_sync: read_json_col(row, 11, "task_sync_json")?,
         toolchains: read_json_col(row, 12, "toolchains_json")?,
         allowed_commands: read_json_col(row, 13, "allowed_commands_json")?,
+        build_priority,
         local: None,
     })
 }
@@ -809,8 +817,8 @@ pub(crate) fn patch_project_dispatch_settings(
             project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
             allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge,
             verify_suites_json, model_overrides_json, task_sync_json,
-            toolchains_json, allowed_commands_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            toolchains_json, allowed_commands_json, build_priority
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(project_slug) DO UPDATE SET
             enabled = excluded.enabled,
             allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
@@ -824,7 +832,8 @@ pub(crate) fn patch_project_dispatch_settings(
             model_overrides_json = excluded.model_overrides_json,
             task_sync_json = excluded.task_sync_json,
             toolchains_json = excluded.toolchains_json,
-            allowed_commands_json = excluded.allowed_commands_json",
+            allowed_commands_json = excluded.allowed_commands_json,
+            build_priority = excluded.build_priority",
         params![
             row.project_slug,
             row.enabled.map(i64::from),
@@ -840,6 +849,7 @@ pub(crate) fn patch_project_dispatch_settings(
             task_sync_json,
             toolchains_json,
             allowed_commands_json,
+            row.build_priority.map(BuildPriority::as_str),
         ],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;
@@ -1944,4 +1954,55 @@ pub(crate) fn retire_stale_dispatch_runs(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit retire_stale_dispatch_runs tx", &err))?;
     Ok((retired, updated_routes))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn project_dispatch_settings_persists_and_clears_build_priority() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_schema(&conn).unwrap();
+
+        // Set build_priority = High.
+        let set_high: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"build_priority":"high"}"#).unwrap();
+        let updated = patch_project_dispatch_settings(&mut conn, "alpha", set_high, "admin")
+            .expect("set high build_priority");
+        assert_eq!(updated.build_priority, Some(BuildPriority::High));
+
+        // Patching an unrelated field leaves build_priority intact.
+        let toggle_enabled: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        let kept = patch_project_dispatch_settings(&mut conn, "alpha", toggle_enabled, "admin")
+            .expect("patch enabled");
+        assert_eq!(kept.enabled, Some(false));
+        assert_eq!(kept.build_priority, Some(BuildPriority::High));
+
+        // Reading back from SQLite round-trips build_priority.
+        let listed = list_project_dispatch_settings(&conn).expect("list project settings");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].project_slug, "alpha");
+        assert_eq!(listed[0].build_priority, Some(BuildPriority::High));
+
+        // Updating to Low overwrites the stored column.
+        let set_low: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"build_priority":"low"}"#).unwrap();
+        let low = patch_project_dispatch_settings(&mut conn, "alpha", set_low, "admin")
+            .expect("set low build_priority");
+        assert_eq!(low.build_priority, Some(BuildPriority::Low));
+
+        // Explicit JSON null clears build_priority back to None.
+        let clear: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"build_priority":null}"#).unwrap();
+        let cleared = patch_project_dispatch_settings(&mut conn, "alpha", clear, "admin")
+            .expect("clear build_priority");
+        assert_eq!(cleared.build_priority, None);
+
+        let listed_after = list_project_dispatch_settings(&conn).expect("list after clear");
+        assert_eq!(listed_after[0].build_priority, None);
+    }
 }

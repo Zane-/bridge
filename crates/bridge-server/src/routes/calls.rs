@@ -7,7 +7,7 @@ use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use bridge_core::{BridgeError, Call, ParticipantKind, request_by_person};
+use bridge_core::{BridgeError, Call, CallLine, ParticipantKind, request_by_person};
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +21,8 @@ use crate::voice::{Ticket, VoiceRuntime};
 
 const DEFAULT_CALL_LIMIT: u32 = 20;
 const MAX_CALL_LIMIT: u32 = 100;
+const DEFAULT_LINE_LIMIT: u32 = 500;
+const MAX_LINE_LIMIT: u32 = 1_000;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -33,6 +35,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/calls/{id}/join", post(join_call))
         .route("/api/calls/{id}/leave", post(leave_call))
         .route("/api/calls/{id}/end", post(end_call))
+        .route("/api/calls/{id}/transcript", get(transcript))
 }
 
 fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
@@ -135,6 +138,33 @@ async fn get_call(
     let _caller = extract_caller(caller_ext)?;
     voice(&state)?;
     Ok(Json(find(&state, &id).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TranscriptQuery {
+    after: Option<i64>,
+    limit: Option<u32>,
+}
+
+/// `GET /api/calls/{id}/transcript`
+async fn transcript(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Query(query): Query<TranscriptQuery>,
+) -> ApiResult<Json<Vec<CallLine>>> {
+    let _caller = extract_caller(caller_ext)?;
+    voice(&state)?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LINE_LIMIT)
+        .clamp(1, MAX_LINE_LIMIT);
+    Ok(Json(
+        state
+            .store
+            .list_call_lines(&id, query.after.unwrap_or(0), limit)
+            .await?,
+    ))
 }
 
 #[derive(Debug, Serialize)]

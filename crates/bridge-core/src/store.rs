@@ -3199,6 +3199,58 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
+    /// Takes what the voice worker heard a person say, masks it, sends it as a caption and saves
+    /// it once it is final. `None` when the utterance was already over.
+    async fn heard_call_line(
+        &self,
+        call_id: &str,
+        heard: crate::HeardLine,
+    ) -> BridgeResult<Option<crate::CallLine>> {
+        let _ = (call_id, heard);
+        Err(calls_unsupported())
+    }
+
+    /// Masks an agent's reply and sends it to the voice worker to speak.
+    async fn request_speech(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        text: &str,
+    ) -> BridgeResult<crate::Speech> {
+        let _ = (call_id, agent_id, text);
+        Err(calls_unsupported())
+    }
+
+    /// Takes the voice worker's report on a speech, saving what was played. `None` when the report
+    /// changed nothing.
+    async fn report_speech(
+        &self,
+        call_id: &str,
+        speech_id: &str,
+        report: crate::SpeechReport,
+    ) -> BridgeResult<Option<crate::CallLine>> {
+        let _ = (call_id, speech_id, report);
+        Err(calls_unsupported())
+    }
+
+    /// A call's saved transcript in order, starting after the line `after`.
+    async fn list_call_lines(
+        &self,
+        call_id: &str,
+        after: i64,
+        limit: u32,
+    ) -> BridgeResult<Vec<crate::CallLine>> {
+        let _ = (call_id, after, limit);
+        Ok(Vec::new())
+    }
+
+    /// Subscribes to captions and speech requests. They are kept off [`Self::subscribe`] so that a
+    /// talkative call cannot crowd out other events, and nothing that wakes agents or mirrors
+    /// messages ever sees them.
+    fn subscribe_voice(&self) -> broadcast::Receiver<crate::VoiceEvent> {
+        broadcast::channel(1).1
+    }
+
     // --- User profiles ---
 
     /// Fetches a human user's customized profile by handle (case-insensitive), if any.

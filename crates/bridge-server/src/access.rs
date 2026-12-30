@@ -151,6 +151,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/calls/{id}/join", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/leave", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/end", Project(Call, Contributor)),
+    (Method::GET, "/api/calls/{id}/transcript", Project(Call, Viewer)),
 
     // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, so it
     // takes the project's Admin role, and the handler takes the member's sign-in alone. The store

@@ -359,6 +359,17 @@ class Voice1bUnitTests(unittest.TestCase):
         now[0] = 1700.0
         self.assertFalse(guard.is_echo("c1", "the rust dispatcher"))
 
+        # Growing 1-2 word partials matching active speech are held (or echoed if >=12 chars); explicit barge-ins pass.
+        guard.begin_speech("c1", "s2", "The dispatcher restarted cleanly after the update.")
+        self.assertEqual(guard.classify_delta("c1", "The", is_final=False), "hold")
+        self.assertEqual(guard.classify_delta("c1", "after the", is_final=False), "hold")
+        self.assertEqual(guard.classify_delta("c1", "The dispatcher", is_final=False), "echo")
+        self.assertEqual(guard.classify_delta("c1", "The bug", is_final=False), "allow")
+        self.assertEqual(guard.classify_delta("c1", "The", is_final=True), "allow")
+        self.assertEqual(guard.classify_delta("c1", "wait", is_final=False), "allow")
+        self.assertEqual(guard.classify_delta("c1", "stop", is_final=False), "allow")
+        self.assertEqual(guard.classify_delta("c1", "hold on", is_final=False), "allow")
+
     def test_livekit_factory_filters_non_human_tracks(self) -> None:
         subscribed: list[str] = []
 
@@ -499,6 +510,96 @@ class Voice1bUnitTests(unittest.TestCase):
         self.assertEqual(requests[2][1], "/api/voice/worker/events")
         self.assertEqual(requests[2][2]["Accept"], "text/event-stream")
 
+    def test_livekit_room_auto_subscribe_false_and_duplicate_identity_ignored(self) -> None:
+        connect_options: list[object] = []
+        subscribed_pubs: list[str] = []
+        left_events: list[str] = []
+        disconnect_events: list[str] = []
+
+        class FakeDisconnectReason:
+            DUPLICATE_IDENTITY = 2
+            CLIENT_INITIATED = 1
+
+        class FakeRoomOptions:
+            def __init__(self, auto_subscribe: bool = True) -> None:
+                self.auto_subscribe = auto_subscribe
+
+        class FakeLocal:
+            identity = "worker"
+
+        class FakePub:
+            def __init__(self, sid: str, kind: int = 1) -> None:
+                self.sid = sid
+                self.kind = kind
+
+            def set_subscribed(self, flag: bool) -> None:
+                if flag:
+                    subscribed_pubs.append(self.sid)
+
+        class FakeParticipant:
+            def __init__(self, identity: str, pubs: dict[str, FakePub] | None = None, attrs: dict[str, str] | None = None) -> None:
+                self.identity = identity
+                self.track_publications = pubs or {}
+                self.attributes = attrs or {}
+
+        class FakeRoom:
+            def __init__(self) -> None:
+                self.local_participant = FakeLocal()
+                self.handlers: dict[str, Callable[..., Any]] = {}
+                self.remote_participants: dict[str, FakeParticipant] = {
+                    "p1": FakeParticipant("user:zane", {"pub-human": FakePub("pub-human")}),
+                    "p2": FakeParticipant("agent:neon-mac", {"pub-agent": FakePub("pub-agent")}, {"bridge_kind": "agent"}),
+                }
+
+            def on(self, name: str):
+                def _wrap(fn):
+                    self.handlers[name] = fn
+                    return fn
+
+                return _wrap
+
+            async def connect(self, url: str, token: str, options: Any = None) -> None:
+                del url, token
+                connect_options.append(options)
+
+            async def disconnect(self) -> None:
+                pass
+
+        class FakeTrackKind:
+            TRACK_KIND_AUDIO = 1
+
+        class FakeRtc:
+            Room = FakeRoom
+            RoomOptions = FakeRoomOptions
+            DisconnectReason = FakeDisconnectReason
+            TrackKind = FakeTrackKind
+
+        async def _run() -> None:
+            factory = LiveKitCallRoomFactory(rtc_module=FakeRtc)
+            room = await factory.open_call_room(
+                parse_call(_make_call_dict("c1")),
+                HubTicket("wss://lk.local", "worker", "jwt", "2099-01-01T00:00:00Z"),
+            )
+            await room.start(
+                on_human_track=lambda _t: None,
+                on_human_left=left_events.append,
+                on_disconnected=lambda: disconnect_events.append("dropped"),
+            )
+            disc = room._room.handlers["participant_disconnected"]  # type: ignore[attr-defined]
+            disc(FakeParticipant("user:zane"), FakeDisconnectReason.DUPLICATE_IDENTITY)
+            disc(FakeParticipant("user:zane"), FakeDisconnectReason.CLIENT_INITIATED)
+            room._room.remote_participants.clear()  # type: ignore[attr-defined]
+            disc(FakeParticipant("user:kim"), FakeDisconnectReason.CLIENT_INITIATED)
+            room._room.handlers["disconnected"]()  # type: ignore[attr-defined]
+            await room.close()
+
+        asyncio.run(_run())
+        self.assertEqual(len(connect_options), 1)
+        self.assertFalse(connect_options[0].auto_subscribe)  # type: ignore[attr-defined]
+        self.assertEqual(subscribed_pubs, ["pub-human"])
+        self.assertEqual(left_events, ["kim"])
+        self.assertEqual(disconnect_events, ["dropped"])
+
 
 class Voice1bRuntimeTests(unittest.TestCase):
     def _config(self, **overrides: Any) -> VoiceWorkerConfig:
@@ -509,8 +610,11 @@ class Voice1bRuntimeTests(unittest.TestCase):
             "default_voice_id": "voice-default",
             "reconnect_initial_secs": 0.02,
             "reconnect_max_secs": 0.05,
+            "room_retry_initial_secs": 0.02,
+            "room_retry_max_secs": 0.05,
             "stt_retry_initial_secs": 0.02,
             "stt_retry_max_secs": 0.05,
+            "participant_left_grace_secs": 0.02,
         }
         params.update(overrides)
         return VoiceWorkerConfig(**params)
@@ -847,6 +951,365 @@ class Voice1bRuntimeTests(unittest.TestCase):
 
         asyncio.run(_run())
         self.assertEqual(tts.calls, [])
+
+    def test_failed_room_join_reports_down_and_recovers_on_retry(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+
+        class FlakyFactory(_FakeRoomFactory):
+            def __init__(self) -> None:
+                super().__init__()
+                self.tries = 0
+
+            async def open_call_room(self, call: HubCall, worker_ticket: HubTicket) -> _FakeCallRoom:
+                self.tries += 1
+                if self.tries == 1:
+                    raise RuntimeError("livekit restarting")
+                return await super().open_call_room(call, worker_ticket)
+
+        rooms = FlakyFactory()
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(self._config(), hub, rooms, FakeSttProvider(), FakeTtsProvider())  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(
+                    lambda: rooms.tries >= 2 and hub.status_reports[-1] == ("call-1", {"stt": "ok", "tts": "ok"})
+                )
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        self.assertEqual(hub.status_reports[0], ("call-1", {"stt": "down", "tts": "down"}))
+        self.assertEqual(hub.status_reports[-1], ("call-1", {"stt": "ok", "tts": "ok"}))
+
+    def test_agent_publisher_reused_past_connect_token_expiry(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1", agents=("neon-mac",))])
+
+        class ExpiringTokenHub(_InProcessHub):
+            async def fetch_token(self, call_id: str, identity: str) -> HubTicket:
+                self.token_requests.append((call_id, identity))
+                return HubTicket(
+                    url="wss://fake-livekit.local:7880",
+                    identity=identity,
+                    token=f"tok-{call_id}-{identity}",
+                    expires_at="2020-01-01T00:00:00Z",
+                )
+
+        exp_hub = ExpiringTokenHub()
+        exp_hub.set_snapshot([_make_call_dict("call-1", agents=("neon-mac",))])
+        rooms = _FakeRoomFactory()
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(self._config(), exp_hub, rooms, FakeSttProvider(), _RecordingTts())  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "neon-mac" in rooms.rooms.get("call-1", _FakeCallRoom(lambda a: _FakeAgentPublisher(a))).publishers)
+                exp_hub.push_event(
+                    "speak",
+                    {"speech_id": "reuse-1", "call_id": "call-1", "agent_id": "neon-mac", "text": "Hi."},
+                )
+                await _wait_until(
+                    lambda: any(sid == "reuse-1" and b["state"] == "finished" for _, sid, b in exp_hub.speech_reports)
+                )
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        self.assertEqual(exp_hub.token_requests.count(("call-1", "agent:neon-mac")), 1)
+
+    def test_reconnect_cancels_pending_human_left_grace_report(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1", humans=("zane",))])
+        rooms = _FakeRoomFactory()
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(participant_left_grace_secs=0.15),
+                hub,
+                rooms,
+                FakeSttProvider(),
+                FakeTtsProvider(),
+            )  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                room = rooms.rooms["call-1"]
+                room.inject_human_left("zane")
+                await asyncio.sleep(0.03)
+
+                async def _frames() -> AsyncIterator[bytes]:
+                    yield b"\x00" * 160
+
+                room.inject_track("user:zane", "zane", _frames())
+                await asyncio.sleep(0.2)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        self.assertEqual(hub.left_reports, [])
+
+    def test_tts_stall_timeout_reports_down_and_failed(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = _FakeRoomFactory()
+
+        class StallingTts:
+            async def synthesize_stream(self, text: str, voice_id: str, cancel_event: asyncio.Event):
+                del text, voice_id, cancel_event
+                yield TtsChunk(pcm_samples=2400, sample_rate_hz=24_000, timings=(WordTiming("hi", 0.0, 100.0),))
+                await asyncio.Event().wait()
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(tts_chunk_timeout_secs=0.1),
+                hub,
+                rooms,
+                FakeSttProvider(),
+                StallingTts(),
+            )  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "stall-1", "call_id": "call-1", "agent_id": "neon-mac", "text": "hi there"},
+                )
+                await _wait_until(
+                    lambda: any(sid == "stall-1" and b["state"] == "failed" for _, sid, b in hub.speech_reports)
+                )
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        self.assertIn(("call-1", {"stt": "ok", "tts": "down"}), hub.status_reports)
+
+    def test_livekit_buffered_playout_waits_and_reports_only_played_on_stop(self) -> None:
+        sources: list[Any] = []
+
+        class FakeSource:
+            def __init__(self, rate: int, channels: int) -> None:
+                del channels
+                self.rate = rate
+                self.queued = 0
+                self.cleared = 0
+                sources.append(self)
+
+            @property
+            def queued_duration(self) -> float:
+                return self.queued / self.rate
+
+            async def capture_frame(self, frame: Any) -> None:
+                self.queued += frame.samples_per_channel
+
+            def clear_queue(self) -> None:
+                self.cleared += self.queued
+                self.queued = 0
+
+        class FakeLocal:
+            identity = "worker"
+
+            async def publish_track(self, track: Any, options: Any) -> None:
+                del track, options
+
+        class FakeRoom:
+            def __init__(self) -> None:
+                self.local_participant = FakeLocal()
+
+            def on(self, name: str):
+                del name
+                return lambda fn: fn
+
+            async def connect(self, url: str, token: str) -> None:
+                del url, token
+
+            async def disconnect(self) -> None:
+                pass
+
+        class FakeRtc:
+            Room = FakeRoom
+            AudioSource = FakeSource
+
+            @staticmethod
+            def AudioFrame(**kw: Any) -> Any:  # noqa: N802
+                import types
+
+                return types.SimpleNamespace(**kw)
+
+            class LocalAudioTrack:
+                @staticmethod
+                def create_audio_track(name: str, source: Any) -> object:
+                    del name, source
+                    return object()
+
+            @staticmethod
+            def TrackPublishOptions(**kw: Any) -> object:  # noqa: N802
+                del kw
+                return object()
+
+            class TrackSource:
+                SOURCE_MICROPHONE = 1
+
+        class FastTts:
+            async def synthesize_stream(self, text: str, voice_id: str, cancel_event: asyncio.Event):
+                del voice_id, cancel_event
+                at = 0.0
+                for word in text.split():
+                    yield TtsChunk(pcm_samples=2400, sample_rate_hz=24_000, timings=(WordTiming(word, at, at + 100.0),))
+                    at += 100.0
+
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = LiveKitCallRoomFactory(FakeRtc)
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(self._config(), hub, rooms, FakeSttProvider(), FastTts())  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: bool(hub.status_reports))
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "buf-1", "call_id": "call-1", "agent_id": "neon-mac", "text": "one two three four"},
+                )
+                await _wait_until(lambda: bool(sources) and sources[0].queued == 4 * 2400)
+                await asyncio.sleep(0.05)
+                # Still queued: must NOT have emitted finished yet.
+                self.assertEqual([b["state"] for _, sid, b in hub.speech_reports if sid == "buf-1"], ["started"])
+                hub.push_event("stop_speech", {"speech_id": "buf-1"})
+                await _wait_until(
+                    lambda: any(sid == "buf-1" and b["state"] == "interrupted" for _, sid, b in hub.speech_reports)
+                )
+                self.assertEqual(sources[0].queued, 0)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        self.assertEqual(
+            [b for _, sid, b in hub.speech_reports if sid == "buf-1"][-1],
+            {"state": "interrupted", "played_chars": 0},
+        )
+
+    def test_cutoff_uses_vendor_48khz_sample_rate(self) -> None:
+        played: list[TtsChunk] = []
+
+        class Pub(_FakeAgentPublisher):
+            async def play_chunk(self, chunk: TtsChunk, cancel_event: asyncio.Event) -> int:
+                if len(played) == 2:
+                    await cancel_event.wait()
+                    return 0
+                played.append(chunk)
+                return chunk.pcm_samples
+
+        class Tts48k:
+            async def synthesize_stream(self, text: str, voice_id: str, cancel_event: asyncio.Event):
+                del voice_id, cancel_event
+                at = 0.0
+                for word in text.split():
+                    yield TtsChunk(pcm_samples=4800, sample_rate_hz=48_000, timings=(WordTiming(word, at, at + 100.0),))
+                    at += 100.0
+
+        line = "The dispatcher restarted cleanly"
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = _FakeRoomFactory(Pub)
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(self._config(), hub, rooms, FakeSttProvider(), Tts48k())  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                hub.push_event("speak", {"speech_id": "r48", "call_id": "call-1", "agent_id": "neon-mac", "text": line})
+                await _wait_until(lambda: len(played) == 2)
+                hub.push_event("stop_speech", {"speech_id": "r48"})
+                await _wait_until(
+                    lambda: any(sid == "r48" and b["state"] == "interrupted" for _, sid, b in hub.speech_reports)
+                )
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        chars = [b["played_chars"] for _, sid, b in hub.speech_reports if sid == "r48"][-1]
+        self.assertEqual(line[:chars], "The dispatcher")
+
+    def test_transcript_409_closes_room_without_self_cancel(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        hub.status_code_override["transcript"] = 409
+        rooms = _FakeRoomFactory()
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(self._config(), hub, rooms, FakeSttProvider(), FakeTtsProvider())  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                room = rooms.rooms["call-1"]
+
+                async def _frame() -> AsyncIterator[bytes]:
+                    yield b"\x00" * 320
+                    await asyncio.sleep(5)
+
+                room.inject_track("user:zane", "zane", _frame())
+                await _wait_until(lambda: not runtime.active_call_ids and room.closed)
+                self.assertTrue(room.closed)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+
+    def test_stop_speech_unblocks_stalled_tts_immediately(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = _FakeRoomFactory()
+
+        class StallingAfterTwo:
+            async def synthesize_stream(self, text: str, voice_id: str, cancel_event: asyncio.Event):
+                del voice_id, cancel_event
+                at = 0.0
+                for i, word in enumerate(text.split()):
+                    if i >= 2:
+                        await asyncio.Event().wait()
+                    yield TtsChunk(pcm_samples=2400, sample_rate_hz=24_000, timings=(WordTiming(word, at, at + 100.0),))
+                    at += 100.0
+
+        line = "The dispatcher restarted cleanly"
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(tts_chunk_timeout_secs=30.0), hub, rooms, FakeSttProvider(), StallingAfterTwo()
+            )  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                hub.push_event("speak", {"speech_id": "st-1", "call_id": "call-1", "agent_id": "neon-mac", "text": line})
+                await asyncio.sleep(0.05)
+                hub.push_event("stop_speech", {"speech_id": "st-1"})
+                await _wait_until(
+                    lambda: any(sid == "st-1" and b["state"] == "interrupted" for _, sid, b in hub.speech_reports),
+                    timeout=1.0,
+                )
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        chars = [b["played_chars"] for _, sid, b in hub.speech_reports if sid == "st-1"][-1]
+        self.assertEqual(line[:chars], "The dispatcher")
 
 
 @unittest.skipUnless(_loopback_allowed(), "loopback TCP connect blocked in this sandbox")

@@ -1174,7 +1174,7 @@ class Voice1bRuntimeTests(unittest.TestCase):
 
         async def _run() -> None:
             runtime = VoiceWorkerRuntime(
-                self._config(participant_left_grace_secs=0.05),
+                self._config(participant_left_grace_secs=0.05, reconcile_grace_secs=0.05),
                 hub,
                 server,  # type: ignore[arg-type]
                 FakeSttProvider(),
@@ -1304,6 +1304,124 @@ class Voice1bRuntimeTests(unittest.TestCase):
 
         asyncio.run(_run())
         self.assertEqual(sources[0].queued, 0)
+
+    def test_reconcile_skips_recently_joined_human_and_speak_serializes_agent_join(self) -> None:
+        from datetime import datetime, timezone
+
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        class SlowServer:
+            def __init__(self, *, join_secs: float = 0.0, agent_secs: float = 0.0) -> None:
+                self.join_secs = join_secs
+                self.agent_secs = agent_secs
+                self.opens = 0
+                self.rooms: list[SlowRoom] = []
+                self.agent_connects = 0
+
+            async def open_call_room(self, call: HubCall, worker_ticket: HubTicket) -> SlowRoom:
+                del call, worker_ticket
+                self.opens += 1
+                room = SlowRoom(self)
+                self.rooms.append(room)
+                return room
+
+        class SlowRoom:
+            def __init__(self, server: SlowServer) -> None:
+                self.server = server
+                self.closed = False
+
+            async def start(
+                self,
+                on_human_track: Callable[[HumanAudioTrack], None],
+                on_human_left: Callable[[str], None],
+                on_disconnected: Callable[[], None] | None = None,
+            ) -> None:
+                del on_human_track, on_human_left, on_disconnected
+                if self.server.join_secs:
+                    await asyncio.sleep(self.server.join_secs)
+
+            def has_remote_identity(self, identity: str) -> bool:
+                del identity
+                return False
+
+            async def connect_agent(self, agent_id: str, ticket: HubTicket) -> _FakeAgentPublisher:
+                del ticket
+                self.server.agent_connects += 1
+                if self.server.agent_secs:
+                    await asyncio.sleep(self.server.agent_secs)
+                return _FakeAgentPublisher(agent_id)
+
+            async def disconnect_agent(self, agent_id: str) -> None:
+                del agent_id
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fresh = _make_call_dict("call-1", humans=("zane",), agents=("neon-mac",))
+        fresh["started_at"] = now_iso
+        for p in fresh["participants"]:
+            p["joined_at"] = now_iso
+
+        # Case 1: recently joined human not evicted; speak during join waits & connects agent once.
+        server = SlowServer(join_secs=0.08, agent_secs=0.1)
+        hub = _InProcessHub()
+        hub.set_snapshot([fresh])
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(reconcile_grace_secs=1.0),
+                hub,
+                server,  # type: ignore[arg-type]
+                FakeSttProvider(),
+                _RecordingTts(),
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: server.opens == 1)
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "sp-join", "call_id": "call-1", "agent_id": "neon-mac", "text": "Hi."},
+                )
+                await _wait_until(
+                    lambda: any(sid == "sp-join" and b["state"] == "finished" for _, sid, b in hub.speech_reports)
+                )
+                await asyncio.sleep(0.1)
+                self.assertEqual(server.agent_connects, 1)
+                self.assertEqual(hub.left_reports, [])
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+
+        # Case 2: call ending mid-join closes the half-open room.
+        end_server = SlowServer(join_secs=0.15)
+        end_hub = _InProcessHub()
+        end_hub.set_snapshot([fresh])
+
+        async def _run_cancel() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(),
+                end_hub,
+                end_server,  # type: ignore[arg-type]
+                FakeSttProvider(),
+                FakeTtsProvider(),
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: end_server.opens == 1)
+                await asyncio.sleep(0.03)
+                ended = dict(fresh, ended_at=now_iso)
+                end_hub.push_event("call_updated", {"call": ended})
+                await _wait_until(lambda: not runtime.active_call_ids and end_server.rooms[0].closed)
+                self.assertTrue(end_server.rooms[0].closed)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run_cancel())
 
     def test_livekit_buffered_playout_waits_and_reports_only_played_on_stop(self) -> None:
         sources: list[Any] = []

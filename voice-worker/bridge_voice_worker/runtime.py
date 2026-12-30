@@ -10,6 +10,7 @@ import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from .echo import EchoGuard
@@ -25,6 +26,7 @@ from .protocol import (
     call_started_epoch_ms,
     extract_human_handle,
     parse_call_updated_event,
+    parse_rfc3339,
     parse_snapshot_event,
     parse_speak_event,
     parse_stop_speech_event,
@@ -60,6 +62,8 @@ class VoiceWorkerConfig:
     stt_retry_max_secs: float = 15.0
     tts_chunk_timeout_secs: float = 10.0
     participant_left_grace_secs: float = 2.0
+    reconcile_grace_secs: float = 30.0
+    speak_wait_for_room_secs: float = 5.0
     echo_guard_enabled: bool = True
     echo_tail_window_ms: float = 600.0
     barge_in_on_transcript: bool = True
@@ -161,6 +165,7 @@ class _CallSession:
     room_connected: bool = False
     agent_publishers: dict[str, AgentPublisher] = field(default_factory=dict)
     agent_tickets: dict[str, HubTicket] = field(default_factory=dict)
+    agent_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     human_tracks: dict[str, _HumanTrackState] = field(default_factory=dict)
     pending_left_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     reconcile_task: asyncio.Task[None] | None = None
@@ -172,6 +177,7 @@ class _CallSession:
     force_status_report: bool = False
     needs_agent_sync: bool = True
     needs_reconcile_humans: bool = False
+    room_ready: asyncio.Event = field(default_factory=asyncio.Event)
     conn_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     conn_task: asyncio.Task[None] | None = None
     close_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -385,6 +391,7 @@ class VoiceWorkerRuntime:
                 delay = self._config.room_retry_initial_secs
                 session.room = joined_room
                 session.room_connected = True
+                session.room_ready.set()
                 session.needs_agent_sync = True
                 session.needs_reconcile_humans = True
                 force = session.force_status_report
@@ -441,6 +448,7 @@ class VoiceWorkerRuntime:
         if session.closing or call_id not in self._sessions:
             return None
         room: CallRoom | None = None
+        joined = False
         try:
             room = await self._room_factory.open_call_room(session.call, ticket)
             on_track = lambda track, cid=call_id: self._schedule_human_track(cid, track)
@@ -453,13 +461,19 @@ class VoiceWorkerRuntime:
                 )
             else:
                 await room.start(on_human_track=on_track, on_human_left=on_left)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("failed to join LiveKit room for call %s: %s", call_id, exc)
-            if room is not None:
+            joined = True
+        except BaseException as exc:
+            if not isinstance(exc, asyncio.CancelledError):
+                logger.warning("failed to join LiveKit room for call %s: %s", call_id, exc)
+            if room is not None and not joined:
                 try:
                     await room.close()
                 except Exception:  # noqa: BLE001
                     pass
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if not isinstance(exc, Exception):
+                raise
             return None
         return room
 
@@ -473,6 +487,7 @@ class VoiceWorkerRuntime:
             if session is None or session.closing or session.room is not dropped_room:
                 return
             session.room_connected = False
+            session.room_ready.clear()
             self._cancel_pending_left_tasks(session)
             if session.active_speech is not None:
                 session.active_speech.cancel_event.set()
@@ -522,8 +537,8 @@ class VoiceWorkerRuntime:
         )
 
     async def _reconcile_missing_humans(self, session: _CallSession, joined_room: CallRoom) -> None:
+        grace = self._config.reconcile_grace_secs
         try:
-            grace = self._config.participant_left_grace_secs
             if grace > 0.0:
                 if await self._sleep_fn(grace, session.close_event):
                     return
@@ -534,9 +549,16 @@ class VoiceWorkerRuntime:
         has_remote = getattr(joined_room, "has_remote_identity", None)
         if not callable(has_remote):
             return
-        for handle in session.call.present_humans:
+        now_utc = datetime.now(timezone.utc)
+        for participant in session.call.participants:
+            if participant.kind != "human" or not participant.is_present:
+                continue
+            handle = participant.handle
             identity = f"user:{handle}"
             if identity in session.human_tracks or has_remote(identity):
+                continue
+            joined_at = parse_rfc3339(participant.joined_at)
+            if joined_at is not None and (now_utc - joined_at).total_seconds() < grace:
                 continue
             await self._report_human_left_safe(session.call.id, handle)
 
@@ -559,50 +581,69 @@ class VoiceWorkerRuntime:
     async def _ensure_agent_publisher(
         self, session: _CallSession, agent_id: str
     ) -> AgentPublisher | None:
-        room = session.room
-        if room is None or not session.room_connected or session.closing:
+        if session.room is None or not session.room_connected or session.closing:
             return None
-        existing = session.agent_publishers.get(agent_id)
-        if existing is not None and getattr(existing, "is_connected", True):
-            return existing
-        if existing is not None:
-            await self._disconnect_agent(session, agent_id)
-        try:
-            fresh_ticket = await self._hub.fetch_token(session.call.id, f"agent:{agent_id}")
-        except HubHttpError as exc:
-            logger.warning(
-                "failed to fetch agent token for %s in call %s (HTTP %d)",
-                agent_id,
-                session.call.id,
-                exc.status,
-            )
-            if exc.status == 409:
-                self._schedule_close_call(session.call.id)
-            return None
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "failed to fetch agent token for %s in call %s: %s",
-                agent_id,
-                session.call.id,
-                exc,
-            )
-            return None
+        lock = session.agent_locks.setdefault(agent_id, asyncio.Lock())
+        async with lock:
+            room = session.room
+            if room is None or not session.room_connected or session.closing:
+                return None
+            existing = session.agent_publishers.get(agent_id)
+            if existing is not None and getattr(existing, "is_connected", True):
+                return existing
+            if existing is not None:
+                await self._disconnect_agent(session, agent_id)
+            try:
+                fresh_ticket = await self._hub.fetch_token(session.call.id, f"agent:{agent_id}")
+            except HubHttpError as exc:
+                logger.warning(
+                    "failed to fetch agent token for %s in call %s (HTTP %d)",
+                    agent_id,
+                    session.call.id,
+                    exc.status,
+                )
+                if exc.status == 409:
+                    self._schedule_close_call(session.call.id)
+                return None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "failed to fetch agent token for %s in call %s: %s",
+                    agent_id,
+                    session.call.id,
+                    exc,
+                )
+                return None
 
-        if session.closing or session.room is None:
-            return None
-        try:
-            publisher = await session.room.connect_agent(agent_id, fresh_ticket)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "failed to connect agent %s publisher in call %s: %s",
-                agent_id,
-                session.call.id,
-                exc,
-            )
-            return None
-        session.agent_publishers[agent_id] = publisher
-        session.agent_tickets[agent_id] = fresh_ticket
-        return publisher
+            if session.closing or session.room is not room or not session.room_connected:
+                return None
+            connected = False
+            try:
+                publisher = await room.connect_agent(agent_id, fresh_ticket)
+                connected = True
+            except asyncio.CancelledError:
+                if not connected:
+                    try:
+                        await room.disconnect_agent(agent_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "failed to connect agent %s publisher in call %s: %s",
+                    agent_id,
+                    session.call.id,
+                    exc,
+                )
+                return None
+            if session.closing or session.room is not room or not session.room_connected:
+                try:
+                    await publisher.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return None
+            session.agent_publishers[agent_id] = publisher
+            session.agent_tickets[agent_id] = fresh_ticket
+            return publisher
 
     async def _disconnect_agent(self, session: _CallSession, agent_id: str) -> None:
         session.agent_publishers.pop(agent_id, None)
@@ -621,6 +662,7 @@ class VoiceWorkerRuntime:
         try:
             session.closing = True
             session.room_connected = False
+            session.room_ready.clear()
             session.close_event.set()
             self._echo_guard.clear_call(call_id)
 
@@ -921,6 +963,17 @@ class VoiceWorkerRuntime:
             cancel_event.set()
             active.interrupted_reason = "stop_speech"
 
+        if not session.room_connected and not cancel_event.is_set() and not session.closing:
+            await self._wait_for_room_ready(session, cancel_event)
+
+        if cancel_event.is_set() or speech_id in self._cancelled_speech_ids:
+            if session.active_speech is active:
+                session.active_speech = None
+            await self._post_speech_safe(
+                call_id, speech_id, SpeechReportPayload(state="interrupted", played_chars=0)
+            )
+            return
+
         publisher = await self._ensure_agent_publisher(session, agent_id)
         if publisher is None:
             if session.active_speech is active:
@@ -1054,6 +1107,29 @@ class VoiceWorkerRuntime:
             if session.active_speech is active:
                 session.active_speech = None
             await self._post_speech_safe(call_id, speech_id, final_payload)
+
+    async def _wait_for_room_ready(self, session: _CallSession, cancel_event: asyncio.Event) -> None:
+        wait_secs = self._config.speak_wait_for_room_secs
+        if wait_secs <= 0.0 or session.room_connected or session.closing or cancel_event.is_set():
+            return
+        ready_task = asyncio.create_task(session.room_ready.wait())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        close_task = asyncio.create_task(session.close_event.wait())
+        try:
+            _, pending = await asyncio.wait(
+                {ready_task, cancel_task, close_task},
+                timeout=wait_secs,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in (ready_task, cancel_task, close_task):
+                task.cancel()
+            await asyncio.gather(ready_task, cancel_task, close_task, return_exceptions=True)
+            raise
 
     async def _handle_stop_speech(self, speech_id: str) -> None:
         if speech_id not in self._cancelled_speech_ids:

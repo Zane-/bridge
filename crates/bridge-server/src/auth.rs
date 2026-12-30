@@ -345,7 +345,7 @@ async fn run_call_session(state: &AppState, token: &str, mut req: Request, next:
     if !call.is_some_and(|call| {
         call.is_active() && call.has_present(&grant.agent_id, ParticipantKind::Agent)
     }) {
-        voice.sessions.revoke(&grant.call_id, &grant.agent_id);
+        voice.sessions.discard(token);
         return ended();
     }
     // The REST API has no rules for this credential, so all of it is closed.

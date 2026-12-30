@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 struct Hub {
     server: TestServer,
+    voice: Arc<VoiceRuntime>,
     person: String,
     agent: String,
     other_agent: String,
@@ -55,8 +56,9 @@ async fn hub_with(auth: AuthConfig) -> Result<Hub> {
         VoiceRuntime::from_config(&config, |name| Some(format!("{name}-{}", "x".repeat(32))))
             .map_err(anyhow::Error::msg)?
             .context("voice is off")?;
+    let voice = Arc::new(voice);
     let server = TestServer::spawn_with(auth, Vec::new(), |state| {
-        state.with_voice(Some(Arc::new(voice)))
+        state.with_voice(Some(Arc::clone(&voice)))
     })
     .await?;
     let (_, person) = server.mint_token("owner", AgentRole::Admin).await?;
@@ -98,6 +100,7 @@ async fn hub_with(auth: AuthConfig) -> Result<Hub> {
     let call = call["id"].as_str().context("no call id")?.to_string();
     Ok(Hub {
         server,
+        voice,
         person,
         agent,
         other_agent,
@@ -348,6 +351,19 @@ async fn a_call_credential_reads_only_the_calls_project() -> Result<()> {
             "{name} {arguments}: {text}"
         );
     }
+    // The refusal gives the call session's own reason, not a held turn's.
+    let (_, text) = tool(
+        &hub,
+        &token,
+        &[],
+        "bridge_item_list",
+        json!({ "project_slug": "beta" }),
+    )
+    .await?;
+    assert!(
+        text.contains("a call session reads only its call's project"),
+        "{text}"
+    );
 
     // A list that names no project is narrowed to the call's.
     let (failed, text) = tool(&hub, &token, &[], "bridge_item_list", json!({})).await?;
@@ -397,6 +413,48 @@ async fn a_call_credential_ends_with_its_agents_part_in_the_call() -> Result<()>
     assert_eq!(status_of(&third).await?, StatusCode::UNAUTHORIZED);
     let (status, _) = mint(&hub, &hub.agent).await?;
     assert_eq!(status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+/// The credential is never presented again here, so only ending the call can have dropped it.
+#[tokio::test]
+async fn an_ended_call_forgets_its_credentials() -> Result<()> {
+    // The owner ends it, the last person leaves, or the worker reports their connection dropped.
+    for route in ["end", "leave", "dropped"] {
+        let hub = hub().await?;
+        let (status, body) = send(
+            &hub.server,
+            Method::POST,
+            &format!("/api/calls/{}/join", hub.call),
+            &hub.person,
+            Some(json!({})),
+        )
+        .await?;
+        ensure!(status == StatusCode::OK, "{status}: {body}");
+        let token = session(&hub).await?;
+        assert!(hub.voice.sessions.grant(&token).is_some(), "{route}");
+
+        let (path, bearer) = if route == "dropped" {
+            (
+                format!(
+                    "/api/voice/worker/calls/{}/participants/owner/left",
+                    hub.call
+                ),
+                // What `hub_with` sets the worker's secret to.
+                format!("BRIDGE_VOICE_WORKER_TOKEN-{}", "x".repeat(32)),
+            )
+        } else {
+            (
+                format!("/api/calls/{}/{route}", hub.call),
+                hub.person.clone(),
+            )
+        };
+        let (status, call) =
+            send(&hub.server, Method::POST, &path, &bearer, Some(json!({}))).await?;
+        ensure!(status == StatusCode::OK, "{route} {status}: {call}");
+        assert!(call["ended_at"].is_string(), "{route}: {call}");
+        assert_eq!(hub.voice.sessions.grant(&token), None, "{route}");
+    }
     Ok(())
 }
 
